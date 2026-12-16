@@ -442,8 +442,9 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `prepare_queue_depth` | `32` | Uncommitted produce and consumer-offset ops in flight per partition. Submits past it spill into a request queue of twice this depth. Once both are full the server rejects the request with `TransientNotAccepted`. A lost rejection reply can still make the client wait for its timeout. Must be between 1 and 127. |
+| `disk_io` | `"buffered"` | Set to `"direct"` on Linux to bypass the page cache for all topics' segment bodies and partition WAL data. The environment override is `IGGY_PARTITION_DISK_IO`. |
 | `validate_checksum` | `true` | Re-hash batches read from segment storage and report a mismatch instead of serving them. |
-| `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued/in-flight prepare budget per multi-replica partition when either topic policy is `persisted`. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. Environment override: `IGGY_PARTITION_WAL_BYTES_MAX`. |
+| `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued and in-flight prepare budget per disk-backed partition under both durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. The environment override is `IGGY_PARTITION_WAL_BYTES_MAX`. |
 | `journal_memory_node_bytes_max` | `"8 GiB"` | Node-wide journal memory budget. Boot lowers it to fit available memory. |
 | `wal_reload_node_bytes_max` | `"4 GiB"` | Node-wide budget for WAL-backed data reloaded at restart. Boot lowers it to fit available memory. |
 | `repair_memory_bytes_max` | `"1 GiB"` | Node-wide budget shared by unproven repair walks and snapshot repair tails. |
@@ -451,10 +452,30 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | `dedup_clients_max` | `4096` | Initial slots for session-qualified retry protection per partition. A full table rejects new writers with `TransientNotAccepted`. Ordered session retirement releases slots. The first committed operation fixes this capacity, from 1 through 65536. |
 | `consumer_offsets_max` | `4096` | Durable offset keys admitted per partition, counted separately for standalone consumers and groups. Existing keys remain writable at the limit. New keys are rejected with `TooManyConsumerOffsets`. Between 1 and 262144. |
 | `offset_reservation_lease` | `65536` | Offsets reserved ahead in the superblock for single-replica partitions. Crash recovery skips the unused reservation to avoid reusing acknowledged offsets. Multi-replica groups ignore it. Between 1 and 16777216. |
-| `evicted_ring_capacity` | `65536` | Maximum repair entries per replicated partition. At most 65536 entries. Single-replica partitions retain none. |
+| `evicted_ring_capacity` | `65536` | Maximum entries per repair ring, up to 65536. Single-replica partitions in direct mode use a separate ring for recent polls only. |
 | `evicted_ring_bytes_max` | `"64 MiB"` | Byte ceiling for the repair ring. Older batches can leave memory and be read from disk. At most 256 MiB. |
 | `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
 | `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. Up to four transfers run per owning shard, subject to the node-wide receive limit set at boot. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. Raising `message_bus.max_message_size` alone therefore refuses boot: raise this by the same amount in the same edit. At most `"64 GiB"`. |
+
+#### Direct I/O
+
+Direct I/O is experimental. Set `disk_io = "direct"` under `[partition]` and restart the node. The setting covers every topic, including existing topics, on that node. Replicas may use different modes. Index files, WAL frontiers, metadata, consumer offsets, staging writes and filesystem object stores stay buffered. The disk and transfer formats are unchanged.
+
+Use Linux 6.5 or newer, or a kernel with backports of [`cachestat`](https://man7.org/linux/man-pages/man2/cachestat.2.html) and [`STATX_DIOALIGN`](https://man7.org/linux/man-pages/man2/statx.2.html). At startup the server probes the nearest existing directory of the streams path. It checks direct I/O alignment, filesystem block size, a 4 KiB write and read, and page residency. Startup fails if any check fails. The probe covers one filesystem. Keep subdirectories on the same supported volume and avoid buffered access to live data files, including through hard links.
+
+After a buffered run, recovery replays any cached partition data before it syncs the files, evicts the pages and opens direct handles. A direct append can leave up to 4095 bytes of zero padding in the active segment. Recovery in either mode removes the padding after it verifies the WAL. On the first buffered restart, a warning about discarded unpublished bytes can refer to this padding. Switching modes requires no data conversion.
+
+An append that shares the last block with an earlier batch rewrites the block with the same prefix. Recovery assumes that a power loss preserves the old or new contents of each sector. Checksums detect damaged published records but cannot reconstruct them. At a segment roll, a clean page that remains cached after the final sync increments `direct_io_cached_pages_total`. Recovery still requires eviction before it switches a file to direct I/O.
+
+Direct reads use the shard's `[tiered_storage]` cache even with `backend = "none"`. Each shard separately limits demand reads, speculative reads and blocks held by active polls. In both disk modes, `jobs.demand_fetch_bytes` also limits the blocks that readers can hold across waits. Remote misses queue for that budget in request order. When that queue fills, local misses can bypass the cache under the local disk budget. An oversized append or demand read runs alone.
+
+Append buffers and immediate poll replies each have a 64 MiB budget per shard. Direct polls target half the reply budget, with room for a larger first message. Polls that wait for an object store share half the budget during the read. A poll can exceed the reply budget temporarily only when it runs alone. A single snapshot entry can use up to 8 KiB extra for overhead. A placed read can hold its first batch alongside its snapshot. A large copy can hold up to 128 MiB plus 8 KiB for the source, destination and framing. The completed binary reply must fit the 64 MiB budget. HTTP encodes the JSON in chunks and retains the charge until the transport releases the last chunk.
+
+A byte limit can shorten a poll. A `Last` poll starts at the first offset in the requested final range. If the reply ends early, continue from the offset after the last returned message.
+
+The server reserves space for repair history and recoverable checkpoints within each owning shard's share of `journal_memory_node_bytes_max`. This includes single-replica checkpoints even when the shard releases all recent poll data. If a recovered partition cannot fit its history, the server defers that partition and retries with backoff. Check the effective journal budget in the startup log if a partition stays unavailable.
+
+Boot logs the effective node and shard budgets and warns if their node total exceeds available memory. Allow additional memory for each active partition's WAL group, each partial segment block, bulk jobs, transfers, network encoding and the files that remain buffered.
 
 ### `[message_bus]`
 
@@ -513,15 +534,17 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 | `jobs.peer_copies` | `8` | Jobs of the copies of geo peers with `keep_copy` that run at once in each tier service of a shard: its service of this cluster's store and its service of each peer's store have this many each. In this cluster's store a job is one copy inside the store, a GCS rewrite or an S3 `CopyObject`. It holds no byte of the node and keeps its slot until the store answers, so these slots are their own and never wait behind segment uploads. In a peer's store a job is one object that streams through the node, with all the reads of it, and its put also takes a slot of `jobs.uploads`. The setting caps jobs, not requests: the small reads and the manifest writes of the copies have a few slots of their own, and a slow manifest write can send a second request that counts in `jobs.second_attempts`. At least 1. |
 | `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. Otherwise at least 30 min, so the half that covers clock skew takes the 15 minutes that S3 accepts. On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads. |
 
-The keys below set how each shard reads back from object stores: its own store and the stores of its geo peers.
+The keys below control each shard's reads from its own object store, its geo peers' stores and local segments in direct mode.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `read_cache_size` | `"64 MiB"` | Bytes of what one shard reads from object stores that it keeps in memory. The same budget holds the fresh objects the shard uploads for geo topics, in up to seven eighths of it. Each shard has its own cache, so a node uses up to this times its number of shards. `"0"` keeps nothing that reads fetch and turns readahead off. The shard then holds what it uploads in a fixed 64 MiB of its own. Otherwise at least 8 blocks of `read_cache_block_size`. |
-| `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. |
+| `read_cache_size` | `"64 MiB"` | Per-shard budget shared by direct local reads and object-store reads. Fresh uploads for geo topics can use up to seven eighths. `"0"` disables retention of reads and readahead. Fresh uploads then have a separate 64 MiB budget. Otherwise use at least 8 blocks of `read_cache_block_size`. |
+| `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. Direct mode requires a multiple of 4096 bytes even with the cache disabled. |
 | `read_ahead` | `"2 MiB"` | Bytes that a shard fetches past the last poll when polls read a segment in order. `"0"` turns readahead off. Otherwise at least 2 blocks, and at most an eighth of `read_cache_size`. |
 
-Readahead takes the speculative fetch caps of `[tiered_storage.jobs]`: at most `speculative_fetches` (default `4`) fetches at once, each at most `speculative_fetch_bytes` (default `"32 MiB"`). A readahead fetch starts only while no fetch that a poll waits for is queued. The server checks these keys while the cache is on, on a node with a `backend` or with geo peers, whose reads go through the same cache.
+Local and remote readahead share `jobs.speculative_fetches` slots per shard (default `4`). Object-store readahead waits for queued demand fetches and limits each request to `jobs.speculative_fetch_bytes` (default `"32 MiB"`).
+
+Local readahead uses a separate queue. The same byte limit applies to all local readahead in flight on a shard. If one block exceeds the limit, it runs alone. Direct mode requires positive values for both limits and for `jobs.demand_fetch_bytes`, even without a backend. Only object-store requests use `jobs.demand_fetches`.
 
 ### `[node]`
 

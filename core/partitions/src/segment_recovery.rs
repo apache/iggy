@@ -30,6 +30,7 @@
 
 use crate::chain_rebuild::{ChainLost, ChainLostReason};
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::io::ReadWindow;
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::{
@@ -40,12 +41,12 @@ use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
-use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
+use server_common::disk_io::{DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::fs_utils::truncate_file;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
 use server_common::sharding::IggyNamespace;
 use server_common::{DISK_USAGE, SegmentStorage, yield_to_reactor};
@@ -973,6 +974,7 @@ async fn load_segments(
     let partition_id = namespace.partition_id();
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
     let identity = PartitionIdentity {
+        disk_io: config.disk_io,
         partition_path: &partition_path,
         stream_id,
         topic_id,
@@ -1358,7 +1360,13 @@ async fn open_planned_segment(
     let checkpoint_segment =
         checkpoint.is_some_and(|checkpoint| checkpoint.start_offset == plan.segment.start_offset);
     if !checkpoint_segment {
-        truncate_to(&plan.messages_path, messages_size, RewriteCause::Damage).await?;
+        truncate_to(
+            &plan.messages_path,
+            messages_size,
+            RewriteCause::Damage,
+            identity.disk_io,
+        )
+        .await?;
     }
     if let Some(staging_path) = &plan.rebuilt_index_staging {
         install_rebuilt_index(staging_path, &plan.index_path, identity.partition_path).await?;
@@ -1368,7 +1376,7 @@ async fn open_planned_segment(
         } else {
             RewriteCause::Damage
         };
-        truncate_to(&plan.index_path, plan.index_size, cause).await?;
+        truncate_to(&plan.index_path, plan.index_size, cause, DiskIo::Buffered).await?;
     }
 
     let mut storage = if checkpoint.is_some() {
@@ -1560,6 +1568,7 @@ async fn index_kept(index_path: &str) -> Result<bool, PartitionRecoveryError> {
 /// logs and refusal construction.
 #[derive(Clone, Copy)]
 struct PartitionIdentity<'load> {
+    disk_io: DiskIo,
     partition_path: &'load str,
     stream_id: usize,
     topic_id: usize,
@@ -1714,8 +1723,8 @@ struct AnchoredWalk {
 /// probe work budget they share, allocated once per partition load.
 #[derive(Default)]
 struct ScanScratch {
-    window: Vec<u8>,
-    spill: Vec<u8>,
+    window: ReadWindow,
+    spill: ReadWindow,
     probe_budget: ProbeBudget,
 }
 
@@ -1865,25 +1874,25 @@ async fn ensure_contiguous_chain(
 ///
 /// # Errors
 /// The failure of a read of the file.
-pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Result<Option<u64>> {
-    let file = fs::File::open(messages_path).await?;
-    let size = file.metadata().await?.len();
+pub async fn read_gap_start(
+    messages_path: &str,
+    segment: &Segment,
+    disk_io: DiskIo,
+) -> io::Result<Option<u64>> {
+    let size = segment.size.as_bytes_u64();
     if size < COMMAND_HEADER_SIZE as u64 {
         return Ok(None);
     }
-    let compio::BufResult(header_read, header) =
-        file.read_exact_at(vec![0; COMMAND_HEADER_SIZE], 0).await;
-    header_read?;
+    let file = DataFile::open(messages_path, disk_io).await?;
+    let header = file.read_range(0, COMMAND_HEADER_SIZE).await?;
     let Some(header) = BatchHeader::decode(&header).ok().filter(|header| {
-        header.base_offset == start_offset
+        header.base_offset == segment.start_offset
             && header.total_size() as u64 <= size.min(MAX_RECOVERABLE_BATCH_BYTES)
             && header.linked.is_some_and(LinkedStart::is_after_gap)
     }) else {
         return Ok(None);
     };
-    let compio::BufResult(batch_read, batch) =
-        file.read_exact_at(vec![0; header.total_size()], 0).await;
-    batch_read?;
+    let batch = file.read_range(0, header.total_size()).await?;
     Ok(decode_batch_slice(&batch)
         .ok()
         .and_then(|batch| batch.header.linked)
@@ -2133,6 +2142,7 @@ async fn truncate_to(
     path: &str,
     target_size: u64,
     cause: RewriteCause,
+    disk_io: DiskIo,
 ) -> Result<(), PartitionRecoveryError> {
     let current_size = file_len(path).await?;
     if current_size == target_size {
@@ -2168,9 +2178,9 @@ async fn truncate_to(
              replay indexes them again"
         ),
     }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
+    let mut options = fs::OpenOptions::new();
+    let _: &mut fs::OpenOptions = options.write(true);
+    let file = DataFile::open_with(path, options, disk_io)
         .await
         .note_descriptor_exhaustion(|| format!("opening {path}"))
         .map_err(|source| {
@@ -2181,7 +2191,7 @@ async fn truncate_to(
             );
             PartitionRecoveryError::from(IggyError::CannotWriteToFile)
         })?;
-    truncate_file(&file, target_size).await.map_err(|source| {
+    file.truncate(target_size).await.map_err(|source| {
         error!(
             path,
             target_size,
@@ -2190,14 +2200,16 @@ async fn truncate_to(
         );
         PartitionRecoveryError::from(IggyError::CannotWriteToFile)
     })?;
-    file.sync_all().await.map_err(|source| {
-        error!(
-            path,
-            error = %source,
-            "failed to fsync a segment file after truncation"
-        );
-        PartitionRecoveryError::from(IggyError::CannotSyncFile)
-    })?;
+    if let DataFile::Buffered(file) = file {
+        file.sync_all().await.map_err(|source| {
+            error!(
+                path,
+                error = %source,
+                "failed to fsync a segment file after truncation"
+            );
+            PartitionRecoveryError::from(IggyError::CannotSyncFile)
+        })?;
+    }
     Ok(())
 }
 
@@ -3278,8 +3290,8 @@ async fn walk_chain_from_anchor(
 async fn open_messages_file(
     identity: PartitionIdentity<'_>,
     messages_path: &str,
-) -> Result<fs::File, PartitionRecoveryError> {
-    fs::File::open(messages_path)
+) -> Result<DataFile, PartitionRecoveryError> {
+    DataFile::open(messages_path, identity.disk_io)
         .await
         .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
         .map_err(|source| {

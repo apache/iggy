@@ -60,6 +60,7 @@ use iggy_common::{
 use journal::local_gate::LocalGate;
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::{IggyMessageBus, MessageBus};
+use server_common::disk_io::BytePermit;
 use server_common::poll::{AutoCommitReservation, PollHistoryId};
 use server_common::{
     Message, iobuf::Frozen, send_messages::decode_prepare_batch_trusted, sharding::IggyNamespace,
@@ -276,7 +277,7 @@ where
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
     /// The partition's counters, which also move the topic, stream and node
-    /// totals. [`crate::IggyPartitions::insert`] publishes the offset counter
+    /// totals. [`crate::IggyPartitions::try_insert`] publishes the offset counter
     /// here.
     pub stats: Arc<PartitionStats>,
     /// Widest batch committed here, the floor for a disk poll's first read.
@@ -676,6 +677,8 @@ pub struct PollCompletion {
     pub context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
     /// Selected message bytes that the owner has authorized for the reply.
     pub fragments: PollFragments,
+    /// Reservation for the frame head when there is no fragment to retain it.
+    pub empty_permit: Option<Arc<BytePermit>>,
     /// Partition message frontier from planning, which may now lag new commits.
     pub current_offset: u64,
     /// Assigned prepare to replicate after releasing the reply. `None` can also

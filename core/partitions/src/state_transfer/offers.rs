@@ -732,12 +732,19 @@ where
         // and a mid-range error leaves it holding bytes `hashed_len` does not
         // account for, so resuming from it would stamp a checksum over a
         // doubly-fed prefix. Losing the partial pass is the cheap side.
-        hash_segment_range(log_path, hashed_len, target, &mut hasher, None)
-            .await
-            .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
-                start_offset,
-                source,
-            })?;
+        hash_segment_range(
+            log_path,
+            hashed_len,
+            target,
+            &mut hasher,
+            None,
+            self.disk_io(),
+        )
+        .await
+        .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
+            start_offset,
+            source,
+        })?;
         let checksum = (target == size).then(|| hasher.finish());
         let _: Option<SegmentChecksumMemo> = self.segment_checksum_cache.borrow_mut().insert(
             start_offset,

@@ -30,7 +30,7 @@ use crate::{
 };
 use bench_report::{
     benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics,
-    numeric_parameter::BenchmarkNumericParameter,
+    numeric_parameter::BenchmarkNumericParameter, options::BenchmarkOffsets,
 };
 use iggy::prelude::*;
 
@@ -53,6 +53,7 @@ pub struct ConsumerParams {
     pub sampling_time: IggyDuration,
     pub moving_average_window: u32,
     pub polling_kind: PollingKind,
+    pub offsets: Option<BenchmarkOffsets>,
     pub poll_options: PollOptions,
     pub limit_bytes_per_second: Option<IggyByteSize>,
     pub origin_timestamp_latency_calculation: bool,
@@ -74,6 +75,7 @@ impl TypedBenchmarkConsumer {
             sampling_time,
             moving_average_window,
             polling_kind,
+            offsets,
             poll_options,
             limit_bytes_per_second,
             origin_timestamp_latency_calculation,
@@ -104,7 +106,7 @@ impl TypedBenchmarkConsumer {
             )))
         } else {
             Self::Low(Box::new(BenchmarkConsumer::new(
-                LowLevelConsumerClient::new(client_factory, config.clone()),
+                LowLevelConsumerClient::new(client_factory, config.clone(), offsets),
                 benchmark_kind,
                 finish_condition,
                 sampling_time,

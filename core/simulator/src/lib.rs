@@ -93,6 +93,7 @@ use rand_xoshiro::rand_core::SeedableRng;
 use replica::{Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
 use seeds::SimSeeds;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, ShardId};
 use shard::commit_batch;
 use shard::shards_table::ShardsTable;
@@ -117,6 +118,9 @@ const POLL_BUDGET: u32 = 100_000;
 /// id, so the client table dedups the resend.
 const SETUP_RETRY_STEPS: u32 = 50;
 const SETUP_TOTAL_STEPS: u32 = 4_000;
+
+#[cfg(test)]
+const DISK_MODES: [DiskIo; 2] = [DiskIo::Buffered, DiskIo::Direct];
 
 /// One simulated replica: shards plus the executor bookkeeping to crash it. One
 /// entry per shard in `shards` / `pump_tasks`.
@@ -200,7 +204,7 @@ pub(crate) struct SimReplica {
 }
 
 impl SimReplica {
-    fn fresh(id: u8, system_root: &std::path::Path, checkpoint: bool) -> Self {
+    fn fresh(id: u8, system_root: &std::path::Path, checkpoint: bool, disk_io: DiskIo) -> Self {
         // Harness-owned so the superblock's VSR state and the metadata WAL
         // outlive a restart, which drops and rebuilds the shards.
         let superblock = Rc::new(SimSuperblock::default());
@@ -230,7 +234,7 @@ impl SimReplica {
             metadata_journal,
             metadata_incarnation,
             partition_superblocks: RefCell::new(HashMap::new()),
-            partition_storage: SimStorage::default(),
+            partition_storage: SimStorage::new(disk_io),
             partition_logs: RefCell::new(HashMap::new()),
             unsynced_partition_logs: RefCell::new(BTreeSet::new()),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -380,6 +384,8 @@ pub struct Simulator {
     /// Repair ring budget of every shard, `None` for no budget. A restart
     /// gives the rebuilt shards the same one.
     repair_ring_bytes_max: Option<usize>,
+    /// Partition WAL and resident poll mode. Retained logs stand in for segment files.
+    disk_io: DiskIo,
     consumer_offsets_max: usize,
     /// Geo topics of this cluster, see [`Self::enable_geo`]. `None` without.
     geo: Option<geo::SimGeo>,
@@ -411,6 +417,7 @@ struct BuildParams<'a, C> {
     data_dir_root: Option<&'a std::path::Path>,
     seed_root: bool,
     repair_ring_bytes_max: Option<usize>,
+    disk_io: DiskIo,
     fenced_bootstrap: bool,
 }
 
@@ -506,6 +513,7 @@ impl Simulator {
             data_dir_root: Some(data_dir_root),
             seed_root: true,
             repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
             fenced_bootstrap: false,
         })
     }
@@ -534,6 +542,7 @@ impl Simulator {
             data_dir_root: None,
             seed_root: true,
             repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
             fenced_bootstrap: false,
         })
     }
@@ -548,6 +557,7 @@ impl Simulator {
             data_dir_root,
             seed_root,
             repair_ring_bytes_max,
+            disk_io,
             fenced_bootstrap,
         }: BuildParams<'_, impl Iterator<Item = u128>>,
     ) -> Self {
@@ -597,6 +607,7 @@ impl Simulator {
             seed_root,
             every_partition_due: false,
             repair_ring_bytes_max,
+            disk_io,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             geo: None,
             static_disk_voters: 0,
@@ -636,7 +647,7 @@ impl Simulator {
             bus.add_replica(j);
         }
         let outbox = Rc::new(bus);
-        let mut replica = SimReplica::fresh(id, system_root, data_dir_root.is_some());
+        let mut replica = SimReplica::fresh(id, system_root, data_dir_root.is_some(), self.disk_io);
         // One crossfire mesh per replica. Every shard clones the canonical
         // senders vec and exclusively takes its inbox.
         let (senders, mut inboxes, mut reply_inboxes) =
@@ -700,6 +711,7 @@ impl Simulator {
                 seed_namespaces: &[],
                 applied_frontier: Arc::clone(&metadata_applied_frontier),
                 repair_ring_bytes_max: self.repair_ring_bytes_max,
+                disk_io: self.disk_io,
             });
             replica.stop_txs.extend(liveness_stops);
             if shard_idx == 0 {
@@ -2144,6 +2156,7 @@ impl Simulator {
                 seed_namespaces,
                 applied_frontier: Arc::clone(&metadata_applied_frontier),
                 repair_ring_bytes_max: self.repair_ring_bytes_max,
+                disk_io: self.disk_io,
             });
             stop_txs.extend(liveness_stops);
             if shard_idx == 0 {

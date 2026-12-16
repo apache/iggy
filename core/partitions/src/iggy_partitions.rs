@@ -39,6 +39,7 @@ use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::diagnostics::PARTITION_REFUSED_MARKER;
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::{ChecksumMode, convert_request_message, encrypt_batch_request};
 use server_common::sharding::{IggyNamespace, LocalIdx, ShardId};
 use std::cell::Cell;
@@ -100,7 +101,7 @@ where
     ///
     /// # Safety invariant
     ///
-    /// Only [`Self::insert`] and [`Self::remove`] take a `&mut` to the array,
+    /// Only [`Self::try_insert`] and [`Self::remove`] take a `&mut` to the array,
     /// and they run only on the shard's pump task, never during a walk over
     /// the slots. Reconciler routes mutations through `ReconcileOp` +
     /// `ReconcileApply`. Cross-task access would be UB under cooperative
@@ -192,7 +193,7 @@ where
     transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
-    /// [`Self::insert`] installs it.
+    /// [`Self::try_insert`] installs it.
     tick_clock: TickClock,
     primary_flows: PrimaryFlows,
     loopback_ready: Rc<LoopbackReady>,
@@ -302,6 +303,10 @@ pub struct GaugeShare {
     pub repair_ring_entries: usize,
     /// Bytes that the partition's repair ring pins.
     pub repair_ring_bytes: u64,
+    /// Messages covered by in-memory poll windows.
+    pub poll_window_offsets: u64,
+    /// Encoded batch bytes in those windows.
+    pub poll_window_bytes: u64,
     /// Stored segments that a verify pass found with an object missing.
     pub stored_segments_missing: usize,
     /// Stored segments that a verify pass found with an object that differs
@@ -324,6 +329,10 @@ impl GaugeShare {
                 + new.repair_ring_entries,
             repair_ring_bytes: self.repair_ring_bytes - old.repair_ring_bytes
                 + new.repair_ring_bytes,
+            poll_window_offsets: self.poll_window_offsets - old.poll_window_offsets
+                + new.poll_window_offsets,
+            poll_window_bytes: self.poll_window_bytes - old.poll_window_bytes
+                + new.poll_window_bytes,
         }
     }
 }
@@ -1400,6 +1409,45 @@ where
         self.namespace_to_local.borrow().get(namespace).copied()
     }
 
+    /// Reserve the recovered floor before the reconciler stages a mount.
+    /// A refused build must release the totals it added during recovery.
+    ///
+    /// # Errors
+    /// Returns backpressure if the recovered history exceeds the shard budget.
+    pub fn reserve_mount(
+        &self,
+        namespace: IggyNamespace,
+        partition: &mut IggyPartition<B, SB>,
+    ) -> Result<(), IggyError> {
+        partition.set_disk_io(self.config.disk_io);
+        if let Some(budget) = &self.repair_rings
+            && let Err(error) = partition
+                .log
+                .journal()
+                .inner
+                .attach_ring_budget(Rc::clone(budget), namespace)
+        {
+            if !self.contains(&namespace) {
+                partition.stats.zero_out_all();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Infallible mount for the simulator and fixtures, which start without
+    /// a recovered direct-mode floor. Server mounts use [`Self::try_insert`].
+    #[cfg(any(test, feature = "simulator"))]
+    #[doc(hidden)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only fixtures and the simulator use this entry point"
+    )]
+    pub fn insert(&self, namespace: IggyNamespace, partition: IggyPartition<B, SB>) -> LocalIdx {
+        self.try_insert(namespace, partition)
+            .expect("a simulated partition has no direct repair floor")
+    }
+
     /// Insert a new partition and return its slot: the last vacant slot
     /// freed, otherwise a new one at the end. A namespace that is already
     /// here leaves first, through [`Self::remove`].
@@ -1424,17 +1472,23 @@ where
         unsafe_code,
         reason = "a `&mut` to the slot array: no other reference to the array, and no walk over \
                   the slots, may be live while it is; the `slots` field doc and the doc of \
-                  `insert` leave that to the callers on the pump task. `insert` runs from the \
+                  `try_insert` leave that to the callers on the pump task. `try_insert` runs from the \
                   reconcile apply on the pump task, from boot recovery on the collection that \
                   `build_shard_for_thread` builds, and from `IggyShard::init_partition`, which \
                   the simulator's workload calls. The partitions are boxed, so a push that moves \
                   the array moves no partition"
     )]
-    pub fn insert(
+    pub fn try_insert(
         &self,
         namespace: IggyNamespace,
         mut partition: IggyPartition<B, SB>,
-    ) -> LocalIdx {
+    ) -> Result<LocalIdx, IggyError> {
+        self.reserve_mount(namespace, &mut partition)?;
+        if partition.disk_io() == DiskIo::Direct
+            && let Some(cache) = self.read_cache()
+        {
+            partition.log.set_read_cache(cache);
+        }
         if self.contains(&namespace) {
             drop(self.remove(&namespace));
         }
@@ -1453,13 +1507,6 @@ where
         }
         if let Some(remote) = self.remote_segments_for(&partition) {
             partition.set_remote_segments(remote);
-        }
-        if let Some(budget) = &self.repair_rings {
-            partition
-                .log
-                .journal()
-                .inner
-                .attach_ring_budget(Rc::clone(budget), namespace);
         }
         self.stop_awaiting_load(&namespace);
         self.install_loopback_notifier(namespace, &partition);
@@ -1496,11 +1543,11 @@ where
             .namespace_to_local
             .borrow_mut()
             .insert(namespace, local_idx);
-        local_idx
+        Ok(local_idx)
     }
 
     /// Counts `namespace` as a partition that this shard waits to load,
-    /// unless it is here already or tombstoned. [`Self::insert`],
+    /// unless it is here already or tombstoned. [`Self::try_insert`],
     /// [`Self::tombstone`] and [`Self::fence`] end the wait.
     pub fn await_load(&self, namespace: IggyNamespace) {
         if !self.contains(&namespace) && !self.is_tombstoned(&namespace) {
@@ -1635,7 +1682,7 @@ where
     }
 
     /// Remove a partition by namespace. Its slot turns vacant for a later
-    /// [`Self::insert`], and every other partition keeps its slot.
+    /// [`Self::try_insert`], and every other partition keeps its slot.
     ///
     /// # Safety discipline (compiler cannot enforce)
     ///
@@ -2005,13 +2052,32 @@ where
         args: &PollingArgs,
         byte_budget: usize,
     ) -> Option<PollPlan> {
+        self.build_poll_snapshot_with_limits(namespace, consumer, args, byte_budget, byte_budget)
+    }
+
+    /// Deferred reads can visit more segment bytes than their reservation
+    /// allows them to pin in the direct journal.
+    pub fn build_poll_snapshot_with_limits(
+        &self,
+        namespace: &IggyNamespace,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        max_selected_bytes: usize,
+        snapshot_bytes: usize,
+    ) -> Option<PollPlan> {
         // `build_poll_plan` touches the partition's sealed-read-handle LRU, so it
         // needs `&mut`. Sound on the pump: it is fully synchronous (no `.await`
         // inside), so no sibling task can remove the partition under it.
         // Read the knob first: the `&mut` borrow below covers `self.config` too.
         let validate_checksum = self.config.validate_checksum;
         let partition = self.get_mut_with_remote(namespace)?;
-        Some(partition.build_poll_plan_within(consumer, args, validate_checksum, byte_budget))
+        Some(partition.build_poll_plan_with_limits(
+            consumer,
+            args,
+            validate_checksum,
+            max_selected_bytes,
+            snapshot_bytes,
+        ))
     }
 
     /// Validate and accept a poll synchronously on the owning pump.
