@@ -57,8 +57,12 @@ struct LateSlot {
 }
 
 impl PeerReads for LateSlot {
-    fn objects(&self) -> &dyn RemoteObjects {
-        &*self.peer
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.peer, key)
     }
 
     fn hold<'a>(

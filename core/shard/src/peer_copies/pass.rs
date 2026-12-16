@@ -172,8 +172,13 @@ pub trait PeerCopyStore {
 
 /// How a pass reads the peer's objects.
 pub trait PeerReads {
-    /// Reads that each wait for a read slot of the peer.
-    fn objects(&self) -> &dyn RemoteObjects;
+    /// The size of the peer's object `key`, if the node still serves the
+    /// peer when the read starts, which can be long after it queued.
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>>;
 
     /// Reads that hold one read slot of the peer until they drop, for the
     /// object that one put streams through this node. That put fails when
@@ -1167,10 +1172,9 @@ impl CopyPass {
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
         let index_size = halt
-            .or_wait(peer.objects().head(&index_key))
+            .or_wait(peer.size(&index_key, token))
             .await
-            .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
-            .size;
+            .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
         let objects = [
             (SegmentObject::Index, index_size, None),
             (SegmentObject::Log, segment.size, Some(segment.crc32c)),

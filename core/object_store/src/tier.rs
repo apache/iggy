@@ -62,9 +62,10 @@ pub enum TierJobClass {
     /// inside the store holds no byte of the node, so it has slots of its own
     /// and never waits behind an [`Self::Upload`].
     PeerCopy,
-    /// The small requests that decide what of those copies a shadow partition
-    /// may serve: of their removal markers, manifests and listings. They
-    /// never wait behind a [`Self::PeerCopy`].
+    /// The small requests of those copies: of their removal markers,
+    /// manifests and listings, which decide what a shadow partition may
+    /// serve, and of the sizes of the peer's objects. They never wait behind a
+    /// [`Self::PeerCopy`].
     PeerCopyControl,
 }
 

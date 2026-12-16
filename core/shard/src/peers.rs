@@ -56,7 +56,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStore,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectRange, ObjectStore,
     ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
@@ -267,20 +267,6 @@ where
         }
         self.reads.get_range(key, range)
     }
-
-    fn head<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        if !self.status.get().serves_jobs() {
-            let unread = ObjectStoreError::Unavailable(format!(
-                "this node runs no job on geo peer {} now",
-                self.origin
-            ));
-            return async move { Err(unread) }.boxed_local();
-        }
-        self.reads.head(key)
-    }
 }
 
 /// Why the node sends no read to the peer `origin` now, as a poll's when
@@ -304,19 +290,37 @@ fn unread(origin: &str, status: &SharedPeerStatus, polls: bool) -> Option<Object
     }))
 }
 
-/// The reads of the copies of a peer's segments, in the class of peer copies
-/// of the peer's tier service, gated as a job is.
+/// The reads of the copies of a peer's segments, in the classes of peer
+/// copies of the peer's tier service, gated as a job is.
 pub struct PeerCopyObjects<B> {
-    objects: PeerObjects<B>,
+    origin: String,
     service: PeerService<B>,
+    status: SharedPeerStatus,
 }
 
 impl<B> PeerReads for PeerCopyObjects<B>
 where
     B: MessageBus + Clone + Unpin + 'static,
 {
-    fn objects(&self) -> &dyn RemoteObjects {
-        &self.objects
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::PeerCopyControl, token.clone());
+        let (origin, status) = (self.origin.clone(), self.status.clone());
+        let key = key.to_owned();
+        let job = self.service.submit(request, move |store| async move {
+            if let Some(unread) = unread(&origin, &status, false) {
+                return Err(unread);
+            }
+            Ok(ObjectStore::head(&*store, &key).await?.size)
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(ObjectStoreError::Transport(cancelled.to_string())))
+        }
+        .boxed_local()
     }
 
     /// A job of the class serves the returned reads one after the other,
@@ -325,8 +329,7 @@ where
         &'a self,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
-        let origin = &self.objects.origin;
-        if let Some(unread) = unread(origin, &self.objects.status, false) {
+        if let Some(unread) = unread(&self.origin, &self.status, false) {
             return async move { Err(unread) }.boxed_local();
         }
         let (requests, mut asked) = mpsc::unbounded::<HeldRead>();
@@ -343,8 +346,8 @@ where
             },
         );
         let held = HeldReads {
-            origin: origin.clone(),
-            status: self.objects.status.clone(),
+            origin: self.origin.clone(),
+            status: self.status.clone(),
             requests,
         };
         async move {
@@ -761,18 +764,14 @@ where
     }
 
     /// Where the copies of this peer's segments read them: the peer's tier
-    /// service, in the class of peer copies, so the copies and the manifest
+    /// service, in the classes of peer copies, so the copies and the manifest
     /// reads never queue behind each other. Gated on each read as a job is.
     #[must_use]
     pub fn copy_objects(&self) -> Rc<dyn PeerReads> {
         Rc::new(PeerCopyObjects {
-            objects: PeerObjects {
-                origin: self.origin.clone(),
-                reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::PeerCopy),
-                status: self.status.clone(),
-                polls: false,
-            },
+            origin: self.origin.clone(),
             service: self.service.clone(),
+            status: self.status.clone(),
         })
     }
 
@@ -918,12 +917,13 @@ mod tests {
     use futures::channel::oneshot;
     use iggy_object_store::{
         IdentityRead, ListRequest, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-        RecordingStore, StoreIdentity, TierExecutor, TierJobClass, TierJobRequest, TierScope,
+        RecordingStore, StoreCall, StoreIdentity, TierExecutor, TierJobClass, TierJobRequest,
+        TierScope,
     };
     use message_bus::IggyMessageBus;
 
     use super::*;
-    use crate::tier_service::ClassLimits;
+    use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS};
 
     const PEER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const OTHER: u128 = 7;
@@ -1506,23 +1506,82 @@ mod tests {
             compio::time::sleep(Duration::from_millis(1)).await;
         }
 
-        let read = compio::time::timeout(
-            Duration::from_secs(10),
-            peer.copy_objects().objects().get_range(&key, 0..5),
-        )
-        .await;
+        let reads = peer.copy_objects();
+        let token = scope.token();
+        let bound = Duration::from_secs(10);
+        let size = compio::time::timeout(bound, reads.size(&key, &token)).await;
+        let held = compio::time::timeout(bound, reads.hold(&token)).await;
 
-        assert!(
-            matches!(&read, Ok(Ok(range)) if range.bytes.as_ref() == b"bytes"),
-            "{read:?}"
-        );
+        assert!(matches!(&size, Ok(Ok(5))), "{size:?}");
+        assert!(matches!(held, Ok(Ok(_))), "the read slot waited");
         open.send(()).unwrap();
         sweep.await.unwrap();
     }
 
-    /// A copy that streams holds the only read slot for all of its reads,
-    /// which never queue behind the reads that wait for the slot, and the
-    /// next stream starts once it ends.
+    /// The slots of the small requests are all taken while the sizes queue.
+    #[compio::test]
+    async fn given_queued_size_reads_when_the_pass_ends_or_the_peer_retires_should_send_none() {
+        for retires in [true, false] {
+            let provider = RecordingStore::new(claimed(PEER));
+            let calls = provider.calls();
+            let peer = peer("dc-b", provider);
+            let verified = PeerStatus::default().after(PeerRead::Found(PEER));
+            peer.status.set(verified);
+            let service = peer.service().unwrap();
+            let others = TierScope::new();
+            let gates: Vec<_> = (0..PEER_COPY_CONTROLS.jobs)
+                .map(|_| {
+                    let (open, gate) = oneshot::channel::<()>();
+                    service
+                        .submit(
+                            TierJobRequest::new(TierJobClass::PeerCopyControl, others.token()),
+                            move |_store| async move {
+                                let _: Option<()> = gate.await.ok();
+                            },
+                        )
+                        .detach();
+                    open
+                })
+                .collect();
+            let reads = peer.copy_objects();
+            let pass = TierScope::new();
+            let token = pass.token();
+            let key = peer.layout().identity_key();
+            let bound = Duration::from_secs(10);
+            let size = compio::time::timeout(bound, reads.size(&key, &token));
+
+            let size = if retires {
+                peer.status.set(PeerStatus {
+                    retired: true,
+                    ..verified
+                });
+                drop(gates);
+                size.await
+            } else {
+                drop(pass);
+                let size = size.await;
+                drop(gates);
+                size
+            };
+
+            assert!(matches!(&size, Ok(Err(_))), "{size:?}");
+            while service.load(TierJobClass::PeerCopyControl).running > 0 {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(
+                !calls
+                    .all()
+                    .iter()
+                    .any(|call| matches!(call, StoreCall::Head { .. })),
+                "{:?}",
+                calls.all()
+            );
+        }
+    }
+
+    /// A copy that streams holds the only read slot for all of its reads, the
+    /// next stream starts once it ends, and the read of a size waits for
+    /// neither.
     #[compio::test]
     async fn given_one_copy_read_slot_when_two_copies_stream_should_hold_it_one_at_a_time() {
         let key = KeyLayout::new("iggy")
@@ -1566,12 +1625,12 @@ mod tests {
 
         let first = reads.hold(&token).await.unwrap();
         let mut second = reads.hold(&token);
-        let mut head = reads.objects().head(&key);
+        let size = compio::time::timeout(bound, reads.size(&key, &token)).await;
+        assert!(matches!(&size, Ok(Ok(5))), "{size:?}");
         for _ in 0..10 {
             compio::time::sleep(Duration::from_millis(1)).await;
         }
         assert!(second.as_mut().now_or_never().is_none());
-        assert!(head.as_mut().now_or_never().is_none());
 
         let first_read = compio::time::timeout(bound, read(first)).await;
         assert!(
@@ -1579,17 +1638,11 @@ mod tests {
             "{first_read:?}"
         );
         let second = compio::time::timeout(bound, second).await.unwrap().unwrap();
-        assert!(
-            head.as_mut().now_or_never().is_none(),
-            "the second stream holds it"
-        );
         let second_read = compio::time::timeout(bound, read(second)).await;
         assert!(
             matches!(&second_read, Ok(Ok(bytes)) if bytes.as_ref() == b"bytes"),
             "{second_read:?}"
         );
-        let head = compio::time::timeout(bound, head).await;
-        assert!(matches!(&head, Ok(Ok(meta)) if meta.size == 5), "{head:?}");
     }
 
     /// Once its origin retired, a peer takes the reads of polls alone: no

@@ -40,9 +40,9 @@ use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
     CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
-    MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor,
-    TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
+    MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
+    PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
+    TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
@@ -519,12 +519,23 @@ fn try_server_side() -> ServerSideCopy {
     server_side_with(&Rc::default(), admitted())
 }
 
+fn size_of<'a>(
+    objects: &'a dyn RemoteObjects,
+    key: &'a str,
+) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+    async move { objects.head(key).await.map(|meta| meta.size) }.boxed_local()
+}
+
 /// The peer's objects read directly, with no read slot to hold.
 struct Unheld(Rc<dyn RemoteObjects>);
 
 impl PeerReads for Unheld {
-    fn objects(&self) -> &dyn RemoteObjects {
-        &*self.0
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.0, key)
     }
 
     fn hold<'a>(
@@ -1873,35 +1884,19 @@ fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_sta
     }
 }
 
-/// The peer's objects, which answer only heads unless a read slot is held.
+/// The peer's objects, which count the read slots that copies hold.
 struct HeldOnly {
     peer: Rc<MemoryStore>,
     holds: Cell<usize>,
 }
 
-impl RemoteObjects for HeldOnly {
-    fn get_range<'a>(
-        &'a self,
-        _key: &'a str,
-        _range: std::ops::Range<u64>,
-    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
-        future::ready(Err(ObjectStoreError::Unavailable(
-            "read without a held slot".to_owned(),
-        )))
-        .boxed_local()
-    }
-
-    fn head<'a>(
+impl PeerReads for HeldOnly {
+    fn size<'a>(
         &'a self,
         key: &'a str,
-    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        RemoteObjects::head(&*self.peer, key)
-    }
-}
-
-impl PeerReads for HeldOnly {
-    fn objects(&self) -> &dyn RemoteObjects {
-        self
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.peer, key)
     }
 
     fn hold<'a>(
