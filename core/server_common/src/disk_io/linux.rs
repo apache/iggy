@@ -38,6 +38,7 @@ pub(super) async fn open(
         .custom_flags(libc::O_DIRECT | flags)
         .open(path)
         .await?;
+    check_alignment(&file).map_err(|error| failure(path, "statx(STATX_DIOALIGN)", &error))?;
     Ok(DirectFile(file))
 }
 
@@ -59,8 +60,6 @@ pub(super) async fn probe(streams: &Path) -> io::Result<()> {
     let mut file = open(&directory, options, libc::O_TMPFILE)
         .await
         .map_err(|error| failure(&directory, "open probe", &error))?;
-    check_alignment(&file.0)
-        .map_err(|error| failure(&directory, "statx(STATX_DIOALIGN)", &error))?;
     let block = fstatfs(&file.0)
         .map_err(|error| failure(&directory, "statfs", &error.into()))?
         .block_size();

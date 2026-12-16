@@ -109,7 +109,7 @@ impl DiskIo {
         #[cfg(target_os = "linux")]
         return linux::probe(streams).await;
         #[cfg(not(target_os = "linux"))]
-        Err(unsupported(streams))
+        unsupported(streams).await
     }
 }
 
@@ -169,8 +169,11 @@ impl DataFile {
             Self::Buffered(_) => (offset, 0, length),
             Self::Direct(_) => covering_extent(offset, length)?,
         };
-        let bytes = self.read_aligned(start, extent).await?;
         let end = skip + length;
+        let bytes = match self {
+            Self::Buffered(_) => self.read_aligned(start, extent).await?,
+            Self::Direct(file) => file.read_extent(start, extent, end).await?,
+        };
         if bytes.as_slice().len() < end {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -215,7 +218,6 @@ impl DataFile {
         offset: u64,
         buffers: Vec<Owned<BLOCK_SIZE>>,
     ) -> io::Result<(usize, Vec<Owned<BLOCK_SIZE>>)> {
-        let mut length = 0usize;
         let file = match self {
             Self::Buffered(file) => file,
             Self::Direct(file) => {
@@ -225,19 +227,13 @@ impl DataFile {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
                     check_extent(offset, size)?;
-                    length = length
-                        .checked_add(size)
-                        .ok_or(io::ErrorKind::InvalidInput)?;
                 }
                 &file.0
             }
         };
         let compio::BufResult(result, buffers) = file.read_vectored_at(buffers, offset).await;
-        let read = result?;
-        if let Self::Direct(direct) = self {
-            direct.check_read(offset, length, read).await?;
-        }
-        Ok((read, buffers))
+        // The caller knows how much of the last block is logical data.
+        Ok((result?, buffers))
     }
 
     /// # Errors
@@ -300,8 +296,8 @@ impl DirectFile {
         return linux::open(path, options, 0).await;
         #[cfg(not(target_os = "linux"))]
         {
-            drop(options);
-            Err(unsupported(path))
+            let _: OpenOptions = options;
+            unsupported(path).await
         }
     }
 
@@ -311,9 +307,18 @@ impl DirectFile {
     /// Returns alignment or read errors without retrying.
     pub async fn read_aligned(&self, offset: u64, length: usize) -> io::Result<Owned<BLOCK_SIZE>> {
         check_extent(offset, length)?;
+        self.read_extent(offset, length, length).await
+    }
+
+    async fn read_extent(
+        &self,
+        offset: u64,
+        length: usize,
+        required: usize,
+    ) -> io::Result<Owned<BLOCK_SIZE>> {
         let compio::BufResult(result, bytes) =
             self.0.read_at(Owned::with_capacity(length), offset).await;
-        self.check_read(offset, length, result?).await?;
+        self.check_read(offset, required, result?).await?;
         Ok(bytes)
     }
 
@@ -420,12 +425,12 @@ pub fn check_extent(offset: u64, length: usize) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn unsupported(path: &Path) -> io::Error {
-    io::Error::new(
+fn unsupported<T>(path: &Path) -> std::future::Ready<io::Result<T>> {
+    std::future::ready(Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
             "partition.disk_io = \"direct\" requires Linux, path {}",
             path.display()
         ),
-    )
+    )))
 }
