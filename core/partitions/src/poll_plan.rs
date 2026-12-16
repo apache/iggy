@@ -1328,6 +1328,7 @@ impl DiskReadPlan {
                 query,
                 count,
                 walk,
+                self.first_batch_limit,
                 // Bytes that crossed a network are checked whatever the knob
                 // says: nothing else stands between the store and a consumer.
                 if self.validate_checksum || matches!(bytes, SegmentBytes::Remote { .. }) {
@@ -1350,6 +1351,9 @@ impl DiskReadPlan {
                 bytes.forget(walk.position, len);
                 return SegmentWalk::Faulted(bytes.unreadable());
             }
+            if walk.matched == 0 && self.first_batch_limit.is_some_and(|limit| needed > limit) {
+                return SegmentWalk::Faulted(DiskFault::FirstBatchOverLimit);
+            }
             if consumed == 0 {
                 if (len as u64) >= persisted - walk.position {
                     // The whole remainder fit yet no complete batch decoded: a
@@ -1365,9 +1369,6 @@ impl DiskReadPlan {
                 if needed as u64 > persisted - walk.position {
                     bytes.forget(walk.position, len);
                     return SegmentWalk::Faulted(bytes.unreadable());
-                }
-                if walk.matched == 0 && self.first_batch_limit.is_some_and(|limit| needed > limit) {
-                    return SegmentWalk::Faulted(DiskFault::FirstBatchOverLimit);
                 }
                 chunk_len = if needed > len {
                     walk.batch_read_floor = walk
@@ -1975,12 +1976,14 @@ fn charge_allocations<'a>(
 /// Walk stamped `[256B BatchHeader][blob]` batches in one disk
 /// chunk, pushing matching fragments. Returns bytes consumed: the start
 /// of the first batch that did not fully fit in the chunk (the caller
-/// re-reads from there), or the chunk end when everything decoded.
+/// re-reads from there), or that the limit on the first batch refused, or
+/// the chunk end when everything decoded.
 fn walk_disk_chunk(
     chunk: &Frozen<4096>,
     query: MessageLookup,
     count: u32,
     walk: &mut DiskWalk,
+    first_batch_limit: Option<usize>,
     integrity: BatchIntegrity,
     namespace_raw: u64,
 ) -> ChunkWalk {
@@ -2036,6 +2039,10 @@ fn walk_disk_chunk(
         widest = widest.max(total_size);
 
         if let Some(selection) = select_batch_slice(&batch, query, walk.matched) {
+            if walk.matched == 0 && first_batch_limit.is_some_and(|limit| total_size > limit) {
+                needed = total_size;
+                break;
+            }
             // On disk a batch is the bare `[256B header][blob]`, so the batch
             // base is the chunk cursor (no preceding prepare header).
             push_selected_batch_fragments(
@@ -2064,9 +2071,11 @@ fn walk_disk_chunk(
 /// than on a batch that simply did not fit in the chunk.
 struct ChunkWalk {
     consumed: usize,
-    /// Bytes the batch that did not fit needs in full, from its own header, or
-    /// zero when that header could not be read. Lets the caller re-read
-    /// exactly the batch instead of doubling its way up to it.
+    /// Bytes of the batch that ended the walk untaken, from its own header:
+    /// one that did not fit in the chunk, or a first match over the first
+    /// batch limit. Zero when there is none or its header could not be read.
+    /// Lets the caller re-read exactly the batch instead of doubling its way
+    /// up to it.
     needed: usize,
     /// Bytes of the widest batch that decoded.
     widest: usize,
@@ -2988,6 +2997,9 @@ mod tests {
             (vec![WIDE, SMALL], Some(wide_bytes - 1), 0, true),
             // Only the batch of the first match is under the limit.
             (vec![SMALL, WIDE], Some(wide_bytes - 1), 2, false),
+            // Whole in the first chunk, and still over the limit.
+            (vec![40 << 10, SMALL], Some(32 << 10), 0, true),
+            (vec![40 << 10, SMALL], Some(48 << 10), 2, false),
         ];
         for (payloads, limit, messages, over_limit) in cases {
             let case = format!("payloads {payloads:?}, limit {limit:?}");
@@ -3013,8 +3025,10 @@ mod tests {
             // Whoever does not read again with more must not take it for the
             // end of the log.
             assert_eq!(result.checked().is_err(), over_limit, "{case}");
-            let read = if over_limit { 0 } else { wide_bytes };
-            assert_eq!(policy.widest_batch(), read as u64, "{case}");
+            let fetched = !over_limit || payloads[0] != WIDE;
+            let widest = disk_batch(*payloads.iter().max().unwrap(), 0).len();
+            let read = if fetched { widest as u64 } else { 0 };
+            assert_eq!(policy.widest_batch(), read, "{case}");
         }
     }
 
