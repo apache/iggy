@@ -1348,8 +1348,8 @@ impl CopyPass {
                 self.copy_merged(reach, segment, sources, &mut copied).await
             }
             MergedFrom::Not(fallback) => {
-                copied.compose_fallback = Some(*fallback);
-                self.copy_segment(reach, segment, true, &mut copied).await
+                self.copy_unjoined(reach, segment, *fallback, &mut copied)
+                    .await
             }
         };
         (copied, result)
@@ -1392,19 +1392,27 @@ impl CopyPass {
             &gate.admits,
             token,
         );
-        let log_joined = match halt.or_start(&gate, compose).await {
-            Ok(()) => {
-                copied.composed = Some(segment.size);
-                true
-            }
-            Err(error) => {
-                let fallback = ComposeFallback::of(&error)
-                    .ok_or_else(|| format!("joining {to} from the copy failed: {error}"))?;
-                copied.compose_fallback = Some(fallback);
-                false
-            }
-        };
-        self.copy_segment(reach, segment, !log_joined, copied).await
+        if let Err(error) = halt.or_start(&gate, compose).await {
+            let fallback = ComposeFallback::of(&error)
+                .ok_or_else(|| format!("joining {to} from the copy failed: {error}"))?;
+            return self.copy_unjoined(reach, segment, fallback, copied).await;
+        }
+        copied.composed = Some(segment.size);
+        self.copy_segment(reach, segment, false, copied).await
+    }
+
+    /// Copy `segment`, a merged one that the store did not join because of
+    /// `fallback`, from the peer, and count that once its `.log` is stored.
+    async fn copy_unjoined(
+        &self,
+        reach: Reach<'_>,
+        segment: &ManifestSegment,
+        fallback: ComposeFallback,
+        copied: &mut CopiedSegment,
+    ) -> Result<(), String> {
+        self.copy_segment(reach, segment, true, copied).await?;
+        copied.compose_fallback = Some(fallback);
+        Ok(())
     }
 
     /// Queue both objects of `segment` in the copy for deletion.

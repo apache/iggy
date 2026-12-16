@@ -521,3 +521,41 @@ fn given_more_merged_segments_than_a_pass_copies_when_passing_should_keep_the_so
     assert_eq!(two.compose_fallbacks, [ComposeFallback::Check]);
     assert_eq!(own.manifest(), Some(wanted));
 }
+
+/// The peer's bucket lacks one object of the merged segment, whose `.log`
+/// the store does not join.
+#[test]
+fn given_a_merged_segment_that_the_peer_cannot_give_when_the_store_does_not_join_it_should_count_no_fallback_and_delete_nothing()
+ {
+    let faults: [Fault; 2] = [
+        |own| own.joins.set(false),
+        |own| {
+            own.join_error
+                .set(Some(|| ObjectStoreError::ChecksumMismatch {
+                    key: "joined".to_owned(),
+                }));
+        },
+    ];
+    for fault in faults {
+        for object in SegmentObject::ALL {
+            let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+            let own = joining_bucket();
+            let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+            fault(&own);
+            let missing = key(&peer_root(), 0, 19, object);
+            let deleted = block_on(ObjectStore::delete(&*peer, &[missing])).unwrap();
+            assert!(deleted.is_complete());
+
+            let outcome =
+                Pass::after(&first, listing(vec![merged]), 10 * HOUR + 1).run(&own, Some(&peer));
+
+            assert_eq!(outcome.failed, [(0, 19)]);
+            assert_eq!(outcome.compose_fallbacks, [], "{object:?}");
+            assert_eq!(
+                *own.deletes.borrow(),
+                Vec::<String>::new(),
+                "another primary may have listed the key since"
+            );
+        }
+    }
+}
