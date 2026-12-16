@@ -59,7 +59,8 @@ impl ProducerCore {
     /// Sends a background batch that comes to its write without a partition. Once the write
     /// retries ended, the batch fails at once when its own partition refused an earlier one, and
     /// the batches of the other partitions are still written. The batches that the server places
-    /// are sent for one more operation deadline after the first refusal or missing answer.
+    /// are sent for one more operation deadline after the first refusal or missing answer, and
+    /// the last of them ends with it.
     pub(super) async fn send_unrouted(
         &self,
         stream: &Identifier,
@@ -85,17 +86,24 @@ impl ProducerCore {
         }
         with_binary_deadline(binary_operation_deadline(), async {
             let refusable = self.refusable_topic(stream, topic).await?;
-            let selected = self
-                .last_partition(stream, topic, &refusable, partitioning)
-                .await?;
-            chunk.selected = selected;
-            let sent = self
-                .send_until_settled(stream, topic, partitioning, chunk, messages)
-                .await;
-            if took_a_deadline(&sent) {
-                self.last_refusals.add(&refusable, selected);
-            }
-            sent
+            let placed_until = (partitioning.kind != PartitioningKind::PartitionId)
+                .then(|| self.last_refusals.holds_from(&refusable, None))
+                .flatten();
+            let deadline = placed_until.unwrap_or_else(binary_operation_deadline);
+            with_binary_deadline(deadline, async {
+                let selected = self
+                    .last_partition(stream, topic, &refusable, partitioning)
+                    .await?;
+                chunk.selected = selected;
+                let sent = self
+                    .send_until_settled(stream, topic, partitioning, chunk, messages)
+                    .await;
+                if took_a_deadline(&sent) {
+                    self.last_refusals.add(&refusable, selected);
+                }
+                sent
+            })
+            .await
         })
         .await
     }
@@ -184,9 +192,17 @@ impl LastRefusals {
 
     /// Whether a batch for this target fails without a request by now.
     fn cover(&self, topic: &Topic, partition_id: Option<u32>) -> bool {
+        self.holds_from(topic, partition_id)
+            .is_some_and(|from| from <= Instant::now())
+    }
+
+    /// From when the batches for this target fail without a request, `None` when nothing refused
+    /// one.
+    fn holds_from(&self, topic: &Topic, partition_id: Option<u32>) -> Option<Instant> {
         self.refusals()
             .get(&Refused::of(topic, partition_id))
-            .is_some_and(|refusal| !refusal.ended() && refusal.from <= Instant::now())
+            .filter(|refusal| !refusal.ended())
+            .map(|refusal| refusal.from)
     }
 
     fn refusals(&self) -> MutexGuard<'_, HashMap<Refused, Refusal>> {

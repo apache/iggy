@@ -48,7 +48,8 @@ pub struct OverloadThresholds {
     /// How long every window has to be late before the shard is overloaded, so
     /// that a burst of work moves no primary. Rounded up to whole windows.
     pub entry_interval: Duration,
-    /// How long every window has to stay calm before the shard recovers.
+    /// How long every window has to stay calm before the shard recovers. Rounded
+    /// up to whole windows.
     pub recovery_interval: Duration,
     /// The lateness bound of a calm window.
     pub recovery_tick_lateness_p99_max: Duration,
@@ -203,7 +204,11 @@ impl OverloadDetector {
             return None;
         }
         let run_since = *self.run_since.get_or_insert(start);
-        if Duration::from_micros(now_micros.saturating_sub(run_since)) < interval {
+        let run = Duration::from_micros(now_micros.saturating_sub(run_since));
+        // A window closes a little after its end, so a run of windows passes an
+        // interval that ends inside the next one.
+        let span = thresholds.window.as_nanos();
+        if run.as_nanos() < interval.as_nanos().div_ceil(span) * span {
             return None;
         }
         self.run_since = None;

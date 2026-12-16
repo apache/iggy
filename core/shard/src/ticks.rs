@@ -309,18 +309,24 @@ where
         // Count after every rotation, transfer abandonment and scheduled arm,
         // including paths that skip the rest of their partition's sweep.
         let mut repairs_live = 0usize;
+        let mut view_moves = 0usize;
         // A stranded key stays until its own store or delete succeeds, so a
         // gauge that never falls is the operator's only signal.
         let mut stranded = [0usize; ConsumerKind::COUNT];
         for namespace in namespace_scratch.iter() {
             if let Some(partition) = partitions.get_by_ns(namespace) {
                 repairs_live += usize::from(partition.repair().is_some());
+                view_moves += usize::from(
+                    partition.primary_transfer_pending()
+                        || partition.consensus().view_change_in_flight(),
+                );
                 for kind in ConsumerKind::ALL {
                     stranded[kind.index()] += partition.stranded_consumer_offset_count(kind);
                 }
             }
         }
         self.partition_repairs_inflight.set(repairs_live);
+        self.partition_view_moves_inflight.set(view_moves);
         self.metrics
             .set_partition_view_changes(view_changes, sweep.view_change_votes_held);
         for kind in ConsumerKind::ALL {

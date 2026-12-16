@@ -297,12 +297,7 @@ where
                     && entry.view == consensus.view()
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
-                    let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() || entry.leaving() {
-                        self.forget_heartbeat_answer(namespace, node);
-                    } else {
-                        self.note_heartbeat_answer(namespace, node);
-                    }
+                    self.note_heartbeat_answer(node, entry);
                 }
             }
         }
@@ -329,6 +324,7 @@ where
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
         for (peer, peer_queue) in batches.peers {
+            self.note_heartbeats_sent(&peer_queue);
             for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =

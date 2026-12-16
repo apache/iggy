@@ -116,8 +116,8 @@ impl ProducerCore {
                 [None, None]
             };
         Ok(Destination {
-            stream: stream_number.map_or_else(|| Arc::clone(stream), Arc::new),
-            topic: topic_number.map_or_else(|| Arc::clone(topic), Arc::new),
+            stream: numbered(stream, stream_number)?,
+            topic: numbered(topic, topic_number)?,
         })
     }
 
@@ -232,13 +232,20 @@ impl LiveTopics {
     }
 }
 
-/// The numeric identifier that the server makes of a name in an HTTP path, `None` when the name
-/// stays a name there.
-fn number_in_name(identifier: &Identifier) -> Option<Identifier> {
-    let name = identifier.get_cow_str_value().ok()?;
-    Identifier::from_str_value(&name)
-        .ok()
-        .filter(|read| read.kind == IdKind::Numeric)
+/// The id that the server reads from a name in an HTTP path, `None` when the name stays a name
+/// there.
+fn number_in_name(identifier: &Identifier) -> Option<u32> {
+    identifier.get_cow_str_value().ok()?.parse().ok()
+}
+
+fn numbered(
+    identifier: &Arc<Identifier>,
+    number: Option<u32>,
+) -> Result<Arc<Identifier>, IggyError> {
+    number.map_or_else(
+        || Ok(Arc::clone(identifier)),
+        |number| Identifier::numeric(number).map(Arc::new),
+    )
 }
 
 fn kinds(name: &Destination) -> (IdKind, IdKind) {
@@ -284,6 +291,30 @@ mod tests {
             Claim::Order(order) => panic!("took {order:?}"),
             Claim::Ask(names) => names,
         }
+    }
+
+    #[test]
+    fn given_a_name_when_an_http_path_carries_it_should_read_the_number_that_the_server_reads() {
+        for value in [
+            "1",
+            "01",
+            "+1",
+            "4294967295",
+            "4294967296",
+            "-1",
+            "1a",
+            "orders",
+        ] {
+            let read = Identifier::from_str_value(value).unwrap();
+
+            let number = number_in_name(&named(value));
+
+            assert_eq!(
+                number.map(numeric),
+                Some(read).filter(|read| read.kind == IdKind::Numeric)
+            );
+        }
+        assert_eq!(number_in_name(&numeric(1)), None);
     }
 
     #[test]

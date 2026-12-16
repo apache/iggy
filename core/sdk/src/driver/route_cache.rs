@@ -28,7 +28,7 @@ use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_common::partition_route::{CachedRoute, RefusalKey, RouteKey, RouteRefusal};
 use iggy_common::wire_conversions::identifier_to_wire;
-use iggy_common::{IdKind, Identifier, IggyError};
+use iggy_common::{IdKind, Identifier, IdleRoute, IggyError, RoutedCount};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -154,6 +154,41 @@ impl RouteCache {
         usable
             .max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))
             .map(|entry| entry.cached.route.partitions_count)
+    }
+
+    /// [`Self::partition_count`] for one send, with the hash of its key if it has one.
+    pub(crate) fn routed_count(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        key_hash: Option<u32>,
+        fence: u64,
+        watermark: u64,
+    ) -> RoutedCount {
+        let Some(partitions_count) = self.partition_count(stream_id, topic_id, fence, watermark)
+        else {
+            return RoutedCount::Unknown;
+        };
+        let Some(partition_id) = key_hash.and_then(|hash| hash.checked_rem(partitions_count))
+        else {
+            return RoutedCount::Known(partitions_count);
+        };
+        // The lookup of a stale route can take as long as its partition has no primary, so the
+        // later sends to the topic must not wait for it.
+        let needs_no_lookup = self
+            .topic(stream_id, topic_id)
+            .and_then(|routes| routes.get(&partition_id))
+            .is_some_and(|entry| {
+                entry.stale || (entry.is_usable(fence, watermark) && self.confirmed(entry))
+            });
+        if needs_no_lookup {
+            RoutedCount::Known(partitions_count)
+        } else {
+            RoutedCount::Idle(IdleRoute {
+                partition_id,
+                partitions_count,
+            })
+        }
     }
 
     /// The route of `key`, unless it is stale, idle for longer than
@@ -1043,6 +1078,48 @@ mod tests {
             ),
             Some(newer.partitions_count)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_key_when_its_partition_has_no_confirmed_route_should_ask_for_its_lookup() {
+        let (mut cache, idle) = cached(1, 0);
+        let busy = PartitionEpochRouteResponse {
+            primary_replica: idle.primary_replica + 1,
+            ..idle
+        };
+        cache.merge(&key(PARTITION_ID - 1), busy, FENCE).unwrap();
+        let topic = key(PARTITION_ID);
+        let count = |routes: &RouteCache, hash| {
+            routes.routed_count(&topic.stream_id, &topic.topic_id, hash, FENCE, METADATA_OP)
+        };
+        let hash_of = |partition_id| Some(PARTITIONS_COUNT + partition_id);
+        let known = RoutedCount::Known(PARTITIONS_COUNT);
+        let idle_at = |partition_id| {
+            RoutedCount::Idle(IdleRoute {
+                partition_id,
+                partitions_count: PARTITIONS_COUNT,
+            })
+        };
+        assert_eq!(count(&cache, hash_of(PARTITION_ID)), known);
+
+        tokio::time::advance(ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+        assert_eq!(count(&cache, hash_of(PARTITION_ID)), RoutedCount::Unknown);
+        cache.confirm(busy.primary_replica);
+
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID)),
+            idle_at(PARTITION_ID),
+            "only the other primary answered"
+        );
+        assert_eq!(count(&cache, hash_of(PARTITION_ID - 1)), known);
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID - 2)),
+            idle_at(PARTITION_ID - 2),
+            "the partition has no route"
+        );
+        assert_eq!(count(&cache, None), known);
+        cache.failed(&idle, PARTITION_ID);
+        assert_eq!(count(&cache, hash_of(PARTITION_ID)), known);
     }
 
     #[test]

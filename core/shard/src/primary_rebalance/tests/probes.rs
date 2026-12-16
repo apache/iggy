@@ -611,6 +611,7 @@ async fn given_a_target_that_turned_unfit_since_the_last_tick_when_its_probe_ans
                 "lost a primary" => state.lost_primaries.push(LostPrimary {
                     node: TARGET,
                     observed_at: now,
+                    probed_at: None,
                 }),
                 _ => unreachable!(),
             }

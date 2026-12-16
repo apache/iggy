@@ -37,10 +37,10 @@ use iggy_common::wire_conversions::{
 use iggy_common::{
     AssignmentVersion, BinaryClient, BinaryOperationLineage, BinarySendPartitioning,
     BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
-    IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
-    PollingStrategy, SendMessagesResponse, SystemClient, binary_operation_deadline,
-    fetch_binary_messages, group_cache_key, select_counted_partition, select_send_partition,
-    send_binary_messages, send_partition_count, sync_group_assignment,
+    IdleRoute, IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
+    PollingStrategy, RoutedCount, SendMessagesResponse, SystemClient, binary_operation_deadline,
+    fetch_binary_messages, group_cache_key, look_up_partition_count, select_counted_partition,
+    select_send_partition, send_binary_messages, sync_group_assignment,
 };
 
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
@@ -200,6 +200,18 @@ impl ClientWrapper {
         }
     }
 
+    /// Does to the messages what the client layers of a send do to them, without the send.
+    pub(crate) async fn transform_messages(
+        &self,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        match self {
+            Self::Iggy(client) => Box::pin(client.transform_messages(partitioning, messages)).await,
+            Self::Http(_) | Self::Tcp(_) | Self::Quic(_) | Self::WebSocket(_) => Ok(()),
+        }
+    }
+
     /// The partition that a send with `partitioning` goes to. See
     /// [`select_send_partition`].
     pub(crate) async fn select_send_partition(
@@ -232,13 +244,12 @@ impl ClientWrapper {
         }
     }
 
-    /// The partition count that a balanced or keyed send picks its partition from. See
-    /// [`send_partition_count`].
-    pub(crate) async fn send_partition_count(
+    /// See [`look_up_partition_count`].
+    pub(crate) async fn look_up_partition_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
-        fresh: bool,
+        idle: Option<IdleRoute>,
     ) -> Result<u32, IggyError> {
         match self {
             Self::Iggy(client) => {
@@ -247,39 +258,41 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .send_partition_count(stream, topic, fresh),
+                        .look_up_partition_count(stream, topic, idle),
                 )
                 .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Tcp(client) => send_partition_count(client, stream, topic, fresh).await,
-            Self::Quic(client) => send_partition_count(client, stream, topic, fresh).await,
-            Self::WebSocket(client) => send_partition_count(client, stream, topic, fresh).await,
+            Self::Tcp(client) => look_up_partition_count(client, stream, topic, idle).await,
+            Self::Quic(client) => look_up_partition_count(client, stream, topic, idle).await,
+            Self::WebSocket(client) => look_up_partition_count(client, stream, topic, idle).await,
         }
     }
 
-    /// The partition count of the topic that its cached routes tell, without a request. HTTP
-    /// caches no routes.
+    /// What the cached routes of the topic tell a send with `partitioning` about the partition
+    /// count, without a request. HTTP has no routes, and its server picks the partition, so there
+    /// it is [`IggyError::FeatureUnavailable`].
     pub(crate) async fn routed_partition_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
-    ) -> Option<u32> {
+        partitioning: &Partitioning,
+    ) -> Result<RoutedCount, IggyError> {
         match self {
             Self::Iggy(client) => {
-                Box::pin(
-                    client
-                        .client
-                        .read()
-                        .await
-                        .routed_partition_count(stream, topic),
-                )
+                Box::pin(client.client.read().await.routed_partition_count(
+                    stream,
+                    topic,
+                    partitioning,
+                ))
                 .await
             }
-            Self::Http(_) => None,
-            Self::Tcp(client) => client.routed_partition_count(stream, topic),
-            Self::Quic(client) => client.routed_partition_count(stream, topic),
-            Self::WebSocket(client) => client.routed_partition_count(stream, topic),
+            Self::Http(_) => Err(IggyError::FeatureUnavailable),
+            Self::Tcp(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
+            Self::Quic(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
+            Self::WebSocket(client) => {
+                Ok(client.routed_partition_count(stream, topic, partitioning))
+            }
         }
     }
 

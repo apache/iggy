@@ -1303,6 +1303,7 @@ where
                 let live = partition.repair_mut()?;
                 live.from_op = from_op;
                 live.requested_from = Some(from_op);
+                live.idle_ticks = 0;
                 Some((live.peer, live.nonce, from_op, live.fetch_to_op))
             });
             if let Some((peer, nonce, from_op, to_op)) = next {

@@ -44,8 +44,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrimaryRebalanceHeader,
-    PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -248,12 +248,14 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod answers;
 mod grants;
 mod losses;
 mod shedding;
 #[cfg(test)]
 mod tests;
 
+use answers::HeartbeatAnswers;
 use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
@@ -412,9 +414,8 @@ pub enum PrimaryHandoff {
         /// Peers that hand a partition to this node, one bit per node. They
         /// leave too, so they get none.
         leaving: u32,
-        /// The nodes that answered a heartbeat of each led partition since the
-        /// pass began, one bit per node.
-        answered: BTreeMap<IggyNamespace, u32>,
+        /// What the peers replied to the heartbeats of the pass.
+        answers: HeartbeatAnswers,
         /// The shard tick when the pass began.
         began_at: u64,
     },
@@ -939,7 +940,7 @@ where
             handed_off,
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
-            answered: BTreeMap::new(),
+            answers: HeartbeatAnswers::default(),
             began_at: partitions.tick_clock().now(),
         };
     }
@@ -953,22 +954,40 @@ where
         )
     }
 
-    /// Note that `node` answered a heartbeat that the partition `namespace`
-    /// sent as primary of its current view, for the pass that walks.
-    pub(crate) fn note_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answered, .. } = &mut *self.primary_handoff.borrow_mut() {
-            *answered.entry(namespace).or_default() |=
-                1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+    /// Note the heartbeats of `queue` that leave now, for the pass that walks.
+    pub(crate) fn note_heartbeats_sent(&self, queue: &[commit_batch::QueuedCommit]) {
+        let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut()
+        else {
+            return;
+        };
+        // The `Commit` of a learner is no heartbeat of the group.
+        for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
+            let entry = &queued.entry;
+            answers.note_sent(
+                IggyNamespace::from_raw(entry.group),
+                entry.view,
+                entry.timestamp_monotonic,
+            );
         }
     }
 
-    /// Forget an answer of `node`: it since answered in storage recovery, or
-    /// the partition registered another life of it.
+    /// Note the reply `entry` of `node`, for the pass that walks.
+    pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
+        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
+            answers.note_answer(
+                IggyNamespace::from_raw(entry.group),
+                node,
+                entry.view,
+                entry.timestamp_monotonic,
+                !entry.storage_recovering() && !entry.leaving(),
+            );
+        }
+    }
+
+    /// The partition `namespace` registered another life of `node`.
     pub(crate) fn forget_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answered, .. } = &mut *self.primary_handoff.borrow_mut()
-            && let Some(nodes) = answered.get_mut(&namespace)
-        {
-            *nodes &= !1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
+            answers.forget(namespace, node);
         }
     }
 
@@ -2233,9 +2252,9 @@ where
 
     /// One step of the pass that gives up the partitions this shard leads.
     ///
-    /// Each partition goes to the in-sync member that answered a heartbeat of
-    /// the partition since the pass began and took the fewest so far. A tie
-    /// goes to the member that an election would pick. The pass visits a
+    /// Each partition goes to the in-sync member that takes it, see
+    /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
+    /// member that an election would pick. The pass visits a
     /// partition once: peers that leave at the same time hand partitions to
     /// this node, and a second pass would send them around.
     ///
@@ -2249,7 +2268,7 @@ where
             handed_off,
             given,
             leaving,
-            answered,
+            answers,
             began_at,
         } = &mut *handoff
         else {
@@ -2275,38 +2294,24 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        // Only a member that answered since the pass began, out of storage recovery, takes a handoff.
-        let heard = |namespace: &IggyNamespace| answered.get(namespace).copied().unwrap_or(0);
         let waiting = remaining.iter().any(|namespace| {
             partitions.peek_by_ns(namespace).is_some_and(|partition| {
                 let consensus = partition.consensus();
                 ticks
                     < began_at
                         .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
-                    && self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
+                    && self.handoff_candidates(consensus, *leaving) & !answers.takers(*namespace)
+                        != 0
             })
         });
         if waiting {
             return;
         }
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = if remaining.is_empty() {
-            0
-        } else {
-            partitions
-                .namespaces()
-                .filter_map(|namespace| partitions.peek_by_ns(namespace))
-                .filter(|partition| {
-                    partition.primary_transfer_pending()
-                        || partition.consensus().view_change_in_flight()
-                })
-                .count()
-        };
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || inflight >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
+                || self.partition_view_moves_inflight.get()
+                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
             {
                 return;
             }
@@ -2315,7 +2320,8 @@ where
                 continue;
             };
             let consensus = partition.consensus();
-            let candidates = self.handoff_candidates(consensus, *leaving) & heard(&namespace);
+            let candidates =
+                self.handoff_candidates(consensus, *leaving) & answers.takers(namespace);
             let Some(target) = least_given(consensus, candidates, given) else {
                 continue;
             };
@@ -2339,7 +2345,8 @@ where
             {
                 given[usize::from(target)] += 1;
                 started += 1;
-                inflight += 1;
+                self.partition_view_moves_inflight
+                    .set(self.partition_view_moves_inflight.get() + 1);
                 // The transfer starts before it expires, and its view change
                 // gets one more grant to end.
                 handed_off.push((namespace, expires_at + GRANT_TIMEOUT));

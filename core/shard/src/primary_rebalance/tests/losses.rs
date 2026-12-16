@@ -279,16 +279,91 @@ async fn given_a_node_that_lost_a_primary_when_it_answers_no_probe_in_time_shoul
     let lost_at = shard.bus.monotonic_now();
     report_view(&shard, 0, 0, VIEW_OF_NODE_0);
 
-    let silent_until = lost_at + PROBE_TIMEOUT + PROBE_INTERVAL;
-    tick_at(&shard, silent_until).await;
+    let probed_at = lost_at + PROBE_INTERVAL;
+    tick_at(&shard, probed_at).await;
+    tick_at(&shard, probed_at + PROBE_TIMEOUT).await;
     assert_eq!(lost_primaries(&shard), vec![SOURCE]);
-    let returned_at = silent_until + PROBE_INTERVAL;
+    let returned_at = probed_at + PROBE_TIMEOUT + PROBE_INTERVAL;
     tick_at(&shard, returned_at).await;
     assert_eq!(lost_primaries(&shard), NONE);
 
     answer(&shard, SOURCE, returned_at, true);
     tick_at(&shard, returned_at).await;
     assert!(!backoff_of(&shard, SOURCE).blocks(returned_at));
+}
+
+/// `SOURCE` answers the probe that waits for it, over the reply handler.
+async fn answer_outstanding_probe(shard: &TestShard, ready: bool) {
+    let nonce = shard.primary_rebalance.borrow().peers[usize::from(SOURCE)]
+        .nonce
+        .expect("a probe waits for its answer");
+    let mut reply = probe_header(shard.plane.metadata().consensus.as_ref().unwrap(), nonce);
+    reply.kind = PrimaryRebalanceKind::MetadataReply;
+    reply.replica = SOURCE;
+    reply.ready = u8::from(ready);
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+}
+
+/// The next probe waits until the one before it is answered or times out, so
+/// the answer that judges the loss can come almost two timeouts after it.
+#[compio::test]
+async fn given_a_probe_sent_before_the_loss_when_both_answers_take_the_whole_timeout_should_still_hold_the_node_back()
+ {
+    const TICK: Duration = Duration::from_millis(10);
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let start = shard.bus.monotonic_now();
+    tick_at(&shard, start).await;
+    let lost_at = start + TICK;
+    shard.bus.now.set(Some(lost_at));
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    shard.bus.now.set(Some(start + PROBE_TIMEOUT));
+    answer_outstanding_probe(&shard, true).await;
+    let probed_at = start + PROBE_TIMEOUT + TICK;
+    tick_at(&shard, probed_at).await;
+    let answered_at = probed_at + PROBE_TIMEOUT;
+    tick_at(&shard, answered_at.checked_sub(TICK).unwrap()).await;
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+    shard.bus.now.set(Some(answered_at));
+    answer_outstanding_probe(&shard, true).await;
+    tick_at(&shard, answered_at + TICK).await;
+
+    assert_eq!(lost_primaries(&shard), NONE);
+    assert!(backoff_of(&shard, SOURCE).blocks(answered_at + TICK));
+}
+
+/// A probe that the bus refused asked the node nothing, so the next one that
+/// leaves judges it. A node that no probe reaches returns like one that was cut
+/// off.
+#[compio::test]
+async fn given_probes_the_bus_refuses_after_a_loss_when_judging_should_wait_for_one_that_leaves() {
+    for link_returns in [false, true] {
+        let (shard, _inbox) = coordinator_with_live_peers();
+        let lost_at = shard.bus.monotonic_now();
+        report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+        shard.bus.disconnected.set(true);
+        for probe in 1..=3 {
+            tick_at(&shard, lost_at + probe * PROBE_INTERVAL).await;
+            assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+        }
+        let probed_at = lost_at + 4 * PROBE_INTERVAL;
+        shard.bus.disconnected.set(!link_returns);
+        tick_at(&shard, probed_at).await;
+        let answered_at = probed_at + PROBE_TIMEOUT;
+        if link_returns {
+            shard.bus.now.set(Some(answered_at));
+            answer_outstanding_probe(&shard, true).await;
+        }
+
+        tick_at(&shard, answered_at).await;
+
+        assert_eq!(lost_primaries(&shard), NONE, "link_returns={link_returns}");
+        assert_eq!(
+            backoff_of(&shard, SOURCE).blocks(answered_at),
+            link_returns,
+            "link_returns={link_returns}"
+        );
+    }
 }
 
 #[compio::test]

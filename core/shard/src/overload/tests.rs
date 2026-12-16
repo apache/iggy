@@ -237,6 +237,34 @@ fn given_an_entry_interval_between_two_multiples_of_the_window_when_windows_are_
     assert_eq!(entered(&transitions), 1, "{transitions:?}");
 }
 
+/// A window closes on the first tick after its end, so two windows together
+/// can outlast an interval that needs a third.
+#[test]
+fn given_an_interval_just_above_a_multiple_of_the_window_when_windows_close_late_should_wait_for_the_next_one()
+ {
+    const PERIOD_MICROS: u64 = 13_000;
+    let just_above_two_windows =
+        |thresholds: &OverloadThresholds| thresholds.window * 2 + Duration::from_millis(1);
+    let late = Duration::from_millis(300);
+    let mut pump = Pump::new();
+    pump.thresholds.entry_interval = just_above_two_windows(&pump.thresholds);
+
+    assert_eq!(pump.run(21, PERIOD_MICROS, late), []);
+    assert_eq!(entered(&pump.run(10, PERIOD_MICROS, late)), 1);
+
+    let mut recovering = Pump::overloaded();
+    recovering.thresholds.recovery_interval = just_above_two_windows(&recovering.thresholds);
+    // The overload leaves an open window, which is late.
+    while recovering.detector.run_since.is_none() {
+        assert_eq!(recovering.run_tick(PERIOD_MICROS, Duration::ZERO), None);
+    }
+    assert_eq!(recovering.run(11, PERIOD_MICROS, Duration::ZERO), []);
+    assert_eq!(
+        recovered(&recovering.run(10, PERIOD_MICROS, Duration::ZERO)),
+        1
+    );
+}
+
 #[test]
 fn given_a_pump_that_stalls_for_the_entry_interval_when_it_ticks_again_should_overload() {
     let mut pump = Pump::new();

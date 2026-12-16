@@ -18,14 +18,13 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
-use super::{HANDOFF_NODES, PrimaryHandoff, partition_takes_handoff};
+use super::{HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, partition_takes_handoff};
 use crate::IggyShard;
 use consensus::PartitionsHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::IggyPartition;
 use server_common::sharding::IggyNamespace;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// How long an overloaded shard waits after a pass before it looks for
@@ -130,7 +129,7 @@ where
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
-            answered: BTreeMap::new(),
+            answers: HeartbeatAnswers::default(),
             began_at: partitions.tick_clock().now(),
         };
     }
