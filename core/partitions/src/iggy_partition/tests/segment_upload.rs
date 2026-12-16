@@ -21,16 +21,19 @@ use super::remote_poll::{attach, layout, polled_all};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
-    LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError, upload_segment,
+    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError,
+    UploadPace, upload_segment,
 };
+use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 fn key(start_offset: u64, object: SegmentObject) -> String {
@@ -160,7 +163,7 @@ async fn given_an_upload_and_its_advance_when_the_segment_is_evicted_should_poll
 }
 
 #[compio::test]
-async fn given_a_damaged_log_when_uploading_should_fail_before_anything_reaches_the_store() {
+async fn given_a_damaged_log_when_uploading_should_fail_and_leave_no_object() {
     let (_directory, partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let store = MemoryStore::new();
@@ -846,6 +849,99 @@ async fn given_an_upload_when_submitted_should_name_the_upload_class_and_the_seg
     );
 }
 
+/// Keeps the bytes of every read it was asked for, and lets each one through
+/// at once.
+#[derive(Default)]
+struct RecordingPace {
+    asked: RefCell<Vec<u64>>,
+}
+
+impl UploadPace for RecordingPace {
+    fn admit(&self, bytes: u64) -> LocalBoxFuture<'static, ()> {
+        self.asked.borrow_mut().push(bytes);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Rewrites the segment of `upload` as whole batches that take several reads,
+/// and its record to match.
+fn lengthen(upload: &mut SegmentUpload) {
+    let batches = std::fs::read(&upload.log_path).unwrap();
+    let log = batches.repeat((3 << 20) / batches.len() + 1);
+    let mut hasher = crate::segment_chain::SegmentHasher::default();
+    hasher.update(&log);
+    let hashes = hasher.finalize();
+    upload.record.size = log.len() as u64;
+    upload.record.hash = hashes.blake3;
+    upload.record.crc32c = hashes.crc32c;
+    std::fs::write(&upload.log_path, log).unwrap();
+}
+
+#[compio::test]
+async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (mut next, scope, _attempt) = partition.begin_segment_upload().unwrap();
+    lengthen(&mut next);
+    let pace = Rc::new(RecordingPace::default());
+    let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
+        .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
+
+    let outcome = uploader.upload(next.clone(), scope).await;
+
+    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    let asked = pace.asked.take();
+    assert!(asked.len() > 1, "the log takes several reads");
+    assert_eq!(asked.iter().sum::<u64>(), next.record.size);
+    assert_eq!(
+        object(uploader.executor().store(), &key(0, SegmentObject::Log)).await,
+        std::fs::read(&next.log_path).unwrap()
+    );
+}
+
+/// The first pieces are on their way when the last one turns out damaged.
+#[compio::test]
+async fn given_damage_in_the_last_piece_of_a_log_when_uploading_should_leave_no_object() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let store = MemoryStore::new();
+    let mut next = partition.next_segment_upload().unwrap();
+    lengthen(&mut next);
+    flip_last_byte(&next.log_path);
+
+    let failure = upload(&store, &next).await.unwrap_err();
+
+    assert!(
+        matches!(
+            failure,
+            UploadError::MediaFault {
+                start_offset: 0,
+                reason: "a batch does not match its checksum",
+            }
+        ),
+        "{failure}"
+    );
+    assert!(store.is_empty());
+}
+
+#[compio::test]
+async fn given_a_log_that_ends_early_when_uploading_should_report_the_failed_read() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let store = MemoryStore::new();
+    let next = partition.next_segment_upload().unwrap();
+    let log = std::fs::read(&next.log_path).unwrap();
+    std::fs::write(&next.log_path, &log[..log.len() - 1]).unwrap();
+
+    let failure = upload(&store, &next).await.unwrap_err();
+
+    assert!(
+        matches!(&failure, UploadError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{failure}"
+    );
+    assert!(store.is_empty());
+}
+
 #[compio::test]
 async fn given_an_admission_that_refuses_when_beginning_an_upload_should_start_none_and_ask_its_size()
  {
@@ -867,8 +963,8 @@ async fn given_an_admission_that_refuses_when_beginning_an_upload_should_start_n
     assert_eq!(first.record.start_offset, 0);
 }
 
-/// What the admission charges is charged to an upload that starts, so it is
-/// not asked about one that cannot.
+/// What the admission gives goes to an upload that starts, so it is not asked
+/// about one that cannot.
 #[compio::test]
 async fn given_an_upload_that_cannot_start_when_beginning_should_not_ask_the_admission() {
     let (_directory, mut partition) =

@@ -455,6 +455,7 @@ impl SegmentMerge {
             &upload,
             key(merged.start_offset, merged.end_offset, SegmentObject::Log),
             &key(merged.start_offset, merged.end_offset, SegmentObject::Index),
+            None,
         )
         .await
         .map_err(MergeError::Upload)?;
