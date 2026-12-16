@@ -64,7 +64,7 @@ A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, ke
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
 
-The node takes primaries again once it recovered, and the rebalancer moves them back one at a time. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
 
 These settings live under `[cluster.overload]`.
 
@@ -85,7 +85,7 @@ A node whose network is slow while its CPU keeps up runs its ticks on time, so t
 
 A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:
 
-- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one at a time, and waits from 30 seconds, doubling up to 4 minutes, each time the node loses a moved primary. A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it one at a time without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
+- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one first and about twice as many every 30 seconds while the node holds them all. Each time the node loses a moved primary, the rebalancer waits from 30 seconds, doubling up to 4 minutes, and starts with one again. A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it the same way, but without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
 - The node itself accepts a primary only for a partition whose commits it applied for the last 5 seconds without a gap of more than 1 second. A partition without traffic proves nothing about how the node copes under load, so the node takes no idle partition until 4 minutes after it saw the loss. A restart ends this probation.
 
 The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.

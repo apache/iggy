@@ -54,6 +54,30 @@ fn planned_to(shard: &TestShard, target: u8) -> usize {
         .count()
 }
 
+/// Grant every planned move, and return the plans.
+fn grant_planned_moves(shard: &TestShard) -> Vec<PartitionPrimaryTransfer> {
+    let mut state = shard.primary_rebalance.borrow_mut();
+    for pending in state.pending.values_mut() {
+        pending.phase = MovePhase::Transfer;
+    }
+    state.pending.values().map(|pending| pending.plan).collect()
+}
+
+/// Report each partition of `plans` in the first view that its target leads.
+fn report_moves_done(shard: &TestShard, plans: &[PartitionPrimaryTransfer]) {
+    let nodes = u32::from(REPLICAS);
+    let views: Vec<_> = plans
+        .iter()
+        .map(|plan| PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: 0,
+            view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
+        })
+        .collect();
+    shard.plane.metadata().observe_partition_views(&views);
+}
+
 fn source_probes_sent(shard: &TestShard) -> usize {
     let sent = shard.bus.sent.borrow();
     sent.iter()
@@ -205,13 +229,7 @@ async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_part
     let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
     let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
     tick_with_ready_peers(&shard, planned_at).await;
-    let plans: Vec<_> = {
-        let mut state = shard.primary_rebalance.borrow_mut();
-        for pending in state.pending.values_mut() {
-            pending.phase = MovePhase::Transfer;
-        }
-        state.pending.values().map(|pending| pending.plan).collect()
-    };
+    let plans = grant_planned_moves(&shard);
     let earlier = PartitionPrimaryTransfer {
         target: SOURCE,
         ..plans[0]
@@ -224,17 +242,7 @@ async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_part
             since: planned_at,
         },
     );
-    let nodes = u32::from(REPLICAS);
-    let views: Vec<_> = plans
-        .iter()
-        .map(|plan| PartitionPlacementView {
-            namespace: plan.namespace,
-            created_revision: plan.created_revision,
-            configuration_epoch: 0,
-            view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
-        })
-        .collect();
-    shard.plane.metadata().observe_partition_views(&views);
+    report_moves_done(&shard, &plans);
 
     tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
 
@@ -279,6 +287,53 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
         (planned_to(&shard, TARGET), planned_to(&shard, 0)),
         (1, to_other)
     );
+}
+
+/// A backed-off target that holds what it got proves more with each move, so
+/// its moves double. One that loses a moved primary starts over with one.
+#[compio::test]
+async fn given_a_backed_off_target_that_holds_its_moves_when_planning_rounds_should_double_them() {
+    const PARTITIONS: usize = 90;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let mut planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    let mut moved_to_target = Vec::new();
+    for moves in [1, 2, 4, 8] {
+        tick_with_ready_peers(&shard, planned_at).await;
+        assert_eq!(planned_to(&shard, TARGET), moves);
+
+        let plans = grant_planned_moves(&shard);
+        report_moves_done(&shard, &plans);
+        moved_to_target.extend(plans.into_iter().filter(|plan| plan.target == TARGET));
+        let done_at = planned_at + PROBE_INTERVAL;
+        tick_with_ready_peers(&shard, done_at).await;
+        assert_eq!(
+            planned_to(&shard, TARGET),
+            0,
+            "{moves} moves have not held yet"
+        );
+        planned_at = done_at + MOVE_HOLD_INTERVAL;
+    }
+
+    let lost = moved_to_target[0];
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace: lost.namespace,
+            created_revision: lost.created_revision,
+            configuration_epoch: 0,
+            view: lost.view + u32::from(REPLICAS) * 2,
+        }]);
+    tick_with_ready_peers(&shard, planned_at).await;
+    assert_eq!(planned_to(&shard, TARGET), 0, "the target waits first");
+
+    tick_with_ready_peers(&shard, planned_at + MOVE_HOLD_INTERVAL * 2).await;
+    assert_eq!(planned_to(&shard, TARGET), 1);
 }
 
 /// A grant cannot be called back, so the readiness of another node does not

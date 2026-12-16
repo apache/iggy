@@ -459,7 +459,7 @@ impl TargetBackoff {
     }
 
     /// A node that lost a primary that no move planned sits out the whole
-    /// watch, then gets one move at a time, as after a failed move.
+    /// watch, then gets one move first, as after a failed move.
     fn record_loss(&mut self, now: Instant) {
         self.setback_at = Some(now);
         let until = now + MOVE_WATCH_INTERVAL;
@@ -467,10 +467,10 @@ impl TargetBackoff {
         self.wait = self.wait.max(MOVE_HOLD_INTERVAL);
     }
 
-    /// Whether a move granted at `granted_at` that its target held for the
-    /// whole watch clears the backoff. One granted before the latest setback
-    /// says nothing about the target since.
-    fn cleared_by(self, granted_at: Instant) -> bool {
+    /// Whether a move granted at `granted_at` that its target held counts for
+    /// the target. One granted before the latest setback says nothing about the
+    /// target since.
+    fn granted_after_setback(self, granted_at: Instant) -> bool {
         self.setback_at.is_none_or(|setback| granted_at > setback)
     }
 }
@@ -687,6 +687,45 @@ impl PrimaryRebalance {
     fn keep_granted_moves(&mut self) {
         self.pending
             .retain(|_, pending| pending.phase == MovePhase::Transfer);
+    }
+
+    /// How many more moves each node may get now, by node id.
+    ///
+    /// A node without a backoff has no limit. A backed-off node waits first. It
+    /// then gets one move per hold interval, plus one for each move since its
+    /// last setback that it held that long, so the moves double while it holds
+    /// them all.
+    fn move_allowances(&self, now: Instant) -> Vec<usize> {
+        (0..=u8::MAX)
+            .zip(&self.backoffs)
+            .map(|(node, backoff)| {
+                if backoff.wait.is_zero() {
+                    return usize::MAX;
+                }
+                if backoff.blocks(now) {
+                    return 0;
+                }
+                let pending = self
+                    .pending
+                    .values()
+                    .filter(|pending| pending.plan.target == node)
+                    .count();
+                let (held, unproven) = self
+                    .moves
+                    .values()
+                    .filter(|moved| moved.plan.target == node)
+                    .fold((0_usize, pending), |(held, unproven), moved| {
+                        if now.duration_since(moved.since) < MOVE_HOLD_INTERVAL {
+                            (held, unproven + 1)
+                        } else if backoff.granted_after_setback(moved.granted_at) {
+                            (held + 1, unproven)
+                        } else {
+                            (held, unproven)
+                        }
+                    });
+                (1 + held).saturating_sub(unproven)
+            })
+            .collect()
     }
 
     /// Drop the planned moves to `nodes` that are not granted yet, once these
@@ -1510,7 +1549,7 @@ where
                     return false;
                 }
                 if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
-                    if backoff.cleared_by(moved.granted_at) {
+                    if backoff.granted_after_setback(moved.granted_at) {
                         *backoff = TargetBackoff::default();
                     }
                     return false;
@@ -1536,23 +1575,13 @@ where
             && now.duration_since(state.stable_since) >= STABLE_INTERVAL
         {
             state.next_move = now + PROBE_INTERVAL;
-            // After its wait, a backed-off target gets one move per hold
-            // interval until one holds for the whole watch. It also sits out
-            // as a source: it lost the primaries moved to it, so it rarely
-            // has any to give.
+            // A backed-off target that may get no move now also sits out as a
+            // source: it lost the primaries moved to it, so it rarely has any
+            // to give.
+            let mut allowances = state.move_allowances(now);
             let mut candidates = state.eligible.clone();
-            for ((replica, eligible), backoff) in
-                candidates.iter_mut().enumerate().zip(&state.backoffs)
-            {
-                let probing = backoff.wait > Duration::ZERO
-                    && state
-                        .moves
-                        .values()
-                        .filter(|moved| now.duration_since(moved.since) < MOVE_HOLD_INTERVAL)
-                        .map(|moved| moved.plan)
-                        .chain(state.pending.values().map(|pending| pending.plan))
-                        .any(|plan| usize::from(plan.target) == replica);
-                *eligible &= !backoff.blocks(now) && !probing;
+            for (eligible, allowance) in candidates.iter_mut().zip(&allowances) {
+                *eligible &= *allowance > 0;
             }
             // Each planned move joins the moves in flight, so the next
             // pick counts it as done and the round ends in balance.
@@ -1565,13 +1594,12 @@ where
                 && let Some(plan) =
                     metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
             {
-                if state
-                    .backoffs
-                    .get(usize::from(plan.target))
-                    .is_some_and(|backoff| backoff.wait > Duration::ZERO)
-                    && let Some(eligible) = candidates.get_mut(usize::from(plan.target))
+                let target = usize::from(plan.target);
+                if let Some(allowance) = allowances.get_mut(target)
+                    && let Some(eligible) = candidates.get_mut(target)
                 {
-                    *eligible = false;
+                    *allowance = allowance.saturating_sub(1);
+                    *eligible &= *allowance > 0;
                 }
                 let mut probe =
                     probe_header(consensus, self.next_forward_nonce(consensus.replica()));
