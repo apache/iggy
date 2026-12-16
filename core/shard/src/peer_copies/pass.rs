@@ -68,10 +68,10 @@
 //! A merge of the peer writes the `.log` files of its sources back to back,
 //! so the `.log` of a merged segment whose sources the copy lists is joined
 //! from their copies inside this cluster's store, after its `.index`, which
-//! alone crosses between the regions. The sources are found by their offsets, and
-//! their sizes and CRC32Cs must add up to the merged segment's, which the
-//! store checks again. Where the store cannot join them, the merged segment
-//! is copied from the peer, see [`ComposeFallback`].
+//! alone crosses between the regions. The sources are found by their
+//! offsets, and their sizes and CRC32Cs must add up to the merged segment's,
+//! which the store checks again. Where the store cannot join them, the
+//! merged segment is copied from the peer, see [`ComposeFallback`].
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -1507,9 +1507,9 @@ impl CopyPass {
     }
 
     /// Copy one object of `objects`, inside the store while it takes such
-    /// copies, and streamed through this node otherwise. `claim` holds the right to
-    /// probe that an earlier object of the segment took, and keeps it until
-    /// a copy with a CRC32C settles the probe.
+    /// copies, and streamed through this node otherwise. `claim` holds the
+    /// right to probe that an earlier object of the segment took, and keeps
+    /// it until a copy with a CRC32C settles the probe.
     async fn copy_object<'s>(
         &'s self,
         reach: Reach<'_>,
