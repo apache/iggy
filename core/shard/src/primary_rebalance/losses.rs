@@ -54,6 +54,7 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -225,7 +226,7 @@ where
             ..
         } = &mut *state;
         grants.expire(now);
-        let mut held_back = Vec::new();
+        let mut held_back = BTreeSet::new();
         lost_primaries.retain(|lost| {
             let answer = members
                 .member(lost.node)
@@ -237,7 +238,7 @@ where
             };
             if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 if ready {
-                    held_back.push(lost.node);
+                    let _: bool = held_back.insert(lost.node);
                     record_lost_primary(backoff, lost.node, now);
                 } else {
                     backoff.shed = true;
@@ -245,9 +246,7 @@ where
             }
             false
         });
-        for node in held_back {
-            state.cancel_moves_to(node);
-        }
+        state.cancel_moves_to(&held_back);
         pace_shed_nodes(state, members, own, now);
     }
 
@@ -272,7 +271,7 @@ where
         }
         let ago = Duration::from_micros(now_micros.saturating_sub(lost_at - 1));
         record_lost_primary(backoff, own, now.checked_sub(ago).unwrap_or(now));
-        state.cancel_moves_to(own);
+        state.cancel_moves_to(&BTreeSet::from([own]));
     }
 }
 

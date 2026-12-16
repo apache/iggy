@@ -91,16 +91,7 @@ impl Model {
         let seq = self.stages.len() as u64;
         self.stages.push(Stage::LookedUp);
         self.lanes.arrive(seq);
-        let batch = ShardMessage {
-            stream: Arc::new(Identifier::numeric(1).unwrap()),
-            topic: Arc::new(Identifier::numeric(1).unwrap()),
-            messages: Vec::new(),
-            partitioning: None,
-        };
-        self.lookups.push(Numbered {
-            seq,
-            batch: ShardMessageWithPermit::new(batch, None),
-        });
+        self.lookups.push(numbered(seq));
     }
 
     fn look_up(&mut self) {
@@ -180,8 +171,24 @@ impl Model {
                 Stage::Waiting(other) => !holds(other, target),
                 Stage::Writing(other) => !holds(other, target) || same_lane(other, target),
             };
+            let passes = passes
+                && match (*stage, start) {
+                    (Stage::Waiting(other), Start::Partition(id)) => !goes_to(other, id),
+                    _ => true,
+                };
             assert!(passes, "{target:?} of {seq} passed {stage:?} of {earlier}");
         }
+    }
+}
+
+/// Whether a batch with `target` can be written to `partition_id` only.
+const fn goes_to(target: SendTarget, partition_id: u32) -> bool {
+    match target {
+        SendTarget::Partition(id)
+        | SendTarget::Keyed {
+            partition_id: id, ..
+        } => id == partition_id,
+        SendTarget::Picked { .. } | SendTarget::Unknown => false,
     }
 }
 
@@ -226,5 +233,70 @@ fn given_batches_in_any_order_of_events_when_they_are_scheduled_should_write_eac
             random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
         };
         model.run(seed);
+    }
+}
+
+#[test]
+fn given_a_keyed_batch_that_waits_for_an_older_count_when_a_balanced_batch_comes_should_not_pass_it()
+ {
+    const KEYED: u64 = 1;
+    let mut lanes = TopicLanes::default();
+    let targets = [
+        keyed(0, 1),
+        keyed(1, 2),
+        SendTarget::Picked {
+            partition_id: 1,
+            partitions_count: 2,
+        },
+    ];
+
+    assert_eq!(route(&mut lanes, 0, targets[0]), [Start::Partition(0)]);
+    assert_eq!(started(&mut lanes, 0), [0]);
+    assert_eq!(route(&mut lanes, KEYED, targets[1]), []);
+    assert_eq!(route(&mut lanes, 2, targets[2]), []);
+    lanes.finish(Start::Partition(0));
+
+    let mut ready = lanes.take_ready();
+    ready.sort_unstable_by_key(|start| *start == Start::Partition(0));
+    assert_eq!(ready, [Start::Partition(1), Start::Partition(0)]);
+    let writes = [started(&mut lanes, 1), started(&mut lanes, 0)];
+    drop(lanes);
+    assert_eq!(writes, [[KEYED], [2]]);
+}
+
+/// The writes that can start once batch `seq` goes to `target`.
+fn route(lanes: &mut TopicLanes, seq: u64, target: SendTarget) -> Vec<Start> {
+    lanes.arrive(seq);
+    lanes.targeted(numbered(seq), target);
+    lanes.take_ready()
+}
+
+/// The batches of the write that starts in `partition_id`.
+fn started(lanes: &mut TopicLanes, partition_id: u32) -> Vec<u64> {
+    lanes
+        .start(Start::Partition(partition_id), 0)
+        .unwrap()
+        .into_iter()
+        .map(|numbered| numbered.seq)
+        .collect()
+}
+
+const fn keyed(partition_id: u32, partitions_count: u32) -> SendTarget {
+    SendTarget::Keyed {
+        partition_id,
+        partitions_count,
+    }
+}
+
+fn numbered(seq: u64) -> Numbered {
+    let batch = ShardMessage {
+        stream: Arc::new(Identifier::numeric(1).unwrap()),
+        topic: Arc::new(Identifier::numeric(1).unwrap()),
+        messages: Vec::new(),
+        partitioning: None,
+    };
+    Numbered {
+        seq,
+        batch: ShardMessageWithPermit::new(batch, None),
     }
 }

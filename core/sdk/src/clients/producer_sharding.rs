@@ -258,7 +258,8 @@ impl ShardMessageWithPermit {
 ///
 /// Once the retries ended, a partition that refuses a write or leaves its outcome unknown gets no
 /// other one from the task. The batches that wait for it go to the error callback, and the ones
-/// that can go to any partition go to the others.
+/// that can go to any partition go to the others. A batch without a known partition is still
+/// written.
 ///
 /// The dispatcher enqueues a batch by sending it on that channel, which returns once the batch is
 /// queued. Shards are created and owned by the dispatcher, so they are rarely handled directly.
