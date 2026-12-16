@@ -21,7 +21,7 @@ use iggy_object_store::{TierExecutor, TierJobClass, TierJobRequest, TierScope};
 use metadata::AppliedFrontier;
 
 use super::parts::{
-    in_parts, large, parts_counted, parts_policy, parts_provider, parts_store, parts_writer,
+    in_parts, large, layout, parts_counted, parts_policy, parts_provider, parts_store, parts_writer,
 };
 use super::*;
 use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
@@ -419,6 +419,36 @@ fn given_a_gate_that_closes_between_attempts_when_composing_should_not_begin_ano
         "{refused:?}"
     );
     assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
+/// The job of a cancelled scope drops its compose, so no request follows.
+#[test]
+fn given_a_compose_dropped_midway_should_free_its_slots_and_leave_what_the_sweep_removes() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    let slow = Script::commit_after(Duration::from_secs(5));
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .extend([slow, slow]);
+    let composing = compose(&store, &sources, &joined).boxed_local();
+
+    let raced = bus.run(future::select(composing, bus.sleep(Duration::from_secs(1))));
+    let future::Either::Right(((), composing)) = raced else {
+        panic!("the compose ended before the timer");
+    };
+    drop(composing);
+    let grace = Duration::from_hours(1);
+    bus.run_for(grace);
+
+    assert_eq!(store.parts_in_flight(), 0);
+    assert_eq!(requests(store.provider()), [1, 2, 0, 0, 0]);
+    let swept = bus
+        .run(store.sweep_uploads(&layout(), grace, None, Duration::MAX))
+        .unwrap();
+    assert_eq!((swept.removed, swept.kept), (1, 0));
+    assert!(store.provider().uploads.borrow().is_empty());
 }
 
 #[test]

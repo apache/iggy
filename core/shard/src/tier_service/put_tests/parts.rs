@@ -31,7 +31,7 @@ pub(super) fn parts_policy() -> StoreCallPolicy {
     }
 }
 
-fn layout() -> KeyLayout {
+pub(super) fn layout() -> KeyLayout {
     KeyLayout::new("iggy").unwrap()
 }
 
