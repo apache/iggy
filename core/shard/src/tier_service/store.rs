@@ -18,6 +18,7 @@
 //! The store that the jobs of a tier service get: the provider, with the
 //! timeouts and retries that [`ObjectStore`] leaves to its caller.
 
+mod compose;
 mod parts;
 
 use std::cell::{Cell, RefCell};
@@ -160,8 +161,9 @@ pub struct StoreWriter {
     pub layout: Option<KeyLayout>,
     /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
-    /// The node's applied frontier, which refuses each put, delete and
-    /// sweep of uploads while the store writes of this node are fenced.
+    /// The node's applied frontier, which refuses each put, copy or compose
+    /// inside the store, delete and sweep of uploads while the store writes
+    /// of this node are fenced.
     /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
@@ -374,6 +376,15 @@ where
                 "{operation} got no answer within {timeout:?}"
             ))),
         }
+    }
+
+    /// How long an attempt to copy `len` bytes inside the store waits. The
+    /// store copies them before it answers, so it gets the time to copy them
+    /// at [`COPY_MIN_BYTES_PER_SECOND`] on top of the request timeout.
+    const fn copy_timeout(&self, len: u64) -> Duration {
+        self.policy
+            .request_timeout
+            .saturating_add(Duration::from_secs(len.div_ceil(COPY_MIN_BYTES_PER_SECOND)))
     }
 
     /// Resolves with the timeout that ran out: `stall` while the provider
@@ -813,9 +824,6 @@ where
         .await
     }
 
-    /// The store copies the bytes before it answers, so an attempt waits
-    /// the request timeout and the time to copy `size` bytes at 16 MiB a
-    /// second.
     async fn copy_from(
         &self,
         source: &CopySource,
@@ -835,12 +843,9 @@ where
         size: u64,
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        let timeout = self
-            .policy
-            .request_timeout
-            .saturating_add(Duration::from_secs(
-                size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
-            ));
+        // The copy writes `to`, as a put does.
+        let _mutation = self.admit_mutation()?;
+        let timeout = self.copy_timeout(size);
         let refused = Cell::new(false);
         // The provider asks before each request it sends, so a copy of
         // several requests stops between them too.
@@ -857,32 +862,27 @@ where
         .await
     }
 
-    /// A compose copies `len` bytes inside the store before it answers, so
-    /// an attempt waits as long as a copy of them does. A mismatch comes
-    /// from the sources, which a retry joins again as they are.
+    /// Each attempt is an upload in parts of its own, whose part copies share
+    /// the slots of [`PartsPolicy::in_flight`] with the parts of the puts,
+    /// and an attempt that fails is aborted before the next one begins. A
+    /// mismatch comes from the sources, so it is not retried.
     async fn compose(
         &self,
         sources: &[ComposeSource],
         to: &str,
         len: u64,
         crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
+        // The compose writes `to`, as a put does.
         let _mutation = self.admit_mutation()?;
-        let timeout = self
-            .policy
-            .request_timeout
-            .saturating_add(Duration::from_secs(len.div_ceil(COPY_MIN_BYTES_PER_SECOND)));
-        let mismatched = Cell::new(false);
-        self.retried_unbounded_while("COMPOSE", to, &mismatched, || async {
-            let composed = self
-                .bounded_by(
-                    "COMPOSE",
-                    timeout,
-                    self.provider.compose(sources, to, len, crc32c),
-                )
-                .await;
+        let compose = self.plan_compose(sources, to, len, crc32c)?;
+        let stopped = Cell::new(false);
+        let admitted = || admits().inspect_err(|_| stopped.set(true));
+        self.retried_unbounded_while("COMPOSE", to, &stopped, || async {
+            let composed = self.compose_attempt(&compose, &admitted).await;
             if let Err(ObjectStoreError::ChecksumMismatch { .. }) = composed {
-                mismatched.set(true);
+                stopped.set(true);
             }
             composed
         })

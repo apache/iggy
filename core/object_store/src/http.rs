@@ -154,6 +154,22 @@ pub mod test_endpoints {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
+    use compio::runtime::Runtime;
+
+    use crate::contract::shard_runtime;
+
+    thread_local! {
+        /// The runtime of the test on this thread. It is never dropped: a
+        /// request can fail with a broken pipe when it follows the drop of a
+        /// runtime whose connection was still closing.
+        static RUNTIME: &'static Runtime = Box::leak(Box::new(shard_runtime()));
+    }
+
+    /// The output of `call`, run on the one runtime of the test.
+    pub fn run<T>(call: impl Future<Output = T>) -> T {
+        RUNTIME.with(|runtime| runtime.block_on(call))
+    }
+
     /// An `http` endpoint on this host where nothing listens, so a connect
     /// is refused.
     pub fn refusing() -> String {

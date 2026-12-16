@@ -24,7 +24,7 @@ under the License.
 
 ## Prerequisites
 
-* Kubernetes 1.19+ for Deployments or 1.32+ for a server StatefulSet
+* Kubernetes 1.19+ for the default Deployment with `seccompProfile` or 1.32+ for a server StatefulSet. The chart also renders legacy Ingress resources for Kubernetes 1.18.
 * Helm 3.2.0+ for Deployments and 3.13+ for StatefulSet server dry runs
 * Permission to list StatefulSets in the namespace for every connected
   upgrade, including Deployment and UI-only upgrades. StatefulSet installs
@@ -56,42 +56,30 @@ server runtime.
 
 ## Quick Start
 
+**Before the first stable release, run the examples from the root of an [Apache Iggy checkout](https://github.com/apache/iggy).**
+
+**For a published release**, pull the server chart into an empty working directory. Add `--version X.Y.Z` to select a specific release.
+
 ```bash
-# Clone the repository
-git clone https://github.com/apache/iggy.git
-cd iggy
-
-# Install with persistence enabled
-helm install iggy ./helm/charts/iggy \
-  --set server.persistence.enabled=true
-
-# Install with custom root credentials
-helm install iggy ./helm/charts/iggy \
-  --set server.persistence.enabled=true \
-  --set server.users.root.username=admin \
-  --set server.users.root.password=secretpassword
+helm pull iggy --repo https://downloads.apache.org/iggy/helm-chart --untar --untardir helm/charts
 ```
 
-> **Note:** `server.serviceMonitor.enabled` defaults to `false`.
-> Enable it only if Prometheus Operator is installed and you want a `ServiceMonitor` resource.
-> The server still requires node/kernel support for `io_uring`, including on clean local clusters such as `kind` or `minikube`.
+From either directory, install the server and Web UI in a disposable namespace. The defaults use temporary storage and the credentials `iggy` and `changeit`.
+
+```bash
+helm install iggy ./helm/charts/iggy --wait
+```
 
 ## Installation
 
-### From Git Repository
-
-```bash
-git clone https://github.com/apache/iggy.git
-cd iggy
-helm install iggy ./helm/charts/iggy
-```
+This chart defaults to `apache/iggy:{{ .AppVersion }}`. Use `helm show values ./helm/charts/iggy` to inspect the settings before installing. Choose one installation per namespace for the following examples.
 
 ### With Persistence
 
+Before the first start, create a Secret named `iggy-credentials` with the keys `username` and `password` in the release namespace.
+
 ```bash
-helm install iggy ./helm/charts/iggy \
-  --set server.persistence.enabled=true \
-  --set server.persistence.size=50Gi
+helm install iggy ./helm/charts/iggy --set server.persistence.enabled=true,server.persistence.size=50Gi,server.users.root.existingSecret.name=iggy-credentials --wait
 ```
 
 With persistence on, the chart uses the `Recreate` strategy. A rolling update
@@ -111,6 +99,18 @@ If Prometheus Operator is installed and you want monitoring, set
 `server.serviceMonitor.enabled=true` in `custom-values.yaml` or pass it on the
 command line with `--set server.serviceMonitor.enabled=true`.
 
+### Low Latency on a Dedicated Node
+
+Create the [credentials Secret](#with-persistence) before the first start.
+
+```bash
+helm install iggy ./helm/charts/iggy -f helm/charts/iggy/examples/low-latency.yaml --set server.users.root.existingSecret.name=iggy-credentials --wait
+```
+
+The example requests and limits the server to 4 CPUs and 4 GiB of memory. It uses a 50 GiB volume and disables the separate Web UI. Size the volume for your write rate and retention. Use the static CPU Manager policy with `full-pcpus-only=true`. With two threads per core, `numa:auto` pins two shards on two physical cores and leaves the other siblings available to background threads. Check the CPU assignments in the server log.
+
+The chart defaults to `MIMALLOC_ALLOW_THP=0` for the server. Set it explicitly in `server.env` to override the default. The [Helm tuning guide](https://iggy.apache.org/docs/server/helm#tune-a-server-for-low-latency) covers node placement, CPU-specific images and latency measurements.
+
 ### With a Private CA
 
 The server image trusts the public CAs of its `ca-certificates` package. To
@@ -118,10 +118,7 @@ reach an object store behind a private CA, such as MinIO, put the CA in a
 ConfigMap, mount it with `server.extraVolumes` and `server.extraVolumeMounts`,
 and point `SSL_CERT_FILE` at it in `server.env`.
 
-This needs a server image that ships both the CA bundle and the object store
-client. The chart's default image, `apache/iggy:0.10.0`, has neither, so set
-`server.image.tag` to a later build, such as `edge`, until a release ships
-both. The values below do that:
+Use a server image with both the CA bundle and the object store client. Create the ConfigMap in the release namespace.
 
 ```bash
 kubectl create configmap private-ca --from-file=ca.crt=./ca.crt
@@ -129,8 +126,6 @@ kubectl create configmap private-ca --from-file=ca.crt=./ca.crt
 
 ```yaml
 server:
-  image:
-    tag: edge
   extraVolumes:
     - name: private-ca
       configMap:
@@ -153,14 +148,11 @@ that volume instead.
 
 ## Cluster Mode
 
-The default Deployment uses one release and one persistent volume per
-replica. Choose it for clusters that need to add or remove members.
-For a new cluster with a fixed roster, use [one StatefulSet](#fixed-statefulset).
-The chart passes
-`--replica-id` and renders `server.cluster` as `IGGY_CLUSTER_*` variables.
-Create the [shared Secret](#secrets) in the release namespace first.
-The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation,
-adding and removing members, and coordinated upgrades.
+The default Deployment uses one release and one persistent volume per replica. Choose it for clusters that need to add or remove members. For a new cluster with a fixed roster, use [one StatefulSet](#fixed-statefulset). The chart passes `--replica-id` and sets the `IGGY_CLUSTER_*` variables from `server.cluster`.
+
+Use the [same chart directory](#quick-start) and server image for each replica.
+
+Create the [shared Secret](#secrets) in the release namespace first. The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation, adding and removing members, and coordinated upgrades.
 
 **Never use `kubectl scale` or an autoscaler on the server.** The scale API
 bypasses Helm. Two Deployment Pods can write to the same claim on one node
@@ -169,16 +161,12 @@ a Pod outside the roster. Neither operation changes membership.
 
 ### Fixed StatefulSet
 
-Install on Kubernetes 1.32+ with IPv4 Pod networking, the shared Secret
-and a pinned server image with replica DNS and HTTP `/ready` support.
-The default image predates replica DNS support. For a local test,
-[build and load the kind image](#dns-on-the-pod-network) first.
+Use Kubernetes 1.32 or newer with IPv4 Pod networking. Create the shared Secret in the `antithesis` namespace. The server image must support replica DNS and HTTP `/ready`.
 
 ```bash
 chart=./helm/charts/iggy
 helm install iggy "$chart" -n antithesis \
   -f "$chart/examples/cluster-statefulset.yaml" \
-  --set server.image.repository=iggy-local,server.image.tag=replica-dns,server.image.pullPolicy=IfNotPresent \
   --set-string 'server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=1' \
   --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false'
 for pod in iggy-{0..2}; do
@@ -235,23 +223,9 @@ with a different identity.
 
 ### DNS on the Pod network
 
-`examples/cluster-dns.yaml` uses three ClusterIP Services in the `antithesis`
-namespace. All three Pods can share one Kubernetes node and port 9090.
-The chart rejects known incompatible `apache/iggy` releases, including the
-default `0.10.0`, for DNS rosters and join mode. Custom images are allowed.
-The example uses `apache/iggy:edge`. Check that
-the build includes replica DNS support and pin the same version on every Pod
-before deployment. For encryption with a custom tag, set
-`server.encryption.configVersion` to `flat`.
+`examples/cluster-dns.yaml` uses three ClusterIP Services in the `antithesis` namespace. All three Pods can share one Kubernetes node and port 9090. Use the same server image on every Pod. The chart rejects known incompatible `apache/iggy` releases for DNS rosters and join mode.
 
-For a local kind cluster, build this checkout and load the image. Add
-`--set server.image.repository=iggy-local,server.image.tag=replica-dns,server.image.pullPolicy=IfNotPresent`
-to every install and upgrade.
-
-```bash
-docker build -f core/server/Dockerfile -t iggy-local:replica-dns .
-kind load docker-image iggy-local:replica-dns
-```
+For a custom image, make sure that the binary supports replica DNS and live admission. For encryption with a custom tag, set `server.encryption.configVersion` to `flat`.
 
 Install the voters with their respective replica IDs.
 
@@ -361,11 +335,11 @@ These settings apply to Deployment members.
 
 ### Secrets
 
-Use one Secret for initial root credentials and the shared cluster keys. Set `IGGY_ROOT_PASSWORD` to the chosen root password. The chart requires explicit root credentials because its pinned image predates journaled root initialization. Create the Secret in the release namespace before the first install:
+Use one Secret for initial root credentials and the shared cluster keys. Set `IGGY_ROOT_PASSWORD` to the chosen root password. The DNS and StatefulSet examples use the `antithesis` namespace. Create that namespace first. For the literal IP example, replace `antithesis` with the namespace of the releases.
 
 ```bash
 JWT="$(head -c 32 /dev/urandom | base64)"
-kubectl create secret generic iggy-cluster-secrets \
+kubectl -n antithesis create secret generic iggy-cluster-secrets \
   --from-literal=username=iggy \
   --from-literal=password="${IGGY_ROOT_PASSWORD:?set IGGY_ROOT_PASSWORD}" \
   --from-literal=clusterSharedSecret="$(head -c 32 /dev/urandom | base64)" \
@@ -382,7 +356,7 @@ an inline value, which the chart turns into a Secret of its own:
 and a poor fit for a cluster, since the value then lives in every release's
 stored values.
 
-* **`server.users.root`** must use the same Secret on every node. The pinned image creates root independently on each replica from its local environment. Different Secrets create different root accounts across the cluster. Newer images with journaled root initialization replicate the first leader's account and recover it on restart. Supply the same initial credentials to every replica so any node can initialize root after a promotion.
+* **`server.users.root`** must use the same Secret on every node. Older images create the root account independently on each replica. Images with journaled root initialization replicate the first leader's account and recover it on restart. Supply the same initial credentials to every replica so that any node can initialize root after a promotion.
 * **`server.cluster.auth`** makes every replica connection complete an
   authenticated handshake or be rejected. The key is at least 32 bytes of
   CSPRNG output. Turning it on or off is a coordinated restart of the whole
@@ -447,6 +421,16 @@ for the same reason. To expand a running cluster, admit a new replica and instal
 its own release.
 
 ## Upgrades
+
+### Moving from source chart 0.9.0 to a stable package
+
+Stable chart versions follow the server version. The server and Web UI default to `IfNotPresent` instead of `Always`, and the Web UI uses a stable tag instead of `edge`. Review your image overrides before upgrading.
+
+The new `MIMALLOC_ALLOW_THP=0` default changes the Pod template even with a pinned image. Back up your data first. A Deployment replaces its Pod, which deletes the default `emptyDir` data and causes downtime with `Recreate`. A StatefulSet uses `OnDelete`, so existing Pods keep their settings until you replace them. Follow the [cluster upgrade guide](https://iggy.apache.org/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17) for incompatible server versions.
+
+Allow time for recovery before the startup probe restarts the server. Set `server.startupProbeFailureThreshold` for Deployments or `server.statefulSet.startupProbeFailureThreshold` for StatefulSets. Both default to 30 attempts at 10-second intervals. A joining Deployment adds two attempts per seed.
+
+### Check environment variables
 
 Remove duplicate names from `server.env` before upgrading. Rendering also
 fails if an entry overrides generated root credentials, Secret-backed

@@ -229,12 +229,13 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         to: &str,
         len: u64,
         crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
         self.calls.push(StoreCall::Compose {
             sources: sources.iter().map(|source| source.key.clone()).collect(),
             to: to.to_owned(),
         });
-        self.inner.compose(sources, to, len, crc32c).await
+        self.inner.compose(sources, to, len, crc32c, admits).await
     }
 }
 

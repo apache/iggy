@@ -112,6 +112,8 @@ impl PollRelay {
     pub fn config(&self, server: &TestServer) -> IggyBridgeConfig {
         let mut config = server.test_config();
         config.address.clone_from(&self.address);
+        // The shared memory link would take the bridge past the relay.
+        config.ipc_enabled = false;
         config
     }
 

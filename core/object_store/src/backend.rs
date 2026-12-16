@@ -247,16 +247,26 @@ impl ObjectStore for Backend {
         self.copy_from(source, from, to, size).await
     }
 
-    async fn compose(
+    fn compose_parts<'a>(
         &self,
-        sources: &[ComposeSource],
-        to: &str,
-        len: u64,
-        crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
         match self {
-            Self::S3(store) => store.compose(sources, to, len, crc32c).await,
-            Self::Gcs(store) => store.compose(sources, to, len, crc32c).await,
+            Self::S3(store) => store.compose_parts(sources),
+            Self::Gcs(store) => store.compose_parts(sources),
+            Self::Fs(_) | Self::MockS3(_) => Err(compose_unsupported()),
+        }
+    }
+
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        match self {
+            Self::S3(store) => store.copy_part(upload, number, sources).await,
+            Self::Gcs(store) => store.copy_part(upload, number, sources).await,
             Self::Fs(_) | Self::MockS3(_) => Err(compose_unsupported()),
         }
     }

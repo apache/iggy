@@ -532,7 +532,8 @@ How the copy works:
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
   into this cluster's bucket, whether or not a consumer reads it. A pass copies up to 8 segments
   at once and lists each one in the copy manifest once its objects are stored, together with the
-  copies that ended meanwhile, and the next pass starts as soon as it ends while it copied one. A
+  copies that ended meanwhile, so the shadow partition serves it without waiting for the rest of
+  the pass. The next pass starts as soon as the pass ends while it copied one. A
   segment whose copy fails does not hold back the others, and the passes try the failed ones
   again after the others, the one that failed longest ago first. Each object is copied inside the
   store where the store allows it, see [Copies inside the store](#copies-inside-the-store), and
@@ -561,10 +562,11 @@ How the copy works:
   seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
   `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. A new primary
   reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
-  takes the partition. And while the node does not pass its store identity check, no segment is
-  copied, so the segments the copy lacks are served from the peer's bucket at once, while those
-  it holds are still served from the copy until three minutes after a pass last read the removal
-  marker, and from the peer's bucket after that.
+  takes the partition, and reads there what the copy lacks until that pass ends. And while the
+  node does not pass its store identity check, no segment is copied, so the segments the copy
+  lacks are served from the peer's bucket at once, while those it holds are still served from the
+  copy until three minutes after a pass last read the removal marker, and from the peer's bucket
+  after that.
 - While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.
@@ -588,9 +590,9 @@ When both clusters keep their data with the same provider, the node asks this cl
 copy each object from the peer's bucket inside itself: S3 `CopyObject` and GCS `objects.rewrite`.
 No byte of the segment passes through the node, and the store reports the CRC32C of the copy,
 which must be the one the peer's manifest lists for the `.log`. A copy whose CRC32C differs is
-deleted at once and counts as a failed copy: the next pass copies it again, and the 30 second
-bound above applies. There is no setting for it: the node tries it whenever it can and falls back
-by itself.
+never listed and counts as a failed copy: the next pass copies the object again in its place, and
+the 30 second bound above applies. There is no setting for it: the node tries it whenever it can
+and falls back by itself.
 
 The store sends the copy with this cluster's credentials, so they must be allowed to read the
 peer's bucket:
@@ -639,19 +641,24 @@ builds the merged `.log` inside this cluster's store from the copies of the sour
 only the merged `.index` from the peer's bucket, so the merged bytes do not cross between the
 regions again:
 
-- `gcs`: one `objects.compose` request, for a merge of at most 32 sources.
+- `gcs`: `objects.compose` joins at most 32 sources into a temporary object under
+  `<prefix>/meta/uploads/`. The node checks the size and the CRC32C that the store reports for
+  it, and a second compose creates the merged `.log` from it. The node then lists and deletes
+  the temporary object.
 - `s3`: a multipart upload whose parts are copies of the sources (`UploadPartCopy`), completed
-  with the CRC32C of the whole object. S3 takes a part below 5 MiB only as the last one, so a
-  merge of sources below 5 MiB is copied from the peer's bucket instead.
+  with the CRC32C of the whole object, which S3 checks. S3 takes a part below 5 MiB only as the
+  last one, so a merge of sources below 5 MiB is copied from the peer's bucket instead. So is
+  every merge on an S3-compatible store that reports no CRC32C for a copied part.
 - `fs`: always copied from the peer's bucket.
 
 The node finds the sources by their offsets: two or more segments of the copy that follow each
 other from the first offset of the merged segment to its last. Their sizes and CRC32Cs must add up
-to the size and the CRC32C that the peer's manifest lists for the merged segment, and the store
-checks the built object again: one whose size or CRC32C differs is deleted and the merged
-segment is copied from the peer's bucket. The sources stay in the copy until the shadow partition
-committed the manifest that replaces them, and one copy manifest version lists the merged segment
-in their place. Their objects are deleted an hour later, as any trimmed segment's.
+to the size and the CRC32C that the peer's manifest lists for the merged segment, and the built
+bytes are checked again before the key of the merged `.log` gets them. When they differ, the key
+keeps what it held, and the node copies the merged segment from the peer's bucket. The sources
+stay in the copy until the shadow partition committed the manifest that replaces them and the
+merged segment is stored, built or copied. One copy manifest version then lists it in their
+place. Their objects are deleted an hour later, as any trimmed segment's.
 
 A build that the store refuses, a source the copy lacks, or sources that do not add up make the
 node copy the merged segment from the peer's bucket, as any new segment, and count it in
@@ -661,23 +668,42 @@ again later. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_tot
 merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only the bytes
 read from the peer's bucket.
 
+A build that a crash, or a copy pass that stops early, cuts short can leave its multipart upload
+on `s3`, or its temporary object on `gcs`. The sweep of `[tiered_storage] abandoned_upload_grace`
+removes it, so leave that sweep on with `keep_copy`, also with `part_size = "0"`. On `s3` it
+needs the two multipart rights under "Credentials" in [Prerequisites](#prerequisites).
+
 ##### How fast the copy keeps up
 
-The copies of a shard run as jobs of a class of their own, at most `[tiered_storage.jobs]
-peer_copies` requests at once (8 by default): the copies inside the store, the builds of merged
-segments, the reads of the peer's objects that they need, and the reads and writes of the copy
-manifests. A copy inside the store
-holds no byte of the node and keeps its slot until the store answers, so these jobs never wait
-behind the node's own segment uploads, and the node's own uploads, merges and sweeps never wait
-behind them. A copy that streams through the node takes a slot of `jobs.uploads` for its put, as
-an upload does.
+The copies run as jobs of a class of their own. A shard has a tier service for this cluster's
+store and one for the store of each peer, and `[tiered_storage.jobs] peer_copies` (8 by default)
+is how many jobs of that class run at once in each of these services, not in the shard as a
+whole:
+
+- In the service of this cluster's store, a job is one copy inside the store, or the build of one
+  merged segment. The part copies of a build also take slots of `jobs.parts_in_flight`, which it
+  shares with the node's own uploads in parts. A build or an upload with no part in flight sends
+  one even when they are all taken.
+- In the service of a peer's store, a job is one object that streams through the node, with all
+  the reads of it.
+
+The setting caps jobs, not requests, and it does not count the small requests of the copies. The
+reads of the copy manifests, the removal markers and the listings, the writes of the copy
+manifests, and the reads of the sizes of a peer's objects each have a few slots of their own, so
+a partition finds what its copy holds, and lists a segment once it is stored, however long the
+copies of other partitions take. A slow write of a copy manifest can send a second request beside
+its first, which counts in the separate `jobs.second_attempts`.
+
+A copy inside the store holds no byte of the node and keeps its slot until the store answers, so
+these jobs never wait for a slot of the node's own segment uploads, nor the node's own uploads,
+merges and sweeps for one of theirs. A copy that streams through the node also takes a slot of
+`jobs.uploads` for its put, as an upload does.
 
 A copy inside the store between two regions takes as long as the provider takes to move the
 object, and a peer that merges its long-term segments brings a burst of merged segments every few
 minutes, which a store that cannot build them, see [Merged segments](#merged-segments), copies
 from the peer's bucket. While `geo_peer_copy_behind_segments` stays above zero for long, or
-`geo_peer_copy_exposed_segments_total` grows, raise `peer_copies`. Each slot is one request in
-flight to this cluster's store, or to the peer's for the reads.
+`geo_peer_copy_exposed_segments_total` grows, raise `peer_copies`.
 
 What it costs:
 
@@ -698,6 +724,10 @@ What it costs:
   manifest version, and later the deletes of the older version and, once trimmed, of its two
   objects. Each new primary lists the copy of its partition and the versions of its manifest
   once.
+- For each merged `.log` built inside the store, in the place of its copy: on `gcs` two composes,
+  a list and a delete, and on `s3` one part copy for each source and the two requests that begin
+  and complete the upload. A `gcs` bucket with soft delete on also bills the temporary object for
+  its retention, 7 days by default, whatever `part_size` is.
 - The copy writes to this cluster's bucket only while the node passes its store identity check,
   as every other write of the cluster does. A node that stops passing it cancels its copy passes
   and its sweep of removed copies at once, and the next pass reads the copy manifest again.
@@ -2356,7 +2386,10 @@ These cover the shadow partitions whose primary is on the shard, of the peers wi
 | Metric                                     | Kind    | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `geo_peer_copied_segments_total`           | counter | Per `origin`: segments copied into this cluster's bucket.                                                                                                                                                                                                                                                                                                                  |
-| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects that came from the peer's bucket. A `.log` built inside this cluster's bucket does not count, see [Merged segments](#merged-segments).                                                                                                                                                                            |
+| `geo_peer_composed_segments_total`         | counter | Per `origin`: merged segments whose `.log` the store built from the copies of their sources, see [Merged segments](#merged-segments).                                                                                                                                                                                                                                      |
+| `geo_peer_composed_bytes_total`            | counter | Per `origin`: bytes of those `.log` objects.                                                                                                                                                                                                                                                                                                                               |
+| `geo_peer_compose_fallbacks_total`         | counter | Per `origin` and `reason`: merged segments whose `.log` came from the peer's bucket although the copy held sources of it. `reason` is `sources` (the copy lacks a source), `check` (the sources or the built object differ in size or CRC32C) or `unsupported` (the store cannot build it, `fs` included, or refused to).                                                  |
 | `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
 | `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
 | `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |
@@ -2441,7 +2474,7 @@ Alert on these first:
 | `[tiered_storage] fresh_pending_bytes`           | `32 MiB`    | The most bytes of messages one shard holds for sends to geo topics that have not reached their partitions: in the open window, in fresh objects that upload or wait for a slot, and in stored objects whose partition has no room yet. A send past it is answered with 58 and sent again by the client. A send larger than it still gets in while nothing waits on the shard. At least `4 MiB`, one fresh object.                         |
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
-| `[tiered_storage.jobs] peer_copies`              | `8`         | Requests of the copies that `keep_copy` makes that run at once on one shard: the copies inside the store, their reads of the peer's objects and the copy manifests. They never wait behind segment uploads. Raise it while `geo_peer_copy_behind_segments` stays above zero. At least 1.                                                                                                                                                  |
+| `[tiered_storage.jobs] peer_copies`              | `8`         | Jobs of `keep_copy` copies that run at once in each tier service of a shard: in the service of this cluster's store, the copies and merged segment builds inside it, and in the service of a peer's store, the objects that stream through the node. It caps jobs, not requests, and the small reads and the manifest writes have slots of their own. Raise it while `geo_peer_copy_behind_segments` stays above zero. At least 1.        |
 | `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of the partitions it leads in its bucket, when they changed. A group that commits on read and fails over reads again at most this long, plus the poll interval of the other datacenter. A geo topic can set its own.                                                                                                                                                                 |
 | `[geo] consumer_offset_upload_interval`          | `50 ms`     | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
 | `[geo] positions_poll_interval`                  | `1 s`       | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |

@@ -18,7 +18,7 @@
 //! A sweep that signs in on the next endpoint when one leaves the sign-in unanswered.
 
 use super::*;
-use crate::links::fake_cluster::{Answer, FakeCluster, endpoint, links, policy};
+use crate::links::fake_cluster::{Answer, FakeCluster, endpoint, eventually, links, policy};
 use iggy_binary_protocol::codes::LOGIN_REGISTER_CODE;
 
 /// More refusals than a sign-in retries before its deadline.
@@ -92,4 +92,41 @@ async fn given_one_endpoint_when_it_refuses_the_sign_in_until_its_deadline_shoul
     assert_eq!(connected.unwrap_err(), IggyError::TransientNotAccepted);
     assert_eq!(links.state(), ClientState::Connected);
     assert!(started.elapsed() >= OPERATION_TIMEOUT.saturating_sub(Duration::from_secs(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_seed_endpoints_when_only_the_second_reaches_a_single_node_should_redial_the_second()
+{
+    // A port map in front of the node, which advertises an address that the
+    // client cannot reach, behind a first seed that is down.
+    const DOWN: &str = "127.0.0.1:18089";
+    const MAPPED: &str = "127.0.0.1:18090";
+    let cluster = FakeCluster::new(1);
+    cluster
+        .down
+        .lock()
+        .unwrap()
+        .extend([endpoint(0), DOWN.to_owned()]);
+    let links = links(&cluster, &format!("{DOWN},{MAPPED}"), policy());
+    links.connect().await.unwrap();
+
+    cluster.drop_connections(MAPPED);
+    eventually("the slot redials the second seed", || {
+        cluster.dials_to(MAPPED).len() == 2 && links.ready_replicas() == [0]
+    })
+    .await;
+    let link = links.link(Target::Replica(0)).unwrap();
+    links.refresh_roster(&link).await.unwrap();
+
+    assert_eq!(cluster.dials_to(DOWN).len(), 1);
+    assert_eq!(cluster.dials_to(&endpoint(0)), Vec::<Instant>::new());
+    let slots: Vec<(u8, String)> = links
+        .shared
+        .table()
+        .slots
+        .iter()
+        .map(|(id, slot)| (*id, slot.endpoint.clone()))
+        .collect();
+    assert_eq!(slots, [(0, MAPPED.to_owned())]);
+    assert_eq!(links.connection_address(), MAPPED);
 }

@@ -27,12 +27,23 @@
 //!
 //! The coordinator knows the transfers it granted, but cannot tell a handoff
 //! that the node asked for, when it sheds load or leaves, from a loss by the
-//! view change alone. Such a node answers its next probe as not ready. A node
-//! that was down or cut off at the loss answered no recent probe, and returns
-//! as before.
+//! view change alone. Such a node answers its next probe as not ready. Once
+//! it answers ready again it gets one move at a time, so a node that shed its
+//! load does not take it all back in one round. A node that was down or cut
+//! off at the loss answered no recent probe, and returns as before, and so
+//! does one that goes silent before it answers ready again.
+//!
+//! A coordinator notes no loss until the reports of its view came round once.
+//! It did not see the grants of the coordinator before it, and may remember
+//! views from an earlier time in that role.
+//!
+//! The coordinator judges its own node by the losses that the partition shards
+//! of the node note, since a peer can report the view change before they see it.
 
+use super::grants::CededView;
 use super::{
-    MOVE_WATCH_INTERVAL, PROBE_INTERVAL, PROBE_TIMEOUT, PrimaryRebalance, TRANSFER_TIMEOUT,
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance,
+    TargetBackoff,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, TaggedSender};
 use consensus::{MetadataHandle, ReplicaSet, VsrConsensus};
@@ -44,7 +55,7 @@ use metadata::impls::metadata::PartitionPlacementView;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A node that the coordinator saw lose a partition primary that no move of
 /// its own planned. Judged once the node answers a probe sent after the loss.
@@ -96,16 +107,22 @@ where
     /// `MOVE_WATCH_INTERVAL`. Such a node takes the primary of a partition only
     /// after it kept up with that partition while traffic flowed.
     pub(crate) fn primary_probation(&self) -> bool {
-        let now = self.bus.monotonic_micros();
-        self.senders.iter().any(|sender| {
-            on_probation(
+        on_probation(self.primary_lost_at_micros(), self.bus.monotonic_micros())
+    }
+
+    /// The latest loss that a shard of this node noted, as
+    /// `primary_lost_at_micros` stamps it.
+    pub(super) fn primary_lost_at_micros(&self) -> u64 {
+        self.senders
+            .iter()
+            .map(|sender| {
                 sender
                     .placement()
                     .primary_lost_at_micros
-                    .load(Ordering::Relaxed),
-                now,
-            )
-        })
+                    .load(Ordering::Relaxed)
+            })
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -139,17 +156,11 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
+        if self.reports_stale_before(&state, now).is_none() {
+            return;
+        }
         let members = consensus.members();
         let own = members.node(consensus.replica());
-        // A node down or cut off at the loss returns like one that restarted.
-        let live = |rebalance: &PrimaryRebalance, node: u8| {
-            own == Some(node)
-                || members
-                    .member(node)
-                    .and_then(|member| rebalance.peers.get(usize::from(member)))
-                    .and_then(|peer| peer.live_at)
-                    .is_some_and(|live| now.saturating_duration_since(live) <= PROBE_TIMEOUT)
-        };
         for report in views {
             let namespace = report.namespace;
             let Some(previous) =
@@ -165,15 +176,17 @@ where
             let Some(left) = self.partition_primary_node(namespace.inner(), previous.view) else {
                 continue;
             };
-            let planned = state
-                .granted
-                .iter()
-                .any(|&(granted, view, _)| granted == namespace && view == previous.view)
-                || state.moves.iter().any(|moved| {
-                    moved.plan.namespace == namespace && moved.plan.view == previous.view
-                });
+            let ceded = CededView::from(&previous);
+            let planned = state.grants.contains(ceded)
+                || state
+                    .moves
+                    .get(&namespace)
+                    .is_some_and(|moved| CededView::from(&moved.plan) == ceded);
+            // A node down or cut off at the loss returns like one that
+            // restarted.
             if planned
-                || !live(&state, left)
+                || own == Some(left)
+                || !Peer::live(&state.peers, &members, left, now)
                 || self.partition_primary_node(namespace.inner(), report.view) == Some(left)
                 || state.lost_primaries.iter().any(|lost| lost.node == left)
             {
@@ -190,8 +203,9 @@ where
     /// sent after the loss. One that answers ready lost a primary it meant to
     /// keep: move no primary to it for `MOVE_WATCH_INTERVAL`, then one at a
     /// time. One that answers not ready handed its primaries off on purpose,
-    /// because it is overloaded or leaves. One that does not answer in time
-    /// was down or cut off, and returns like a node that restarted.
+    /// because it is overloaded or leaves, and gets one move at a time once it
+    /// answers ready again. One that does not answer in time was down or cut
+    /// off, and returns like a node that restarted.
     pub(super) fn judge_lost_primaries(
         &self,
         state: &mut PrimaryRebalance,
@@ -200,39 +214,110 @@ where
         now: Instant,
     ) {
         let own = members.node(consensus.replica());
+        if let Some(own) = own {
+            self.judge_own_lost_primaries(state, own, now);
+        }
         let PrimaryRebalance {
             lost_primaries,
             peers,
             backoffs,
-            granted,
+            grants,
             ..
-        } = state;
-        granted.retain(|&(_, _, at)| now.duration_since(at) <= TRANSFER_TIMEOUT + PROBE_TIMEOUT);
+        } = &mut *state;
+        grants.expire(now);
+        let mut held_back = Vec::new();
         lost_primaries.retain(|lost| {
-            // This node knows which of its handoffs it asked for.
-            let answer = if Some(lost.node) == own {
-                Some(self.may_lead_partitions() && self.primary_probation())
-            } else {
-                members
-                    .member(lost.node)
-                    .and_then(|member| peers.get(usize::from(member)))
-                    .filter(|peer| peer.answered_at.is_some_and(|sent| sent > lost.observed_at))
-                    .map(|peer| peer.ready_at.is_some())
-            };
+            let answer = members
+                .member(lost.node)
+                .and_then(|member| peers.get(usize::from(member)))
+                .filter(|peer| peer.answered_at.is_some_and(|sent| sent > lost.observed_at))
+                .map(|peer| peer.ready_at.is_some());
             let Some(ready) = answer else {
                 return now.duration_since(lost.observed_at) <= PROBE_TIMEOUT + PROBE_INTERVAL;
             };
-            if ready && let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
-                backoff.record_loss(now);
-                tracing::info!(
-                    target: "shard",
-                    node = lost.node,
-                    watch_secs = MOVE_WATCH_INTERVAL.as_secs(),
-                    "moving no partition primary to a node that lost one in a view change that \
-                     no move planned until the watch ends"
-                );
+            if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
+                if ready {
+                    held_back.push(lost.node);
+                    record_lost_primary(backoff, lost.node, now);
+                } else {
+                    backoff.shed = true;
+                }
             }
             false
         });
+        for node in held_back {
+            state.cancel_moves_to(node);
+        }
+        pace_shed_nodes(state, members, own, now);
     }
+
+    /// Judge this node by the latest loss that its shards noted, and note
+    /// whether it is overloaded. A loss while it may not lead is a handoff it
+    /// asked for or one that the overload explains.
+    fn judge_own_lost_primaries(&self, state: &mut PrimaryRebalance, own: u8, now: Instant) {
+        let may_lead = self.may_lead_partitions();
+        let lost_at = self.primary_lost_at_micros();
+        let unjudged = lost_at > state.own_loss_judged;
+        state.own_loss_judged = lost_at;
+        let Some(backoff) = state.backoffs.get_mut(usize::from(own)) else {
+            return;
+        };
+        if !may_lead {
+            backoff.shed = true;
+            return;
+        }
+        let now_micros = self.bus.monotonic_micros();
+        if !unjudged || !on_probation(lost_at, now_micros) {
+            return;
+        }
+        let ago = Duration::from_micros(now_micros.saturating_sub(lost_at - 1));
+        record_lost_primary(backoff, own, now.checked_sub(ago).unwrap_or(now));
+        state.cancel_moves_to(own);
+    }
+}
+
+/// A node that handed its primaries off on purpose gets one move at a time
+/// once it may lead again. One that went silent meanwhile returns like a node
+/// that restarted.
+fn pace_shed_nodes(
+    state: &mut PrimaryRebalance,
+    members: &ReplicaSet,
+    own: Option<u8>,
+    now: Instant,
+) {
+    let PrimaryRebalance {
+        backoffs,
+        eligible,
+        peers,
+        ..
+    } = state;
+    for ((node, backoff), ready) in (0..=u8::MAX).zip(backoffs.iter_mut()).zip(eligible.iter()) {
+        if !backoff.shed
+            || (!*ready && (own == Some(node) || Peer::live(peers, members, node, now)))
+        {
+            continue;
+        }
+        backoff.shed = false;
+        if *ready {
+            backoff.wait = backoff.wait.max(MOVE_HOLD_INTERVAL);
+            tracing::info!(
+                target: "shard",
+                node,
+                hold_secs = MOVE_HOLD_INTERVAL.as_secs(),
+                "moving partition primaries back one at a time to a node that handed them off \
+                 on purpose"
+            );
+        }
+    }
+}
+
+fn record_lost_primary(backoff: &mut TargetBackoff, node: u8, at: Instant) {
+    backoff.record_loss(at);
+    tracing::info!(
+        target: "shard",
+        node,
+        watch_secs = MOVE_WATCH_INTERVAL.as_secs(),
+        "moving no partition primary to a node that lost one in a view change that no move \
+         planned until the watch ends"
+    );
 }

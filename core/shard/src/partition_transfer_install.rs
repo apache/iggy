@@ -363,16 +363,17 @@ where
             peer,
             "partition behind the group frontier; requesting repair"
         );
+        let to_op = partition.repair_request_to_op(from_op, fetch_to_op);
         self.send_request_prepares(
             partition.consensus(),
             PreparesRequest {
                 target: peer,
                 nonce,
                 from_op,
-                to_op: partition.repair_request_to_op(from_op, fetch_to_op),
+                to_op,
                 namespace: partition.consensus().group(),
                 partition_incarnation: partition.created_revision(),
-                held_below_hole: partition.note_proof_walk_request(),
+                held_below_hole: partition.note_requested_ops(from_op, to_op),
             },
         )
         .await;
@@ -402,6 +403,7 @@ where
         let Some((peer, nonce, to_op)) = next else {
             return;
         };
+        partition.note_repair_request();
         self.send_request_prepares(
             partition.consensus(),
             PreparesRequest {
@@ -411,7 +413,7 @@ where
                 to_op,
                 namespace: partition.consensus().group(),
                 partition_incarnation: partition.created_revision(),
-                held_below_hole: partition.note_proof_walk_request(),
+                held_below_hole: partition.note_requested_ops(proof_op, to_op),
             },
         )
         .await;
@@ -439,12 +441,14 @@ where
                 session.peer = primary;
                 session.nonce = iggy_common::random_id::get_uuid();
                 session.from_op = from_op;
+                session.requested_from = Some(from_op);
                 session.idle_ticks = 0;
                 (session.nonce, session.fetch_to_op)
             });
         let Some((nonce, to_op)) = retarget else {
             return;
         };
+        partition.note_repair_request();
         tracing::warn!(
             target: "shard",
             shard = self.id,
@@ -464,7 +468,7 @@ where
                 to_op,
                 namespace: partition.consensus().group(),
                 partition_incarnation: partition.created_revision(),
-                held_below_hole: partition.note_proof_walk_request(),
+                held_below_hole: partition.note_requested_ops(from_op, to_op),
             },
         )
         .await;
@@ -552,7 +556,7 @@ where
                 to_op,
                 namespace,
                 partition_incarnation: partition.created_revision(),
-                held_below_hole: partition.note_proof_walk_request(),
+                held_below_hole: partition.note_requested_ops(from_op, to_op),
             },
         )
         .await;

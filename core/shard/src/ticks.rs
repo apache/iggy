@@ -83,6 +83,7 @@ where
         M: crate::RestorableMetadataStm,
     {
         self.tick_release_activation_partitions().await;
+        self.plane.partitions().expire_primary_flows();
         let fatal = self.tick_partition_groups(namespace_scratch).await;
         // One batch per peer node for this shard tick, with the Commits of
         // both planes.
@@ -1030,6 +1031,9 @@ where
             );
             return ControlFlow::Break(());
         }
+        if partition.repair().is_none() {
+            return ControlFlow::Continue(None);
+        }
         let flow_replays = partitions.primary_replays_missing_ops(namespace, partition);
         ControlFlow::Continue(due_repair_retry(
             partition,
@@ -1090,7 +1094,7 @@ where
                     to_op,
                     namespace: namespace.inner(),
                     partition_incarnation: partition.created_revision(),
-                    held_below_hole: partition.note_proof_walk_request(),
+                    held_below_hole: partition.note_requested_ops(from_op, to_op),
                 },
             )
             .await;

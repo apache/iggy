@@ -42,6 +42,37 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 
+/// The ops that a repair request asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RequestedOps {
+    from_op: u64,
+    to_op: u64,
+    /// The proof walk waits on `to_op`, and the window is the ops below it.
+    proof_walk: bool,
+}
+
+impl RequestedOps {
+    const fn run(from_op: u64, to_op: u64) -> Self {
+        Self {
+            from_op,
+            to_op,
+            proof_walk: false,
+        }
+    }
+
+    fn below_hole(hole: u64, held_below: Option<u64>) -> Self {
+        Self {
+            from_op: held_below.map_or(0, |held| held + 1),
+            to_op: hole,
+            proof_walk: true,
+        }
+    }
+
+    const fn contains(self, op: u64) -> bool {
+        self.from_op <= op && op <= self.to_op
+    }
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -472,7 +503,6 @@ where
             self.set_repair(None);
             return RepairIngest::Handled;
         }
-        self.note_repair_answer();
         let consensus = self.consensus();
         if header.op <= consensus.commit_min() || header.op > session.fetch_to_op {
             return RepairIngest::Handled;
@@ -511,10 +541,16 @@ where
         {
             return RepairIngest::Unvouched;
         }
+        let held = journal.header_by_op(header.op).is_some();
+        // A frame of an earlier request arrives late too, and would end the
+        // wait of this one before its answer.
+        if self.requested_ops.get().contains(header.op) {
+            self.note_repair_answer();
+        }
         // A held frame is no progress: a peer that re-serves the same chunk
         // every round must still spend the budget, or it cannot be rotated
         // away from.
-        if journal.header_by_op(header.op).is_some() {
+        if held {
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
@@ -1005,16 +1041,24 @@ where
         Some(from_op)
     }
 
-    /// Highest op held below the hole that the proof walk waits on, for the
-    /// repair request about to go out, whose window starts above it. A donor
-    /// serves a window from its bottom up to a disk byte budget, so a window
-    /// that starts at held ops gets them again on every round and never
-    /// reaches the hole. Records the hole with it for
-    /// [`Self::next_proof_walk_pull`].
-    pub fn note_proof_walk_request(&self) -> Option<u64> {
-        let hole = self.consensus().view_log_repair_op()?;
+    /// Record what the repair request about to go out for `from_op` to `to_op`
+    /// asks for: those ops, or the window below the hole that the proof walk
+    /// waits on. Returns the highest op held below that hole, where the window
+    /// starts. A donor serves a window from its bottom up to a disk byte
+    /// budget, so a window that starts at held ops gets them again on every
+    /// round and never reaches the hole.
+    pub fn note_requested_ops(&self, from_op: u64, to_op: u64) -> Option<u64> {
+        let Some(hole) = self.consensus().view_log_repair_op() else {
+            self.requested_ops.set(RequestedOps::run(from_op, to_op));
+            return None;
+        };
         let held_below = self.log.journal().inner.held_below(hole);
-        self.proof_walk_requested.set((hole, held_below));
+        self.requested_ops
+            .set(if self.consensus().view_log_entry_proven(hole) {
+                RequestedOps::run(hole, to_op.max(hole))
+            } else {
+                RequestedOps::below_hole(hole, held_below)
+            });
         held_below
     }
 
@@ -1028,8 +1072,8 @@ where
             .consensus()
             .view_log_repair_op()
             .filter(|&hole| !self.consensus().view_log_entry_proven(hole))?;
-        let walked = (hole, self.log.journal().inner.held_below(hole));
-        (walked != self.proof_walk_requested.get()).then_some(hole)
+        let window = RequestedOps::below_hole(hole, self.log.journal().inner.held_below(hole));
+        (window != self.requested_ops.get()).then_some(hole)
     }
 
     /// The lowest resident `SendMessages` batch in `(floor, commit_to_op]`:

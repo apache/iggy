@@ -36,7 +36,9 @@
 //! uploads. The copies of geo peers' segments are a class apart as well: a
 //! copy inside the store holds no byte of the node and takes as long as the
 //! store does, so a burst of them neither waits behind the uploads nor holds
-//! them or housekeeping back.
+//! them or housekeeping back. The small reads that decide what of them a
+//! partition serves, and the small writes of their manifests, have slots
+//! apart from the copies and from each other, see [`PEER_COPY_CONTROLS`].
 //!
 //! Jobs reach the store through [`TierStore`], which retries the calls that
 //! are safe to repeat, puts whose body is held in memory included, fails a
@@ -70,6 +72,14 @@ pub use store::{
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// The caps of [`TierJobClass::PeerCopyControl`] and of
+/// [`TierJobClass::PeerCopyVersion`], each on its own. Their requests are
+/// small, so a few slots serve every partition of the shard.
+pub const PEER_COPY_CONTROLS: ClassLimits = ClassLimits {
+    jobs: 8,
+    bytes: None,
+};
 
 /// How many jobs of one class run at once, and how many bytes they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +128,7 @@ impl TierServiceConfig {
             TierJobClass::Delete => self.delete,
             TierJobClass::Housekeeping => self.housekeeping,
             TierJobClass::PeerCopy => self.peer_copy,
+            TierJobClass::PeerCopyControl | TierJobClass::PeerCopyVersion => PEER_COPY_CONTROLS,
         }
     }
 }
@@ -337,8 +348,19 @@ impl ClassState {
             })
     }
 
+    /// Whether a live job waits. The front of the queue is live, see
+    /// [`Self::drop_cancelled`].
     fn waits(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// Move the cancelled jobs at the front of the queue to `cancelled`. The
+    /// ones behind a live job wait for it as a live job would, so that
+    /// admission never walks the queue.
+    fn drop_cancelled(&mut self, cancelled: &mut Vec<QueuedJob>) {
+        while let Some(job) = self.queue.pop_front_if(|job| job.scope.is_cancelled()) {
+            cancelled.push(job);
+        }
     }
 }
 
@@ -346,7 +368,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 7]>,
+    classes: RefCell<[ClassState; 9]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -369,22 +391,15 @@ where
     }
 
     /// Start every queued job that its class and the waiting classes allow,
-    /// after dropping the queued jobs of cancelled scopes.
+    /// and drop the jobs of cancelled scopes that reach the front of their
+    /// queue.
     fn admit(self: &Rc<Self>) {
         let mut cancelled = Vec::new();
         let mut started = Vec::new();
         {
             let mut classes = self.classes.borrow_mut();
             for state in classes.iter_mut() {
-                if !state.queue.iter().any(|job| job.scope.is_cancelled()) {
-                    continue;
-                }
-                let (live, dead): (VecDeque<_>, VecDeque<_>) = state
-                    .queue
-                    .drain(..)
-                    .partition(|job| !job.scope.is_cancelled());
-                state.queue = live;
-                cancelled.extend(dead);
+                state.drop_cancelled(&mut cancelled);
             }
             for class in TierJobClass::ALL {
                 while may_start(&classes, class) {
@@ -400,6 +415,7 @@ where
                     };
                     state.running += 1;
                     state.running_bytes = state.running_bytes.saturating_add(bytes);
+                    state.drop_cancelled(&mut cancelled);
                     started.push((class, job));
                 }
             }
@@ -447,14 +463,16 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 7], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; 9], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
         | TierJobClass::Delete
-        | TierJobClass::PeerCopy => true,
+        | TierJobClass::PeerCopy
+        | TierJobClass::PeerCopyControl
+        | TierJobClass::PeerCopyVersion => true,
         TierJobClass::SpeculativeFetch => !waits(TierJobClass::DemandFetch),
         TierJobClass::Housekeeping => {
             !waits(TierJobClass::DemandFetch)
@@ -474,5 +492,7 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::Delete => 4,
         TierJobClass::Housekeeping => 5,
         TierJobClass::PeerCopy => 6,
+        TierJobClass::PeerCopyControl => 7,
+        TierJobClass::PeerCopyVersion => 8,
     }
 }

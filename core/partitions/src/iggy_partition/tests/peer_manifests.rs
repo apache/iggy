@@ -482,11 +482,11 @@ async fn given_segments_past_any_retention_when_asking_what_a_copy_holds_should_
     read.trim_point = Some(fetched.segments[0].end_offset);
 
     assert_eq!(
-        partition.peer_copy_wanted(None).as_ref(),
+        partition.peer_copy_wanted(None),
         Some(&fetched),
         "only a trim of the peer drops a segment from the copy"
     );
-    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(read));
+    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(&read));
     assert_eq!(
         partition.committed_peer_manifest(),
         Some(&fetched),

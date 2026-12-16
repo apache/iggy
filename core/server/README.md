@@ -504,7 +504,8 @@ partition's next primary pays it before serving sessions again, and refuses
 their requests and polls that commit their offset on read with
 `TransientNotAccepted` (58) until it has. `/metrics`
 reports `partitions_owing_retirement`, the partitions still refusing sessions
-for that reason, and `retirement_debts_paid`, the payments a node made.
+for that reason, and `retirement_debts_paid`, the debts that a node paid as the
+primary of a partition.
 
 A node that comes back with empty storage refuses to serve a factor-1
 partition created before it, because that data was only on this node and
@@ -921,6 +922,9 @@ logs that once. Each shard exports `object_store_parts_uploads_total`,
 `object_store_parts_uploads_completed_total`,
 `object_store_parts_uploads_aborted_total`, `object_store_parts_fallbacks_total`
 and `object_store_parts_sent_total`.
+
+The merged segments that the node builds from its copy of a geo peer share the
+slots of `jobs.parts_in_flight` for their part copies.
 
 A crash or a cancelled put can leave an upload in parts behind: the parts of an
 S3 multipart upload, which S3 keeps and charges for until it is aborted, or the

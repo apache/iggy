@@ -21,6 +21,7 @@ use iggy_common::{
 };
 use server_common::iobuf::Frozen;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -340,6 +341,16 @@ pub struct RepairSession {
     /// the cut window from the held run without waiting out
     /// [`REPAIR_RETRY_TICKS`].
     pub requested_from: Option<u64>,
+}
+
+/// What the commits of a shard's partitions leave for its next tick.
+#[derive(Debug, Default)]
+pub struct CommitSignals {
+    /// A fence published, so the pump wakes the reconciler that reports it to
+    /// metadata.
+    pub fence_published: Cell<bool>,
+    /// Session retirement debts that partitions here paid as primaries.
+    pub retirement_debts_paid: Cell<u64>,
 }
 
 /// How a repair-window commit walk concluded, decided by

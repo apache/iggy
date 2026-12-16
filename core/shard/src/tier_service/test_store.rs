@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use iggy_object_store::{
-    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore,
-    ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
+    CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
 };
 
 #[derive(Default)]
@@ -45,6 +45,8 @@ pub struct TestStore {
     pub failures: RefCell<VecDeque<ObjectStoreError>>,
     /// Calls that never answer.
     pub hangs: Cell<bool>,
+    /// A read of this key never answers.
+    pub hung_key: RefCell<Option<String>>,
     /// The wait before a put takes each piece of its body, and before it
     /// takes the end of the body.
     pub piece_delay: Cell<Duration>,
@@ -111,6 +113,9 @@ impl ObjectStore for TestStore {
         range: Range<u64>,
     ) -> Result<ObjectRange, ObjectStoreError> {
         self.enter().await?;
+        if self.hung_key.borrow().as_deref() == Some(key) {
+            std::future::pending::<()>().await;
+        }
         self.inner.get_range(key, range).await
     }
 
@@ -147,15 +152,5 @@ impl ObjectStore for TestStore {
         Ok(CopiedObject {
             crc32c: Some(crc32c),
         })
-    }
-
-    async fn compose(
-        &self,
-        _sources: &[ComposeSource],
-        _to: &str,
-        _len: u64,
-        _crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
-        self.enter().await
     }
 }

@@ -340,50 +340,6 @@ impl S3Store {
         }
     }
 
-    /// `CreateMultipartUpload` of `key` with `metadata` and a full object
-    /// CRC32C. A store that refuses either, or multipart uploads, as not
-    /// implemented or as an invalid argument is
-    /// [`ObjectStoreError::Unsupported`].
-    async fn create_upload(
-        &self,
-        key: &str,
-        metadata: &UserMetadata,
-    ) -> Result<PartsUpload, ObjectStoreError> {
-        validate_key(key)?;
-        validate_metadata(metadata)?;
-        let mut headers: Vec<(String, String)> = metadata
-            .iter()
-            .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
-            .collect();
-        headers.extend([
-            ("x-amz-checksum-algorithm".to_owned(), "CRC32C".to_owned()),
-            (CHECKSUM_TYPE_HEADER.to_owned(), FULL_OBJECT.to_owned()),
-        ]);
-        let request = S3Request {
-            method: Method::POST,
-            path: self.object_path(key),
-            query: vec![("uploads", "")],
-            headers,
-            payload_sha256: EMPTY_PAYLOAD_SHA256,
-        };
-        let response = self.send(request, &[], cyper::Body::empty()).await?;
-        if !response.status().is_success() {
-            let (status, date, error) = read_failure(response).await;
-            if refuses_multipart(status, &error) {
-                return Err(ObjectStoreError::Unsupported(format!(
-                    "multipart uploads with a full object CRC32C: {}",
-                    detail(status, &error)
-                )));
-            }
-            return Err(self.failure(status, date, &error, &Subject::Object(key)));
-        }
-        let upload_id = xml::parse_initiate(&response.bytes().await.map_err(transport)?)?;
-        Ok(PartsUpload {
-            key: key.to_owned(),
-            id: upload_id,
-        })
-    }
-
     /// `AbortMultipartUpload` of `upload_id` under `key`.
     async fn abort_upload(&self, key: &str, upload_id: &str) -> Result<(), ObjectStoreError> {
         let request = S3Request {
@@ -688,14 +644,49 @@ impl ObjectStore for S3Store {
     }
 
     /// `CreateMultipartUpload` with the user metadata and a full object
-    /// CRC32C, see [`S3Store::create_upload`].
+    /// CRC32C. A store that refuses either, or multipart uploads, as not
+    /// implemented or as an invalid argument is
+    /// [`ObjectStoreError::Unsupported`].
     async fn begin_parts(
         &self,
         key: &str,
         options: &PutOptions,
         _layout: &KeyLayout,
     ) -> Result<PartsUpload, ObjectStoreError> {
-        self.create_upload(key, &options.metadata).await
+        validate_key(key)?;
+        validate_metadata(&options.metadata)?;
+        let mut headers: Vec<(String, String)> = options
+            .metadata
+            .iter()
+            .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
+            .collect();
+        headers.extend([
+            ("x-amz-checksum-algorithm".to_owned(), "CRC32C".to_owned()),
+            (CHECKSUM_TYPE_HEADER.to_owned(), FULL_OBJECT.to_owned()),
+        ]);
+        let request = S3Request {
+            method: Method::POST,
+            path: self.object_path(key),
+            query: vec![("uploads", "")],
+            headers,
+            payload_sha256: EMPTY_PAYLOAD_SHA256,
+        };
+        let response = self.send(request, &[], cyper::Body::empty()).await?;
+        if !response.status().is_success() {
+            let (status, date, error) = read_failure(response).await;
+            if refuses_multipart(status, &error) {
+                return Err(ObjectStoreError::Unsupported(format!(
+                    "multipart uploads with a full object CRC32C: {}",
+                    detail(status, &error)
+                )));
+            }
+            return Err(self.failure(status, date, &error, &Subject::Object(key)));
+        }
+        let upload_id = xml::parse_initiate(&response.bytes().await.map_err(transport)?)?;
+        Ok(PartsUpload {
+            key: key.to_owned(),
+            id: upload_id,
+        })
     }
 
     /// `UploadPart` with the part's CRC32C. The answer's etag goes into the
@@ -882,16 +873,30 @@ impl ObjectStore for S3Store {
         self.copy(source, from, to, size).await
     }
 
-    /// A multipart upload whose parts are `UploadPartCopy`s of the sources,
-    /// see [`S3Store::compose_sources`].
-    async fn compose(
+    /// One part for each source.
+    fn compose_parts<'a>(
         &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::parts_allowed(sources)?;
+        Ok(sources.chunks(1).collect())
+    }
+
+    /// `UploadPartCopy` of the one source of the part.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
         sources: &[ComposeSource],
-        to: &str,
-        len: u64,
-        crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
-        self.compose_sources(sources, to, len, crc32c).await
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let [source] = sources else {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "part {number} of {:?} copies {} objects, and S3 takes one",
+                upload.key,
+                sources.len()
+            )));
+        };
+        self.copy_into_part(upload, number, source).await
     }
 }
 
@@ -1137,7 +1142,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorClass;
-    use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+    use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
     use crate::store::PUT_ID_METADATA;
 
     /// Whether an error is the one that a case expects.
@@ -1319,7 +1324,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = crate::contract::shard_runtime().block_on(store.head("a/b"));
+        let result = run(store.head("a/b"));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("no credentials")),
@@ -1405,11 +1410,7 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     #[test]
@@ -1421,9 +1422,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
-            .unwrap();
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "PUT");
@@ -1524,7 +1523,7 @@ mod tests {
     fn closes_when_dropped(silent: &crate::http::test_endpoints::Silent, body: PutBody) -> bool {
         let store = static_store(&silent.endpoint);
         let options = PutOptions::default();
-        crate::contract::shard_runtime().block_on(async {
+        run(async {
             let put = Box::pin(store.put("a/b", body, &options));
             let wait = std::pin::pin!(compio::time::sleep(Duration::from_millis(200)));
             let raced = futures::future::select(put, wait).await;
@@ -1532,8 +1531,8 @@ mod tests {
                 panic!("the store answered a put it never answers");
             };
             drop(put);
-            // The connection task runs on this runtime, so it must close the
-            // connection before the runtime goes.
+            // The connection task runs only while this block does, so it must
+            // close the connection here.
             compio::time::sleep(Duration::from_millis(200)).await;
             silent.client_closed(Duration::from_secs(2)).await
         })
@@ -1569,10 +1568,6 @@ mod tests {
             key: key.to_owned(),
             id: UPLOAD.to_owned(),
         }
-    }
-
-    fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-        crate::contract::shard_runtime().block_on(call)
     }
 
     fn error_answer(status: u16, code: &str) -> Answer {

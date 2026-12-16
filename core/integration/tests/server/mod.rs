@@ -180,6 +180,9 @@ mod descriptor_exhaustion_vsr;
 // sample picks up writes the server cannot charge.
 mod disk_usage;
 mod general;
+// A server with the shared memory link on keeps its umask over the boot.
+#[cfg(target_os = "linux")]
+mod ipc_boot;
 // Boot gives every shard its share of the node repair ring budget, and the
 // shard tick reports it.
 mod partitions_limit_vsr;
@@ -196,6 +199,9 @@ mod message_retrieval;
 // The full restart matrix (consumer variants included) runs under the server:
 // a restarted replica rejoins via the view probe + journal repair.
 mod delete_segments;
+// A crash restart after `delete_segments` removed the segment that the WAL checkpoint
+// cursor ends must serve the data written past it.
+mod delete_segments_crash_recovery;
 mod external_auth;
 pub mod scenarios;
 // Stream and topic lists return exactly the entries the caller may read.

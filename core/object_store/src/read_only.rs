@@ -117,6 +117,7 @@ impl ObjectStore for ReadOnlyStore {
         to: &str,
         _len: u64,
         _crc32c: u32,
+        _admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
         std::future::ready(Err(ObjectStoreError::ReadOnly {
             operation: "COMPOSE",

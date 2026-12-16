@@ -752,7 +752,10 @@ where
         // revocation wakes the reconciler each tick. A published
         // fence wakes it once, and retries of an unpublished one
         // stay on its periodic pass.
-        let fence_published = self.plane.partitions().take_fence_published();
+        let partitions = self.plane.partitions();
+        self.metrics
+            .record_retirement_debts_paid(partitions.take_retirement_debts_paid());
+        let fence_published = partitions.take_fence_published();
         let streams = self.plane.metadata().mux_stm.streams();
         if fence_published || streams.has_pending_revocations() {
             let _: bool = self.dispatch_metadata_commit_tick();
@@ -1330,6 +1333,10 @@ where
                 config,
                 permit,
             } => self.install_wss_client(fd, meta, config, permit),
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 self.forward_replica_send(replica_id, msg).await;
             }
@@ -1526,6 +1533,9 @@ where
             }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
+            }
+            LifecycleFrame::PeerCopyStored(stored) => {
+                self.on_peer_copy_stored(&stored);
             }
             LifecycleFrame::PeerCopyFinished(finished) => {
                 self.on_peer_copy_finished(*finished);

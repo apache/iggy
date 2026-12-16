@@ -27,6 +27,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -36,6 +37,7 @@ use iggy_object_store::{
     TierScope,
 };
 use message_bus::IggyMessageBus;
+use metadata::AppliedFrontier;
 
 use super::test_store::TestStore;
 use super::*;
@@ -507,6 +509,80 @@ async fn given_queued_job_when_its_scope_is_cancelled_should_answer_cancelled_an
     assert_eq!(service.load(TierJobClass::Upload), ClassLoad::default());
 }
 
+/// A cancelled job waits behind a live one, so neither the slots of its
+/// class nor the housekeeping that yields to waiting uploads may count it.
+#[compio::test]
+async fn given_a_cancelled_job_behind_a_live_one_when_it_comes_to_the_front_should_hold_nothing_back()
+ {
+    let service = service(&single_slots());
+    let (live, cancelled) = (TierScope::new(), TierScope::new());
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let submit = |class: TierJobClass, scope: &TierScope, name: &'static str| {
+        gated(&service, request(class, scope), name, &started)
+    };
+    let (open_first, first) = submit(TierJobClass::Upload, &live, "first");
+    let (open_second, second) = submit(TierJobClass::Upload, &live, "second");
+    let _dead: Vec<_> = (0..3)
+        .map(|_| submit(TierJobClass::Upload, &cancelled, "cancelled"))
+        .collect();
+    let (open_sweep, sweep) = submit(TierJobClass::Housekeeping, &live, "sweep");
+    cancelled.cancel();
+
+    open_first.send(()).unwrap();
+
+    assert_eq!(first.await, Ok("first"));
+    until(|| started.borrow().len() == 3).await;
+    assert_eq!(*started.borrow(), ["first", "second", "sweep"]);
+    assert_eq!(service.load(TierJobClass::Upload).queued, 0);
+    open_second.send(()).unwrap();
+    open_sweep.send(()).unwrap();
+    assert_eq!(second.await, Ok("second"));
+    assert_eq!(sweep.await, Ok("sweep"));
+}
+
+/// Admission looks at the jobs it starts or drops, not at the ones that
+/// wait, so a queue of live jobs costs a submission nothing.
+#[compio::test]
+async fn given_a_queue_of_live_jobs_when_submitting_one_more_should_look_at_none_of_them() {
+    let service = service(&single_slots());
+    let live = TierScope::new();
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (open, running) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "running",
+        &started,
+    );
+    until(|| !started.borrow().is_empty()).await;
+    let (_open_front, front) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "front",
+        &started,
+    );
+    let ended = TierScope::new();
+    let dropped = Rc::new(Cell::new(false));
+    let flag = DropFlag(Rc::clone(&dropped));
+    let waiting = service.submit(request(TierJobClass::PeerCopy, &ended), move |_| async {
+        drop(flag);
+    });
+    ended.cancel();
+
+    let (_open_last, last) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "last",
+        &started,
+    );
+
+    assert_eq!(waiting.await, Err(TierJobCancelled));
+    assert!(!dropped.get(), "the submission walked the queue");
+    assert_eq!(service.load(TierJobClass::PeerCopy).queued, 3);
+    open.send(()).unwrap();
+    assert_eq!(running.await, Ok("running"));
+    drop((front, last));
+}
+
 #[compio::test]
 async fn given_running_job_when_its_scope_is_cancelled_should_drop_it_and_free_its_slot() {
     let service = service(&single_slots());
@@ -692,33 +768,6 @@ async fn given_transient_failures_when_copying_inside_the_store_should_retry_and
     assert_eq!(store.provider().calls.get(), 3);
 }
 
-#[compio::test]
-async fn given_transient_failures_when_composing_should_retry_and_never_retry_a_mismatch() {
-    let provider = TestStore::default();
-    provider
-        .failures
-        .borrow_mut()
-        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
-    let store = tier_store(provider);
-
-    store.compose(&[], "c/d", 1, 0).await.unwrap();
-
-    assert_eq!(store.provider().calls.get(), 2);
-    store
-        .provider()
-        .failures
-        .borrow_mut()
-        .push_back(ObjectStoreError::ChecksumMismatch {
-            key: "c/d".to_owned(),
-        });
-    let mismatched = store.compose(&[], "c/d", 1, 0).await.unwrap_err();
-    assert!(
-        matches!(mismatched, ObjectStoreError::ChecksumMismatch { .. }),
-        "{mismatched:?}"
-    );
-    assert_eq!(store.provider().calls.get(), 3);
-}
-
 /// A geo peer can retire, or fail its identity check, while a copy of its
 /// object waits for a retry. The retry must not reach the peer's bucket.
 #[compio::test]
@@ -760,6 +809,52 @@ async fn given_a_gate_that_closes_after_a_failed_copy_when_retrying_should_send_
     );
     assert_eq!(store.provider().calls.get(), 1, "the retry was not sent");
     assert_eq!(asked.get(), 2, "asked before each attempt, then stopped");
+}
+
+/// A copy inside the store writes its destination, so the node reports its
+/// store writes settled only once no copy runs.
+#[compio::test]
+async fn given_fenced_store_writes_when_copying_inside_the_store_should_wait_for_the_copy_in_flight_and_send_no_other()
+ {
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let frontier = Arc::new(AppliedFrontier::default());
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider.hangs.set(true);
+    let writer = StoreWriter {
+        frontier: Some(Arc::clone(&frontier)),
+        ..StoreWriter::default()
+    };
+    let store = TierStore::new(provider, bus(), quick_calls(), writer);
+
+    let mut in_flight = Box::pin(store.copy_from(&source, "a/b", "c/d", 1));
+    assert!(in_flight.as_mut().now_or_never().is_none());
+    assert_eq!(store.provider().calls.get(), 1);
+    assert!(
+        !frontier.fence_store_mutations_for_tests(true),
+        "the copy in flight is a store write"
+    );
+    drop(in_flight);
+    assert!(frontier.fence_store_mutations_for_tests(true));
+
+    store.provider().hangs.set(false);
+    let refused = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap_err();
+    assert!(
+        matches!(refused, ObjectStoreError::NotSent(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.provider().calls.get(),
+        1,
+        "the fenced copy sent nothing"
+    );
 }
 
 #[compio::test]

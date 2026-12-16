@@ -18,7 +18,7 @@
 use crate::clients::producer::ProducerCoreBackend;
 use crate::clients::producer_config::{BackgroundConfig, BackpressureMode};
 use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
-use crate::clients::producer_sharding::{Shard, ShardMessage, ShardMessageWithPermit};
+use crate::clients::producer_sharding::{Destination, Shard, ShardMessage, ShardMessageWithPermit};
 use futures::FutureExt;
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
 use std::any::Any;
@@ -456,8 +456,31 @@ impl ProducerDispatcher {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Two names of one topic count as two topics here. [`IggyProducer::send_to`] keeps one order
+    /// for both.
+    ///
+    /// [`IggyProducer::send_to`]: crate::clients::producer::IggyProducer::send_to
     pub async fn dispatch(
         &self,
+        messages: Vec<IggyMessage>,
+        stream: Arc<Identifier>,
+        topic: Arc<Identifier>,
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Result<(), IggyError> {
+        let topic_order = Arc::new(Destination {
+            stream: Arc::clone(&stream),
+            topic: Arc::clone(&topic),
+        });
+        self.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
+            .await
+    }
+
+    /// [`dispatch()`](Self::dispatch) for a batch that keeps its order with the batches of
+    /// `topic_order`, which can name the topic in another way.
+    pub(crate) async fn dispatch_in_order_of(
+        &self,
+        topic_order: Arc<Destination>,
         messages: Vec<IggyMessage>,
         stream: Arc<Identifier>,
         topic: Arc<Identifier>,
@@ -519,8 +542,8 @@ impl ProducerDispatcher {
         let shard_ix = self.config.sharding.pick_shard(
             self.shards.len(),
             &shard_message.messages,
-            &shard_message.stream,
-            &shard_message.topic,
+            &topic_order.stream,
+            &topic_order.topic,
         );
 
         debug_assert!(shard_ix < self.shards.len());
@@ -528,7 +551,11 @@ impl ProducerDispatcher {
         let shard = &self.shards[shard_ix];
 
         shard
-            .send(ShardMessageWithPermit::new(shard_message, bytes_permit))
+            .send(ShardMessageWithPermit::in_order_of(
+                topic_order,
+                shard_message,
+                bytes_permit,
+            ))
             .await
     }
 

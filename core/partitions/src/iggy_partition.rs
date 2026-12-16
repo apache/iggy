@@ -427,9 +427,8 @@ where
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
     pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
-    /// The hole of the proof walk and the highest op held below it when the
-    /// last repair request went out. See [`Self::next_proof_walk_pull`].
-    proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::note_requested_ops`].
+    requested_ops: Cell<repair::RequestedOps>,
     /// See [`Self::take_storage_recovery_exit`].
     storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
@@ -459,9 +458,8 @@ where
     truncated_since_scan: Cell<bool>,
     offset_reservations_scan_state: Option<(u64, u64, u64, Option<u64>)>,
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
-    /// Shared by the partitions of a shard. Set when a fence publishes, so the
-    /// pump wakes the reconciler that reports it to metadata.
-    fence_published: Rc<Cell<bool>>,
+    /// Shared by the partitions of a shard.
+    commit_signals: Rc<crate::types::CommitSignals>,
     consumer_offset_dirs_dirty: [Cell<bool>; ConsumerKind::COUNT],
     /// Latest operation of each kind in the current commit walk. Even a covered
     /// store depends on an earlier unsynced directory entry of its kind.

@@ -43,10 +43,14 @@ jobs:
       fail-fast: true
       matrix:
         include: ${{ fromJSON(inputs.plan).checks }}
+    # The ASF Infra runner takes only the tasks proven on it, see pre-merge.yml.
     runs-on: ${{
       (matrix.task == 'build-aarch64-gnu' || matrix.task == 'build-aarch64-musl') && 'ubuntu-26.04-arm' ||
       (matrix.task == 'build-macos-aarch64' || matrix.task == 'clippy-macos-aarch64') && 'macos-15' ||
       matrix.task == 'build-windows-sdk' && 'windows-latest' ||
+      !(github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) &&
+      contains(fromJSON('["check", "check-msrv", "clippy", "doctest", "fmt", "machete", "sort", "build-web-ui"]'), matrix.task) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') ||
       'ubuntu-26.04'
       }}
     timeout-minutes: 60

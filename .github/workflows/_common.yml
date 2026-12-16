@@ -31,7 +31,7 @@ permissions:
 jobs:
   rust-versions:
     name: Rust versions sync
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -41,7 +41,7 @@ jobs:
 
   python-versions:
     name: Python SDK versions sync
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -51,7 +51,7 @@ jobs:
 
   python-interpreter-versions:
     name: Python interpreter versions sync
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -61,7 +61,7 @@ jobs:
 
   python-lockfiles:
     name: Python lockfiles
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -74,7 +74,7 @@ jobs:
 
   version-consistency:
     name: Version consistency
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -84,9 +84,11 @@ jobs:
           if ! command -v yq >/dev/null 2>&1; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            curl -fsSL --retry 5 --retry-all-errors -o /usr/local/bin/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /usr/local/bin/yq" | sha256sum -c - || exit 1
-            chmod +x /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            curl -fsSL --retry 5 --retry-all-errors -o "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Check version consistency
@@ -94,7 +96,7 @@ jobs:
 
   edge-image-catalog:
     name: Edge image catalog
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -104,13 +106,27 @@ jobs:
           if ! command -v yq >/dev/null 2>&1; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            curl -fsSL --retry 5 --retry-all-errors -o /usr/local/bin/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /usr/local/bin/yq" | sha256sum -c - || exit 1
-            chmod +x /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            curl -fsSL --retry 5 --retry-all-errors -o "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Check edge image catalog matches publish.yml
         run: ./scripts/ci/edge-image-catalog.sh --check
+
+  asf-allowlist:
+    name: ASF action allowlist
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # GitHub refuses to start an action that is off the ASF allowlist.
+      # Composite actions that only publish.yml runs fail after the merge.
+      - name: Check action refs against the ASF allowlist
+        uses: apache/infrastructure-actions/allowlist-check@f436360f15b178920b45a4dac74a0552eb1b81a2 # allowlist-check/v1.0.5
 
   license-headers:
     name: License headers
@@ -134,7 +150,7 @@ jobs:
   third-party-licenses:
     name: Validate third-party licenses
     if: inputs.validate-third-party-licenses
-    runs-on: ubuntu-26.04
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
@@ -146,7 +162,7 @@ jobs:
 
   markdown:
     name: Markdown lint
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
@@ -158,8 +174,14 @@ jobs:
           node --version
           npm --version
 
+      # The ASF Infra runner has no sudo, so the global npm prefix moves
+      # out of the read-only system directory.
       - name: Install markdownlint-cli
-        run: npm install -g markdownlint-cli
+        env:
+          NPM_CONFIG_PREFIX: ${{ runner.temp }}/npm
+        run: |
+          npm install -g markdownlint-cli
+          echo "${NPM_CONFIG_PREFIX}/bin" >> "$GITHUB_PATH"
 
       - name: Run markdownlint
         run: ./scripts/ci/markdownlint.sh --check
@@ -169,7 +191,7 @@ jobs:
 
   shellcheck:
     name: Shell scripts lint
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -179,14 +201,15 @@ jobs:
         run: |
           SHELLCHECK_VERSION="0.11.0"
           wget -qO- "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" | tar -xJv
-          sudo cp "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/
+          install -D -m 0755 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "${RUNNER_TEMP}/bin/shellcheck"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: Check shell scripts
         run: ./scripts/ci/shellcheck.sh --check
 
   trailing-whitespace:
     name: Trailing whitespace
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -199,7 +222,7 @@ jobs:
 
   trailing-newline:
     name: Trailing newline
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -212,7 +235,7 @@ jobs:
 
   file-length:
     name: File length
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -223,7 +246,7 @@ jobs:
 
   toml-format:
     name: TOML formatting
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -240,7 +263,9 @@ jobs:
           gunzip -c "$tarball" > taplo
           rm -f "$tarball"
           chmod +x taplo
-          sudo mv taplo /usr/local/bin/
+          install -D -m 0755 taplo "${RUNNER_TEMP}/bin/taplo"
+          rm taplo
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: Check standalone Rust binding lints
         shell: python
@@ -259,7 +284,7 @@ jobs:
 
   binary-artifacts:
     name: Binary artifacts
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Checkout code
@@ -294,6 +319,7 @@ jobs:
         python-lockfiles,
         version-consistency,
         edge-image-catalog,
+        asf-allowlist,
         license-headers,
         third-party-licenses,
         markdown,
@@ -306,7 +332,7 @@ jobs:
         typos,
       ]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Summary
@@ -373,6 +399,15 @@ jobs:
             echo "| ❌ Edge Image Catalog | failure | Catalog drifted from publish.yml (see job log) |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| ⏭️ Edge Image Catalog | $EDGE_IMAGE_CATALOG | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          ASF_ALLOWLIST="${{ needs.asf-allowlist.result }}"
+          if [ "$ASF_ALLOWLIST" = "success" ]; then
+            echo "| ✅ ASF Action Allowlist | success | Every action ref is on the ASF allowlist |" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$ASF_ALLOWLIST" = "failure" ]; then
+            echo "| ❌ ASF Action Allowlist | failure | Action ref off the ASF allowlist (see job log) |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| ⏭️ ASF Action Allowlist | $ASF_ALLOWLIST | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           if [ "$LICENSE_HEADERS" = "success" ]; then

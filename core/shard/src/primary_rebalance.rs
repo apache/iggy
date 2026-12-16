@@ -248,14 +248,17 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod grants;
 mod losses;
 mod shedding;
 #[cfg(test)]
 mod tests;
 
+use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
 use losses::on_probation;
+pub use shedding::NodeHandoffState;
 use shedding::SHED_GRANT_TIMEOUT;
 pub use shedding::SHED_PASS_INTERVAL;
 
@@ -295,8 +298,9 @@ pub struct PrimaryRebalance {
     admission_opened: Option<Instant>,
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
-    /// stops answering probes as ready.
-    moves: Vec<MovedPrimary>,
+    /// stops answering probes as ready. A later move of a partition replaces
+    /// its watch, with no verdict, once its view change shows.
+    moves: BTreeMap<IggyNamespace, MovedPrimary>,
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
     next_watch: Instant,
@@ -307,10 +311,12 @@ pub struct PrimaryRebalance {
     /// Nodes that lost a partition primary that no move planned, waiting for
     /// their next probe answer.
     lost_primaries: Vec<LostPrimary>,
-    /// The transfers this coordinator granted lately, by partition and the
-    /// view they leave. A round can drop its pending moves while a granted
-    /// transfer still runs, and the view change it causes is no loss.
-    granted: Vec<(IggyNamespace, u32, Instant)>,
+    /// The transfers this coordinator granted lately. Their moves can end
+    /// before a report shows the view change they cause, which is no loss.
+    grants: GrantLog,
+    /// The `primary_lost_at_micros` stamp of this node's own latest loss
+    /// that the coordinator judged.
+    own_loss_judged: u64,
 }
 
 /// Whether the metadata primary hears a node of its group in its current view.
@@ -422,6 +428,7 @@ pub enum PrimaryHandoff {
 
 struct MovedPrimary {
     plan: PartitionPrimaryTransfer,
+    granted_at: Instant,
     since: Instant,
 }
 
@@ -429,6 +436,10 @@ struct MovedPrimary {
 struct TargetBackoff {
     until: Option<Instant>,
     wait: Duration,
+    /// The latest failed move to the target or loss of a primary on it.
+    setback_at: Option<Instant>,
+    /// The node handed its primaries off on purpose and may not lead yet.
+    shed: bool,
 }
 
 impl TargetBackoff {
@@ -439,6 +450,7 @@ impl TargetBackoff {
     /// Moves watched together often fail together, for example when the target
     /// restarts, so a failure inside a running wait counts once.
     fn record_failure(&mut self, now: Instant) {
+        self.setback_at = Some(now);
         if self.blocks(now) {
             return;
         }
@@ -449,9 +461,17 @@ impl TargetBackoff {
     /// A node that lost a primary that no move planned sits out the whole
     /// watch, then gets one move at a time, as after a failed move.
     fn record_loss(&mut self, now: Instant) {
+        self.setback_at = Some(now);
         let until = now + MOVE_WATCH_INTERVAL;
         self.until = Some(self.until.map_or(until, |current| current.max(until)));
         self.wait = self.wait.max(MOVE_HOLD_INTERVAL);
+    }
+
+    /// Whether a move granted at `granted_at` that its target held for the
+    /// whole watch clears the backoff. One granted before the latest setback
+    /// says nothing about the target since.
+    fn cleared_by(self, granted_at: Instant) -> bool {
+        self.setback_at.is_none_or(|setback| granted_at > setback)
     }
 }
 
@@ -478,6 +498,16 @@ struct Peer {
 }
 
 impl Peer {
+    /// Whether the peer `node` of `peers`, by member index, answered a probe
+    /// within `PROBE_TIMEOUT`.
+    fn live(peers: &[Self], members: &ReplicaSet, node: u8, now: Instant) -> bool {
+        members
+            .member(node)
+            .and_then(|member| peers.get(usize::from(member)))
+            .and_then(|peer| peer.live_at)
+            .is_some_and(|live| now.saturating_duration_since(live) <= PROBE_TIMEOUT)
+    }
+
     fn forget_unsent(&mut self, nonce: u128) {
         if self.nonce == Some(nonce) {
             self.nonce = None;
@@ -652,14 +682,32 @@ impl PrimaryRebalance {
         }
     }
 
-    /// A grant the bus refused never reached the source, so no view change can
-    /// follow it. The move ends at once instead of holding its place until the
-    /// transfer timeout.
-    fn forget_unsent_grant(&mut self, namespace: IggyNamespace, nonce: u128) {
+    /// Drop the planned moves that are not granted yet. A granted move keeps
+    /// its place, so its target gets no second one meanwhile.
+    fn keep_granted_moves(&mut self) {
+        self.pending
+            .retain(|_, pending| pending.phase == MovePhase::Transfer);
+    }
+
+    /// Drop the planned moves to `node` that are not granted yet, once it
+    /// failed a move or lost a primary. A granted move cannot be called back.
+    fn cancel_moves_to(&mut self, node: u8) {
+        self.pending.retain(|_, pending| {
+            pending.plan.target != node || pending.phase == MovePhase::Transfer
+        });
+    }
+
+    /// A grant the bus or a shard inbox refused never reached the source, so no
+    /// view change can follow it. The move ends at once instead of holding its
+    /// place until the transfer timeout, and a loss of the view it named counts
+    /// again.
+    fn forget_unsent_grant(&mut self, grant: &PrimaryRebalanceHeader) {
+        let namespace = IggyNamespace::from_raw(grant.namespace);
         if self.pending.get(&namespace).is_some_and(|pending| {
-            pending.phase == MovePhase::Transfer && pending.probe.nonce == nonce
+            pending.phase == MovePhase::Transfer && pending.probe.nonce == grant.nonce
         }) {
             let _: Option<PendingMove> = self.pending.remove(&namespace);
+            self.grants.forget(CededView::from(grant));
         }
     }
 
@@ -810,11 +858,12 @@ impl Default for PrimaryRebalance {
             received_probe: None,
             held_probe: None,
             admission_opened: None,
-            moves: Vec::new(),
+            moves: BTreeMap::new(),
             next_watch: Instant::now(),
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
-            granted: Vec::new(),
+            grants: GrantLog::default(),
+            own_loss_judged: 0,
         }
     }
 }
@@ -1120,7 +1169,7 @@ where
         };
         if changed {
             state.stable_since = now;
-            state.pending.clear();
+            state.keep_granted_moves();
         }
         if changed || readiness_known != state.readiness_known {
             state.readiness_known = readiness_known;
@@ -1352,11 +1401,7 @@ where
                 state.next_quorum_scan = now + PROBE_INTERVAL;
             }
             let streams = metadata.mux_stm.streams();
-            // Reports from before this view came through the last metadata
-            // primary, so they get as long as this view's own to come round.
-            let stale_before = now
-                .checked_sub(report_stale_after(streams.partition_status_count()))
-                .filter(|cutoff| *cutoff >= state.view_since);
+            let stale_before = self.reports_stale_before(state, now);
             let PrimaryRebalance {
                 replication,
                 replication_pass,
@@ -1372,6 +1417,24 @@ where
                 *replication = counts;
             }
         }
+    }
+
+    /// The time before which a partition report counts as stale, or `None`
+    /// while the reports of this view may not have come round once. Those from
+    /// before it came through the last metadata primary.
+    pub(super) fn reports_stale_before(
+        &self,
+        state: &PrimaryRebalance,
+        now: Instant,
+    ) -> Option<Instant> {
+        let reports = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .partition_status_count();
+        now.checked_sub(report_stale_after(reports))
+            .filter(|cutoff| *cutoff >= state.view_since)
     }
 
     /// Drop the moves whose planned view ended or whose phase timed out, and
@@ -1397,12 +1460,14 @@ where
             // The planned view ended after the grant, so watch whether
             // the target keeps the partition.
             if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
-                let namespace = pending.plan.namespace;
-                moves.retain(|moved| moved.plan.namespace != namespace);
-                moves.push(MovedPrimary {
-                    plan: pending.plan,
-                    since: now,
-                });
+                let _: Option<MovedPrimary> = moves.insert(
+                    pending.plan.namespace,
+                    MovedPrimary {
+                        plan: pending.plan,
+                        granted_at: pending.since,
+                        since: now,
+                    },
+                );
             }
             false
         });
@@ -1410,23 +1475,19 @@ where
 
     /// Once a probe interval, end the watch of each moved primary that its
     /// target held for `MOVE_WATCH_INTERVAL` or lost, and back off from a
-    /// target that lost it or stopped answering probes as ready. A later move
-    /// of the same partition ends its watch with no verdict.
+    /// target that lost it or stopped answering probes as ready.
     fn watch_moved_primaries(&self, state: &mut PrimaryRebalance, now: Instant) {
         let metadata = self.plane.metadata();
         if now >= state.next_watch {
             state.next_watch = now + PROBE_INTERVAL;
+            let mut failed = Vec::new();
             let PrimaryRebalance {
                 moves,
                 backoffs,
-                pending,
                 eligible,
                 ..
             } = &mut *state;
-            moves.retain(|moved| {
-                if pending.contains_key(&moved.plan.namespace) {
-                    return false;
-                }
+            moves.retain(|_, moved| {
                 let target = moved.plan.target;
                 let (Some(current), Some(backoff)) = (
                     metadata.partition_placement_view(
@@ -1442,14 +1503,20 @@ where
                     || !eligible.get(usize::from(target)).copied().unwrap_or(false)
                 {
                     backoff.record_failure(now);
+                    failed.push(target);
                     return false;
                 }
                 if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
-                    *backoff = TargetBackoff::default();
+                    if backoff.cleared_by(moved.granted_at) {
+                        *backoff = TargetBackoff::default();
+                    }
                     return false;
                 }
                 true
             });
+            for target in failed {
+                state.cancel_moves_to(target);
+            }
         }
     }
 
@@ -1479,7 +1546,7 @@ where
                 let probing = backoff.wait > Duration::ZERO
                     && state
                         .moves
-                        .iter()
+                        .values()
                         .filter(|moved| now.duration_since(moved.since) < MOVE_HOLD_INTERVAL)
                         .map(|moved| moved.plan)
                         .chain(state.pending.values().map(|pending| pending.plan))
@@ -1768,7 +1835,9 @@ where
             return;
         }
         if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus) {
-            self.send_local_rebalance(
+            // A probe the inbox refused expires the coordinator's move after
+            // `PROBE_TIMEOUT`.
+            let _: bool = self.send_local_rebalance(
                 self.rebalance_partition_shard(header.namespace),
                 if header.kind == PrimaryRebalanceKind::SourceProbe {
                     LocalRebalance::Capture(header)
@@ -1940,10 +2009,22 @@ where
             {
                 return;
             }
-            if header.ready == 0 {
+            if header.ready == 0 || !self.target_still_ready(&state, consensus, header.replica, now)
+            {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             }
+            let Some(source) = state
+                .pending
+                .get(&namespace)
+                .filter(|pending| self.planned_view_current(&pending.plan))
+                .and_then(|pending| {
+                    self.partition_primary_node(header.namespace, pending.plan.view)
+                })
+            else {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            };
             let Some(pending) = state.pending.get_mut(&namespace) else {
                 return;
             };
@@ -1951,23 +2032,56 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
-            let (source, probe, view) = (
-                self.partition_primary_node(pending.probe.namespace, pending.plan.view),
-                pending.probe,
-                pending.plan.view,
-            );
-            state.granted.push((namespace, view, now));
-            (source, probe)
+            let grant = pending.probe;
+            state.grants.record(CededView::from(&grant), now);
+            (source, grant)
         };
-        let Some(source) = outgoing.0 else {
-            return;
-        };
-        if !self.send_rebalance(source, outgoing.1, &[]).await {
-            self.primary_rebalance.borrow_mut().forget_unsent_grant(
-                IggyNamespace::from_raw(outgoing.1.namespace),
-                outgoing.1.nonce,
-            );
+        let (source, grant) = outgoing;
+        if !self.send_rebalance(source, grant, &[]).await {
+            self.primary_rebalance
+                .borrow_mut()
+                .forget_unsent_grant(&grant);
         }
+    }
+
+    /// Whether the view that `plan` takes the primary from still runs, as far
+    /// as reports show. A grant for a view that an election ended moves
+    /// nothing, and the watch of that move would blame its target.
+    fn planned_view_current(&self, plan: &PartitionPrimaryTransfer) -> bool {
+        self.plane
+            .metadata()
+            .partition_placement_view(plan.namespace, plan.created_revision)
+            .is_some_and(|current| CededView::from(&current) == CededView::from(plan))
+    }
+
+    /// Whether `target` is still fit for a primary after the round planned its
+    /// move. The tick drops the moves to a node that turned unready or lost a
+    /// primary, so what arrived since the last tick counts here too.
+    fn target_still_ready(
+        &self,
+        state: &PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        target: u8,
+        now: Instant,
+    ) -> bool {
+        let held_back = state
+            .backoffs
+            .get(usize::from(target))
+            .is_some_and(|backoff| backoff.blocks(now))
+            || state.lost_primaries.iter().any(|lost| lost.node == target);
+        if held_back {
+            return false;
+        }
+        if target == consensus.node_id() {
+            return self.may_lead_partitions()
+                && self.primary_lost_at_micros() <= state.own_loss_judged;
+        }
+        consensus
+            .members()
+            .member(target)
+            .and_then(|member| state.peers.get(usize::from(member)))
+            .and_then(|peer| peer.ready_at)
+            .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
     }
 
     /// The metadata primary's grant to hand a partition primary to its
@@ -1981,7 +2095,7 @@ where
         if header.replica != consensus.primary_node(header.view) || !consensus_ready(consensus) {
             return;
         }
-        self.send_local_rebalance(
+        let queued = self.send_local_rebalance(
             self.rebalance_partition_shard(header.namespace),
             LocalRebalance::Transfer {
                 namespace: IggyNamespace::from_raw(header.namespace),
@@ -1994,6 +2108,12 @@ where
                 },
             },
         );
+        // Another coordinator's move expires after `TRANSFER_TIMEOUT`.
+        if !queued && header.replica == consensus.node_id() {
+            self.primary_rebalance
+                .borrow_mut()
+                .forget_unsent_grant(&header);
+        }
     }
 
     pub(crate) async fn on_local_rebalance(&self, frame: LocalRebalance) {
@@ -2115,7 +2235,7 @@ where
         // status timeout. So the wait for each handoff has its own deadline.
         handed_off.retain(|(namespace, wait_until)| {
             now < *wait_until
-                && partitions.get_by_ns(namespace).is_some_and(|partition| {
+                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
                     let consensus = partition.consensus();
                     // A view change whose next primary went away cannot end
                     // before the status timeout.
@@ -2126,20 +2246,10 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = partitions
-            .namespaces()
-            .filter_map(|namespace| partitions.get_by_ns(namespace))
-            .filter(|partition| {
-                partition.primary_transfer_pending()
-                    || partition.consensus().view_change_in_flight()
-            })
-            .count();
         // Only a member that answered since the pass began, out of storage recovery, takes a handoff.
         let heard = |namespace: &IggyNamespace| answered.get(namespace).copied().unwrap_or(0);
         let waiting = remaining.iter().any(|namespace| {
-            partitions.get_by_ns(namespace).is_some_and(|partition| {
+            partitions.peek_by_ns(namespace).is_some_and(|partition| {
                 let consensus = partition.consensus();
                 ticks
                     < began_at
@@ -2150,6 +2260,20 @@ where
         if waiting {
             return;
         }
+        // Every view change of the shard that still runs loads the I/O lane,
+        // whoever started it.
+        let mut inflight = if remaining.is_empty() {
+            0
+        } else {
+            partitions
+                .namespaces()
+                .filter_map(|namespace| partitions.peek_by_ns(namespace))
+                .filter(|partition| {
+                    partition.primary_transfer_pending()
+                        || partition.consensus().view_change_in_flight()
+                })
+                .count()
+        };
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
@@ -2158,7 +2282,7 @@ where
                 return;
             }
             let _: Option<IggyNamespace> = remaining.pop();
-            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+            let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
             let consensus = partition.consensus();
@@ -2180,7 +2304,9 @@ where
                 expires_at,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partition.defer_primary_transfer(request)
+                && partitions
+                    .get_mut_by_ns(&namespace)
+                    .is_some_and(|source| source.defer_primary_transfer(request))
             {
                 given[usize::from(target)] += 1;
                 started += 1;
@@ -2243,13 +2369,14 @@ where
             .unwrap_or_else(|| self.partition_shards.shard_for(&namespace))
     }
 
-    fn send_local_rebalance(&self, shard: u16, frame: LocalRebalance) {
+    /// Returns false when the frame did not reach the inbox of `shard`.
+    fn send_local_rebalance(&self, shard: u16, frame: LocalRebalance) -> bool {
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             self.metrics.record_frame_drop(
                 crate::metrics::frame_drop_variant::PRIMARY_REBALANCE,
                 crate::metrics::frame_drop_reason::UNROUTABLE,
             );
-            return;
+            return false;
         };
         // Every phase is bounded by a coordinator deadline; a full inbox
         // abandons this attempt without retaining another queue of work.
@@ -2260,7 +2387,9 @@ where
                 crate::metrics::frame_drop_variant::PRIMARY_REBALANCE,
                 crate::coordinator::classify_try_send_err(&error),
             );
+            return false;
         }
+        true
     }
 
     fn credit_backup_freshness(
@@ -2367,8 +2496,8 @@ where
         opened
     }
 
-    /// Returns false when the frame did not leave this node. `statuses` rides
-    /// only on a metadata probe or reply.
+    /// Returns false when the frame did not leave this node, or did not reach
+    /// its own inbox. `statuses` rides only on a metadata probe or reply.
     async fn send_rebalance(
         &self,
         target: u8,
@@ -2414,8 +2543,7 @@ where
                 });
         }
         if target == header.replica {
-            self.send_local_rebalance(0, LocalRebalance::Wire(header));
-            return true;
+            return self.send_local_rebalance(0, LocalRebalance::Wire(header));
         }
         let body = encode_status_entries(statuses);
         let size = HEADER_SIZE + body.len();
@@ -2511,14 +2639,38 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     probation: bool,
 ) -> bool {
     let consensus = partition.consensus();
-    let now = consensus.message_bus().monotonic_now();
     partition_history_ready(partition, probe)
         && partition.repair().is_none()
         && consensus.commit_min() >= probe.commit
         && consensus.commit_min() == consensus.commit_max()
-        && partition.catch_up.steady_for(now, STABLE_INTERVAL)
-        && (!probation || partition.catch_up.under_traffic_for(now, STABLE_INTERVAL))
+        && partition_kept_up(partition, probation)
         && !partition.history_is_busy()
+}
+
+/// Whether this backup may take the primary of `partition` when its primary
+/// gives it up. It must hold every op that it knows is committed. Under
+/// traffic, the heartbeat that asks also brings commits that the I/O lane has
+/// yet to apply, so those do not count against it.
+fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probation: bool,
+) -> bool {
+    partition_log_ready(partition)
+        && partition.repair().is_none()
+        && partition.held_through() >= partition.consensus().commit_max()
+        && partition_kept_up(partition, probation)
+}
+
+/// Whether this replica of `partition` kept up with its commit point for
+/// `STABLE_INTERVAL`, and on a node on primary `probation` also applied
+/// commits throughout it.
+fn partition_kept_up<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probation: bool,
+) -> bool {
+    let now = partition.consensus().message_bus().monotonic_now();
+    partition.catch_up.steady_for(now, STABLE_INTERVAL)
+        && (!probation || partition.catch_up.under_traffic_for(now, STABLE_INTERVAL))
 }
 
 fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(
@@ -2528,7 +2680,15 @@ fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(
     partition.created_revision() == probe.created_revision
         && partition.consensus().configuration_epoch() == probe.configuration_epoch
         && partition.consensus().view() == probe.partition_view
-        && consensus_ready(partition.consensus())
+        && partition_log_ready(partition)
+}
+
+/// Whether this replica of `partition` could lead its group with the log it
+/// has: it is in normal status, and no transfer of its history runs or waits.
+fn partition_log_ready<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+) -> bool {
+    consensus_ready(partition.consensus())
         && partition.fatal().is_none()
         && !partition.requires_state_transfer()
         && partition.transfer().is_none()

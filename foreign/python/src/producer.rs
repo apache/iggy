@@ -834,6 +834,11 @@ fn opaque_stub_default(py: Python<'_>) -> Bound<'_, PyAny> {
 }
 
 async fn shutdown(inner: Arc<RwLock<Option<RustIggyProducer>>>) -> PyResult<()> {
+    // A send that waits for buffer space keeps its read guard until a retried
+    // write gives the space back, so the retries end before the write lock.
+    if let Some(producer) = inner.read().await.as_ref() {
+        producer.end_write_retries();
+    }
     // Exclusive access must span consuming shutdown so another close waits for
     // completion and no send can observe a producer being closed underneath it.
     let mut producer = inner.write().await;

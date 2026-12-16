@@ -24,13 +24,13 @@
 use super::*;
 use crate::gcs::json::encode_crc32c;
 use crate::gcs::{GcsAuth, GcsConfig};
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
-use crate::store::ObjectStore;
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
+use crate::layout::KeyLayout;
+use crate::store::{ObjectStore, PutOptions};
 
 const TO: &str = "dc-b/peers/dc-a/00000000000000000000-00000000000000000019.log";
-const ENCODED_TO: &str = "dc-b%2Fpeers%2Fdc-a%2F00000000000000000000-00000000000000000019.log";
-const LEN: u64 = 12;
-const CRC32C: u32 = 0xdead_beef;
+/// The bytes of each source.
+const SOURCE: &[u8] = b"source";
 
 fn store(endpoint: &str) -> GcsStore {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -42,120 +42,212 @@ fn store(endpoint: &str) -> GcsStore {
     .unwrap()
 }
 
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
-}
-
 fn sources(count: usize) -> Vec<ComposeSource> {
     (0..count)
         .map(|at| ComposeSource {
             key: format!("dc-b/peers/dc-a/{at:020}.log"),
-            size: 6,
-            crc32c: u32::try_from(at).unwrap(),
+            size: SOURCE.len() as u64,
+            crc32c: crc32c::crc32c(SOURCE),
         })
         .collect()
 }
 
-fn composed(size: u64, crc32c: u32) -> Answer {
-    let body = format!(
-        r#"{{"name":"{TO}","size":"{size}","generation":"7",
-            "timeCreated":"2026-12-15T10:00:00Z","crc32c":"{}"}}"#,
-        encode_crc32c(crc32c)
-    );
-    (200, Vec::new(), body.into_bytes())
+/// One upload in parts that joins `sources` into [`TO`], which hold
+/// [`SOURCE`] back to back.
+async fn join(store: &GcsStore, sources: &[ComposeSource]) -> Result<(), ObjectStoreError> {
+    let joined = SOURCE.repeat(sources.len());
+    let options = PutOptions {
+        crc32c: Some(crc32c::crc32c(&joined)),
+        ..PutOptions::default()
+    };
+    let layout = KeyLayout::new("dc-b").unwrap();
+    let upload = store.begin_parts(TO, &options, &layout).await?;
+    let mut parts = Vec::new();
+    for (number, part) in (1..).zip(store.compose_parts(sources)?) {
+        parts.push(store.copy_part(&upload, number, part).await?);
+    }
+    store
+        .complete_parts(&upload, &parts, &options, joined.len() as u64)
+        .await
 }
 
-fn compose_path() -> String {
-    format!("/storage/v1/b/dc-b/o/{ENCODED_TO}/compose")
+/// The name of the object that `request` composes.
+fn composes_into(request: &Recorded) -> String {
+    let encoded = request
+        .target
+        .strip_prefix("/storage/v1/b/dc-b/o/")
+        .and_then(|rest| rest.strip_suffix("/compose"))
+        .unwrap();
+    percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .unwrap()
+        .into_owned()
 }
 
+fn source_objects(request: &Recorded) -> serde_json::Value {
+    let mut body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    body["sourceObjects"].take()
+}
+
+fn object(name: &str, generation: u64, size: usize, crc32c: u32) -> Answer {
+    let body = serde_json::json!({
+        "name": name,
+        "size": size.to_string(),
+        "generation": generation.to_string(),
+        "timeCreated": "2026-12-15T10:00:00Z",
+        "crc32c": encode_crc32c(crc32c),
+    });
+    (200, Vec::new(), body.to_string().into_bytes())
+}
+
+/// The store composes two sources into generation 7, and that into
+/// generation 8 of [`TO`].
+fn composed(request: &Recorded) -> Answer {
+    let name = composes_into(request);
+    let generation = if name == TO { 8 } else { 7 };
+    let joined = SOURCE.repeat(2);
+    object(&name, generation, joined.len(), crc32c::crc32c(&joined))
+}
+
+fn error_answer(status: u16, reason: &str) -> Answer {
+    let body = serde_json::json!({
+        "error": { "code": status, "message": "m", "errors": [{ "reason": reason }] },
+    });
+    (status, Vec::new(), body.to_string().into_bytes())
+}
+
+/// The emulator of these tests is no endpoint of Google, which an overwrite
+/// does not need: it has no condition that could be ignored.
 #[test]
-fn given_sources_of_the_bucket_when_composing_should_join_them_in_order_at_their_current_generation()
+fn given_sources_of_the_bucket_when_composing_should_publish_the_generation_it_checked_under_a_temporary_key()
  {
-    let fake = Recorder::start(|_| composed(LEN, CRC32C));
+    let fake = Recorder::start(composed);
     let store = store(&fake.endpoint);
 
-    run(store.compose(&sources(2), TO, LEN, CRC32C)).unwrap();
+    run(join(&store, &sources(2))).unwrap();
 
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0].method, "POST");
+    let [into_temporary, into_object] = fake.requests().try_into().unwrap();
+    assert_eq!(into_temporary.method, "POST");
+    let temporary = composes_into(&into_temporary);
+    let (_, number) = KeyLayout::new("dc-b")
+        .unwrap()
+        .parse_upload_part_key(&temporary)
+        .expect("a key that the sweep of abandoned uploads takes");
+    assert_eq!(number, 1);
     assert_eq!(
-        requests[0].target,
-        compose_path(),
-        "no condition: it replaces"
-    );
-    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(
-        body["sourceObjects"],
+        source_objects(&into_temporary),
         serde_json::json!([
             { "name": "dc-b/peers/dc-a/00000000000000000000.log" },
             { "name": "dc-b/peers/dc-a/00000000000000000001.log" },
         ])
     );
+    assert_eq!(composes_into(&into_object), TO, "no condition: it replaces");
+    assert_eq!(
+        source_objects(&into_object),
+        serde_json::json!([{ "name": temporary, "generation": "7" }])
+    );
 }
 
-/// A compose checks nothing itself, so a composite of other bytes is
-/// deleted at the generation the store reported.
+/// A source can be damaged after the copy manifest listed it, and another
+/// primary can have published the object since.
 #[test]
-fn given_a_composite_of_another_crc32c_or_size_when_composing_should_delete_it_and_fail() {
-    // Two sources come back with another size, one with another CRC32C.
-    fn answers(request: &Recorded) -> Answer {
-        if request.method == "DELETE" {
-            return (204, Vec::new(), Vec::new());
-        }
-        if request.body.windows(5).any(|window| window == b"00001") {
-            composed(LEN + 1, CRC32C)
-        } else {
-            composed(LEN, CRC32C ^ 1)
-        }
-    }
-    for count in [1, 2] {
-        let fake = Recorder::start(answers);
+fn given_a_composite_of_another_crc32c_or_size_when_composing_should_never_touch_the_object() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |request| object(&composes_into(request), 7, 12, 99),
+        |request| {
+            let crc32c = crc32c::crc32c(&SOURCE.repeat(2));
+            object(&composes_into(request), 7, 13, crc32c)
+        },
+    ];
+    for answer in answers {
+        let fake = Recorder::start(answer);
         let store = store(&fake.endpoint);
 
-        let refused = run(store.compose(&sources(count), TO, LEN, CRC32C));
+        let refused = run(join(&store, &sources(2)));
 
         assert!(
             matches!(refused, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
             "{refused:?}"
         );
-        let requests = fake.requests();
-        assert_eq!(requests.len(), 2, "{requests:?}");
-        assert_eq!(requests[1].method, "DELETE");
-        assert_eq!(
-            requests[1].target,
-            format!("/storage/v1/b/dc-b/o/{ENCODED_TO}?generation=7")
-        );
+        let [only] = fake.requests().try_into().unwrap();
+        assert_ne!(composes_into(&only), TO);
     }
 }
 
 #[test]
-fn given_more_sources_than_one_compose_takes_when_composing_should_send_nothing() {
-    let fake = Recorder::start(|_| composed(LEN, CRC32C));
-    let store = store(&fake.endpoint);
+fn given_more_sources_than_one_compose_takes_when_composing_should_refuse() {
+    let store = store("http://localhost:4443");
+    let most = sources(MAX_COMPOSE_SOURCES as usize);
+    let more = sources(most.len() + 1);
 
-    let refused = run(store.compose(&sources(MAX_COMPOSE_SOURCES as usize + 1), TO, LEN, CRC32C));
-
-    assert!(
-        matches!(refused, Err(ObjectStoreError::Unsupported(_))),
-        "{refused:?}"
-    );
-    assert!(fake.requests().is_empty());
+    assert_eq!(store.compose_parts(&most).unwrap(), [&most[..]]);
+    for refused in [&more[..], &[]] {
+        assert!(matches!(
+            store.compose_parts(refused),
+            Err(ObjectStoreError::Unsupported(_))
+        ));
+    }
 }
 
 #[test]
 fn given_a_source_that_is_gone_when_composing_should_find_nothing() {
-    let fake = Recorder::start(|_| {
-        let body = br#"{"error":{"code":404,"message":"m","errors":[{"reason":"notFound"}]}}"#;
-        (404, Vec::new(), body.to_vec())
-    });
+    let fake = Recorder::start(|_| error_answer(404, "notFound"));
     let store = store(&fake.endpoint);
 
-    let refused = run(store.compose(&sources(2), TO, LEN, CRC32C));
+    let refused = run(join(&store, &sources(2)));
 
     assert!(
         matches!(refused, Err(ObjectStoreError::NotFound { .. })),
         "{refused:?}"
     );
+}
+
+/// The copy pass then takes the bytes from the peer, where a transient error
+/// would have it compose again and again.
+#[test]
+fn given_a_store_that_does_not_implement_the_compose_when_composing_should_be_unsupported() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |_| error_answer(501, ""),
+        |_| error_answer(400, "notImplemented"),
+    ];
+    for answer in answers {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let refused = run(join(&store, &sources(2)));
+
+        assert!(
+            matches!(refused, Err(ObjectStoreError::Unsupported(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
+}
+
+/// The generation in such an answer is one of the other object, so neither a
+/// publish nor a delete may name it.
+#[test]
+fn given_an_answer_about_another_object_when_composing_should_be_malformed_and_send_no_more() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |_| object("dc-b/other", 7, 12, 99),
+        |request| {
+            if composes_into(request) == TO {
+                object("dc-b/other", 8, 12, 99)
+            } else {
+                composed(request)
+            }
+        },
+    ];
+    for (answer, sent) in answers.into_iter().zip([1, 2]) {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let refused = run(join(&store, &sources(2)));
+
+        assert!(
+            matches!(refused, Err(ObjectStoreError::Malformed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fake.requests().len(), sent);
+    }
 }

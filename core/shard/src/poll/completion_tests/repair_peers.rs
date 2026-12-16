@@ -17,7 +17,9 @@
 
 use super::*;
 use iggy_binary_protocol::PrepareProgressHeader;
+use message_bus::SendError;
 use partitions::PRIMARY_FLOW_ANSWER_TICKS;
+use std::cell::Cell;
 
 /// Long enough that no sweep arms before a test drives the debounce down.
 const DEBOUNCE_TICKS: u32 = 1_000;
@@ -34,10 +36,23 @@ fn gap_stopped_backup(
     namespace: IggyNamespace,
     commit_max: u64,
 ) -> (CompletionTestShard, SentFrames) {
+    gap_stopped_backup_on(namespace, commit_max, Rc::default())
+}
+
+/// [`gap_stopped_backup`] on a bus that refuses every replica frame while
+/// `refusing` is set.
+fn gap_stopped_backup_on(
+    namespace: IggyNamespace,
+    commit_max: u64,
+    refusing: Rc<Cell<bool>>,
+) -> (CompletionTestShard, SentFrames) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&sent);
     bus.set_replica_forward_fn(Box::new(move |peer, _, frame| {
+        if refusing.get() {
+            return Err(SendError::ReplicaNotConnected(peer));
+        }
         captured.borrow_mut().push((peer, frame));
         Ok(())
     }));
@@ -398,6 +413,28 @@ async fn given_a_backup_that_answered_the_probe_of_its_primary_when_its_gap_stop
     );
 }
 
+/// An answer that never left told the primary nothing to replay, so the
+/// backup repairs the gap itself, even after an earlier answer that left.
+#[compio::test]
+async fn given_a_probe_answer_the_bus_refused_when_its_gap_stops_should_arm_repair_at_once() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let refusing = Rc::new(Cell::new(false));
+    let (owner, sent) = gap_stopped_backup_on(namespace, 5, Rc::clone(&refusing));
+    answer_primary_probe(&owner, namespace).await;
+    refusing.set(true);
+    answer_primary_probe(&owner, namespace).await;
+    refusing.set(false);
+    let answered_at = owner.ticks();
+
+    let (armed_at, _) =
+        tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
+
+    assert!(
+        armed_at < answered_at + PRIMARY_FLOW_ANSWER_TICKS,
+        "armed at tick {armed_at}, answered at tick {answered_at}"
+    );
+}
+
 #[compio::test]
 async fn given_an_open_repair_when_the_backup_answers_the_probe_of_its_primary_should_not_ask_again_until_the_answer_ages()
  {
@@ -477,8 +514,17 @@ async fn requests_after_a_repair_round(
     if answer_probe {
         answer_primary_probe(&owner, namespace).await;
     }
-    let repair_done = Message::<RepairRangeReplyHeader>::new(size_of::<RepairRangeReplyHeader>())
-        .transmute_header(|_, header: &mut RepairRangeReplyHeader| {
+
+    owner.on_repair_range_reply(&round_done(namespace)).await;
+
+    drain_prepare_requests(&sent)
+}
+
+/// The `RepairDone` that ends the round of [`backup_in_a_repair_round`] at
+/// `ROUND_CHUNK_LAST`.
+fn round_done(namespace: IggyNamespace) -> Message<RepairRangeReplyHeader> {
+    Message::<RepairRangeReplyHeader>::new(size_of::<RepairRangeReplyHeader>()).transmute_header(
+        |_, header: &mut RepairRangeReplyHeader| {
             header.command = Command::RepairDone;
             header.size = u32::try_from(size_of::<RepairRangeReplyHeader>()).unwrap();
             header.group = namespace.inner();
@@ -487,11 +533,49 @@ async fn requests_after_a_repair_round(
             header.nonce = ROUND_NONCE;
             header.op = ROUND_CHUNK_LAST;
             header.seal();
-        });
+        },
+    )
+}
 
-    owner.on_repair_range_reply(&repair_done).await;
+/// The next chunk of a round is a request of its own, so its answer wait
+/// counts from when it left, and a chunk that answers late lengthens the wait
+/// of the stall retry.
+#[compio::test]
+async fn given_a_repair_round_that_ends_when_the_next_chunk_answers_late_should_wait_longer_before_asking_again()
+ {
+    const WAITED_TICKS: u32 = 50;
+    const RETRY_TICKS: u32 = 1_000;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = backup_in_a_repair_round(namespace, 1..=ROUND_CHUNK_LAST).await;
+    let partitions = owner.plane.partitions();
+    let answered = |partitions: &IggyPartitions<_>| {
+        partitions
+            .get_mut_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .note_repair_answer();
+    };
+    answered(partitions);
 
-    drain_prepare_requests(&sent)
+    owner.on_repair_range_reply(&round_done(namespace)).await;
+    assert_eq!(
+        drain_prepare_requests(&sent),
+        vec![(ROUND_PEER, ROUND_CHUNK_LAST + 1, ROUND_TO_OP)]
+    );
+    let partition = partitions
+        .get_mut_by_ns(&namespace)
+        .expect("the fixture registers the partition");
+    for _ in 0..WAITED_TICKS {
+        partition.age_repair_request();
+    }
+    answered(partitions);
+
+    assert_eq!(
+        partitions
+            .get_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .repair_answer_wait_ticks(RETRY_TICKS),
+        2 * WAITED_TICKS
+    );
 }
 
 #[compio::test]

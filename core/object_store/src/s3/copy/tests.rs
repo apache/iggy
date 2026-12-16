@@ -25,7 +25,7 @@ use chrono::TimeZone;
 
 use super::*;
 use crate::error::ErrorClass;
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::s3::sigv4::Credentials;
 use crate::s3::{S3Config, UrlStyle, encode_crc32c};
 
@@ -64,10 +64,6 @@ fn source(endpoint: &str) -> CopySource {
         endpoint: endpoint.to_owned(),
         bucket: "dc-a".to_owned(),
     }
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 fn copied(_: &Recorded) -> Answer {
