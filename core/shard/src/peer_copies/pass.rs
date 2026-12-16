@@ -828,7 +828,7 @@ impl CopyPass {
         outcome.held = Some(held);
         let stopped = {
             let watch = pin!(self.watch_removal(own, &clock, token));
-            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, token));
+            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, token));
             match future::select(watch, changes).await {
                 Either::Left((stopped, _)) => Some(stopped),
                 Either::Right(((), _)) => None,
@@ -858,6 +858,7 @@ impl CopyPass {
         vanished: &[ManifestSegment],
         peer: Option<Rc<dyn PeerReads>>,
         outcome: &mut CopyPassOutcome,
+        clock: &PassClock<'_>,
         token: &TierScopeToken,
     ) {
         if let Err(error) = self.unlist(own, vanished, outcome, token).await {
@@ -872,7 +873,7 @@ impl CopyPass {
             return;
         }
         if let Some(peer) = peer
-            && let Err(error) = self.copy_missing(own, &*peer, outcome, token).await
+            && let Err(error) = self.copy_missing(own, &*peer, outcome, clock, token).await
         {
             outcome.error = Some(error);
         }
@@ -1188,6 +1189,7 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         outcome: &mut CopyPassOutcome,
+        clock: &PassClock<'_>,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let Some(held) = outcome.held.as_ref() else {
@@ -1254,7 +1256,7 @@ impl CopyPass {
             if stopped.is_none() {
                 // The copies go on meanwhile: one that only a poll moves
                 // holds its slots until then.
-                let listed = pin!(self.list_copied(own, &stored, outcome, token));
+                let listed = pin!(self.list_copied(own, &stored, outcome, clock, token));
                 if let Err(error) = while_copying(listed, &mut copies, &mut ended).await {
                     stopped = Some(error);
                     halt.set();
@@ -1313,6 +1315,7 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         copied: &[&ManifestSegment],
         outcome: &mut CopyPassOutcome,
+        clock: &PassClock<'_>,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let Some(held) = outcome.held.as_ref() else {
@@ -1335,8 +1338,11 @@ impl CopyPass {
         let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
         self.store_manifest(own, next, outcome, token).await?;
         outcome.copied_segments += copied.len();
+        // The grace starts as they leave the copy, long after a pass began
+        // whose copies waited for their slots.
+        let left_at = clock.now();
         for key in replaced_keys {
-            outcome.queue(key, self.now);
+            outcome.queue(key, left_at);
         }
         Ok(())
     }

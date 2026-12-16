@@ -704,3 +704,30 @@ fn given_a_log_that_still_probes_when_its_index_was_copied_should_not_hold_the_i
     assert!(outcome.is_none(), "the .log waits");
     assert_eq!(own.manifest(), Some(listing(vec![merged])));
 }
+
+#[test]
+fn given_a_join_that_waits_when_its_segment_is_listed_should_start_the_grace_of_the_sources_then() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 0, 19, SegmentObject::Log));
+    let clock = Rc::new(TestClock::default());
+    let started_at = 10 * HOUR + 1;
+    let mut pass = Pass::after(&first, listing(vec![merged]), started_at).copy_pass();
+    pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+    let scope = TierScope::new();
+    let token = scope.token();
+    let mut run = pass.run(&own, Some(unheld(peer)), &token).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none(), "the join waits");
+    let waited = Duration::from_mins(2);
+    clock.pass(waited);
+
+    let outcome = poll_to_end(run).expect("the pass ends");
+
+    assert_eq!(outcome.composed_segments, 1);
+    let left_at = started_at + u64::try_from(waited.as_micros()).unwrap();
+    for source in keys_of(&[(0, 9), (10, 19)]) {
+        let pending = outcome.pending.iter().find(|pending| pending.key == source);
+        assert_eq!(pending.map(|pending| pending.since), Some(left_at));
+    }
+}
