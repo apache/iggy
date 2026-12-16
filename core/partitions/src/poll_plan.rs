@@ -982,6 +982,8 @@ struct DiskWalk {
     max_selected_bytes: usize,
     selected_bytes: usize,
     retained_bytes: usize,
+    /// Allocation reserved for a direct copy until its fragments are selected.
+    prepaid: usize,
     /// Set only after a match, so a limited walk always has a prefix to serve.
     limited: bool,
     /// Byte offset into the segment being walked; reset at each boundary.
@@ -1044,7 +1046,11 @@ impl DiskWalk {
         // chunk can share storage, including a compacted sparse selection.
         let charge = charge_allocations(added)
             .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
-        if permit.is_some_and(|permit| !permit.try_grow(charge, false)) {
+        let prepaid = std::mem::take(&mut self.prepaid);
+        if permit.is_some_and(|permit| {
+            permit.shrink_by(prepaid.saturating_sub(charge) as u64);
+            !permit.try_grow(charge.saturating_sub(prepaid), false)
+        }) {
             // Keep the paid prefix. For a first match, return immediately
             // so the owner can pack it without another suspension.
             if previous_match.0 > 0 {
@@ -1075,6 +1081,7 @@ impl DiskWalk {
             max_selected_bytes: usize::MAX,
             selected_bytes: 0,
             retained_bytes: 0,
+            prepaid: 0,
             limited: false,
             #[cfg(feature = "poll-diagnostics")]
             requested_bytes: 0,
@@ -1415,6 +1422,9 @@ impl DiskReadPlan {
                 }
                 len = len.min(room);
             }
+            if let Err(stop) = self.reserve_chunk(bytes, len, walk, permit.as_deref_mut()) {
+                return stop;
+            }
             let chunk = match self.read_chunk(bytes, len, query, walk).await {
                 Ok(chunk) => chunk,
                 // Same fail-closed reason as a failed open.
@@ -1505,6 +1515,34 @@ impl DiskReadPlan {
             walk.position += consumed as u64;
         }
         SegmentWalk::Done
+    }
+
+    // A direct cache hit holds both the source blocks and an aligned
+    // destination across yields. Charge the latter to the immediate poll.
+    fn reserve_chunk(
+        &self,
+        source: &SegmentBytes<'_>,
+        len: usize,
+        walk: &mut DiskWalk,
+        permit: Option<&mut BytePermit>,
+    ) -> Result<(), SegmentWalk> {
+        let (Some(permit), SegmentBytes::File(..)) = (permit, source) else {
+            return Ok(());
+        };
+        if len <= REPLY_COPY_STRIDE || self.disk_io != DiskIo::Direct {
+            return Ok(());
+        }
+        let allocation = Frozen::<MESSAGE_ALIGN>::allocation_size(len)
+            .ok_or(SegmentWalk::Faulted(DiskFault::Unreadable))?;
+        if permit.try_grow(allocation, walk.matched == 0) {
+            walk.prepaid = allocation;
+            Ok(())
+        } else if walk.matched == 0 {
+            Err(SegmentWalk::Faulted(DiskFault::Retryable))
+        } else {
+            walk.limited = true;
+            Err(SegmentWalk::Limited)
+        }
     }
 
     /// Open `segment` where the plan says its bytes are.
@@ -1986,7 +2024,10 @@ impl DiskReadPlan {
                 walk.requested_bytes += len as u64;
                 walk.chunk_reads += 1;
             }
-            match file.read(position, len, next, poll_offset).await {
+            match file
+                .read_with_reservation(position, len, next, poll_offset, walk.prepaid)
+                .await
+            {
                 Err(DiskFault::Retryable) if retries > 0 => {
                     retries -= 1;
                     compio::time::sleep(Duration::from_millis(10)).await;

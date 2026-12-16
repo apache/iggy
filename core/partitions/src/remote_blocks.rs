@@ -1266,7 +1266,7 @@ enum BlockSource<'a> {
 struct HeldBlocks {
     first: u64,
     blocks: Vec<Bytes>,
-    _permit: Option<BytePermit>,
+    permit: Option<BytePermit>,
 }
 
 impl ReadCache {
@@ -1371,7 +1371,7 @@ impl ReadCache {
         Ok(Some(HeldBlocks {
             first,
             blocks,
-            _permit: Some(permit),
+            permit: Some(permit),
         }))
     }
 

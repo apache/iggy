@@ -30,8 +30,8 @@ use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use tracing::warn;
 
 use super::{
-    AheadFetch, BlockSender, BlockSource, FetchKind, Flight, NextSegment, OWN_STORE, ObjectId,
-    ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
+    AheadFetch, BlockSender, BlockSource, FetchKind, Flight, HeldBlocks, NextSegment, OWN_STORE,
+    ObjectId, ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
 };
 use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, REPLY_COPY_STRIDE};
 use crate::remote_segments::ReadPolicy;
@@ -143,6 +143,18 @@ impl LocalFile {
         next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
     ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+        self.read_with_reservation(offset, length, next, poll_offset, 0)
+            .await
+    }
+
+    pub(crate) async fn read_with_reservation(
+        &self,
+        offset: u64,
+        length: usize,
+        next: Option<NextSegment<'_>>,
+        poll_offset: Option<u64>,
+        prepaid: usize,
+    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
         let Some(Cached {
             cache,
             prefix,
@@ -186,6 +198,7 @@ impl LocalFile {
             if let Some(mut held) = cache
                 .blocks(reading, object, source, &range, next, poll_offset)
                 .await?
+                && held.reserve_copy(length, prepaid)?
             {
                 let _tail_permit = if cached_end < end {
                     let tail =
@@ -240,6 +253,21 @@ impl LocalFile {
         for index in blocks {
             held.remove(&object.block(index, cache.block_bytes));
         }
+    }
+}
+
+impl HeldBlocks {
+    // Cover any destination bytes the caller has not reserved before the
+    // copy yields. Never wait for room while holding hits.
+    fn reserve_copy(&mut self, length: usize, prepaid: usize) -> Result<bool, DiskFault> {
+        if length <= REPLY_COPY_STRIDE {
+            return Ok(true);
+        }
+        let bytes = Frozen::<BLOCK_SIZE>::allocation_size(length).ok_or(DiskFault::Unreadable)?;
+        Ok(self
+            .permit
+            .as_mut()
+            .is_some_and(|permit| permit.try_grow(bytes.saturating_sub(prepaid), true)))
     }
 }
 

@@ -540,7 +540,11 @@ async fn a_wide_local_hit_yields_and_reserves_blocks_until_the_last_copy() {
     let mut hit = Box::pin(file.read_range(0, 2 * BLOCK_LEN));
     assert!(futures::poll!(hit.as_mut()).is_pending());
     let metrics = cache.take_metrics();
-    assert_eq!(metrics.block_bytes_in_flight, 2 * BLOCK);
+    let destination = Frozen::<BLOCK_SIZE>::allocation_size(2 * BLOCK_LEN).unwrap();
+    assert_eq!(
+        metrics.block_bytes_in_flight,
+        2 * BLOCK + destination as u64
+    );
     assert_eq!(metrics.cache_hit_bytes, 2 * BLOCK);
     file.forget(0, 2 * BLOCK_LEN);
     assert_eq!(hit.await.unwrap().as_slice(), &bytes[..]);

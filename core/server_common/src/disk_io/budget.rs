@@ -174,13 +174,18 @@ impl BytePermit {
 
     /// Release excess bytes once a copy no longer needs its sources.
     pub fn shrink_to(&mut self, bytes: usize) {
-        let next = bytes as u64;
-        if next < self.bytes {
+        self.shrink_by(self.bytes.saturating_sub(bytes as u64));
+    }
+
+    /// Return the unused part of a read without releasing its earlier selections.
+    pub fn shrink_by(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        if bytes != 0 {
             if let Some(share) = &self.read_share {
-                share.release(self.bytes - next);
+                share.release(bytes);
             }
-            self.budget.release(self.bytes - next);
-            self.bytes = next;
+            self.budget.release(bytes);
+            self.bytes -= bytes;
         }
     }
 }

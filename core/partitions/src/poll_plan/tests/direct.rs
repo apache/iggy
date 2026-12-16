@@ -167,6 +167,72 @@ async fn direct_poll_forgets_bad_blocks_and_applies_a_changed_topic_limit() {
 }
 
 #[compio::test]
+async fn given_a_large_cache_hit_when_copying_should_charge_the_destination_once() {
+    let directory = tempfile::tempdir().unwrap();
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    let record = disk_batch(u32::try_from(DISK_POLL_CHUNK_MAX).unwrap(), 0);
+    std::fs::write(directory.path().join("00000000000000000000.log"), &record).unwrap();
+    std::fs::write(
+        directory.path().join("00000000000000000000.index"),
+        IggyIndexCache::serialize(&IggyIndex::new(0, 0, 0)),
+    )
+    .unwrap();
+    let cache = ReadCache::new(ReadCacheSettings {
+        cache_bytes: 2 * record.len(),
+        ..CACHE
+    });
+    let state = SealedSegmentHandle::default();
+    state.tracked.set(true);
+    let poll = || {
+        let mut plan = deferred_disk_poll(directory.path(), record.len(), 1);
+        let PollTier::Disk { disk, .. } = &mut plan.tier else {
+            unreachable!();
+        };
+        disk.disk_io = DiskIo::Direct;
+        disk.cache = Some(Rc::clone(&cache));
+        disk.object_prefix = Some(crate::object_prefix(IggyNamespace::new(1, 1, 0), 0));
+        disk.segments[0].sealed = true;
+        disk.segments[0].read_state = Rc::clone(&state);
+        plan
+    };
+    assert_eq!(poll().execute().await.message_count(), 1);
+    assert!(cache.take_metrics().cached_bytes >= record.len() as u64);
+
+    let head = reply::header_charge().unwrap();
+    let allocation = Frozen::<MESSAGE_ALIGN>::allocation_size(record.len()).unwrap();
+    let budget = ByteBudget::new((head + allocation + MESSAGE_ALIGN) as u64);
+    let busy = budget.try_acquire(allocation).unwrap();
+    let plan = poll();
+    let mut permit = plan.reserve_snapshot(&budget).unwrap();
+    assert!(matches!(
+        plan.execute_immediate(&mut permit).await.checked(),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    assert_eq!(cache.take_metrics().local_block_hits, 0);
+    drop((busy, permit));
+
+    let plan = poll();
+    let mut permit = plan.reserve_snapshot(&budget).unwrap();
+    let mut read = Box::pin(plan.execute_immediate(&mut permit));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert!(cache.take_metrics().local_block_hits > 0);
+    let first =
+        Frozen::<MESSAGE_ALIGN>::allocation_size(usize::try_from(DISK_POLL_CHUNK_MAX).unwrap())
+            .unwrap();
+    assert_eq!(budget.used(), (head + first) as u64);
+    let result = read.await;
+    assert!(budget.used() >= (head + allocation) as u64);
+    assert!(!result.truncated());
+    assert_eq!(result.message_count(), 1);
+    let reply = result.reserve_reply(permit).unwrap().finish().await;
+    assert_eq!(reply.fragments[0].as_slice(), record);
+    drop(reply);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
 async fn immediate_reply_packs_only_when_borrowing_would_exceed_the_budget() {
     let source: Frozen<4096> = Owned::copy_from_slice(&vec![7; 1 << 20]).into();
     let budget = ByteBudget::new(3 * MESSAGE_ALIGN as u64);
