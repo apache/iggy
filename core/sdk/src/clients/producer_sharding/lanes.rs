@@ -413,8 +413,9 @@ async fn write<C: ProducerCoreBackend>(
     start: Start,
     err_sender: &flume::Sender<ErrorCtx>,
 ) -> WriteEnd {
-    let lengths: Vec<usize> = batches
+    let lengths_behind: Vec<usize> = batches
         .iter()
+        .skip(1)
         .map(|numbered| numbered.batch.inner.messages.len())
         .collect();
     let mut messages = Vec::new();
@@ -457,9 +458,15 @@ async fn write<C: ProducerCoreBackend>(
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
-            for (numbered, length) in batches.iter_mut().zip(lengths).rev() {
+            let mut behind = batches.iter_mut();
+            let oldest = behind.next();
+            for (numbered, length) in behind.zip(lengths_behind).rev() {
                 let kept = unwritten.len().saturating_sub(length);
                 numbered.batch.inner.messages = unwritten.split_off(kept);
+                numbered.batch.transforms = transforms;
+            }
+            if let Some(numbered) = oldest {
+                numbered.batch.inner.messages = unwritten;
                 numbered.batch.transforms = transforms;
             }
             WriteEnd::Missing { batches, error }
