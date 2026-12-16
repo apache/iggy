@@ -497,6 +497,20 @@ pub struct PassProgress {
     on_stored: Option<Box<dyn Fn() -> bool>>,
     /// Such a frame waits in the inbox.
     told: Cell<bool>,
+    /// Here and not in the copies, which a pass that stops early drops.
+    counts: RefCell<CopyCounts>,
+}
+
+/// What the copies of a pass did so far.
+#[derive(Default)]
+struct CopyCounts {
+    /// The bytes of the objects they stored.
+    bytes: u64,
+    server_side_objects: usize,
+    server_side_bytes: u64,
+    /// The objects they streamed, by why they were.
+    streamed: BTreeMap<CopyFallback, usize>,
+    refused: Option<CopyFallback>,
 }
 
 impl PassProgress {
@@ -575,15 +589,13 @@ pub struct CopyPassOutcome {
 }
 
 impl CopyPassOutcome {
-    /// Count what the copy of one segment did.
-    fn count(&mut self, copied: &CopiedSegment) {
-        self.copied_bytes += copied.bytes;
-        self.server_side_objects += copied.server_side_objects;
-        self.server_side_bytes += copied.server_side_bytes;
-        for fallback in &copied.streamed {
-            *self.streamed.entry(*fallback).or_default() += 1;
-        }
-        self.refused = self.refused.or(copied.refused);
+    /// Take what the copies of the pass did.
+    fn count(&mut self, counts: CopyCounts) {
+        self.copied_bytes = counts.bytes;
+        self.server_side_objects = counts.server_side_objects;
+        self.server_side_bytes = counts.server_side_bytes;
+        self.streamed = counts.streamed;
+        self.refused = counts.refused;
     }
 
     /// Queue `key` for deletion at `now`, once.
@@ -784,6 +796,7 @@ impl CopyPass {
                 Err(_) => Some(Stopped::Cancelled),
             }
         };
+        outcome.count(self.progress.counts.take());
         outcome.removal_checked_at = self.progress.checked().or(self.removal_checked_at);
         if let Some(stopped) = stopped {
             outcome.stop(&stopped);
@@ -1197,11 +1210,11 @@ impl CopyPass {
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
             .map(|segment| async move {
-                let mut copied = CopiedSegment::default();
+                let mut sent = false;
                 let result = self
-                    .copy_segment(own, peer, segment, &mut copied, halt, token)
+                    .copy_segment(own, peer, segment, &mut sent, halt, token)
                     .await;
-                (segment, copied, result)
+                (segment, sent, result)
             })
             .collect();
         let mut first_error = None;
@@ -1220,12 +1233,11 @@ impl CopyPass {
                 ended.push(next);
             }
             let mut stored = Vec::new();
-            for (segment, copied, result) in mem::take(&mut ended) {
-                outcome.count(&copied);
+            for (segment, sent, result) in mem::take(&mut ended) {
                 match result {
                     Ok(()) => stored.push(segment),
                     Err(error) => {
-                        if copied.sent {
+                        if sent {
                             self.queue_objects(segment, outcome);
                         }
                         // A copy that the stop cut short did not fail.
@@ -1292,14 +1304,15 @@ impl CopyPass {
         }
     }
 
-    /// Copy the `.index` and then the `.log` of `segment`, counting what it
-    /// did in `copied`, until `halt` is set.
+    /// Copy the `.index` and then the `.log` of `segment`, until `halt` is
+    /// set. `sent` is set once a copy of one of them was sent, so both of its
+    /// keys may hold an object.
     async fn copy_segment(
         &self,
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         segment: &ManifestSegment,
-        copied: &mut CopiedSegment,
+        sent: &mut bool,
         halt: &Halt,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -1329,10 +1342,10 @@ impl CopyPass {
                 crc32c,
             };
             // A copy that fails may have stored its object.
-            copied.sent = true;
-            self.copy_object(own, peer, &copied_key, &mut claim, copied, halt, token)
+            *sent = true;
+            self.copy_object(own, peer, &copied_key, &mut claim, halt, token)
                 .await?;
-            copied.bytes += size;
+            self.progress.counts.borrow_mut().bytes += size;
         }
         Ok(())
     }
@@ -1341,17 +1354,12 @@ impl CopyPass {
     /// streamed through this node otherwise. `claim` holds the right to
     /// probe that an earlier object of the segment took, and keeps it until
     /// a copy with a CRC32C settles the probe.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a struct of them would live for this one call"
-    )]
     async fn copy_object<'s>(
         &'s self,
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
-        copied: &mut CopiedSegment,
         halt: &Halt,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -1378,8 +1386,9 @@ impl CopyPass {
                                     side.probe.copies();
                                     *claim = None;
                                 }
-                                copied.server_side_objects += 1;
-                                copied.server_side_bytes += object.size;
+                                let mut counts = self.progress.counts.borrow_mut();
+                                counts.server_side_objects += 1;
+                                counts.server_side_bytes += object.size;
                                 return Ok(());
                             }
                             Some(fallback) => {
@@ -1388,7 +1397,7 @@ impl CopyPass {
                                     self.now,
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
-                                    copied.refused = Some(fallback);
+                                    self.progress.counts.borrow_mut().refused = Some(fallback);
                                 }
                                 *claim = None;
                                 fallback
@@ -1407,7 +1416,8 @@ impl CopyPass {
         let gate = halt.gate(None);
         let put = own.put(object.to, body, object.crc32c, &gate.admits, token);
         halt.or_start(&gate, put).await.map_err(failed)?;
-        copied.streamed.push(fallback);
+        let mut counts = self.progress.counts.borrow_mut();
+        *counts.streamed.entry(fallback).or_default() += 1;
         Ok(())
     }
 
@@ -1760,21 +1770,6 @@ impl Halt {
 
 fn halted() -> ObjectStoreError {
     ObjectStoreError::Unavailable("the pass stopped".to_owned())
-}
-
-/// What the copy of one segment did, for the outcome of its pass.
-#[derive(Debug, Default)]
-struct CopiedSegment {
-    /// The bytes of the objects it stored.
-    bytes: u64,
-    server_side_objects: usize,
-    server_side_bytes: u64,
-    /// Why each object it streamed was.
-    streamed: Vec<CopyFallback>,
-    refused: Option<CopyFallback>,
-    /// A copy of one of its objects was sent, so both of its keys may hold
-    /// an object.
-    sent: bool,
 }
 
 /// One object that a pass copies: its key in the peer's store and in the

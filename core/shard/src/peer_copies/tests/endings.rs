@@ -350,3 +350,43 @@ fn given_a_held_copy_when_its_first_check_answers_past_the_bound_should_hold_it_
     assert_eq!(outcome.held, None);
     assert_eq!(outcome.removal_checked_at, Some(checked_at));
 }
+
+/// The `.index` is stored, and the `.log` still copies as the pass ends.
+#[test]
+fn given_a_log_that_copies_when_its_pass_is_cancelled_should_count_the_index_and_the_refusal() {
+    for denied in [false, true] {
+        let peer = peer_with(&[(0, 9)]);
+        let own = server_side_bucket(&peer);
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 0, 9, SegmentObject::Log));
+        if denied {
+            *own.denied_copy.borrow_mut() = Some(key(&copy_root(), 0, 9, SegmentObject::Index));
+        }
+        let pass = Pass {
+            server_side: server_side_with(&answered_probe(&peer), admitted()),
+            ..Pass::of(manifest(None, &[(0, 9)]))
+        }
+        .copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        let index_len = index_bytes(0).len() as u64;
+        assert_eq!(outcome.copied_segments, 0);
+        assert_eq!(outcome.copied_bytes, index_len);
+        let (inside, streamed, refused) = if denied {
+            let streamed = BTreeMap::from([(CopyFallback::Denied, 1)]);
+            ((0, 0), streamed, Some(CopyFallback::Denied))
+        } else {
+            ((1, index_len), BTreeMap::new(), None)
+        };
+        assert_eq!(
+            (outcome.server_side_objects, outcome.server_side_bytes),
+            inside
+        );
+        assert_eq!(outcome.streamed, streamed);
+        assert_eq!(outcome.refused, refused);
+    }
+}
