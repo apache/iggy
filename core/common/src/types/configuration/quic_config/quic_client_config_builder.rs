@@ -23,7 +23,7 @@ use crate::{
 /// Builder for the QUIC client configuration.
 ///
 /// Allows configuring the QUIC client with custom settings or using defaults:
-/// - `client_address`: Default is "127.0.0.1:0" (binds to any available port).
+/// - `client_address`: Default is "127.0.0.1:0" (binds to any address and port that reach the server).
 /// - `server_address`: Default is "127.0.0.1:8080".
 /// - `server_name`: Default is "localhost".
 /// - `auto_login`: Default is `AutoLogin::Disabled`.
@@ -49,7 +49,7 @@ impl QuicClientConfigBuilder {
         Self::default()
     }
 
-    /// Sets the client address. Defaults to "127.0.0.1:0".
+    /// Sets the client address. The default "127.0.0.1:0" stands for any address and port.
     #[must_use]
     pub fn with_client_address(mut self, client_address: String) -> Self {
         self.config.client_address = client_address;

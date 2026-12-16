@@ -1135,7 +1135,8 @@ segments built inside this cluster's store from the copies of their sources
 those copied from the peer instead (`geo_peer_compose_fallbacks_total`), the
 passes that stopped early
 (`geo_peer_copy_failures_total`), the segments served from the peer because
-their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+they waited 30 seconds for their copy
+(`geo_peer_copy_exposed_segments_total`), the copied
 objects it deleted
 (`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
 (`geo_peer_copy_behind_segments`).
@@ -1174,8 +1175,9 @@ The server never writes to a peer's store. Each shard reads a peer through a
 store that refuses every put, conditional create and delete before the request
 leaves the node. Read-only credentials are therefore enough. Each shard runs
 one tier service per peer, with the timeouts and job caps of
-`[tiered_storage]`. A slow peer takes no job slot of this cluster's store or of
-another peer.
+`[tiered_storage]`. A slow peer takes no job slot of another peer, and one of
+this cluster's store only while a copy of `keep_copy` streams through the node,
+see [Following peer manifests](#following-peer-manifests).
 
 When the node starts, shard 0 reads each peer's store identity object,
 `<prefix>/meta/identity`. After that it reads the object every minute. While the node
@@ -1399,10 +1401,15 @@ manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
-The listings and reads go to the peer's own tier service, in its
-housekeeping class, and the reads of the copies that `keep_copy` makes in its
-class of peer copies. A slow or unreachable peer therefore takes no job slot of
-this cluster's store, and none that a poll of a shadow partition waits for.
+The listings and the reads of the manifests go to the peer's own tier service,
+in its housekeeping class. A slow or unreachable peer therefore holds none of
+them in a job slot of this cluster's store, nor in one that a poll of a shadow
+partition waits for. The copies that `keep_copy` makes are different. One that
+streams through the node holds a slot of `[tiered_storage.jobs] peer_copies` in
+the peer's service while it reads, and a slot of `jobs.uploads` in the service
+of this cluster's store while it puts what it reads. While a peer answers
+slowly, such copies can hold every upload slot of a shard, and the shard's own
+segment uploads wait for them.
 After a listing that fails, the node waits twice as long before the next
 one, up to a minute.
 

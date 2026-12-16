@@ -447,6 +447,19 @@ impl GcsStore {
         Err(self.failure(status, &error, &Subject::Upload(key)))
     }
 
+    /// The live generation of the object under `key`.
+    async fn live_object(&self, key: &str) -> Result<ObjectResource, ObjectStoreError> {
+        let url = self.object_url(key);
+        let response = self
+            .send(Method::GET, &url, &[], cyper::Body::empty())
+            .await?;
+        if !response.status().is_success() {
+            let (status, error) = read_failure(response).await;
+            return Err(self.failure(status, &error, &Subject::Object(key)));
+        }
+        json::parse_object(&response.bytes().await.map_err(transport)?)
+    }
+
     /// Deletes version `generation` of the object under `key` for good, also
     /// on a bucket that keeps noncurrent versions. A missing version counts
     /// as deleted.
@@ -547,7 +560,7 @@ impl GcsStore {
     /// Composes `sources`, each pinned to its generation when it names one,
     /// into the object under `destination`, with `mode` as its condition. An
     /// answer about another object says nothing about this one. An error
-    /// names `subject`.
+    /// names `subject`, but for a missing source, which it names itself.
     async fn compose_into(
         &self,
         destination: &str,
@@ -568,10 +581,20 @@ impl GcsStore {
             .await?;
         if !response.status().is_success() {
             let (status, error) = read_failure(response).await;
-            return Err(if not_implemented(status, &error) {
-                ObjectStoreError::Unsupported(format!("composes: {}", detail(status, &error)))
+            if not_implemented(status, &error) {
+                return Err(ObjectStoreError::Unsupported(format!(
+                    "composes: {}",
+                    detail(status, &error)
+                )));
+            }
+            let failure = self.failure(status, &error, &Subject::Object(subject));
+            return Err(if matches!(failure, ObjectStoreError::NotFound { .. }) {
+                ObjectStoreError::NotFound {
+                    key: missing_source(sources, &error)
+                        .unwrap_or_else(|| format!("a source of {subject}")),
+                }
             } else {
-                self.failure(status, &error, &Subject::Object(subject))
+                failure
             });
         }
         let composed = json::parse_object(&response.bytes().await.map_err(transport)?)?;
@@ -727,19 +750,7 @@ impl ObjectStore for GcsStore {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         validate_key(key)?;
-        let response = self
-            .send(
-                Method::GET,
-                &self.object_url(key),
-                &[],
-                cyper::Body::empty(),
-            )
-            .await?;
-        if !response.status().is_success() {
-            let (status, error) = read_failure(response).await;
-            return Err(self.failure(status, &error, &Subject::Object(key)));
-        }
-        json::parse_object(&response.bytes().await.map_err(transport)?)?.meta()
+        self.live_object(key).await?.meta()
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -973,6 +984,20 @@ impl ObjectStore for GcsStore {
                 key,
             )
             .await?;
+        // An answer without a CRC32C proves no mismatch, and a manifest may
+        // name the key already, so only a read of this generation decides.
+        let published = if published.crc32c.is_some() {
+            published
+        } else {
+            let live = self.live_object(key).await?;
+            if live.generation != published.generation || live.crc32c.is_none() {
+                return Err(ObjectStoreError::Unavailable(format!(
+                    "no CRC32C of generation {} of {key:?} to check",
+                    published.generation
+                )));
+            }
+            live
+        };
         // One checked source composes into the same bytes, so a mismatch here
         // is a fault of the store, and the object goes.
         if !holds(&published, len, expected)? {
@@ -1331,6 +1356,17 @@ fn names_a_digest_mismatch(message: &str) -> bool {
         .iter()
         .any(|word| message.contains(word));
     digest && differs
+}
+
+/// The source of a compose that the message of a 404 names. The longest
+/// match, since one key can hold another.
+fn missing_source(sources: &[(String, Option<u64>)], error: &ErrorBody) -> Option<String> {
+    sources
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| error.message.contains(name.as_str()))
+        .max_by_key(|name| name.len())
+        .cloned()
 }
 
 /// Whether the store refused a call that it does not implement.

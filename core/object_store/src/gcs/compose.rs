@@ -36,12 +36,17 @@ impl GcsStore {
         sources: &[ComposeSource],
     ) -> Result<StoredPart, ObjectStoreError> {
         let mut named = Vec::with_capacity(sources.len());
-        let mut len = 0;
+        let mut len: u64 = 0;
         let mut crc32c = 0;
         for source in sources {
             validate_key(&source.key)?;
             named.push((source.key.clone(), None));
-            len += source.size;
+            len = len.checked_add(source.size).ok_or_else(|| {
+                ObjectStoreError::InvalidRequest(format!(
+                    "the sources of {:?} are too large together",
+                    upload.key
+                ))
+            })?;
             let source_len = usize::try_from(source.size).unwrap_or(usize::MAX);
             crc32c = crc32c::crc32c_combine(crc32c, source.crc32c, source_len);
         }

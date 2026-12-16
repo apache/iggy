@@ -25,7 +25,8 @@ use std::str::FromStr;
 /// Configuration for the QUIC client.
 #[derive(Debug, Clone)]
 pub struct QuicClientConfig {
-    /// The address to bind the QUIC client to.
+    /// The address to bind the QUIC client to. The default value `127.0.0.1:0` stands for any
+    /// address and port of the address family of the server, and any other value binds as given.
     pub client_address: String,
     /// The address of the QUIC server to connect to, or the addresses of several nodes of one cluster separated by
     /// commas. The client signs in on the first node that answers. While another node follows, it

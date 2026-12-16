@@ -22,12 +22,20 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use iggy_object_store::{
-    ComposeSource, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions, StoredPart,
-    compose_unsupported,
+    ComposeSource, ErrorClass, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions,
+    StoredPart, compose_unsupported, validate_key,
 };
 use message_bus::MessageBus;
+use server_common::yield_to_reactor;
 
 use super::TierStore;
+
+/// How long a store that does not implement composes is not asked again.
+pub(in crate::tier_service) const REFUSAL_RETRY: Duration = Duration::from_mins(15);
+
+/// The CRC32Cs of sources combined between two yields to the shard's other
+/// tasks.
+const CRC32CS_PER_STRIDE: usize = 64;
 
 /// A compose, as each of its attempts sends it.
 pub(super) struct Compose<'a> {
@@ -46,8 +54,8 @@ where
     B: MessageBus + Clone + Unpin + 'static,
 {
     /// The compose of `sources` into `to`, checked as far as it can be
-    /// without a request.
-    pub(super) fn plan_compose<'a>(
+    /// without a request. The CRC32Cs come last, as they take the longest.
+    pub(super) async fn plan_compose<'a>(
         &'a self,
         sources: &'a [ComposeSource],
         to: &'a str,
@@ -55,8 +63,18 @@ where
         crc32c: u32,
     ) -> Result<Compose<'a>, ObjectStoreError> {
         let layout = self.layout.as_ref().ok_or_else(compose_unsupported)?;
+        validate_key(to)?;
+        for source in sources {
+            validate_key(&source.key)?;
+        }
         let parts = self.provider.compose_parts(sources)?;
-        if sources.iter().map(|source| source.size).sum::<u64>() != len {
+        if self.composes_refused() {
+            return Err(compose_unsupported());
+        }
+        let size = sources
+            .iter()
+            .try_fold(0_u64, |size, source| size.checked_add(source.size));
+        if size != Some(len) || combined_crc32c(sources).await != crc32c {
             return Err(ObjectStoreError::ChecksumMismatch { key: to.to_owned() });
         }
         Ok(Compose {
@@ -71,11 +89,19 @@ where
         })
     }
 
+    fn composes_refused(&self) -> bool {
+        self.composes_refused_at.get().is_some_and(|refused_at| {
+            let since = self.bus.monotonic_micros().saturating_sub(refused_at);
+            Duration::from_micros(since) < REFUSAL_RETRY
+        })
+    }
+
     /// One upload in parts of `compose`, from its begin to its object,
-    /// aborted when it ends without it or runs out of time. It stays within
-    /// [`PartsPolicy::deadline`], which the sweep of abandoned uploads
-    /// counts on. `admits` decides before each request, except for those that
-    /// remove what the upload kept.
+    /// aborted when it ends without it or runs out of time. Each request has
+    /// a timeout of its own, since the part copies may wait for each other's
+    /// slots, and all of them stay within [`PartsPolicy::deadline`], which
+    /// the sweep of abandoned uploads counts on. `admits` decides before each
+    /// request, except for those that remove what the upload kept.
     ///
     /// [`PartsPolicy::deadline`]: super::PartsPolicy::deadline
     pub(super) async fn compose_attempt(
@@ -84,33 +110,30 @@ where
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
         admits()?;
-        let timeout = self
-            .policy
-            .parts
-            .deadline
-            .unwrap_or(Duration::MAX)
-            .min(self.copy_timeout(compose.len));
+        let deadline = self.policy.parts.deadline;
         // Counted from before the store answers with the upload, so the
         // sweep never counts more.
         let begun_at = self.bus.monotonic_micros();
         let upload = self
             .bounded_by(
                 "BEGIN",
-                timeout.min(self.policy.request_timeout),
+                deadline.map_or(self.policy.request_timeout, |deadline| {
+                    deadline.min(self.policy.request_timeout)
+                }),
                 self.provider
                     .begin_parts(compose.to, &compose.options, compose.layout),
             )
             .await?;
-        let since_begin = self.bus.monotonic_micros().saturating_sub(begun_at);
-        let left = timeout.saturating_sub(Duration::from_micros(since_begin));
         let failed = RefCell::new(None);
-        let ended = self
-            .bounded_by(
-                "COMPOSE",
-                left,
-                self.copies_and_completion(&upload, compose, &failed, admits),
-            )
-            .await;
+        let work = self.copies_and_completion(&upload, compose, &failed, admits);
+        let ended = match deadline {
+            None => work.await,
+            Some(deadline) => {
+                let since_begin = self.bus.monotonic_micros().saturating_sub(begun_at);
+                let left = deadline.saturating_sub(Duration::from_micros(since_begin));
+                self.bounded_by("COMPOSE", left, work).await
+            }
+        };
         // A part copy that failed decides, also when another one then ran
         // out of time.
         let composed = failed.take().map_or(ended, Err);
@@ -123,7 +146,8 @@ where
         composed
     }
 
-    /// The first part copy that fails goes to `failed`. No other is sent
+    /// The first part copy that fails goes to `failed`, unless one fails for
+    /// good after another that a retry could end. No other part is sent
     /// after it, and those already sent run to their end: the store copies a
     /// part on when its request is dropped, and can keep it past the abort.
     async fn copies_and_completion(
@@ -140,11 +164,25 @@ where
                     return Ok(None);
                 }
                 let copied = match admits() {
-                    Ok(()) => self.provider.copy_part(upload, number, sources).await,
+                    Ok(()) => {
+                        let len = sources.iter().map(|source| source.size).sum();
+                        self.bounded_by(
+                            "COPY PART",
+                            self.copy_timeout(len),
+                            self.provider.copy_part(upload, number, sources),
+                        )
+                        .await
+                    }
                     Err(refused) => Err(refused),
                 };
                 copied.map(Some).or_else(|error| {
-                    let _: &mut ObjectStoreError = failed.borrow_mut().get_or_insert(error);
+                    let mut failed = failed.borrow_mut();
+                    if failed
+                        .as_ref()
+                        .is_none_or(|earlier| is_transient(earlier) && !is_transient(&error))
+                    {
+                        *failed = Some(error);
+                    }
                     Ok(None)
                 })
             });
@@ -154,20 +192,84 @@ where
         }
         let parts: Vec<StoredPart> = stored.into_iter().flatten().collect();
         admits()?;
-        self.provider
-            .complete_parts(upload, &parts, &compose.options, compose.len)
-            .await
-            .map_err(|error| {
-                // The completion reads no source, so it misses the upload or
-                // a part of it, and another upload can do.
-                if matches!(error, ObjectStoreError::NotFound { .. }) {
-                    ObjectStoreError::Unavailable(format!(
-                        "the store lost the upload of {:?}",
-                        compose.to
-                    ))
-                } else {
-                    error
-                }
-            })
+        self.bounded_by(
+            "COMPLETE",
+            self.copy_timeout(compose.len),
+            self.provider
+                .complete_parts(upload, &parts, &compose.options, compose.len),
+        )
+        .await
+        .map_err(|error| {
+            // No source is at fault here, unlike in a refused part copy.
+            if matches!(error, ObjectStoreError::Unsupported(_)) {
+                self.composes_refused_at
+                    .set(Some(self.bus.monotonic_micros()));
+            }
+            // The completion reads no source, so it misses the upload or
+            // a part of it, and another upload can do.
+            if matches!(error, ObjectStoreError::NotFound { .. }) {
+                ObjectStoreError::Unavailable(format!(
+                    "the store lost the upload of {:?}",
+                    compose.to
+                ))
+            } else {
+                error
+            }
+        })
+    }
+}
+
+/// The CRC32C of the bytes of `sources` back to back.
+async fn combined_crc32c(sources: &[ComposeSource]) -> u32 {
+    let mut combined = 0;
+    for (at, stride) in sources.chunks(CRC32CS_PER_STRIDE).enumerate() {
+        if at > 0 {
+            yield_to_reactor().await;
+        }
+        for source in stride {
+            let len = usize::try_from(source.size).unwrap_or(usize::MAX);
+            combined = crc32c::crc32c_combine(combined, source.crc32c, len);
+        }
+    }
+    combined
+}
+
+/// Whether another attempt at a compose can end `error`. A mismatch comes
+/// from the sources, so none can.
+fn is_transient(error: &ObjectStoreError) -> bool {
+    error.class() == ErrorClass::Transient
+        && !matches!(error, ObjectStoreError::ChecksumMismatch { .. })
+}
+
+/// On the compio runtime, whose timer [`yield_to_reactor`] needs.
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use super::*;
+
+    #[compio::test]
+    async fn given_many_sources_when_combining_their_crc32cs_should_yield_between_strides() {
+        let count = CRC32CS_PER_STRIDE * 3;
+        let sources = vec![
+            ComposeSource {
+                key: "a/b".to_owned(),
+                size: 2,
+                crc32c: crc32c::crc32c(b"ab"),
+            };
+            count
+        ];
+        let mut combined = std::pin::pin!(combined_crc32c(&sources));
+        let mut waits = 0;
+
+        let crc32c = std::future::poll_fn(|context| {
+            let polled = combined.as_mut().poll(context);
+            waits += usize::from(polled.is_pending());
+            polled
+        })
+        .await;
+
+        assert_eq!(crc32c, crc32c::crc32c(&b"ab".repeat(count)));
+        assert!(waits >= 2, "{waits}");
     }
 }

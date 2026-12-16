@@ -21,9 +21,11 @@ use iggy_object_store::{TierExecutor, TierJobClass, TierJobRequest, TierScope};
 use metadata::AppliedFrontier;
 
 use super::parts::{
-    in_parts, large, layout, parts_counted, parts_policy, parts_provider, parts_store, parts_writer,
+    in_parts, large, layout, parts_counted, parts_policy, parts_provider, parts_store,
+    parts_store_with, parts_writer,
 };
 use super::*;
+use crate::tier_service::store::compose::REFUSAL_RETRY;
 use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
 
 const TO: &str = "peers/dc-a/merged.log";
@@ -114,13 +116,26 @@ fn given_sources_that_cannot_be_joined_when_composing_should_send_nothing() {
     let (bus, store) = parts_store();
     let (two, joined) = sources(store.provider(), 2);
 
-    let short = bus.run(store.compose(&two, TO, 1, crc32c::crc32c(&joined), &|| Ok(())));
+    let (len, crc32c) = (joined.len() as u64, crc32c::crc32c(&joined));
+    let mut wrapping = two.clone();
+    (wrapping[0].size, wrapping[1].size) = (u64::MAX, 1);
+    let mut invalid = two.clone();
+    invalid[1].key = "../other".to_owned();
+
+    for (sources, len, crc32c) in [(&two, 1, crc32c), (&two, len, 7), (&wrapping, 0, crc32c)] {
+        let mismatch = bus.run(store.compose(sources, TO, len, crc32c, &|| Ok(())));
+        assert!(
+            matches!(mismatch, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
+            "{mismatch:?}"
+        );
+    }
+    let refused = bus.run(store.compose(&invalid, TO, len, crc32c, &|| Ok(())));
     store.provider().limits.set(None);
-    let unsupported = bus.run(compose(&store, &two, &joined));
+    let unsupported = bus.run(store.compose(&two, TO, len, 7, &|| Ok(())));
 
     assert!(
-        matches!(short, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
-        "{short:?}"
+        matches!(refused, Err(ObjectStoreError::InvalidKey { .. })),
+        "{refused:?}"
     );
     assert!(
         matches!(unsupported, Err(ObjectStoreError::Unsupported(_))),
@@ -172,6 +187,78 @@ fn given_a_refusal_or_a_mismatch_when_composing_should_abort_the_upload_and_not_
 
         assert_eq!(refused.to_string(), error().to_string());
         assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+    }
+}
+
+/// Each compose would copy every part and abort before it falls back.
+#[test]
+fn given_a_store_that_does_not_complete_composes_when_composing_again_should_ask_it_only_later() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    let unsupported = || {
+        Script::of(Outcome::Refuse(|| {
+            ObjectStoreError::Unsupported("this request".to_owned())
+        }))
+    };
+    let provider = store.provider();
+    provider.part_scripts.borrow_mut().push_back(unsupported());
+    let about_a_source = bus.run(compose(&store, &sources, &joined));
+    assert!(
+        matches!(about_a_source, Err(ObjectStoreError::Unsupported(_))),
+        "{about_a_source:?}"
+    );
+    let asked = requests(provider);
+    provider
+        .complete_scripts
+        .borrow_mut()
+        .push_back(unsupported());
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    let sent = requests(store.provider());
+    assert!(
+        matches!(refused, Err(ObjectStoreError::Unsupported(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sent[0], asked[0] + 1, "the refusal of a source is not kept");
+    bus.run_for(REFUSAL_RETRY / 2);
+    let again = bus.run(compose(&store, &sources, &joined));
+    assert!(
+        matches!(again, Err(ObjectStoreError::Unsupported(_))),
+        "{again:?}"
+    );
+    assert_eq!(requests(store.provider()), sent);
+
+    bus.run_for(REFUSAL_RETRY / 2);
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+}
+
+/// The part copies run side by side, and the source that does not match
+/// never will.
+#[test]
+fn given_a_mismatch_beside_a_transient_failure_when_composing_should_return_the_mismatch() {
+    let mismatch: fn() -> ObjectStoreError = || ObjectStoreError::ChecksumMismatch {
+        key: "peers/dc-a/2.log".to_owned(),
+    };
+    for errors in [[lost, mismatch], [mismatch, lost]] {
+        let (bus, store) = parts_store();
+        let (sources, joined) = sources(store.provider(), 2);
+        let scripts = [FAST, FAST * 2]
+            .into_iter()
+            .zip(errors)
+            .map(|(answer_after, error)| Script {
+                answer_after,
+                ..Script::of(Outcome::Refuse(error))
+            });
+        store.provider().part_scripts.borrow_mut().extend(scripts);
+
+        let refused = bus.run(compose(&store, &sources, &joined)).unwrap_err();
+
+        assert!(
+            matches!(refused, ObjectStoreError::ChecksumMismatch { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(requests(store.provider()), [1, 2, 0, 1, 0]);
     }
 }
 
@@ -287,6 +374,79 @@ fn given_a_failed_part_copy_beside_one_that_never_answers_when_composing_should_
 
 /// A request timeout that an operator set higher than the deadline of the
 /// uploads in parts must not keep one alive when the sweep takes it.
+/// Each part copy stays within its own timeout, and all of them together
+/// run past it.
+#[test]
+fn given_one_part_slot_when_composing_slow_parts_should_time_each_request_on_its_own() {
+    let (bus, store) = parts_store_with(StoreCallPolicy {
+        parts: PartsPolicy {
+            in_flight: 1,
+            ..parts_policy().parts
+        },
+        ..parts_policy()
+    });
+    let (sources, joined) = sources(store.provider(), 4);
+    let slow = Script::commit_after(Duration::from_secs(20));
+    store.provider().part_scripts.borrow_mut().extend([slow; 4]);
+    store
+        .provider()
+        .complete_scripts
+        .borrow_mut()
+        .push_back(slow);
+
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+
+    assert_eq!(bus.now(), Duration::from_secs(20) * 5);
+    assert_eq!(requests(store.provider()), [1, 4, 1, 0, 1]);
+    assert_eq!(stored(&store, TO), joined);
+}
+
+#[test]
+fn given_a_completion_that_never_answers_when_composing_should_abort_the_upload_and_begin_another()
+{
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .complete_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Hang));
+
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+
+    assert_eq!(bus.now(), ATTEMPT + Duration::from_millis(100));
+    assert_eq!(requests(store.provider()), [2, 2, 2, 1, 1]);
+}
+
+#[test]
+fn given_part_copies_that_run_past_the_deadline_together_when_composing_should_abort_the_upload() {
+    const DEADLINE: Duration = Duration::from_secs(50);
+    let (bus, store) = parts_store_with(StoreCallPolicy {
+        max_attempts: 1,
+        parts: PartsPolicy {
+            in_flight: 1,
+            deadline: Some(DEADLINE),
+            ..parts_policy().parts
+        },
+        ..parts_policy()
+    });
+    let (sources, joined) = sources(store.provider(), 4);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .extend([Script::commit_after(Duration::from_secs(20)); 4]);
+
+    let late = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(late, Err(ObjectStoreError::Transport(_))),
+        "{late:?}"
+    );
+    assert_eq!(bus.now(), DEADLINE);
+    assert_eq!(requests(store.provider()), [1, 3, 0, 1, 0]);
+}
+
 #[test]
 fn given_a_deadline_below_the_request_timeout_when_composing_should_abort_each_upload_by_then() {
     const DEADLINE: Duration = Duration::from_mins(30);
@@ -418,6 +578,41 @@ fn given_a_gate_that_closes_between_attempts_when_composing_should_not_begin_ano
         matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason == "the pass halted"),
         "{refused:?}"
     );
+    assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
+/// The compose holds its job and the store writes of the node while it
+/// waits.
+#[test]
+fn given_a_gate_that_closes_while_a_retry_waits_when_composing_should_end_the_wait() {
+    let bus = VirtualBus::default();
+    let policy = StoreCallPolicy {
+        retry_delay: Duration::from_secs(5),
+        ..parts_policy()
+    };
+    let store = TierStore::new(parts_provider(&bus), bus.clone(), policy, parts_writer());
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(lost)));
+    let halts_at = Duration::from_millis(120);
+    let admits = || {
+        if bus.now() >= halts_at {
+            return Err(ObjectStoreError::Unavailable("the pass halted".to_owned()));
+        }
+        Ok(())
+    };
+
+    let len = joined.len() as u64;
+    let refused = bus.run(store.compose(&sources, TO, len, crc32c::crc32c(&joined), &admits));
+
+    assert!(
+        matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason == "the pass halted"),
+        "{refused:?}"
+    );
+    assert!(bus.now() < halts_at * 2, "{:?}", bus.now());
     assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
 }
 

@@ -85,9 +85,8 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// An error fails the batch without a send. The worker reports an
-    /// [`IggyError::ProducerSendFailed`] to the error callback with the messages of the batch in
-    /// place of its `failed` ones.
+    /// An error fails the batch without a send. The worker reports what
+    /// [`fail_unsent`](Self::fail_unsent) makes of it to the error callback.
     #[expect(
         unused_variables,
         reason = "the default names no partition, whatever the send"
@@ -147,6 +146,18 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
             Some(Arc::new(Partitioning::partition_id(partition_id))),
         );
         async { sent.await.map_err(PartitionSendError::Failed) }
+    }
+
+    /// The error of a `batch` that a worker never writes, with its messages as a failed send hands
+    /// them back. The default puts them in place of the `failed` ones of an
+    /// [`IggyError::ProducerSendFailed`]. A backend that transforms the messages of a send does the
+    /// same to these.
+    fn fail_unsent(
+        &self,
+        batch: PartitionBatch,
+        error: IggyError,
+    ) -> impl Future<Output = IggyError> + Send {
+        async { error_with_messages(error, batch.into_messages()) }
     }
 
     /// Ends the retries of background writes: a write that fails from now on reports its error
@@ -376,11 +387,31 @@ impl ProducerCore {
         if let Some(partition_id) = chunk.selected {
             partitioning = partitioning.with_selected(partition_id);
         }
-        let result = self
-            .try_send_messages(stream, topic, &mut partitioning, messages)
-            .await;
+        let result = if self.direct_config.is_none() && self.over_http().await? {
+            // Boxed, so a path that only HTTP takes does not grow the future of every send.
+            Box::pin(self.send_over_http(stream, topic, &mut partitioning, messages)).await
+        } else {
+            self.try_send_messages(stream, topic, &mut partitioning, messages)
+                .await
+        };
         chunk.transforms = partitioning.transforms();
         result
+    }
+
+    /// Sends one chunk of a background write over HTTP, where a request without an answer has no
+    /// deadline of its own. The outcome of one that still waits at the last deadline is unknown.
+    async fn send_over_http(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        tokio::select! {
+            biased;
+            sent = self.try_send_messages(stream, topic, partitioning, messages) => sent,
+            () = self.last_deadline() => Err(IggyError::TransientNotCommitted),
+        }
     }
 
     /// Sends one chunk with the producer section of its partition. See
@@ -565,6 +596,10 @@ impl ProducerCore {
         super::with_client!(self, client => client.select_send_partition(stream, topic, partitioning, fresh).await)
     }
 
+    async fn over_http(&self) -> Result<bool, IggyError> {
+        super::with_client!(self, client => Ok(client.is_http().await))
+    }
+
     /// Frees the lane of an uncertain chunk that this producer sends again.
     async fn abandon_operation(&self, op: u64) {
         let _: bool = self.uncertain_operations().remove(&op);
@@ -657,6 +692,19 @@ impl ProducerCore {
         Ok(())
     }
 
+    /// Does to the messages what the client layers after `transforms` would do in a send.
+    async fn transform_unsent(
+        &self,
+        transforms: SendTransforms,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        super::with_client!(self, client => {
+            let mut partitioning =
+                BinarySendPartitioning::new(&self.default_partitioning).with_transforms(transforms);
+            client.transform_messages(&mut partitioning, messages).await
+        })
+    }
+
     fn get_partitioning(
         &self,
         stream: &Identifier,
@@ -713,14 +761,7 @@ impl ProducerCore {
         sent: usize,
         committed: Vec<SendMessagesConfirmationResponse>,
     ) -> IggyError {
-        let uncertain = if matches!(
-            cause,
-            IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
-        ) {
-            sent
-        } else {
-            0
-        };
+        let uncertain = if leaves_unknown(&cause) { sent } else { 0 };
         IggyError::ProducerSendFailed {
             cause: Box::new(cause),
             failed: Arc::new(failed),
@@ -775,6 +816,20 @@ impl ProducerCoreBackend for ProducerCore {
     ) -> Result<SendMessagesResponse, PartitionSendError> {
         self.send_selected(stream, topic, batch, partitioning, Some(partition_id))
             .await
+    }
+
+    async fn fail_unsent(&self, batch: PartitionBatch, error: IggyError) -> IggyError {
+        let (mut messages, transforms) = batch.into_parts();
+        if transforms.is_none()
+            && let Err(failure) = self.encrypt_messages(&mut messages)
+        {
+            return self.make_failed_error(failure, messages, 0, Vec::new());
+        }
+        let transforms = transforms.unwrap_or_default();
+        match self.transform_unsent(transforms, &mut messages).await {
+            Ok(()) => error_with_messages(error, messages),
+            Err(failure) => self.make_failed_error(failure, messages, 0, Vec::new()),
+        }
     }
 
     fn end_write_retries(&self) {
@@ -890,7 +945,12 @@ impl ProducerCore {
                             error: self.make_failed_error(error, Vec::new(), 0, Vec::new()),
                         })
                     }
-                    Err(error) => {
+                    Err(mut error) => {
+                        // A batch that failed before the client took it still owes the transforms.
+                        if !leaves_unknown(&error) {
+                            let owed = self.transform_unsent(attempts.transforms, &mut msgs);
+                            error = owed.await.err().unwrap_or(error);
+                        }
                         let sent = msgs.len();
                         Err(self.make_failed_error(error, msgs, sent, Vec::new()).into())
                     }
@@ -952,7 +1012,8 @@ impl ProducerCore {
         *self.write_retries_ended.borrow()
     }
 
-    /// Returns one operation deadline after the retries end.
+    /// Returns one operation deadline after the retries end, or at the deadline in force when they
+    /// ended before the call.
     async fn last_deadline(&self) {
         let mut ended = self.write_retries_ended.subscribe();
         if ended.wait_for(|ended| *ended).await.is_ok() {
@@ -1013,6 +1074,14 @@ struct ChunkAttempts {
     selected: Option<u32>,
     /// What the client layers did to the messages in an earlier attempt.
     transforms: SendTransforms,
+}
+
+/// Whether a request that failed with `cause` may have been written.
+const fn leaves_unknown(cause: &IggyError) -> bool {
+    matches!(
+        cause,
+        IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
+    )
 }
 
 /// The pause before retry `retry` of a background write, as a request pauses between its
@@ -1726,7 +1795,8 @@ mod tests {
     use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
     use iggy_common::{
         Aes256GcmEncryptor, BatchProducer, Client, EncryptorKind, HttpClientConfig, Identifier,
-        IggyDuration, IggyError, IggyMessage, Partitioner, Partitioning, Sizeable, UserClient,
+        IggyDuration, IggyError, IggyMessage, PartitionContext, Partitioner, Partitioning,
+        PartitioningKind, Sizeable, UserClient,
     };
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};

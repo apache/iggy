@@ -884,6 +884,43 @@ async fn given_batches_behind_a_refusing_partition_when_only_the_retries_ended_s
 }
 
 #[tokio::test]
+async fn given_a_refusal_after_the_retries_ended_when_later_batches_come_should_hold_until_the_topic_order_ends()
+ {
+    let mut backend = GatedBackend::new(1, &[]);
+    backend.failing.insert(0, IggyError::TransientNotAccepted);
+    let backend = Arc::new(backend);
+    backend.end_write_retries();
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+    let one = || Arc::new(Identifier::numeric(1).unwrap());
+    let held = Arc::new(Destination::new(one(), one()));
+    let next = Arc::new(Destination::new(one(), one()));
+
+    for (payload, order) in [("a", &held), ("b", &held), ("c", &next)] {
+        let partitioning = Some(Partitioning::partition_id(0));
+        let batch = batch(Identifier::numeric(1).unwrap(), payload, partitioning);
+        shard
+            .send(ShardMessageWithPermit::in_order_of(
+                Arc::clone(order),
+                batch,
+                None,
+            ))
+            .await
+            .unwrap();
+        let failure = timeout(WAIT_MAX, failed.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.messages[0].payload, payload.as_bytes());
+    }
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        ["start p0 a", "failed p0 a", "start p0 c", "failed p0 c"]
+    );
+}
+
+#[tokio::test]
 async fn given_a_partition_with_an_unknown_outcome_when_the_worker_stops_should_write_balanced_batches_to_the_others()
  {
     let mut backend = GatedBackend::new(2, &[0, 1]);

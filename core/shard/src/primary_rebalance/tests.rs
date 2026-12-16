@@ -24,7 +24,7 @@
 )]
 
 use super::*;
-use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
+use crate::commit_batch::{QueuedCommit, encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
 use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
@@ -53,6 +53,7 @@ use std::cell::{Cell, RefCell};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 mod admission;

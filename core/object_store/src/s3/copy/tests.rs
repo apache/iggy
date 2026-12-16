@@ -188,7 +188,7 @@ fn given_a_result_without_a_crc32c_when_copying_should_take_it_from_a_head_of_th
 /// another way, and an outage stays transient.
 #[test]
 fn given_answers_to_a_copy_when_classifying_should_tell_a_refusal_from_an_outage() {
-    let cases: [(Answers, Expected); 9] = [
+    let cases: [(Answers, Expected); 11] = [
         (
             |_| error_answer(403, "AccessDenied"),
             |error| matches!(error, ObjectStoreError::Auth(_)),
@@ -220,6 +220,14 @@ fn given_answers_to_a_copy_when_classifying_should_tell_a_refusal_from_an_outage
         (
             |_| error_answer(200, "AccessDenied"),
             |error| matches!(error, ObjectStoreError::Auth(_)),
+        ),
+        (
+            |_| error_answer(403, "InvalidObjectState"),
+            |error| matches!(error, ObjectStoreError::Archived { key } if key == FROM),
+        ),
+        (
+            |_| error_answer(200, "InvalidObjectState"),
+            |error| matches!(error, ObjectStoreError::Archived { key } if key == FROM),
         ),
         (
             |_| {

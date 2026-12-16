@@ -389,7 +389,7 @@ fn halt_while_joining(joins: bool) {
     let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
     let reads = Rc::clone(&sizes) as Rc<dyn PeerReads>;
 
-    let outcome = block_on(pass.run(&own, Some(reads), &TierScope::new().token()));
+    let outcome = block_on(pass.run(&own, Some(reads), &PassScopes::default()));
 
     assert!(
         outcome
@@ -432,10 +432,9 @@ fn given_a_join_that_queues_when_a_version_fails_should_end_the_pass_without_it(
     *own.refuse.borrow_mut() = Some(format!("manifest-{:020}.bin", version + 1).leak());
     let wanted = listing(vec![merged, segment(30, 39)]);
     let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local())
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &scopes).boxed_local())
         .expect("the pass waited for a join that still queues");
 
     assert!(outcome.error.is_some());
@@ -468,7 +467,7 @@ async fn given_a_join_that_waits_for_the_only_copy_slot_when_its_pass_halts_shou
             }
         })
     };
-    let mut join = own.compose(&[], "joined", 0, 0, &admits, &token);
+    let mut join = own.compose(Vec::new(), "joined", 0, 0, &admits, &token);
     assert!(join.as_mut().now_or_never().is_none(), "no slot is free");
 
     let version = copy_root().manifest_version_key(&PREFIX, 1);
@@ -633,6 +632,169 @@ fn three_merges() -> (Rc<MemoryStore>, Bucket, CopyPassOutcome, PartitionManifes
     (peer, own, first, listing(merged))
 }
 
+/// The `.log` of the second merged segment still waits for its slot as the
+/// pass ends.
+#[test]
+fn given_a_join_that_queues_when_its_pass_is_cancelled_should_count_the_others() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 20, 39, SegmentObject::Log));
+        let others = wanted.segments[0].size + wanted.segments[2].size;
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        let expected = if joins {
+            (2, others, vec![])
+        } else {
+            (0, 0, vec![ComposeFallback::Unsupported; 2])
+        };
+        assert_eq!(
+            (
+                outcome.composed_segments,
+                outcome.composed_bytes,
+                outcome.compose_fallbacks
+            ),
+            expected
+        );
+    }
+}
+
+/// The joins end while the version that lists the first one is still stored,
+/// and the pass ends before it.
+#[test]
+fn given_a_version_that_waits_when_its_pass_is_cancelled_should_count_every_join() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        let (version, _) = own.current().unwrap();
+        *own.queued.borrow_mut() = Some(copy_root().manifest_version_key(&PREFIX, version + 1));
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        assert_eq!(own.current().map(|(stored, _)| stored), Some(version));
+        let (composed, fallbacks) = if joins {
+            (3, vec![])
+        } else {
+            (0, vec![ComposeFallback::Unsupported; 3])
+        };
+        assert_eq!(outcome.composed_segments, composed);
+        assert_eq!(outcome.compose_fallbacks, fallbacks);
+    }
+}
+
+/// The copy lacks (20, 29), so every segment that the proposed merge takes
+/// the place of is retired before that merge commits.
+#[test]
+fn given_a_larger_merge_that_is_not_committed_when_passing_should_keep_the_sources_until_it_is() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let held = &segments[..2];
+    let (peer, larger) = peer_with_merge(&segments, &segments);
+    let (_, smaller) = peer_with_merge(&[], held);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, held);
+    let wanted = listing(vec![larger]);
+    let committed = listing(vec![smaller, segment(20, 29)]);
+
+    let mut last = first;
+    for now in 1..=2 {
+        last = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&last, wanted.clone(), 10 * HOUR + now)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(last.error, None);
+        assert_eq!(last.copied_segments, 0);
+        assert_eq!(queued(&last), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, held)));
+    }
+
+    let after = Pass::after(&last, wanted.clone(), 10 * HOUR + 3).run(&own, Some(&peer));
+
+    assert_eq!(after.error, None);
+    assert_eq!(after.copied_segments, 1);
+    assert_eq!(queued(&after), keys_of(held));
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
+/// The shadow committed the merge, and read a manifest that trims the merged
+/// segment before the copy held it.
+#[test]
+fn given_a_trim_of_a_merged_segment_that_is_not_committed_when_passing_should_keep_its_sources() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let sources = &segments[..2];
+    for trim_commits in [true, false] {
+        let (peer, merged) = peer_with_merge(&segments, sources);
+        let own = joining_bucket();
+        let first = copied(&own, &peer, &segments);
+        let committed = listing(vec![merged, segment(20, 29)]);
+        let trimmed = manifest(Some(19), &[(20, 29)]);
+
+        let waits = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&first, trimmed.clone(), 10 * HOUR + 1)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(waits.error, None);
+        assert_eq!(queued(&waits), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, &segments)));
+
+        let next = if trim_commits { trimmed } else { committed };
+        let after = Pass::after(&waits, next.clone(), 10 * HOUR + 2).run(&own, Some(&peer));
+
+        assert_eq!(after.error, None);
+        assert_eq!(after.composed_segments, usize::from(!trim_commits));
+        assert_eq!(queued(&after), keys_of(sources));
+        assert_eq!(
+            own.manifest().map(|manifest| manifest.segments),
+            Some(next.segments)
+        );
+    }
+}
+
+/// The node stops serving the peer once the `.index` is copied.
+#[test]
+fn given_a_peer_the_node_stops_serving_when_a_merged_segment_joins_should_join_and_list_it() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    let served = Cell::new(true);
+    let serves_once: PeerAdmits = Rc::new(move || {
+        if served.replace(false) {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("retired".to_owned()))
+        }
+    });
+    let wanted = listing(vec![merged]);
+
+    let outcome = Pass {
+        server_side: server_side_with(&Rc::default(), serves_once),
+        ..Pass::after(&first, wanted.clone(), 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        (outcome.composed_segments, outcome.server_side_objects),
+        (1, 1)
+    );
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
 /// A restarted node knows nothing of the store, and no `.log` is copied to
 /// show it.
 #[test]
@@ -703,10 +865,9 @@ fn given_a_log_that_still_probes_when_its_index_was_copied_should_not_hold_the_i
         ..Pass::after(&first, listing(vec![segment(0, 9), merged]), 10 * HOUR + 1)
     }
     .copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local());
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &scopes).boxed_local());
 
     assert!(outcome.is_none(), "the .log waits");
     assert_eq!(own.manifest(), Some(listing(vec![merged])));
@@ -722,9 +883,8 @@ fn given_a_join_that_waits_when_its_segment_is_listed_should_start_the_grace_of_
     let started_at = 10 * HOUR + 1;
     let mut pass = Pass::after(&first, listing(vec![merged]), started_at).copy_pass();
     pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
-    let scope = TierScope::new();
-    let token = scope.token();
-    let mut run = pass.run(&own, Some(unheld(peer)), &token).boxed_local();
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
     assert!(run.as_mut().now_or_never().is_none(), "the join waits");
     let waited = Duration::from_mins(2);
     clock.pass(waited);
@@ -737,6 +897,49 @@ fn given_a_join_that_waits_when_its_segment_is_listed_should_start_the_grace_of_
         let pending = outcome.pending.iter().find(|pending| pending.key == source);
         assert_eq!(pending.map(|pending| pending.since), Some(left_at));
     }
+}
+
+/// The copies of the sources failed here at first, another primary listed
+/// them, and this one reads its version after the merge committed.
+#[test]
+fn given_sources_queued_long_ago_that_the_loaded_manifest_lists_when_a_merge_replaces_them_should_start_their_grace_again()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let wanted = listing(vec![merged]);
+    let sources = keys_of(&[(0, 9), (10, 19)]);
+    let started_at = 12 * HOUR;
+
+    let outcome = Pass {
+        pending: sources
+            .iter()
+            .map(|key| PendingDelete {
+                key: key.clone(),
+                since: 10 * HOUR,
+            })
+            .collect(),
+        now: started_at,
+        ..Pass::of(wanted.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.composed_segments, 1);
+    assert_eq!(own.manifest(), Some(wanted.clone()));
+    assert_eq!(outcome.deleted, 0, "polls planned before may read them");
+    assert_eq!(queued(&outcome), sources);
+    assert!(
+        outcome
+            .pending
+            .iter()
+            .all(|pending| pending.since == started_at)
+    );
+
+    let later = Pass::after(&outcome, wanted, started_at + HOUR).run(&own, Some(&peer));
+
+    assert_eq!(later.error, None);
+    assert_eq!(objects(own.deletes.borrow().iter()).len(), 4);
 }
 
 /// A store that joins one source per part. Once armed, it refuses the next
@@ -852,10 +1055,8 @@ impl ObjectStore for JoinsInParts {
     }
 }
 
-#[compio::test]
-async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_it_and_copy_nothing_from_the_peer()
- {
-    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
+/// A tier service over a fresh [`JoinsInParts`] with one part slot.
+fn one_part_at_a_time() -> TierService<JoinsInParts, Rc<IggyMessageBus>> {
     let config = TierServiceConfig {
         calls: StoreCallPolicy {
             parts: PartsPolicy {
@@ -866,7 +1067,7 @@ async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_i
         },
         ..TierServiceConfig::default()
     };
-    let service = TierService::with_writer(
+    TierService::with_writer(
         JoinsInParts::default(),
         Rc::new(IggyMessageBus::new(0)),
         &config,
@@ -874,15 +1075,20 @@ async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_i
             layout: Some(own_root()),
             ..StoreWriter::default()
         },
-    );
+    )
+}
+
+#[compio::test]
+async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_it_and_copy_nothing_from_the_peer()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
+    let service = one_part_at_a_time();
     let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
-    let scope = TierScope::new();
-    let token = scope.token();
     let reads = unheld(peer);
     let sources = manifest(None, &[(0, 9), (10, 19)]);
     let first = Pass::of(sources.clone())
         .copy_pass()
-        .run(&own, Some(Rc::clone(&reads)), &token)
+        .run(&own, Some(Rc::clone(&reads)), &PassScopes::default())
         .await;
     assert_eq!(first.copied_segments, 2);
     let store = service.store().provider();
@@ -893,11 +1099,14 @@ async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_i
         10 * HOUR + 1,
     )
     .copy_pass();
+    let scopes = PassScopes::default();
 
-    let outcome =
-        compio::time::timeout(Duration::from_secs(10), pass.run(&own, Some(reads), &token))
-            .await
-            .expect("the pass waited for a join that it stopped");
+    let outcome = compio::time::timeout(
+        Duration::from_secs(10),
+        pass.run(&own, Some(reads), &scopes),
+    )
+    .await
+    .expect("the pass waited for a join that it stopped");
 
     assert!(store.version_refused.get());
     assert_eq!(
@@ -922,4 +1131,48 @@ async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_i
         assert!(pending.contains(&key.as_str()), "{key}");
     }
     assert_eq!(outcome.held.map(|held| held.manifest), Some(sources));
+}
+
+/// The shard ends the pass, which is not polled again.
+#[compio::test]
+async fn given_a_join_between_two_part_copies_when_the_shard_ends_its_pass_should_send_nothing_more()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let service = one_part_at_a_time();
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let reads = unheld(peer);
+    let first = Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+        .copy_pass()
+        .run(&own, Some(Rc::clone(&reads)), &PassScopes::default())
+        .await;
+    assert_eq!(first.copied_segments, 2);
+    let store = service.store().provider();
+    let pass = Pass::after(&first, listing(vec![merged]), 10 * HOUR + 1).copy_pass();
+    let scopes = Rc::<PassScopes>::default();
+    let running = RunningPass {
+        id: 1,
+        scopes: Rc::clone(&scopes),
+        progress: Rc::clone(&pass.progress),
+        first: false,
+    };
+    let mut run = pass.run(&own, Some(reads), &scopes).boxed_local();
+    poll_until(&mut run, || store.part_copies.get() == 1).await;
+
+    drop(running);
+    store.version_refused.set(true);
+    let freed = async {
+        while service.load(TierJobClass::PeerCopy).running > 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), freed)
+        .await
+        .expect("the join went on");
+
+    assert_eq!((store.part_copies.get(), store.completions.get()), (1, 0));
+    let log = key(&copy_root(), 0, 19, SegmentObject::Log);
+    assert!(matches!(
+        ObjectStore::head(&store.objects, &log).await,
+        Err(ObjectStoreError::NotFound { .. })
+    ));
 }

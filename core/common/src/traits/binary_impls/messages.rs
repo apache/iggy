@@ -21,10 +21,10 @@ use crate::wire_conversions::{
 };
 use crate::{
     BatchProducer, CommitPolicy, Consumer, DecodeError, DeferredPollOptions, FetchedSection,
-    Identifier, IggyError, IggyMessage, MessageClient, Partitioning, PollOptions, PolledMessages,
-    PollingStrategy, SendMessagesResponse,
+    Identifier, IdleRoute, IggyError, IggyMessage, MessageClient, Partitioning, PollOptions,
+    PolledMessages, PollingStrategy, SendMessagesResponse,
 };
-use crate::{BinaryClient, VsrSessionControl};
+use crate::{BinaryClient, RoutedCount, VsrSessionControl};
 use crate::{
     PartitioningKind, TopicClient, binary_operation_deadline, calculate_32, with_binary_deadline,
     with_binary_lineage,
@@ -138,16 +138,36 @@ pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
 }
 
 /// The topic's partition count for client-side produce partitioning: the
-/// count of a usable cached route, else the one from the topic details. With
-/// `fresh`, always the latter.
-#[doc(hidden)]
-pub async fn send_partition_count<B: BinaryClient>(
+/// count that the cached routes tell, else the one that a lookup tells.
+async fn send_partition_count<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
-    fresh: bool,
+    partitioning: &Partitioning,
 ) -> Result<u32, IggyError> {
-    if !fresh && let Some(count) = client.routed_partition_count(stream_id, topic_id) {
+    let idle = match client.routed_partition_count(stream_id, topic_id, partitioning) {
+        RoutedCount::Known(count) => return Ok(count),
+        RoutedCount::Idle(route) => Some(route),
+        RoutedCount::Unknown => None,
+    };
+    look_up_partition_count(client, stream_id, topic_id, idle).await
+}
+
+/// The partition count from a lookup of the `idle` route, else from the
+/// topic details.
+#[doc(hidden)]
+pub async fn look_up_partition_count<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    idle: Option<IdleRoute>,
+) -> Result<u32, IggyError> {
+    // The partition can have no primary or be gone, and the topic details do not depend on it.
+    if let Some(idle) = idle
+        && let Ok(count) = client
+            .partition_count_by_route(stream_id, topic_id, idle.partition_id)
+            .await
+    {
         return Ok(count);
     }
     fresh_topic_partition_count(client, stream_id, topic_id).await
@@ -284,8 +304,13 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     if partitioning.original.kind == PartitioningKind::PartitionId {
                         Cow::Borrowed(partitioning.original)
                     } else {
-                        let count =
-                            send_partition_count(client, stream_id, topic_id, false).await?;
+                        let count = send_partition_count(
+                            client,
+                            stream_id,
+                            topic_id,
+                            partitioning.original,
+                        )
+                        .await?;
                         Cow::Owned(Partitioning::partition_id(select_counted_partition(
                             client,
                             stream_id,
@@ -362,7 +387,11 @@ pub async fn select_send_partition<B: BinaryClient>(
             .map(u32::from_le_bytes)
             .ok_or(IggyError::InvalidCommand);
     }
-    let count = send_partition_count(client, stream_id, topic_id, fresh).await?;
+    let count = if fresh {
+        fresh_topic_partition_count(client, stream_id, topic_id).await?
+    } else {
+        send_partition_count(client, stream_id, topic_id, partitioning).await?
+    };
     select_counted_partition(client, stream_id, topic_id, partitioning, count)
 }
 

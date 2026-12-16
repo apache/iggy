@@ -37,9 +37,11 @@ pub(super) struct TopicLanes {
     keyed_counts_seen: u64,
     alone: Alone,
     ready: Vec<Start>,
-    /// What the later batches of a partition fail with, because it takes no write any more.
-    refusals: HashMap<u32, IggyError>,
+    refusals: Refusals,
 }
+
+/// What the later batches of a partition fail with, because it takes no write any more.
+pub(super) type Refusals = HashMap<u32, IggyError>;
 
 /// A write that can start once the worker has a slot for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +118,17 @@ impl Alone {
 }
 
 impl TopicLanes {
+    pub(super) fn with_refusals(refusals: Refusals) -> Self {
+        Self {
+            refusals,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn into_refusals(self) -> Refusals {
+        self.refusals
+    }
+
     /// Takes the place of batch `seq` while its target is looked up.
     pub(super) fn arrive(&mut self, seq: u64) {
         self.arrivals.push_back(Arrival { seq, routed: None });
