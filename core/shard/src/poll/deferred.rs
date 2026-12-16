@@ -1654,8 +1654,10 @@ where
             refused_at.unwrap_or_else(|| self.bus.monotonic_micros()),
             id,
         );
-        let read_bytes = self.read_reservation(&waiter);
-        if refused_at.is_some() && !self.deferred_polls.read_turn(place, read_bytes) {
+        let refused_bytes = refused_at.map(|_| self.read_reservation(&waiter));
+        if let Some(read_bytes) = refused_bytes
+            && !self.deferred_polls.read_turn(place, read_bytes)
+        {
             self.deferred_polls
                 .queue_read(id, waiter, place, read_bytes);
             return;
@@ -1684,6 +1686,7 @@ where
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
             return;
         };
+        let read_bytes = refused_bytes.unwrap_or_else(|| self.read_reservation(&waiter));
         let now = self.bus.monotonic_now();
         let request_left = waiter
             .request
@@ -1735,6 +1738,7 @@ where
         let options = &waiter.request.options;
         let by_count = waiter.read_size == ReadSize::Count
             && options.min_count <= 1
+            && options.max_bytes as usize > READ_PART_MIN_BYTES
             && waiter.request.args.kind != PollingKind::Timestamp;
         let expected = by_count
             .then(|| {
