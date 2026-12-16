@@ -34,8 +34,8 @@ use consensus::{
     Sequencer as _, StateTransferStage, TimeoutManager,
 };
 use iggy_binary_protocol::{
-    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
-    StartViewHeader,
+    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, Operation,
+    StartViewChangeHeader, StartViewHeader,
 };
 use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;

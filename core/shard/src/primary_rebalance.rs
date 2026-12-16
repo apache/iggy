@@ -258,6 +258,7 @@ use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
 use losses::on_probation;
+pub use shedding::NodeHandoffState;
 use shedding::SHED_GRANT_TIMEOUT;
 pub use shedding::SHED_PASS_INTERVAL;
 
@@ -2617,6 +2618,20 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
         && !partition.history_is_busy()
 }
 
+/// Whether this backup may take the primary of `partition` when its primary
+/// gives it up. It must hold every op that it knows is committed. Under
+/// traffic, the heartbeat that asks also brings commits that the I/O lane has
+/// yet to apply, so those do not count against it.
+fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probation: bool,
+) -> bool {
+    partition_log_ready(partition)
+        && partition.repair().is_none()
+        && partition.held_through() >= partition.consensus().commit_max()
+        && partition_kept_up(partition, probation)
+}
+
 /// Whether this replica of `partition` kept up with its commit point for
 /// `STABLE_INTERVAL`, and on a node on primary `probation` also applied
 /// commits throughout it.
@@ -2636,7 +2651,15 @@ fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(
     partition.created_revision() == probe.created_revision
         && partition.consensus().configuration_epoch() == probe.configuration_epoch
         && partition.consensus().view() == probe.partition_view
-        && consensus_ready(partition.consensus())
+        && partition_log_ready(partition)
+}
+
+/// Whether this replica of `partition` could lead its group with the log it
+/// has: it is in normal status, and no transfer of its history runs or waits.
+fn partition_log_ready<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+) -> bool {
+    consensus_ready(partition.consensus())
         && partition.fatal().is_none()
         && !partition.requires_state_transfer()
         && partition.transfer().is_none()

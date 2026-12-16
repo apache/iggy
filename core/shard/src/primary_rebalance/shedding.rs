@@ -18,7 +18,7 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
-use super::{HANDOFF_NODES, PrimaryHandoff, partition_kept_up};
+use super::{HANDOFF_NODES, PrimaryHandoff, partition_takes_handoff};
 use crate::IggyShard;
 use consensus::PartitionsHandle;
 use journal::superblock::SuperblockStore;
@@ -135,16 +135,38 @@ where
         };
     }
 
-    /// Whether this node turns down a partition handoff: it leaves, or it is
-    /// overloaded.
-    pub(crate) fn refuses_handoffs(&self) -> bool {
-        !self.may_lead_partitions()
+    /// What every partition of this node shares when a primary asks for a
+    /// handoff.
+    pub(crate) fn node_handoff_state(&self) -> NodeHandoffState {
+        NodeHandoffState {
+            overloaded: self.node_overloaded(),
+            leaving: self.is_leaving(),
+            probation: self.primary_probation(),
+        }
+    }
+}
+
+/// The node-wide part of the answer to a partition handoff. It is read from
+/// every shard of the node, so a batch of heartbeats reads it once.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeHandoffState {
+    pub overloaded: bool,
+    leaving: bool,
+    probation: bool,
+}
+
+impl NodeHandoffState {
+    /// Whether the node turns down every partition handoff.
+    pub(crate) const fn refuses_handoffs(self) -> bool {
+        self.overloaded || self.leaving
     }
 
-    /// Whether this node turns down the handoff of `partition`: it refuses
-    /// every handoff, or it did not keep up with the partition as the target
-    /// of a rebalance move must.
-    pub(crate) fn refuses_handoff_of(&self, partition: &IggyPartition<B, SB>) -> bool {
-        self.refuses_handoffs() || !partition_kept_up(partition, self.primary_probation())
+    /// Whether the node turns down the handoff of `partition`: it refuses
+    /// every handoff, or this replica could not take the partition over now.
+    pub(crate) fn refuses_handoff_of<B: MessageBus, SB: SuperblockStore>(
+        self,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool {
+        self.refuses_handoffs() || !partition_takes_handoff(partition, self.probation)
     }
 }

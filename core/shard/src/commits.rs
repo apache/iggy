@@ -24,6 +24,7 @@ use partitions::IggyPartition;
 use partitions::state_transfer::TransferPeer;
 use server_common::sharding::METADATA_GROUP;
 
+use crate::primary_rebalance::NodeHandoffState;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -68,12 +69,13 @@ where
             return;
         };
         let sender = msg.header().replica;
+        let node = self.node_handoff_state();
         for entry in &entries {
-            self.on_commit_entry(entry, sender).await;
+            self.on_commit_entry(entry, sender, node).await;
         }
     }
 
-    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8, node: NodeHandoffState)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -107,7 +109,7 @@ where
                     &self.reply_outbox,
                     consensus,
                     &header,
-                    self.refuses_handoffs(),
+                    node.refuses_handoffs(),
                 );
             }
             match outcome {
@@ -182,7 +184,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                self.refuses_handoff_of(partition),
+                node.refuses_handoff_of(partition),
             );
         }
         match outcome {
@@ -194,7 +196,11 @@ where
                     // repair before the debounce of the gap sweep runs out.
                     // If the primary compacted past the gap, repair answers
                     // RangeEvicted and the refusal path converts to transfer.
-                    if !self.leaves_gap_to_sweep(IggyNamespace::from_raw(header.group), partition) {
+                    if !self.leaves_gap_to_sweep(
+                        IggyNamespace::from_raw(header.group),
+                        partition,
+                        node.overloaded,
+                    ) {
                         let _: bool = self
                             .maybe_request_partition_repair(partition, header.replica)
                             .await;
@@ -228,8 +234,9 @@ where
         &self,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
+        node_overloaded: bool,
     ) -> bool {
-        (self.node_overloaded() && partition.receives_prepares_in_order())
+        (node_overloaded && partition.receives_prepares_in_order())
             || self
                 .plane
                 .partitions()

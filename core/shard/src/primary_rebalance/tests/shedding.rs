@@ -60,7 +60,7 @@ fn given_an_overloaded_node_when_it_leads_partitions_should_hand_them_off_withou
 
     assert_eq!(transfers_pending(&shard, &namespaces), namespaces.len());
     assert!(!shard.is_leaving());
-    assert!(shard.refuses_handoffs());
+    assert!(shard.node_handoff_state().refuses_handoffs());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn given_a_healthy_node_when_it_leads_partitions_should_keep_them() {
 
     assert_eq!(transfers_pending(&shard, &[namespace]), 0);
     assert!(!shard.primary_handoff_pending());
-    assert!(!shard.refuses_handoffs());
+    assert!(!shard.node_handoff_state().refuses_handoffs());
 }
 
 #[test]
