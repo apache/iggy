@@ -578,6 +578,37 @@ async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_n
     assert_eq!(target.unwrap(), SendTarget::Partition(3));
 }
 
+#[tokio::test]
+async fn given_an_http_client_when_a_server_picks_the_partition_should_not_look_for_its_count() {
+    let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
+    let http = IggyRwLock::new(ClientWrapper::Http(client));
+    let nested = IggyClient::create(
+        ClientWrapper::Http(HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap()),
+        None,
+        None,
+    );
+    for client in [http, IggyRwLock::new(ClientWrapper::Iggy(nested))] {
+        let producer = background_producer(client);
+        let (stream, topic) = (producer.stream(), producer.topic());
+        let partitioning = Partitioning::balanced();
+
+        let routed = producer
+            .core
+            .client
+            .read()
+            .await
+            .routed_partition_count(stream, topic, &partitioning)
+            .await;
+        let target = producer
+            .core
+            .target_partition(stream, topic, &[], Some(Arc::new(partitioning)))
+            .await;
+
+        assert_eq!(routed, Err(IggyError::FeatureUnavailable));
+        assert_eq!(target.unwrap(), SendTarget::Unknown);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_should_look_up_the_topic_once()
  {
@@ -607,6 +638,56 @@ async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_sho
 
     assert_eq!(cluster.received(GET_TOPIC_CODE).len(), 1);
     assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_count_lookup_in_flight_when_a_caller_signs_in_again_should_look_up_for_the_new_session()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..2).map(|_| Answer::Body(topic_body(1))),
+    );
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
+    cluster.hold(GET_TOPIC_CODE);
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .partitioning(Partitioning::balanced())
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    producer.send(vec![message(b"old")]).await.unwrap();
+    eventually("the first lookup arrives", || {
+        cluster.count(GET_TOPIC_CODE) == 1
+    })
+    .await;
+    plain
+        .core
+        .client
+        .read()
+        .await
+        .login_user("iggy", "iggy")
+        .await
+        .unwrap();
+
+    producer.send(vec![message(b"new")]).await.unwrap();
+    eventually("the new session looks up for itself", || {
+        cluster.count(GET_TOPIC_CODE) == 2
+    })
+    .await;
+    cluster.release(GET_TOPIC_CODE);
+    producer.shutdown().await;
+
+    let failed: Vec<_> = failed.drain().collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(*failed[0].cause, IggyError::Unauthenticated);
+    assert_eq!(failed[0].messages[0].payload, Bytes::from_static(b"old"));
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -698,6 +779,92 @@ async fn given_a_topic_that_grew_while_idle_when_writing_one_key_should_pick_the
     assert_eq!(
         sent,
         [OLD_COUNT, NEW_COUNT, NEW_COUNT].map(|count| WirePartitioning::PartitionId(hash % count))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_grew_when_the_primary_of_another_partition_is_busy_should_count_again_for_an_idle_key()
+ {
+    const BUSY: u32 = 0;
+    const NEW_PARTITION: u32 = 2;
+    let key = (0..100)
+        .map(|id| format!("key-{id}"))
+        .find(|key| {
+            let hash = calculate_32(key.as_bytes());
+            hash % 2 == 1 && hash % 3 == NEW_PARTITION
+        })
+        .unwrap();
+    let keyed = || Arc::new(Partitioning::messages_key_str(&key).unwrap());
+    let cluster = FakeCluster::new(3);
+    let client = TcpClient::from_links(connected(&cluster, 3).await);
+    let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+    let topic_is = |primary_replica, partitions_count| {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            incarnation: 7,
+            configuration_epoch: 0,
+            metadata_op: 9 + u64::from(partitions_count),
+            view: 0,
+            partitions_count,
+            primary_replica,
+        });
+        for replica in 0..3 {
+            cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
+            cluster.script(
+                &endpoint(replica),
+                GET_TOPIC_CODE,
+                (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+            );
+        }
+    };
+    for replica in [0, 1] {
+        cluster.script(
+            &endpoint(replica),
+            SEND_MESSAGES_CODE,
+            (0..4).map(confirmation),
+        );
+    }
+    let write =
+        |partitioning| producer.send_with_partitioning(vec![message(b"new")], Some(partitioning));
+    let busy = || Arc::new(Partitioning::partition_id(BUSY));
+    topic_is(1, 2);
+    write(keyed()).await.unwrap();
+    topic_is(0, 2);
+    write(busy()).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        write(busy()).await.unwrap();
+    }
+    topic_is(1, 3);
+    let count_lookups = cluster.count(GET_TOPIC_CODE);
+
+    let target = producer
+        .core
+        .target_partition(producer.stream(), producer.topic(), &[], Some(keyed()))
+        .await;
+    write(keyed()).await.unwrap();
+    write(keyed()).await.unwrap();
+
+    assert_eq!(
+        target.unwrap(),
+        SendTarget::Keyed {
+            partition_id: NEW_PARTITION,
+            partitions_count: 3
+        }
+    );
+    assert_eq!(
+        cluster.count(GET_TOPIC_CODE),
+        count_lookups,
+        "the route lookup tells the count"
+    );
+    let sent: Vec<_> = cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent_partition(&sent.body))
+        .collect();
+    assert_eq!(
+        sent,
+        [1, BUSY, BUSY, BUSY, BUSY, NEW_PARTITION, NEW_PARTITION]
+            .map(WirePartitioning::PartitionId)
     );
 }
 
@@ -1147,6 +1314,109 @@ async fn given_a_client_that_encrypts_when_a_worker_picks_the_partition_and_rese
     }
 }
 
+/// Shuts a producer down whose batches the cluster refuses, and returns what each failed with.
+async fn shut_down_refused(
+    cluster: &FakeCluster,
+    refused: u32,
+    producer: IggyProducerBuilder,
+) -> Vec<ErrorCtx> {
+    const BATCHES: usize = 3;
+    cluster.script(
+        &endpoint(0),
+        refused,
+        std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+            .take(REFUSALS * 100),
+    );
+    let (failures, failed) = flume::unbounded();
+    let producer = producer
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    for _ in 0..BATCHES {
+        producer.send(vec![message(b"new")]).await.unwrap();
+    }
+    // The worker takes the sends one by one, since the stop would merge them.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    producer.shutdown().await;
+    let failed: Vec<_> = failed.drain().collect();
+    assert_eq!(failed.len(), BATCHES);
+    failed
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_encryptor_when_a_shutdown_ends_unsent_batches_should_hand_all_of_them_back_encrypted_once()
+ {
+    let key = EncryptorKind::Aes256Gcm(Aes256GcmEncryptor::new(&[1; 32]).unwrap());
+    let encryptor = Arc::new(key);
+    for in_the_client in [false, true] {
+        for (refused, partitioning) in [
+            (SEND_MESSAGES_CODE, Partitioning::partition_id(0)),
+            (GET_TOPIC_CODE, Partitioning::balanced()),
+        ] {
+            let (cluster, plain) = connected_producer().await;
+            let builder = if in_the_client {
+                let encrypting = IggyClient::create(
+                    ClientWrapper::Tcp(TcpClient::from_links(connected(&cluster, 1).await)),
+                    None,
+                    Some(encryptor.clone()),
+                );
+                background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+            } else {
+                background_builder(plain.core.client.clone()).encryptor(encryptor.clone())
+            };
+
+            let failed =
+                shut_down_refused(&cluster, refused, builder.partitioning(partitioning)).await;
+
+            for failure in failed {
+                assert_eq!(*failure.cause, IggyError::TransientNotAccepted);
+                let payload = encryptor.decrypt(&failure.messages[0].payload);
+                assert_eq!(
+                    payload,
+                    Ok(b"new".to_vec()),
+                    "in_the_client={in_the_client}, refused={refused}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_client_that_encrypts_when_a_batch_fails_behind_a_refusal_should_hand_it_back_encrypted_once()
+ {
+    let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+        Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+    ));
+    let refused = IggyError::TransientNotAccepted;
+    let replies = (0..1000).map(|_| Reply::error(503, &refused)).collect();
+    let server = ScriptedServer::start(replies).await;
+    let client = IggyClient::create(
+        ClientWrapper::Http(server.client()),
+        None,
+        Some(encryptor.clone()),
+    );
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Iggy(client)));
+    producer.core.end_write_retries();
+    let sent = write_unrouted(&producer).await;
+    tokio::time::sleep(OPERATION_TIMEOUT).await;
+    assert!(!server.requests().is_empty());
+
+    let behind = write_unrouted(&producer).await;
+
+    assert!(server.requests().is_empty());
+    for failure in [sent, behind] {
+        let Err(IggyError::ProducerSendFailed { failed, .. }) = failure else {
+            panic!("{failure:?}");
+        };
+        let payload = encryptor.decrypt(&failed[0].payload);
+        assert_eq!(payload, Ok(b"payload".to_vec()));
+    }
+}
+
 fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
 }
@@ -1434,6 +1704,27 @@ async fn given_ended_write_retries_when_a_server_never_answers_should_report_unk
     let behind = write_unrouted(&producer).await;
 
     assert_eq!(cause_of(behind), IggyError::TransientNotAccepted);
+    assert_eq!(started.elapsed(), 2 * OPERATION_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_unanswered_batch_that_a_server_places_when_a_later_one_starts_late_should_end_it_with_the_same_deadline()
+ {
+    let server = ScriptedServer::start((0..2).map(|_| Reply::stall()).collect()).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    producer.core.end_write_retries();
+    let started = Instant::now();
+    let first = write_unrouted(&producer).await;
+    assert_eq!(cause_of(first), IggyError::TransientNotCommitted);
+    let late = OPERATION_TIMEOUT
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    tokio::time::sleep(late).await;
+
+    let cut = write_unrouted(&producer).await;
+
+    assert_eq!(cause_of(cut), IggyError::TransientNotCommitted);
+    assert_eq!(server.requests().len(), 2);
     assert_eq!(started.elapsed(), 2 * OPERATION_TIMEOUT);
 }
 

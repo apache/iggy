@@ -166,14 +166,29 @@ impl IggyClient {
         let owed = partitioning.enter_layer();
         let result = async {
             if owed {
-                self.encrypt_messages(messages)?;
+                // Before the encryption, so that a failed one never runs again on the messages
+                // that it did encrypt.
                 partitioning.transformed_layer();
+                self.encrypt_messages(messages)?;
             }
             super::with_client!(self, client => client.send_messages_with_partitioning(stream_id, topic_id, partitioning, messages).await)
         }
         .await;
         partitioning.leave_layer();
         result
+    }
+
+    /// [`Self::send_messages_with_partitioning`] without the send.
+    pub(crate) async fn transform_messages(
+        &self,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        if partitioning.enter_layer() {
+            partitioning.transformed_layer();
+            self.encrypt_messages(messages)?;
+        }
+        super::with_client!(self, client => client.transform_messages(partitioning, messages).await)
     }
 
     fn encrypt_messages(&self, messages: &mut [IggyMessage]) -> Result<(), IggyError> {

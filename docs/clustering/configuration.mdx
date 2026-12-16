@@ -74,7 +74,7 @@ These settings live under `[cluster.overload]`.
 | `ticks_run_percent_min` | `70` | A window is late when fewer than this percentage of the ticks it holds ran. From 1 to 100 |
 | `tick_lateness_p99_max` | `250ms` | A window is also late when the 99th percentile of how late its ticks ran exceeds this. Nonzero |
 | `entry_interval` | `30s` | A shard is overloaded once every window of this span was late. At least `window`, and rounded up to whole windows |
-| `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window` |
+| `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window`, and rounded up to whole windows |
 | `recovery_tick_lateness_p99_max` | `10ms` | The lateness bound of a recovering shard. At most `tick_lateness_p99_max` |
 
 The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.

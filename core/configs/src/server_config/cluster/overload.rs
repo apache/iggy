@@ -100,7 +100,8 @@ pub struct ClusterOverloadConfig {
     pub entry_interval: IggyDuration,
     /// An overloaded shard recovers once every window of this span ran enough
     /// ticks with the 99th percentile of their lateness at most
-    /// `recovery_tick_lateness_p99_max`. At least `window`.
+    /// `recovery_tick_lateness_p99_max`. At least `window`, and rounded up to
+    /// whole windows.
     #[serde(default = "default_recovery_interval")]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]

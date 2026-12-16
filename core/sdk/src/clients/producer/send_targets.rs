@@ -24,8 +24,9 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind, SendTransforms,
-    binary_operation_deadline, with_binary_deadline,
+    BinaryOperationLineage, Identifier, IdleRoute, IggyError, IggyMessage, Partitioning,
+    PartitioningKind, RoutedCount, SendTransforms, binary_operation_deadline,
+    binary_operation_lineage, with_binary_deadline, with_binary_lineage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -63,8 +64,8 @@ pub enum PartitionSendError {
 
 type CountLookup = Shared<BoxFuture<'static, Result<u32, IggyError>>>;
 
-/// The partition count lookups in flight, one per topic. The batches that a worker targets
-/// together share them, so a cold cache costs one lookup per topic.
+/// The partition count lookups in flight, one per topic or route, and per sign-in. The batches
+/// that a worker targets together share them, so a cold cache costs one lookup per topic.
 #[derive(Default)]
 pub(super) struct CountLookups(Mutex<HashMap<CountKey, CountLookup>>);
 
@@ -72,8 +73,13 @@ pub(super) struct CountLookups(Mutex<HashMap<CountKey, CountLookup>>);
 struct CountKey {
     stream: Identifier,
     topic: Identifier,
-    /// Whether the lookup passes over the counts of cached routes.
+    /// Whether a partition of the topic went missing first. A lookup from before that can still
+    /// count it.
     fresh: bool,
+    /// The route that the lookup asks for instead of the topic details.
+    idle: Option<IdleRoute>,
+    /// The sign-in that the lookup belongs to. It fails once another one replaces that.
+    lineage: Option<BinaryOperationLineage>,
 }
 
 impl PartitionBatch {
@@ -240,15 +246,22 @@ impl ProducerCore {
         fresh: bool,
     ) -> Result<SendTarget, IggyError> {
         let routed = if fresh {
-            None
+            RoutedCount::Unknown
         } else {
             crate::clients::with_client!(self, client => {
-                Ok::<_, IggyError>(client.routed_partition_count(stream, topic).await)
+                client.routed_partition_count(stream, topic, partitioning).await
             })?
         };
         let partitions_count = match routed {
-            Some(count) => count,
-            None => self.look_up_partitions_count(stream, topic, fresh).await?,
+            RoutedCount::Known(count) => count,
+            RoutedCount::Idle(route) => {
+                self.look_up_partitions_count(stream, topic, fresh, Some(route))
+                    .await?
+            }
+            RoutedCount::Unknown => {
+                self.look_up_partitions_count(stream, topic, fresh, None)
+                    .await?
+            }
         };
         let partition_id = crate::clients::with_client!(self, client => {
             client
@@ -274,11 +287,14 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         fresh: bool,
+        idle: Option<IdleRoute>,
     ) -> Result<u32, IggyError> {
         let key = CountKey {
             stream: stream.clone(),
             topic: topic.clone(),
             fresh,
+            idle,
+            lineage: binary_operation_lineage(),
         };
         let lookup = self
             .count_lookups
@@ -320,18 +336,18 @@ impl CountLookups {
 }
 
 fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup {
-    async move {
+    with_binary_lineage(key.lineage, async move {
         let deadline = binary_operation_deadline();
         with_binary_deadline(deadline, async {
             let client = timeout_at(deadline, client.read())
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
             client
-                .send_partition_count(&key.stream, &key.topic, key.fresh)
+                .look_up_partition_count(&key.stream, &key.topic, key.idle)
                 .await
         })
         .await
-    }
+    })
     .boxed()
     .shared()
 }

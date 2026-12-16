@@ -578,6 +578,32 @@ async fn given_a_repair_round_that_ends_when_the_next_chunk_answers_late_should_
     );
 }
 
+/// The retry interval of the next chunk counts from its own request, however
+/// late the `RepairDone` of the round before it arrived.
+#[compio::test]
+async fn given_a_repair_done_just_before_the_retry_when_the_next_chunk_leaves_should_not_ask_for_it_again_on_the_next_tick()
+ {
+    const RETRY_TICKS: u32 = 100;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = backup_in_a_repair_round(namespace, 1..=ROUND_CHUNK_LAST).await;
+    owner.set_repair_retry_ticks(RETRY_TICKS);
+    owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .and_then(IggyPartition::repair_mut)
+        .expect("the fixture opens a repair session")
+        .idle_ticks = RETRY_TICKS - 1;
+
+    owner.on_repair_range_reply(&round_done(namespace)).await;
+    let asked_at = owner.ticks();
+    assert_eq!(drain_prepare_requests(&sent).len(), 1, "the next chunk");
+
+    let (asked_again_at, _) =
+        tick_until_prepares_requested(&owner, &sent, 2 * u64::from(RETRY_TICKS)).await;
+    assert_eq!(asked_again_at, asked_at + u64::from(RETRY_TICKS));
+}
+
 #[compio::test]
 async fn given_a_backup_that_answered_the_probe_of_its_primary_when_a_repair_round_ends_should_leave_the_next_chunk_to_the_primary()
  {

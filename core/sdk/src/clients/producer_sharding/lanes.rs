@@ -79,6 +79,7 @@ enum Lookup {
 pub(super) struct Targeted {
     topic: Arc<Destination>,
     numbered: Numbered,
+    /// An error holds the messages of the batch.
     target: Result<SendTarget, IggyError>,
 }
 
@@ -207,7 +208,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     async fn targeted(&mut self, targeted: Targeted) {
         let Targeted {
             topic,
-            numbered,
+            mut numbered,
             target,
         } = targeted;
         let Some(lanes) = self.topics.get_mut(&topic) else {
@@ -221,7 +222,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                     || self.core.write_retries_ended()
                     || target == SendTarget::Unknown =>
             {
-                Err(error.clone())
+                let error = error.clone();
+                let messages = std::mem::take(&mut numbered.batch.inner.messages);
+                Err(error_with_messages(error, messages))
             }
             (target, _) => target,
         };
@@ -230,7 +233,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             Err(error) => {
                 lanes.discard(numbered.seq);
                 self.queued -= 1;
-                report_unsent(error, numbered.batch, &self.err_sender).await;
+                report_failure(error, &numbered.batch.inner, &self.err_sender).await;
             }
         }
         self.collect_ready(&topic);
@@ -269,8 +272,10 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             }
             (_, WriteEnd::Missing { batches, error }) => {
                 lanes.finish(start);
-                for numbered in batches {
-                    report_unsent(error.clone(), numbered.batch, &self.err_sender).await;
+                for Numbered { mut batch, .. } in batches {
+                    let messages = std::mem::take(&mut batch.inner.messages);
+                    let error = error_with_messages(error.clone(), messages);
+                    report_failure(error, &batch.inner, &self.err_sender).await;
                 }
             }
         }
@@ -324,8 +329,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             self.writes.push(Box::pin(async move {
                 let _permit = permit;
                 let end = if let Some(error) = refusal {
-                    for numbered in batches {
-                        report_unsent(error.clone(), numbered.batch, &err_sender).await;
+                    for Numbered { mut batch, .. } in batches {
+                        let error = fail_unsent(&*core, &mut batch, error.clone()).await;
+                        report_failure(error, &batch.inner, &err_sender).await;
                     }
                     WriteEnd::Done
                 } else {
@@ -337,10 +343,13 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         }
     }
 
-    fn look_up(&self, topic: Arc<Destination>, numbered: Numbered, lookup: Lookup) {
+    fn look_up(&self, topic: Arc<Destination>, mut numbered: Numbered, lookup: Lookup) {
         let core = Arc::clone(&self.core);
         self.lookups.push(Box::pin(async move {
-            let target = target_of(&*core, &numbered.batch, lookup).await;
+            let target = match target_of(&*core, &numbered.batch, lookup).await {
+                Ok(target) => Ok(target),
+                Err(error) => Err(fail_unsent(&*core, &mut numbered.batch, error).await),
+            };
             Targeted {
                 topic,
                 numbered,
@@ -472,20 +481,16 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     })
 }
 
-/// Reports a batch that no request carried. The backend never saw its messages fail, so `error`
-/// does not hold them.
-async fn report_unsent(
+/// Moves the messages of a batch that is never written into `error`, as a send that fails with it
+/// would.
+async fn fail_unsent<C: ProducerCoreBackend>(
+    core: &C,
+    batch: &mut ShardMessageWithPermit,
     error: IggyError,
-    mut batch: ShardMessageWithPermit,
-    err_sender: &flume::Sender<ErrorCtx>,
-) {
+) -> IggyError {
     let messages = std::mem::take(&mut batch.inner.messages);
-    report_failure(
-        error_with_messages(error, messages),
-        &batch.inner,
-        err_sender,
-    )
-    .await;
+    core.fail_unsent(PartitionBatch::resumed(messages, batch.transforms), error)
+        .await
 }
 
 async fn report_failure(

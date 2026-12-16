@@ -42,8 +42,7 @@
 
 use super::grants::CededView;
 use super::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance,
-    TargetBackoff,
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance, TargetBackoff,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, TaggedSender};
 use consensus::{MetadataHandle, ReplicaSet, VsrConsensus};
@@ -59,11 +58,34 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// A node that the coordinator saw lose a partition primary that no move of
-/// its own planned. Judged once the node answers a probe sent after the loss.
+/// its own planned. Judged by the first probe that leaves for the node after the
+/// loss, once the node answers it or it times out.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LostPrimary {
     pub(super) node: u8,
     pub(super) observed_at: Instant,
+    /// When that probe left.
+    pub(super) probed_at: Option<Instant>,
+}
+
+impl LostPrimary {
+    /// Whether `peer` can still answer the probe that judges it at `now`.
+    fn awaits_answer(&mut self, peer: &Peer, now: Instant) -> bool {
+        let waits = peer.nonce.is_some();
+        if !waits && self.probed_at == peer.sent_at {
+            // The bus refused that probe.
+            self.probed_at = None;
+        }
+        if waits && self.probed_at.is_none() {
+            self.probed_at = peer.sent_at.filter(|sent| *sent > self.observed_at);
+        }
+        match self.probed_at {
+            Some(probed_at) => now.saturating_duration_since(probed_at) <= PROBE_TIMEOUT,
+            // A probe sent before the loss can hold up the next one for its
+            // whole timeout, and the bus can refuse the ones after it.
+            None => now.saturating_duration_since(self.observed_at) <= 2 * PROBE_TIMEOUT,
+        }
+    }
 }
 
 /// Whether a node whose shard stamped `lost_at_micros` (the loss on the bus
@@ -196,6 +218,7 @@ where
             state.lost_primaries.push(LostPrimary {
                 node: left,
                 observed_at: now,
+                probed_at: None,
             });
         }
     }
@@ -227,15 +250,17 @@ where
         } = &mut *state;
         grants.expire(now);
         let mut held_back = BTreeSet::new();
-        lost_primaries.retain(|lost| {
-            let answer = members
+        lost_primaries.retain_mut(|lost| {
+            let Some(peer) = members
                 .member(lost.node)
                 .and_then(|member| peers.get(usize::from(member)))
-                .filter(|peer| peer.answered_at.is_some_and(|sent| sent > lost.observed_at))
-                .map(|peer| peer.ready_at.is_some());
-            let Some(ready) = answer else {
-                return now.duration_since(lost.observed_at) <= PROBE_TIMEOUT + PROBE_INTERVAL;
+            else {
+                return false;
             };
+            if peer.answered_at.is_none_or(|sent| sent <= lost.observed_at) {
+                return lost.awaits_answer(peer, now);
+            }
+            let ready = peer.ready_at.is_some();
             if let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 if ready {
                     let _: bool = held_back.insert(lost.node);

@@ -60,7 +60,8 @@ use iggy_binary_protocol::{
 };
 use iggy_common::{
     BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
-    DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey,
+    DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
+    PartitioningKind, RoutedCount, calculate_32,
 };
 use route_cache::RouteCache;
 use std::future::pending;
@@ -183,17 +184,48 @@ impl OperationDriver {
         &self.session
     }
 
-    pub(crate) fn partition_count(
+    /// What the cached routes of a topic tell a send with `partitioning` about its partition
+    /// count.
+    pub(crate) fn routed_count(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
-    ) -> Option<u32> {
-        self.routes().partition_count(
+        partitioning: &Partitioning,
+    ) -> RoutedCount {
+        let key_hash = (partitioning.kind == PartitioningKind::MessagesKey)
+            .then(|| calculate_32(&partitioning.value));
+        self.routes().routed_count(
+            stream_id,
+            topic_id,
+            key_hash,
+            self.session.fence(),
+            self.session.metadata_watermark(),
+        )
+    }
+
+    /// The partition count of a topic once the route of `partition_id` is usable. The write to
+    /// that partition needs the same lookup, and finds the route in the cache.
+    pub(crate) async fn count_by_route(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        partition_id: u32,
+        deadline: Instant,
+    ) -> Result<u32, IggyError> {
+        let key = PartitionKey {
+            stream_id: stream_id.clone(),
+            topic_id: topic_id.clone(),
+            partition_id,
+        };
+        let lineage = self.session.operation_lineage().lineage();
+        let route = self.route(&key, lineage, deadline).await?;
+        let newest = self.routes().partition_count(
             stream_id,
             topic_id,
             self.session.fence(),
             self.session.metadata_watermark(),
-        )
+        );
+        Ok(newest.unwrap_or(route.partitions_count))
     }
 
     /// The incarnation of the first partition of a topic, which no other topic has, or `None`
