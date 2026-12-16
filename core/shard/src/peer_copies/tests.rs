@@ -21,6 +21,8 @@
     reason = "test code discards the results that it does not assert on and reuses names for each step"
 )]
 
+mod halts;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -28,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -38,16 +40,16 @@ use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
     ComposeSource, CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey,
-    ManifestSegment, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN,
-    SegmentObject, TierExecutor, TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
+    ManifestSegment, MemoryStore, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor,
+    TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
-use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
 use super::pass::ProbeAnswer;
 use super::*;
-use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
+use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS, TierService, TierServiceConfig};
 
 mod compose;
 
@@ -155,9 +157,11 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
-/// it starts, and the copy or join to `slow_copy` lets them run several
-/// times. It joins objects inside itself only with `joins` set, and fails
-/// each join with `join_error` when that is set.
+/// it answers, and the copy or join to `slow_copy` lets them run several
+/// times. The copy, join and put to `queued` wait for their slot for good.
+/// No read gets an answer while `unreadable` is set. It joins objects inside
+/// itself only with `joins` set, and fails each join with `join_error` when
+/// that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -167,9 +171,16 @@ struct Bucket {
     copies_from: RefCell<Option<Rc<MemoryStore>>>,
     copy_error: Cell<Option<fn() -> ObjectStoreError>>,
     denied_copy: RefCell<Option<String>>,
+    /// The copy to this key reports the CRC32C of other bytes.
+    miscopied: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
+    queued: RefCell<Option<String>>,
+    /// The bodies of the puts that wait for their slot, which a queue keeps
+    /// when nobody waits for the put any more.
+    queued_bodies: RefCell<Vec<PutBody>>,
+    unreadable: Cell<bool>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -235,6 +246,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
         async move {
+            if self.unreadable.get() {
+                return Err(ObjectStoreError::Transport("no answer".to_owned()));
+            }
             match ObjectStore::get_range(&*self.store, key, 0..u64::MAX).await {
                 Ok(range) => Ok(Some(range.bytes)),
                 Err(ObjectStoreError::NotFound { .. }) => Ok(None),
@@ -249,9 +263,15 @@ impl PeerCopyStore for Bucket {
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
+        admits: &'a PeerAdmits,
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if self.queues(key) {
+                self.queued_bodies.borrow_mut().push(body);
+                return future::pending().await;
+            }
+            admits()?;
             if self
                 .refuse
                 .borrow()
@@ -277,6 +297,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if self.queues(key) {
+                return future::pending().await;
+            }
             if self
                 .refuse
                 .borrow()
@@ -361,9 +384,14 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         len: u64,
         crc32c: u32,
+        admits: &'a PeerAdmits,
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if self.queues(to) {
+                return future::pending().await;
+            }
+            admits()?;
             if self.slow_copy.borrow().as_deref() == Some(to) {
                 for _ in 0..4 {
                     yield_once().await;
@@ -400,6 +428,11 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
+    /// Whether the job that writes `key` waits for its slot for good.
+    fn queues(&self, key: &str) -> bool {
+        self.queued.borrow().as_deref() == Some(key)
+    }
+
     async fn copy_inside(
         &self,
         source: &CopySource,
@@ -407,16 +440,19 @@ impl Bucket {
         to: &str,
         admits: &PeerAdmits,
     ) -> Result<CopiedObject, ObjectStoreError> {
+        if self.queues(to) {
+            return future::pending().await;
+        }
         let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
             4
         } else {
             usize::from(self.copy_yields.get())
         };
+        assert_eq!(*source, peer_source());
+        admits()?;
         for _ in 0..yields {
             yield_once().await;
         }
-        assert_eq!(*source, peer_source());
-        admits()?;
         self.copies.borrow_mut().push(to.to_owned());
         if let Some(error) = self.copy_error.get() {
             return Err(error());
@@ -438,6 +474,11 @@ impl Bucket {
             &PutOptions::default(),
         )
         .await?;
+        if self.miscopied.borrow().as_deref() == Some(to) {
+            return Ok(CopiedObject {
+                crc32c: Some(!crc32c),
+            });
+        }
         Ok(CopiedObject {
             crc32c: match self.copy_crc32c.get() {
                 Reported::Actual => Some(crc32c),
@@ -460,6 +501,50 @@ async fn yield_once() {
         Poll::Pending
     })
     .await;
+}
+
+/// A clock that only a test moves, whose timers end at the first poll after
+/// it passed them.
+struct TestClock {
+    start: Instant,
+    passed: Cell<Duration>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            passed: Cell::default(),
+        }
+    }
+}
+
+impl TestClock {
+    fn pass(&self, time: Duration) {
+        self.passed.set(self.passed.get() + time);
+    }
+}
+
+impl ReadRuntime for TestClock {
+    fn now(&self) -> Instant {
+        self.start + self.passed.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        let until = self.passed.get() + duration;
+        future::poll_fn(move |_| {
+            if self.passed.get() >= until {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .boxed_local()
+    }
+
+    fn spawn(&self, _future: LocalBoxFuture<'static, ()>) {
+        unreachable!("a pass spawns nothing")
+    }
 }
 
 /// A waker that records whether it was woken.
@@ -506,12 +591,23 @@ fn try_server_side() -> ServerSideCopy {
     server_side_with(&Rc::default(), admitted())
 }
 
+fn size_of<'a>(
+    objects: &'a dyn RemoteObjects,
+    key: &'a str,
+) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+    async move { objects.head(key).await.map(|meta| meta.size) }.boxed_local()
+}
+
 /// The peer's objects read directly, with no read slot to hold.
 struct Unheld(Rc<dyn RemoteObjects>);
 
 impl PeerReads for Unheld {
-    fn objects(&self) -> &dyn RemoteObjects {
-        &*self.0
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.0, key)
     }
 
     fn hold<'a>(
@@ -598,8 +694,9 @@ impl Pass {
             pending: self.pending,
             failing: self.failing,
             removal_checked_at: self.removal_checked_at,
-            checked: Rc::default(),
+            progress: Rc::default(),
             now: self.now,
+            runtime: Rc::new(TestClock::default()),
             grace: self.grace,
             segments_per_pass: self.budget,
             server_side: self.server_side,
@@ -1113,8 +1210,9 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         pending: Vec::new(),
         failing: BTreeMap::new(),
         removal_checked_at: None,
-        checked: Rc::default(),
+        progress: Rc::default(),
         now: 10 * HOUR,
+        runtime: Rc::new(TestClock::default()),
         grace: Duration::ZERO,
         segments_per_pass: 1,
         server_side: try_server_side(),
@@ -1162,50 +1260,65 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
     );
 }
 
-/// A long copy of another partition holds the only slot of the copies, and
-/// the removal check of this one, which keeps its copy read, must not wait
-/// for it.
+/// A tier service with one slot for copies, which a job of another partition
+/// holds until [`Self::release`].
+struct HeldCopySlot {
+    service: TierService<MemoryStore, Rc<IggyMessageBus>>,
+    open: oneshot::Sender<()>,
+    copy: TierJobHandle<()>,
+    _scope: TierScope,
+}
+
+impl HeldCopySlot {
+    fn over(store: MemoryStore) -> Self {
+        let config = TierServiceConfig {
+            peer_copy: ClassLimits {
+                jobs: 1,
+                bytes: None,
+            },
+            ..TierServiceConfig::default()
+        };
+        let service = TierService::new(store, Rc::new(IggyMessageBus::new(0)), &config);
+        let scope = TierScope::new();
+        let (open, gate) = oneshot::channel::<()>();
+        let copy = service.submit(
+            TierJobRequest::new(TierJobClass::PeerCopy, scope.token()),
+            move |_store| async move {
+                let _: Option<()> = gate.await.ok();
+            },
+        );
+        Self {
+            service,
+            open,
+            copy,
+            _scope: scope,
+        }
+    }
+
+    async fn release(self) {
+        self.open.send(()).unwrap();
+        self.copy.await.unwrap();
+    }
+}
+
 #[compio::test]
 async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check_is_due_should_read_the_marker_at_once()
  {
-    let config = TierServiceConfig {
-        peer_copy: ClassLimits {
-            jobs: 1,
-            bytes: None,
-        },
-        ..TierServiceConfig::default()
-    };
-    let service = TierService::new(MemoryStore::new(), Rc::new(IggyMessageBus::new(0)), &config);
-    let other_partition = TierScope::new();
-    let (open, gate) = oneshot::channel::<()>();
-    let long_copy = service.submit(
-        TierJobRequest::new(TierJobClass::PeerCopy, other_partition.token()),
-        move |_store| async move {
-            let _: Option<()> = gate.await.ok();
-        },
-    );
-    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let slot = HeldCopySlot::over(MemoryStore::new());
+    let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
     let now = 10 * HOUR;
     let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
     let wanted = manifest(None, &[(0, 9)]);
-    let pass = CopyPass {
-        peer_root: peer_root(),
-        copy_root: copy_root(),
-        committed: Some(wanted.clone()),
-        wanted,
+    let pass = Pass {
         held: Some(HeldCopy {
             version: 1,
             manifest: manifest(None, &[]),
         }),
-        pending: Vec::new(),
-        failing: BTreeMap::new(),
         removal_checked_at: Some(now - interval),
-        checked: Rc::default(),
         now,
-        grace: Duration::ZERO,
-        segments_per_pass: SEGMENTS_PER_PASS,
-        server_side: try_server_side(),
-    };
+        ..Pass::of(wanted)
+    }
+    .copy_pass();
     let scope = TierScope::new();
     let token = scope.token();
 
@@ -1216,8 +1329,91 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check
     assert_eq!(outcome.error, None);
     assert!(!outcome.removing);
     assert_eq!(outcome.removal_checked_at, Some(now));
-    open.send(()).unwrap();
-    long_copy.await.unwrap();
+    slot.release().await;
+}
+
+#[compio::test]
+async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_passes_should_find_its_copy_at_once()
+ {
+    let wanted = manifest(None, &[(0, 9)]);
+    let store = MemoryStore::new();
+    for (key, bytes) in [
+        (
+            key(&copy_root(), 0, 9, SegmentObject::Index),
+            index_bytes(0),
+        ),
+        (key(&copy_root(), 0, 9, SegmentObject::Log), log_bytes(0, 9)),
+        (
+            copy_root().manifest_version_key(&PREFIX, 3),
+            Bytes::from(wanted.encode()),
+        ),
+    ] {
+        store
+            .put(&key, PutBody::from_bytes(bytes), &PutOptions::default())
+            .await
+            .unwrap();
+    }
+    let slot = HeldCopySlot::over(store);
+    let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
+    let pass = Pass::of(wanted.clone()).copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &token))
+        .await
+        .expect("the reads of the copy waited for the copy of another partition");
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.held,
+        Some(HeldCopy {
+            version: 3,
+            manifest: wanted
+        })
+    );
+    slot.release().await;
+}
+
+#[compio::test]
+async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
+{
+    let service = TierService::new(
+        MemoryStore::new(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let others = TierScope::new();
+    for _ in 0..PEER_COPY_CONTROLS.jobs {
+        service
+            .submit(
+                TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
+                |_store| future::pending::<()>(),
+            )
+            .detach();
+    }
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+
+    assert!(matches!(read, Ok(Ok(None))), "{read:?}");
+}
+
+#[compio::test]
+async fn given_the_only_copy_slot_held_by_another_partition_when_storing_a_version_should_store_it_at_once()
+ {
+    let slot = HeldCopySlot::over(MemoryStore::new());
+    let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let version = PutBody::from_bytes(manifest(None, &[(0, 9)]).encode());
+
+    let stored =
+        compio::time::timeout(Duration::from_secs(10), own.create("key", version, &token)).await;
+
+    assert!(matches!(stored, Ok(Ok(()))), "{stored:?}");
+    slot.release().await;
 }
 
 fn target() -> PeerCopyTarget {
@@ -1245,7 +1441,8 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
     copy.running = Some(RunningPass {
         id: 1,
         _scope: scope,
-        checked: Rc::default(),
+        progress: Rc::default(),
+        first: false,
     });
     copies
         .partitions
@@ -1289,7 +1486,7 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
         version: 2,
         manifest: listed.clone(),
     };
-    let checked = Rc::new(Cell::new(None));
+    let progress = Rc::new(PassProgress::default());
     let mut copy = CopiedPartition::of(&target());
     copy.held = Some(held.clone());
     copy.installed = Some(listed.clone());
@@ -1297,7 +1494,8 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
     copy.running = Some(RunningPass {
         id: 1,
         _scope: TierScope::new(),
-        checked: Rc::clone(&checked),
+        progress: Rc::clone(&progress),
+        first: false,
     });
     let mut pass = Pass {
         held: Some(held),
@@ -1307,7 +1505,7 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
         ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
     }
     .copy_pass();
-    pass.checked = Rc::clone(&checked);
+    pass.progress = Rc::clone(&progress);
     let scope = TierScope::new();
     let token = scope.token();
     let mut run = Box::pin(pass.run(&own, Some(unheld(Rc::clone(&peer))), &token));
@@ -1326,6 +1524,210 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.removal_checked_at, Some(now));
     assert_eq!(outcome.copied_segments, 1);
+}
+
+/// A pass over a copy that holds the first segment, whose copy of the second
+/// one waits for a slot for good.
+struct WaitingPass {
+    own: Rc<Bucket>,
+    clock: Rc<TestClock>,
+    progress: Rc<PassProgress>,
+    run: LocalBoxFuture<'static, CopyPassOutcome>,
+    _scope: TierScope,
+}
+
+impl WaitingPass {
+    const STARTS_AT: u64 = 10 * HOUR;
+
+    fn start() -> Self {
+        let peer = peer_with(&[(0, 9), (10, 19)]);
+        let own = Rc::new(server_side_bucket(&peer));
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+        let clock = Rc::new(TestClock::default());
+        let progress = Rc::new(PassProgress::default());
+        let mut pass = Pass {
+            held: Some(HeldCopy {
+                version: 2,
+                manifest: manifest(None, &[(0, 9)]),
+            }),
+            removal_checked_at: Some(Self::STARTS_AT),
+            now: Self::STARTS_AT,
+            server_side: server_side_with(&answered_probe(&peer), admitted()),
+            ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+        }
+        .copy_pass();
+        pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+        pass.progress = Rc::clone(&progress);
+        let scope = TierScope::new();
+        let token = scope.token();
+        let mut run = {
+            let own = Rc::clone(&own);
+            async move { pass.run(&*own, Some(unheld(peer)), &token).await }.boxed_local()
+        };
+        assert!(
+            run.as_mut().now_or_never().is_none(),
+            "the copy waits for its slot"
+        );
+        Self {
+            own,
+            clock,
+            progress,
+            run,
+            _scope: scope,
+        }
+    }
+
+    /// The outcome of the pass, once `time` passed, if that ends it.
+    fn after(&mut self, time: Duration) -> Option<CopyPassOutcome> {
+        self.clock.pass(time);
+        self.run.as_mut().now_or_never()
+    }
+}
+
+#[test]
+fn given_copies_that_wait_past_the_check_interval_when_no_marker_is_stored_should_keep_checking() {
+    let mut pass = WaitingPass::start();
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+
+    for check in 1..=10 {
+        assert!(pass.after(REMOVAL_CHECK_INTERVAL).is_none());
+        assert_eq!(
+            pass.progress.checked(),
+            Some(WaitingPass::STARTS_AT + check * interval)
+        );
+    }
+}
+
+#[test]
+fn given_a_copy_that_waits_when_its_siblings_end_should_tell_the_shard_each_version_at_once() {
+    let peer = peer_with(&[(0, 9), (10, 19), (20, 29)]);
+    let own = server_side_bucket(&peer);
+    *own.queued.borrow_mut() = Some(key(&copy_root(), 20, 29, SegmentObject::Log));
+    *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Log));
+    let told = Rc::new(Cell::new(0));
+    let progress = Rc::new(PassProgress::new({
+        let told = Rc::clone(&told);
+        move || told.set(told.get() + 1)
+    }));
+    let mut pass = Pass {
+        held: Some(HeldCopy {
+            version: 1,
+            manifest: manifest(None, &[]),
+        }),
+        removal_checked_at: Some(10 * HOUR),
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19), (20, 29)]))
+    }
+    .copy_pass();
+    pass.progress = Rc::clone(&progress);
+    let scope = TierScope::new();
+    let token = scope.token();
+    let mut run = pass.run(&own, Some(unheld(peer)), &token).boxed_local();
+
+    assert!(run.as_mut().now_or_never().is_none());
+    assert_eq!(*progress.stored(), Some(manifest(None, &[(0, 9)])));
+    assert_eq!(told.get(), 1);
+    for _ in 0..8 {
+        assert!(run.as_mut().now_or_never().is_none());
+    }
+    assert_eq!(
+        *progress.stored(),
+        Some(manifest(None, &[(0, 9), (10, 19)]))
+    );
+    assert_eq!(told.get(), 2);
+}
+
+#[test]
+fn given_a_copy_manifest_that_a_new_primary_reads_when_its_copies_wait_should_tell_the_shard_before_they_end()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let seeded = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+    assert_eq!(seeded.copied_segments, 1);
+    *own.queued.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+    let mut pass = Pass::of(manifest(None, &[(0, 9), (10, 19)])).copy_pass();
+    let progress = Rc::clone(&pass.progress);
+    pass.server_side = server_side_with(&answered_probe(&peer), admitted());
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let run = pass.run(&own, Some(unheld(peer)), &token);
+
+    assert!(run.now_or_never().is_none(), "the copy waits");
+    assert_eq!(*progress.stored(), Some(manifest(None, &[(0, 9)])));
+    assert!(progress.checked().is_some());
+}
+
+/// Polls read every segment from the peer's store before the first pass, so
+/// the copy that it reads takes none of them away.
+#[test]
+fn given_a_first_pass_in_flight_when_its_copy_lacks_segments_should_leave_them_to_the_peer() {
+    let mut copy = CopiedPartition::of(&target());
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+    copy.running = Some(RunningPass {
+        id: 1,
+        _scope: TierScope::new(),
+        progress: Rc::default(),
+        first: true,
+    });
+    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+    copy.installed = Some(manifest(None, &[(0, 9)]));
+    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+
+    assert_eq!(copy.read_from_peer(), [(10, 19)]);
+
+    copy.running = None;
+    assert_eq!(copy.read_from_peer(), []);
+}
+
+#[test]
+fn given_a_removal_marker_stored_while_copies_wait_when_the_check_is_due_should_stop_the_pass() {
+    let mut pass = WaitingPass::start();
+    block_on(pass.own.store.put(
+        &copy_root().removal_marker_key(&PREFIX),
+        PutBody::from_bytes(REMOVAL_MARKER_BODY),
+        &PutOptions::default(),
+    ))
+    .unwrap();
+
+    let outcome = pass
+        .after(REMOVAL_CHECK_INTERVAL)
+        .expect("the marker stops the pass");
+
+    assert!(outcome.removing);
+    assert_eq!(outcome.held, None);
+    assert_eq!(outcome.removal_checked_at, None);
+    assert_eq!(outcome.pending, []);
+}
+
+/// A removal may start and end while no check gets an answer, so the pass
+/// must not go on from the copy it read before, even if a later one does.
+#[test]
+fn given_checks_without_an_answer_for_the_bound_when_the_next_one_ends_should_read_the_copy_again()
+{
+    for answers_at_last in [true, false] {
+        let mut pass = WaitingPass::start();
+        pass.own.unreadable.set(true);
+        let mut passed = REMOVAL_CHECK_INTERVAL;
+        while passed < REMOVAL_CHECK_BOUND {
+            assert!(pass.after(REMOVAL_CHECK_INTERVAL).is_none());
+            passed += REMOVAL_CHECK_INTERVAL;
+        }
+        pass.own.unreadable.set(!answers_at_last);
+
+        let outcome = pass
+            .after(REMOVAL_CHECK_INTERVAL)
+            .expect("the pass stops at the bound");
+
+        assert!(!outcome.removing);
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.held, None, "the next pass reads the copy manifest");
+        assert_eq!(
+            outcome.removal_checked_at,
+            Some(WaitingPass::STARTS_AT),
+            "the partition stops reading the copy"
+        );
+    }
 }
 
 #[test]
@@ -1596,35 +1998,19 @@ fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_sta
     }
 }
 
-/// The peer's objects, which answer only heads unless a read slot is held.
+/// The peer's objects, which count the read slots that copies hold.
 struct HeldOnly {
     peer: Rc<MemoryStore>,
     holds: Cell<usize>,
 }
 
-impl RemoteObjects for HeldOnly {
-    fn get_range<'a>(
-        &'a self,
-        _key: &'a str,
-        _range: std::ops::Range<u64>,
-    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
-        future::ready(Err(ObjectStoreError::Unavailable(
-            "read without a held slot".to_owned(),
-        )))
-        .boxed_local()
-    }
-
-    fn head<'a>(
+impl PeerReads for HeldOnly {
+    fn size<'a>(
         &'a self,
         key: &'a str,
-    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        RemoteObjects::head(&*self.peer, key)
-    }
-}
-
-impl PeerReads for HeldOnly {
-    fn objects(&self) -> &dyn RemoteObjects {
-        self
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.peer, key)
     }
 
     fn hold<'a>(
@@ -2079,8 +2465,9 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         pending: Vec::new(),
         failing: BTreeMap::new(),
         removal_checked_at: None,
-        checked: Rc::default(),
+        progress: Rc::default(),
         now: 10 * HOUR,
+        runtime: Rc::new(TestClock::default()),
         grace: Duration::ZERO,
         segments_per_pass: 1,
         server_side: server_side_with(&Rc::default(), closed),

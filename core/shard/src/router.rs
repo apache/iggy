@@ -1527,6 +1527,9 @@ where
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }
+            LifecycleFrame::PeerCopyStored(stored) => {
+                self.on_peer_copy_stored(&stored);
+            }
             LifecycleFrame::PeerCopyFinished(finished) => {
                 self.on_peer_copy_finished(*finished);
             }

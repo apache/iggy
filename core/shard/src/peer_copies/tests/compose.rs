@@ -18,6 +18,7 @@
 //! The merged segments of the peer whose `.log` the copy joins from its own
 //! copies of their sources.
 
+use super::halts::poll_to_end;
 use super::*;
 
 const MERGED_INDEX: &[u8] = &[0xee; 48];
@@ -363,4 +364,69 @@ fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_star
         Some(manifest(None, &[(0, 9), (10, 19)])),
         "the sources stay listed"
     );
+}
+
+/// The join waits for its slot for good, and the version of another copy
+/// fails meanwhile.
+#[test]
+fn given_a_join_that_queues_when_a_version_fails_should_end_the_pass_without_it() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let (version, _) = own.current().unwrap();
+    let joined = key(&copy_root(), 0, 19, SegmentObject::Log);
+    *own.queued.borrow_mut() = Some(joined.clone());
+    *own.refuse.borrow_mut() = Some(format!("manifest-{:020}.bin", version + 1).leak());
+    let wanted = listing(vec![merged, segment(30, 39)]);
+    let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local())
+        .expect("the pass waited for a join that still queues");
+
+    assert!(outcome.error.is_some());
+    assert!(own.composes.borrow().is_empty());
+    assert_eq!(outcome.failed, [], "the stop cut the copy short");
+    assert_eq!(*own.deletes.borrow(), Vec::<String>::new());
+    assert!(
+        outcome.pending.iter().any(|pending| pending.key == joined),
+        "{outcome:?}"
+    );
+}
+
+/// A memory store joins nothing, so a join that reached it would answer as
+/// one that it does not take.
+#[compio::test]
+async fn given_a_join_that_waits_for_the_only_copy_slot_when_its_pass_halts_should_hold_up_no_version_and_join_nothing()
+ {
+    let slot = HeldCopySlot::over(MemoryStore::new());
+    let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let halted = Rc::new(Cell::new(false));
+    let admits: PeerAdmits = {
+        let halted = Rc::clone(&halted);
+        Rc::new(move || {
+            if halted.get() {
+                Err(ObjectStoreError::Throttled("halted".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    let mut join = own.compose(&[], "joined", 0, 0, &admits, &token);
+    assert!(join.as_mut().now_or_never().is_none(), "no slot is free");
+
+    let version = copy_root().manifest_version_key(&PREFIX, 1);
+    own.create(&version, PutBody::from_bytes("version"), &token)
+        .await
+        .unwrap();
+    assert!(own.get(&version, &token).await.unwrap().is_some());
+    assert!(join.as_mut().now_or_never().is_none());
+
+    halted.set(true);
+    slot.release().await;
+
+    assert!(matches!(join.await, Err(ObjectStoreError::Throttled(_))));
 }

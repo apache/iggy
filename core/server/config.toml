@@ -1842,14 +1842,17 @@ handshake_grace = "10 s"
 # 'part_size'), over every upload of the shard. An upload with no part in flight
 # sends one even when they are all taken.
 # 'peer_copies' are the jobs of the copies of geo peers with 'keep_copy' that
-# run at once in each tier service of a shard, not in the shard as a whole: the
-# service of this cluster's store runs the copies inside the store, the builds
-# of merged segments from the copy and the copy manifests, and the service of
-# each peer's store the reads of the peer's objects, where a copy that streams
-# through the node holds one slot for its whole object. A copy inside the store holds no byte of the node and keeps its
-# slot until the store answers, so they have slots of their own and never wait
-# behind 'uploads'. Raise it while geo_peer_copy_behind_segments stays above
-# zero. A copy that streams through the node puts in 'uploads'.
+# run at once in each tier service of a shard, not in the shard as a whole: in
+# the service of this cluster's store the copies inside the store and the builds
+# of merged segments from the copy, and in the service of each peer's store the
+# objects that stream through the node, each with all the reads of it. A copy or
+# a build inside the store holds no byte of the node and keeps its slot until
+# the store answers, so they have slots of their own and never wait behind
+# 'uploads'. A copy that streams through the node puts in 'uploads'. The setting
+# caps jobs, not requests: the small reads and the manifest writes of the copies
+# have a few slots apart, and a slow manifest write can send a second request,
+# which counts in 'second_attempts'. Raise it while
+# geo_peer_copy_behind_segments stays above zero.
 #[tiered_storage.jobs]
 #demand_fetches = 16
 #demand_fetch_bytes = "64 MiB"
