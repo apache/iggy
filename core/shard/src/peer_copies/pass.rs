@@ -839,6 +839,11 @@ impl CopyPass {
             }
         };
         outcome.count(self.progress.counts.take());
+        // The pass may have unlisted them long after it started.
+        let queued_here = |pending: &&mut PendingDelete| pending.since >= self.now;
+        for pending in outcome.pending.iter_mut().filter(queued_here) {
+            pending.since = clock.now();
+        }
         outcome.removal_checked_at = self.progress.checked().or(self.removal_checked_at);
         if let Some(stopped) = stopped {
             outcome.stop(&stopped);

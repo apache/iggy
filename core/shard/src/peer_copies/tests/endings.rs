@@ -244,11 +244,20 @@ struct LoadingPass {
 
 impl LoadingPass {
     fn start() -> Self {
+        Self::start_on(&[])
+    }
+
+    /// [`Self::start`] with `leftovers` in the copy, which no manifest names.
+    fn start_on(leftovers: &[String]) -> Self {
         let listed = manifest(None, &[(0, 9), (10, 19)]);
         let peer = peer_with(&[(0, 9), (10, 19)]);
         let own = Rc::new(Bucket::default());
         let seeded = Pass::of(listed.clone()).run(&own, Some(&peer));
         assert_eq!(seeded.copied_segments, 2);
+        for leftover in leftovers {
+            let body = PutBody::from_bytes(log_bytes(20, 29));
+            block_on(own.store.put(leftover, body, &PutOptions::default())).unwrap();
+        }
         let (answer, slow_listing) = oneshot::channel();
         *own.slow_listing.borrow_mut() = Some(slow_listing);
         let clock = Rc::new(TestClock::default());
@@ -421,4 +430,22 @@ fn given_a_copy_refused_long_after_its_pass_started_should_hold_the_refusal_from
         + u64::try_from((REMOVAL_CHECK_INTERVAL + SERVER_SIDE_COPY_RETRY).as_micros()).unwrap();
     assert_eq!(probe.refusal(retry_at - 1), Some(CopyFallback::Denied));
     assert_eq!(probe.refusal(retry_at), None);
+}
+
+/// The pass finds an object that no manifest names once its load, which took
+/// five minutes, ends.
+#[test]
+fn given_a_load_that_lasts_when_it_queues_an_object_should_wait_the_grace_from_the_end() {
+    let mut pass = LoadingPass::start_on(&[key(&copy_root(), 20, 29, SegmentObject::Log)]);
+    for _ in 0..5 {
+        pass.clock.pass(REMOVAL_CHECK_INTERVAL);
+        assert!(pass.run.as_mut().now_or_never().is_none());
+    }
+    pass.answer.send(()).unwrap();
+
+    let outcome = block_on(pass.run);
+
+    let loaded_at = 10 * HOUR + 5 * u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+    let since: BTreeSet<u64> = outcome.pending.iter().map(|it| it.since).collect();
+    assert_eq!(since, BTreeSet::from([loaded_at]));
 }
