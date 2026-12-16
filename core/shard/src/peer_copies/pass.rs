@@ -1444,8 +1444,10 @@ impl CopyPass {
             peer, halt, token, ..
         } = reach;
         let index_key = self.peer_key(segment, SegmentObject::Index);
+        // Inside the wait, so a halted pass sends no request.
+        let asked = async { peer.size(&index_key, token).await };
         let index_size = halt
-            .or_wait(peer.size(&index_key, token))
+            .or_wait(asked)
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
         let log = (SegmentObject::Log, segment.size, Some(segment.crc32c));

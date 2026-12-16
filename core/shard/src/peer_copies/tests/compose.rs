@@ -330,8 +330,33 @@ fn given_a_peer_that_is_not_read_when_passing_after_a_merge_should_keep_the_sour
     assert_eq!(own.manifest(), Some(wanted));
 }
 
+/// The peer's objects, with the keys whose sizes were asked.
+struct AskedSizes {
+    peer: Rc<MemoryStore>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl PeerReads for AskedSizes {
+    /// A tier service sends the request of a job that nobody polls.
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        self.asked.borrow_mut().push(key.to_owned());
+        size_of(&*self.peer, key)
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        future::ready(Ok(Rc::clone(&self.peer) as Rc<dyn RemoteObjects>)).boxed_local()
+    }
+}
+
 /// The merged segment is still joining when the version of another copy
-/// fails, and its `.index` must not follow.
+/// fails, and no request for its `.index` may follow.
 #[test]
 fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_start_no_other_object()
 {
@@ -342,8 +367,14 @@ fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_star
     *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 0, 19, SegmentObject::Log));
     *own.refuse.borrow_mut() = Some(format!("manifest-{:020}.bin", version + 1).leak());
     let wanted = listing(vec![merged, segment(30, 39)]);
+    let sizes = Rc::new(AskedSizes {
+        peer,
+        asked: RefCell::default(),
+    });
+    let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+    let reads = Rc::clone(&sizes) as Rc<dyn PeerReads>;
 
-    let outcome = Pass::after(&first, wanted, 10 * HOUR + 1).run(&own, Some(&peer));
+    let outcome = block_on(pass.run(&own, Some(reads), &TierScope::new().token()));
 
     assert!(
         outcome
@@ -353,6 +384,11 @@ fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_star
         "{outcome:?}"
     );
     assert_eq!(own.composes.borrow().len(), 1, "the join was in flight");
+    assert_eq!(
+        *sizes.asked.borrow(),
+        [key(&peer_root(), 30, 39, SegmentObject::Index)],
+        "nothing is asked of the merged segment after the failure"
+    );
     assert_eq!(own.holds(0, 19, SegmentObject::Index), None);
     assert_eq!(outcome.failed, [], "the stop cut the copy short");
     let pending = queued(&outcome);
