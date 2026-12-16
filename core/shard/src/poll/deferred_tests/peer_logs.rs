@@ -332,3 +332,29 @@ async fn given_a_small_count_on_a_shadow_of_wide_batches_when_polled_should_read
     Box::pin(finish_read(&owner)).await;
     assert_eq!(offsets(&second), [WIDE_OFFSET]);
 }
+
+/// A timestamp poll can hold batches that end before its first match, on
+/// every poll, so a count of one message says too little of its read.
+#[compio::test]
+async fn given_a_small_count_from_a_timestamp_when_polled_should_reserve_its_max_bytes() {
+    const MAX_BYTES: u32 = 4 << 20;
+    for (kind, part) in [
+        (PollingKind::Offset, READ_PART_MIN_BYTES),
+        (PollingKind::Timestamp, MAX_BYTES as usize),
+    ] {
+        let owner = owner(&["seed"]).await;
+        let directory = tempfile::tempdir().unwrap();
+        follow_a_peer(&owner, directory.path());
+        let mut request = request(&owner, 1, false, false);
+        request.args.kind = kind;
+        request.options.max_bytes = MAX_BYTES;
+
+        pending(&submit(&owner, request).await);
+
+        assert_eq!(
+            owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed),
+            READ_BUDGET_PARTS * part,
+            "{kind:?}"
+        );
+    }
+}

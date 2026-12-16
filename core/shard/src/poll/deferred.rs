@@ -1728,10 +1728,15 @@ where
     /// mean message size, when that is less than its `max_bytes`. Larger
     /// messages then only shorten its reply, and a first batch that it does
     /// not cover makes the poll read again with the whole reservation. A poll
-    /// with a larger `min_count` could not finish on a reply cut so short.
+    /// with a larger `min_count` could not finish on a reply cut so short,
+    /// and a timestamp poll may hold batches ahead of its first match, which
+    /// its count does not tell of.
     fn read_reservation(&self, waiter: &Waiter) -> usize {
         let options = &waiter.request.options;
-        let expected = (options.min_count <= 1 && waiter.read_size == ReadSize::Count)
+        let by_count = waiter.read_size == ReadSize::Count
+            && options.min_count <= 1
+            && waiter.request.args.kind != PollingKind::Timestamp;
+        let expected = by_count
             .then(|| {
                 self.plane
                     .partitions()
