@@ -497,6 +497,8 @@ pub struct PassProgress {
     on_stored: Option<Box<dyn Fn() -> bool>>,
     /// Such a frame waits in the inbox.
     told: Cell<bool>,
+    /// The result of the pass waits in the inbox.
+    end_queued: Cell<bool>,
     /// Here and not in the copies, which a pass that stops early drops.
     counts: RefCell<CopyCounts>,
 }
@@ -542,6 +544,19 @@ impl PassProgress {
     /// after that needs another frame.
     pub fn take_notice(&self) {
         self.told.set(false);
+    }
+
+    /// The inbox took the result of the pass, which has the shard read
+    /// [`Self::stored`] too.
+    pub fn note_end_queued(&self) {
+        self.end_queued.set(true);
+    }
+
+    /// Whether the result of the pass waits in the inbox, behind every frame
+    /// of [`Self::stored`].
+    #[must_use]
+    pub const fn end_queued(&self) -> bool {
+        self.end_queued.get()
     }
 
     pub(super) fn note_stored(&self, manifest: &PartitionManifest) {

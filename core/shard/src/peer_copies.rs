@@ -170,7 +170,7 @@ pub struct PeerCopies {
     /// that keep a copy.
     sources: RefCell<Vec<(String, Rc<dyn PeerReads>)>>,
     /// Results whose frame the inbox refused.
-    undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
+    pub(crate) undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
     passes: Cell<u64>,
     /// By origin, what the passes learned of copies inside the store.
     probes: RefCell<HashMap<String, Rc<CopyProbe>>>,
@@ -1005,6 +1005,7 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
+            let progress = Rc::clone(&pass.progress);
             let outcome = pass.run(&*store, objects, &scopes).await;
             let finished_copy = Box::new(FinishedPeerCopy {
                 namespace,
@@ -1016,19 +1017,24 @@ where
             let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyFinished(finished_copy));
             // The partition starts no other pass until it sees this result,
             // so a refused frame must not lose it.
-            if let Err(
-                crossfire::TrySendError::Full(frame) | crossfire::TrySendError::Disconnected(frame),
-            ) = sender.try_send(frame)
-                && let ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(finished)) = frame
-            {
-                undelivered.borrow_mut().push(*finished);
+            match sender.try_send(frame) {
+                Ok(()) => progress.note_end_queued(),
+                Err(
+                    crossfire::TrySendError::Full(frame)
+                    | crossfire::TrySendError::Disconnected(frame),
+                ) => {
+                    if let ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(finished)) = frame
+                    {
+                        undelivered.borrow_mut().push(*finished);
+                    }
+                }
             }
         });
     }
 
     /// Hand the partition the reads of the version of its copy manifest that
     /// the pass of `stored` read or stored, unless that pass is not the one
-    /// in flight any more.
+    /// in flight any more, or its result follows in the inbox and does it.
     pub(crate) fn on_peer_copy_stored(&self, stored: &StoredPeerCopy) {
         let now = IggyTimestamp::from(self.bus.realtime_micros());
         let mut copies = self.peer_copies.partitions.borrow_mut();
@@ -1042,6 +1048,9 @@ where
             return;
         };
         if let Some(running) = &copy.running {
+            if running.progress.end_queued() {
+                return;
+            }
             running.progress.take_notice();
         }
         let _: Option<StartedCopy> = self.next_peer_copy(stored.namespace, copy, now, false);
