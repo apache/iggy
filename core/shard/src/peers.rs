@@ -360,6 +360,7 @@ where
         }
         let (requests, mut asked) = mpsc::unbounded::<HeldRead>();
         let (started, on_start) = oneshot::channel::<()>();
+        let (origin, status) = (self.origin.clone(), self.status.clone());
         let job = self.service.submit(
             TierJobRequest::new(TierJobClass::PeerCopy, token.clone()),
             move |store| async move {
@@ -370,6 +371,11 @@ where
                         range,
                         mut answer,
                     } = read;
+                    // The peer may have retired since the range was queued.
+                    if let Some(unread) = unread(&origin, &status, false) {
+                        let _: Option<()> = answer.send(Err(unread)).ok();
+                        continue;
+                    }
                     let range = {
                         let range = pin!(ObjectStore::get_range(&*store, &key, range));
                         // A stream that stopped dropped its receiver, and
@@ -1617,6 +1623,31 @@ mod tests {
                 calls.all()
             );
         }
+    }
+
+    #[compio::test]
+    async fn given_a_range_queued_on_a_held_slot_when_the_peer_retires_should_send_no_request() {
+        let provider = RecordingStore::new(claimed(PEER));
+        let calls = provider.calls();
+        let peer = peer("dc-b", provider);
+        let verified = PeerStatus::default().after(PeerRead::Found(PEER));
+        peer.status.set(verified);
+        let scope = TierScope::new();
+        let held = peer.copy_objects().hold(&scope.token()).await.unwrap();
+        let key = peer.layout().identity_key();
+
+        let range = held.get_range(&key, 0..5);
+        peer.status.set(PeerStatus {
+            retired: true,
+            ..verified
+        });
+        let range = compio::time::timeout(Duration::from_secs(10), range).await;
+
+        assert!(
+            matches!(&range, Ok(Err(ObjectStoreError::Unavailable(reason))) if reason.contains("retired")),
+            "{range:?}"
+        );
+        assert_eq!(calls.all(), Vec::new());
     }
 
     /// A copy that streams holds the only read slot for all of its reads, the
