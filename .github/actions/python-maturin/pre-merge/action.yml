@@ -69,7 +69,7 @@ runs:
     - name: Point the linker at the Python library
       if: runner.environment == 'self-hosted'
       shell: bash
-      run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
+      run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV" # zizmor: ignore[github-env] -- Library paths come from pinned setup-python and the runner environment.
 
     - name: Install cargo-llvm-cov
       if: inputs.task == 'test'
