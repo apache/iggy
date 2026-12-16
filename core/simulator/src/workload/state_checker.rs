@@ -1332,11 +1332,13 @@ mod tests {
         header.timestamp += 1;
         header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
         journal.clear_all();
-        journal.restore_checkpoint_prepare(
-            op,
-            server_common::iobuf::Owned::copy_from_slice(&entry).into(),
-            None,
-        );
+        journal
+            .restore_checkpoint_prepare(
+                op,
+                server_common::iobuf::Owned::copy_from_slice(&entry).into(),
+                None,
+            )
+            .unwrap();
     }
 
     /// An undamaged prefix passes the recheck: the reset must turn a restart into a

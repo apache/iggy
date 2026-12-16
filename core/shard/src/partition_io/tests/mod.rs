@@ -469,6 +469,7 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_BYTES),
         preallocate_segments: false,

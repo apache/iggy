@@ -56,11 +56,11 @@ const WRITTEN_PARTITIONS: usize = 16;
 const REPLICAS: u8 = 3;
 /// `[partition] prepare_queue_depth` as shipped.
 const PREPARE_QUEUE_DEPTH: usize = 32;
-/// Measured at 10676 B: the 6128 B `IggyPartition` box, its slot and index
+/// Measured at 10708 B: the 6144 B `IggyPartition` box, its slot and index
 /// entry in the shard, and the heap. 208 B of it is the membership and
 /// recovery state of `VsrConsensus`: 112 B of fields and a 96 B incarnation
 /// registry for three voters, and 32 B is what the next manifest put is
-/// conditional on and the view that deposed the primary. The 44 B of headroom
+/// conditional on and the view that deposed the primary. The 12 B of headroom
 /// catches the 3 KB view-change table held inline, or all 1.2 KB of the boxed
 /// session state. Const asserts next to `IggyPartition` and `VsrConsensus` pin
 /// each boxed field to the size of one pointer.
@@ -96,7 +96,9 @@ fn given_never_written_partitions_on_a_shard_when_counting_heap_should_stay_with
             .with_repair_rings(Rc::new(RepairRingBudget::new(usize::MAX)));
         for index in 0..PARTITIONS {
             let namespace = IggyNamespace::new(1, 1, index);
-            partitions.insert(namespace, never_written_partition(namespace, &bus));
+            partitions
+                .try_insert(namespace, never_written_partition(namespace, &bus))
+                .unwrap();
         }
         partitions
     });
@@ -179,6 +181,7 @@ fn config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
         preallocate_segments: false,

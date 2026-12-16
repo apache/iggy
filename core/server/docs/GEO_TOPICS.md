@@ -1543,12 +1543,16 @@ wait for that bucket at once:
 
 - **Bytes per fetch.** The Rust SDK keeps one fetch in flight for each partition, so a partition
   reads one fetch per answer of the server. A fetch ends at `count` messages or at `max_bytes`,
-  whichever comes first. With messages of 13.5 KB, a `count` of 100 ends it at 1.35 MB, whatever
-  `max_bytes` allows. Raise both for a consumer that has to catch up on a few partitions.
+  whichever comes first. The partitions of one fetch share both, and `max_bytes` also counts the
+  framing of the records. The SDK asks for 1000 messages and 1 MiB by default. With messages of
+  13.5 KB, a fetch of one partition then ends at 1 MiB. With a `count` of 100 and a `max_bytes` of
+  2 MiB, which fits all 100 records and their framing, it ends at 1.35 MB. Raise both for a
+  consumer that has to catch up on a few partitions.
 - **Reads at once on a shard.** Each read reserves three times the bytes that its poll can
-  return, out of `[sharding] deferred_poll_max_inflight_bytes` (64 MiB by default), until the
-  bucket answers. All topics of the shard share these bytes, so slow reads of a shadow topic also
-  hold back the topic in this cluster. `deferred_poll_read_waits_total` counts the reads that
+  return, and at least 3 MiB, out of `[sharding] deferred_poll_max_inflight_bytes` (64 MiB by
+  default), until the bucket answers. One read reserves at most `deferred_poll_max_read_bytes`
+  (16 MiB by default). All topics of the shard share these bytes, so slow reads of a shadow topic
+  also hold back the topic in this cluster. `deferred_poll_read_waits_total` counts the reads that
   waited for room, and `deferred_poll_inflight_bytes` stays near the limit while they do. Raise
   the limit when the counter grows and consumers fall behind. Each shard can then hold that much
   more memory.

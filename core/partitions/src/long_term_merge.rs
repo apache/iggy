@@ -65,6 +65,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use tracing::{debug, error, warn};
 
 use crate::IggyPartition;
@@ -418,8 +419,9 @@ impl SegmentMerge {
 
         // The index comes from the bytes of the file and from nothing else,
         // so it is the one a rewrite of the same offsets builds.
+        // A temporary merge file never aliases a partition log.
         let mut walk = LogWalk::new(first_offset);
-        hash_segment_range(log_path, 0, size, &mut walk, None).await?;
+        hash_segment_range(log_path, 0, size, &mut walk, None, DiskIo::Buffered).await?;
         let walked = walk.finish().map_err(malformed)?;
         let merged = concatenated(&self.sources, walked.hashes.blake3)
             .ok_or_else(|| malformed("it has no source"))?;
@@ -433,6 +435,7 @@ impl SegmentMerge {
         write_file(index_path, walked.index).await?;
 
         let upload = SegmentUpload {
+            disk_io: DiskIo::Buffered,
             prefix: self.prefix,
             record: SegmentRecord {
                 start_offset: merged.start_offset,

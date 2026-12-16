@@ -33,7 +33,34 @@ use iggy_object_store::{
 };
 
 use crate::placed_read::REWRITE_YIELD_BYTES;
+use crate::read_runtime::CompioRuntime;
 use crate::{ExecutorObjects, RemoteSegments};
+
+mod local;
+
+#[compio::test]
+async fn a_mixed_remote_read_reserves_its_hits_without_blocking_complete_hits() {
+    let store = Store::holding(OBJECT_LEN);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, 0), 2 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
+    read(&remote, 0..1).await.unwrap();
+
+    let open = store.close();
+    let mut mixed = Box::pin(read(&remote, BLOCK - 1..BLOCK + 1));
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    assert_eq!(read(&remote, 0..1).now_or_never(), Some(Ok(expected(0..1))));
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    let mut miss = Box::pin(read(&remote, 2 * BLOCK..2 * BLOCK + 1));
+    assert!(futures::poll!(miss.as_mut()).is_pending());
+    assert_eq!(cache.fetching.borrow().len(), 1);
+    assert_eq!(read(&remote, 0..0).now_or_never(), Some(Ok(Vec::new())));
+    drop(miss);
+    drop(mixed);
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 0);
+    open.send(()).unwrap();
+    settle().await;
+}
 
 const BLOCK_LEN: usize = 256 * 1024;
 const BLOCK: u64 = BLOCK_LEN as u64;
@@ -345,7 +372,7 @@ async fn read_on(
             source,
             range.start,
             len,
-            Some(next),
+            Some(NextSegment::Remote(remote, next)),
             None,
             &PartitionReadSettings::SHARD,
         )
@@ -1199,6 +1226,260 @@ async fn given_readahead_that_fails_when_a_read_waits_for_it_should_fetch_its_bl
     );
 }
 
+/// The store may take far longer than a poll can wait before it fails a GET,
+/// and every poll of its blocks would wait for it.
+#[compio::test]
+async fn given_readahead_that_stalls_when_reads_need_its_blocks_should_fetch_them_after_a_bounded_wait()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let _never = ahead.close();
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK - 1..3 * BLOCK;
+    let mut waiting = Box::pin(read_of(&remote, &source, range.clone()));
+    settle().await;
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let first = compio::time::timeout(2 * READ_AHEAD_WAIT_MAX, waiting).await;
+    assert_eq!(first.expect("a bounded wait"), Ok(expected(range)));
+
+    let next_range = 3 * BLOCK - 1..4 * BLOCK;
+    let next = compio::time::timeout(
+        READ_AHEAD_WAIT_MAX / 2,
+        read_of(&remote, &source, next_range.clone()),
+    )
+    .await;
+    assert_eq!(next.expect("no second wait"), Ok(expected(next_range)));
+    assert_eq!(
+        store.asked()[2..],
+        [(2 * BLOCK, 3 * BLOCK), (3 * BLOCK, 4 * BLOCK)]
+    );
+}
+
+/// The compio runtime, which keeps the length of every timer it starts.
+#[derive(Default)]
+struct KeepsTimers(RefCell<Vec<Duration>>);
+
+impl ReadRuntime for KeepsTimers {
+    fn now(&self) -> Instant {
+        CompioRuntime.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        self.0.borrow_mut().push(duration);
+        CompioRuntime.sleep(duration)
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        CompioRuntime.spawn(future);
+    }
+}
+
+#[compio::test]
+async fn given_one_readahead_fetch_of_several_blocks_when_a_read_needs_them_should_wait_for_it_once()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let open = ahead.close();
+    let timers = Rc::new(KeepsTimers::default());
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD)
+        .with_runtime(Rc::clone(&timers) as _);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK..4 * BLOCK;
+    let mut waiting = Box::pin(read_of(&remote, &source, range.clone()));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    open.send(()).unwrap();
+
+    assert_eq!(waiting.await, Ok(expected(range)));
+    assert_eq!(timers.0.borrow().len(), 1);
+    assert_eq!(store.asked(), [(0, BLOCK), (BLOCK, 2 * BLOCK)]);
+}
+
+/// A poll that spends its whole time on stalled readahead has none left for
+/// the GET that answers it.
+#[compio::test]
+async fn given_stalled_readahead_when_a_read_has_a_short_deadline_should_keep_half_of_its_time_for_its_own_fetch()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    const LEFT: Duration = Duration::from_millis(400);
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let _never = ahead.close();
+    let timers = Rc::new(KeepsTimers::default());
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD)
+        .with_runtime(Rc::clone(&timers) as _);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let settings = PartitionReadSettings {
+        deadline: Some(Instant::now() + LEFT),
+        ..PartitionReadSettings::SHARD
+    };
+    let read = remote
+        .read(&source, 2 * BLOCK, BLOCK_LEN, None, None, &settings)
+        .await
+        .unwrap();
+
+    assert_eq!(read.as_slice(), expected(2 * BLOCK..3 * BLOCK));
+    let waits = timers.0.borrow();
+    assert!(matches!(waits[..], [wait] if wait <= LEFT / 2), "{waits:?}");
+    assert_eq!(store.asked().last(), Some(&(2 * BLOCK, 3 * BLOCK)));
+}
+
+/// Readahead whose GET of block 2 fails once `fails` opens, and whose GET of
+/// block 3 answers once `answers` does. No other GET ends.
+struct FailsOneBlock {
+    object: Bytes,
+    fails: Shared<oneshot::Receiver<()>>,
+    answers: Shared<oneshot::Receiver<()>>,
+}
+
+impl RemoteObjects for FailsOneBlock {
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        async move {
+            match range.start / BLOCK {
+                2 => {
+                    let _ = self.fails.clone().await;
+                    Err(ObjectStoreError::Transport("refused".to_owned()))
+                }
+                3 => {
+                    let _ = self.answers.clone().await;
+                    let bounds =
+                        usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
+                    Ok(ObjectRange {
+                        bytes: self.object.slice(bounds),
+                        etag: String::new(),
+                        size: self.object.len() as u64,
+                    })
+                }
+                _ => future::pending().await,
+            }
+        }
+        .boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_failed_readahead_when_another_read_cached_its_block_meanwhile_should_not_fetch_it_again()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let (fail, fails) = oneshot::channel();
+    let (answer, answers) = oneshot::channel();
+    let remote = remote_with(
+        &store,
+        Rc::new(FailsOneBlock {
+            object: object(LONG),
+            fails: fails.shared(),
+            answers: answers.shared(),
+        }),
+        ReadCacheSettings {
+            read_ahead_fetch_bytes: BLOCK,
+            ..settings(CACHE_BYTES, READ_AHEAD)
+        },
+    );
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    let both = 2 * BLOCK..4 * BLOCK;
+    let mut slow = Box::pin(read_of(&remote, &source, both.clone()));
+    assert!(futures::poll!(slow.as_mut()).is_pending());
+    fail.send(()).unwrap();
+    settle().await;
+    let fast = 2 * BLOCK..2 * BLOCK + 10;
+    assert_eq!(
+        read_of(&remote, &source, fast.clone()).await,
+        Ok(expected(fast))
+    );
+    assert!(futures::poll!(slow.as_mut()).is_pending());
+    answer.send(()).unwrap();
+
+    assert_eq!(slow.await, Ok(expected(both)));
+    assert_eq!(
+        store.asked(),
+        [(0, BLOCK), (BLOCK, 2 * BLOCK), (2 * BLOCK, 3 * BLOCK)]
+    );
+}
+
+/// A read that first waits for every GET of readahead can have no time left
+/// for the block that one of them failed to bring.
+#[compio::test]
+async fn given_failed_readahead_when_another_readahead_fetch_still_runs_should_fetch_the_failed_block_at_once()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let (fail, fails) = oneshot::channel();
+    let (answer, answers) = oneshot::channel();
+    let remote = remote_with(
+        &store,
+        Rc::new(FailsOneBlock {
+            object: object(LONG),
+            fails: fails.shared(),
+            answers: answers.shared(),
+        }),
+        ReadCacheSettings {
+            read_ahead_fetch_bytes: BLOCK,
+            ..settings(CACHE_BYTES, READ_AHEAD)
+        },
+    );
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    let both = 2 * BLOCK..4 * BLOCK;
+    let mut read = Box::pin(read_of(&remote, &source, both.clone()));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+
+    fail.send(()).unwrap();
+    settle().await;
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    settle().await;
+
+    assert_eq!(store.asked().last(), Some(&(2 * BLOCK, 3 * BLOCK)));
+    answer.send(()).unwrap();
+    assert_eq!(read.await, Ok(expected(both)));
+}
+
 /// A block that a read waited for is read, so its next read is a return
 /// and not the first read of readahead.
 #[compio::test]
@@ -1274,6 +1555,38 @@ async fn given_readahead_of_one_store_at_its_cap_when_another_store_reads_in_ord
     assert_eq!(peer_ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
     assert_eq!(cache.ahead_fetches(OWN_STORE), 1);
     assert_eq!(cache.ahead_fetches(StoreSlot(1)), 1);
+}
+
+/// The copies of peers are in the node's own store, and one tier service
+/// reads them all. Readahead queued past its slots would hold back its
+/// housekeeping.
+#[compio::test]
+async fn given_readahead_of_one_peer_copy_at_the_cap_when_other_reads_of_the_own_store_run_should_fetch_nothing_more_ahead()
+ {
+    let executor = Recording::holding(true).await;
+    let cache = ReadCache::new(ReadCacheSettings {
+        read_ahead_fetches: 1,
+        ..settings(CACHE_BYTES, READ_AHEAD)
+    });
+    let copy =
+        |slot| RemoteSegments::peer_copy(executor.clone(), layout(), Some(&cache), StoreSlot(slot));
+    let own = RemoteSegments::cached(executor.clone(), layout(), &cache);
+
+    for remote in [&copy(0x81), &copy(0x82), &own] {
+        for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+            assert_eq!(read(remote, range.clone()).await, Ok(expected(range)));
+        }
+    }
+    settle().await;
+
+    assert_eq!(cache.ahead_fetches(OWN_STORE), 1);
+    let count = |class| {
+        let requests = executor.requests();
+        requests.iter().filter(|(of, _)| *of == class).count()
+    };
+    assert_eq!(count(TierJobClass::SpeculativeFetch), 1);
+    // Each reads its own bytes, though all of them name one key here.
+    assert_eq!(count(TierJobClass::DemandFetch), 3 * 2);
 }
 
 #[compio::test]
@@ -1363,18 +1676,20 @@ async fn given_readahead_of_a_peer_into_the_next_object_when_the_own_store_reads
 async fn given_a_long_term_index_read_twice_when_reading_should_ask_the_store_once_for_the_whole_object()
  {
     let store = Store::holding(30_000);
-    let remote = remote(&store, Rc::new(Silent), CACHE_BYTES, 0);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, 0), 4 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
     let log = RemoteRange {
         keyed_end_offset: Some(99),
         ..source()
     };
 
-    for _ in 0..2 {
-        let index = remote
-            .read_long_term_index(&log, 4 * BLOCK, &PartitionReadSettings::SHARD)
-            .await;
-        assert_eq!(index.as_deref(), Ok(&expected(0..30_000)[..]));
-    }
+    let read = || remote.read_long_term_index(&log, 4 * BLOCK, &PartitionReadSettings::SHARD);
+    assert_eq!(read().await.as_deref(), Ok(&expected(0..30_000)[..]));
+    let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
+    let cached = read()
+        .now_or_never()
+        .expect("a cached index waited for a permit");
+    assert_eq!(cached.as_deref(), Ok(&expected(0..30_000)[..]));
 
     assert_eq!(store.asked(), [(0, 4 * BLOCK)]);
     let key = layout().long_term_key(&LongTermKey {
@@ -1441,7 +1756,8 @@ async fn given_no_cache_budget_when_reading_an_index_or_a_log_twice_should_ask_t
 async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_the_store_once_and_return_the_object_s_bytes()
  {
     let store = Store::holding(OBJECT_LEN);
-    let remote = remote(&store, Rc::new(Silent), CACHE_BYTES, READ_AHEAD);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, READ_AHEAD), 4 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
     let ranges = [
         100..200,
         BLOCK - 5..BLOCK + 5,
@@ -1449,13 +1765,14 @@ async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_
         OBJECT_LEN - 10..OBJECT_LEN,
     ];
 
-    for _ in 0..2 {
-        for range in ranges.clone() {
-            let read = remote
-                .read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD)
-                .await;
-            assert_eq!(read.as_deref(), Ok(&expected(range)[..]));
-        }
+    for range in ranges {
+        let read = || remote.read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD);
+        assert_eq!(read().await.as_deref(), Ok(&expected(range.clone())[..]));
+        let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
+        let cached = read()
+            .now_or_never()
+            .expect("a cached fresh range waited for a permit");
+        assert_eq!(cached.as_deref(), Ok(&expected(range)[..]));
     }
 
     // Each block once, the last one cut where the object ends.
@@ -1919,6 +2236,7 @@ const fn limited(blocks: usize) -> PartitionReadSettings {
         limit: Some(blocks * BLOCK_LEN),
         read_ahead: None,
         left: None,
+        deadline: None,
     }
 }
 
@@ -1995,6 +2313,7 @@ async fn given_a_limit_under_eight_blocks_when_reading_should_ask_the_store_for_
         limit: Some(0),
         read_ahead: None,
         left: None,
+        deadline: None,
     };
 
     let under = limited(usize::try_from(LIMIT_BLOCKS_MIN).unwrap() - 1);
@@ -2045,6 +2364,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(2 * BLOCK),
                 left: None,
+                deadline: None,
             },
             2,
         ),
@@ -2055,6 +2375,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(BLOCK),
                 left: None,
+                deadline: None,
             },
             0,
         ),
@@ -2065,6 +2386,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(16 * BLOCK),
                 left: None,
+                deadline: None,
             },
             4,
         ),
@@ -2075,6 +2397,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: Some(64 * BLOCK_LEN),
                 read_ahead: Some(16 * BLOCK),
                 left: None,
+                deadline: None,
             },
             4,
         ),
@@ -2122,6 +2445,7 @@ async fn given_a_partition_readahead_above_an_eighth_of_the_shard_cache_when_rea
             limit,
             read_ahead: Some(16 * BLOCK),
             left: None,
+            deadline: None,
         };
         for block in 0..12 {
             read_as(
@@ -2201,8 +2525,12 @@ async fn given_a_partition_that_left_the_shard_when_its_poll_reads_on_after_its_
         .await
         .unwrap();
 
+    let uncached = RemoteSegments::new(store.clone(), layout());
+    let log = source();
+    let waiting = uncached.read(&log, 0, 1, None, None, &settings);
     left.set();
     remote.forget_reader(source().key.prefix);
+    assert!(matches!(waiting.await, Err(DiskFault::Retryable)));
     let under = PartitionReadSettings {
         limit: Some(BLOCK_LEN),
         ..settings.clone()

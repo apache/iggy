@@ -41,7 +41,7 @@ twox-hash = { workspace = true }
 
 [dev-dependencies]
 nix = { workspace = true }
-server_common = { workspace = true, features = ["tracing-capture"] }
+server_common = { workspace = true, features = ["direct-io-tests", "tracing-capture"] }
 tempfile = { workspace = true }
 
 [lints]

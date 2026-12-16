@@ -19,6 +19,11 @@ use super::{FrameDropMetrics, ShardMetrics};
 use std::time::Duration;
 
 impl ShardMetrics {
+    pub(crate) fn record_poll_window(&self, window: &partitions::PollWindowMetrics) {
+        let _: u64 = self.polls_below_window.inc_by(window.below_floor);
+        let _: u64 = self.poll_window_read_bytes.inc_by(window.served_bytes);
+    }
+
     /// Increment `frame_drops_total{variant, reason}` by 1.
     ///
     /// Callers should pass label constants from [`frame_drop_variant`](super::frame_drop_variant)

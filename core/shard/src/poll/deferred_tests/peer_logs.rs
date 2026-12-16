@@ -310,9 +310,12 @@ async fn given_a_small_count_on_a_shadow_of_wide_batches_when_polled_should_read
         request
     };
     let reserved = || owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed);
+    let store_deadline = |id| owner.deferred_polls.state.borrow().waiters[&id].store_deadline;
 
     let first = submit(&owner, poll()).await;
     assert_eq!(reserved(), READ_BUDGET_PARTS * READ_PART_MIN_BYTES);
+    let deadline = store_deadline(1);
+    assert!(deadline.is_some());
     Box::pin(finish_read(&owner)).await;
     pending(&first);
     assert_eq!(
@@ -320,12 +323,46 @@ async fn given_a_small_count_on_a_shadow_of_wide_batches_when_polled_should_read
         READ_BUDGET_PARTS * MAX_BYTES as usize,
         "the read that met the wide batch starts again with the whole reservation"
     );
+    assert_eq!(
+        store_deadline(1),
+        deadline,
+        "both reads share one storage deadline"
+    );
     Box::pin(finish_read(&owner)).await;
     assert_eq!(offsets(&first), [WIDE_OFFSET]);
     assert_eq!(reserved(), 0);
 
     let second = submit(&owner, poll()).await;
-    assert_eq!(reserved(), READ_BUDGET_PARTS * wide.len());
+    let held = server_common::iobuf::Frozen::<4096>::allocation_size(
+        size_of::<iggy_binary_protocol::PrepareHeader>() + wide.len(),
+    );
+    assert_eq!(reserved(), READ_BUDGET_PARTS * held.unwrap());
     Box::pin(finish_read(&owner)).await;
     assert_eq!(offsets(&second), [WIDE_OFFSET]);
+}
+
+/// A timestamp poll can hold batches that end before its first match, on
+/// every poll, so a count of one message says too little of its read.
+#[compio::test]
+async fn given_a_small_count_from_a_timestamp_when_polled_should_reserve_its_max_bytes() {
+    const MAX_BYTES: u32 = 4 << 20;
+    for (kind, part) in [
+        (PollingKind::Offset, READ_PART_MIN_BYTES),
+        (PollingKind::Timestamp, MAX_BYTES as usize),
+    ] {
+        let owner = owner(&["seed"]).await;
+        let directory = tempfile::tempdir().unwrap();
+        follow_a_peer(&owner, directory.path());
+        let mut request = request(&owner, 1, false, false);
+        request.args.kind = kind;
+        request.options.max_bytes = MAX_BYTES;
+
+        pending(&submit(&owner, request).await);
+
+        assert_eq!(
+            owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed),
+            READ_BUDGET_PARTS * part,
+            "{kind:?}"
+        );
+    }
 }

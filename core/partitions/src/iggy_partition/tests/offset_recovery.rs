@@ -80,7 +80,7 @@ async fn given_unwritable_offsets_dir_when_recovering_should_report_why_the_exte
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
 
     let error = crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),
@@ -115,7 +115,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
     partition.runtime_options.durability = iggy_common::Durability::Persisted;
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),

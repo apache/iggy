@@ -91,6 +91,38 @@ fn given_deadlocked_merges_when_scraping_should_report_the_latest_partition_coun
 }
 
 #[test]
+fn removing_a_poll_window_retracts_its_gauges_and_keeps_shard_totals() {
+    let metrics = ShardMetrics::for_shard();
+    let mut registry = Registry::default();
+    metrics.register(&mut registry);
+    let scrape = || {
+        let mut buffer = String::new();
+        prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+        buffer
+    };
+    metrics.set_partition_levels(&partitions::GaugeShare {
+        poll_window_offsets: 5,
+        poll_window_bytes: 640,
+        ..Default::default()
+    });
+    metrics.record_poll_window(&partitions::PollWindowMetrics {
+        below_floor: 2,
+        served_bytes: 128,
+    });
+    let mounted = scrape();
+    for (name, value) in [("offsets", 5), ("bytes", 640)] {
+        let expected = format!("partition_poll_window_{name} {value}");
+        assert!(mounted.lines().any(|line| line == expected), "{expected}");
+    }
+    metrics.set_partition_levels(&partitions::GaugeShare::default());
+    let removed = scrape();
+    assert!(removed.contains("partition_poll_window_offsets 0"));
+    assert!(removed.contains("partition_poll_window_bytes 0"));
+    assert!(removed.contains("polls_below_window_total 2"));
+    assert!(removed.contains("poll_window_read_bytes_total 128"));
+}
+
+#[test]
 fn persistence_scrape_distinguishes_retained_budget_from_wal_file_bytes() {
     let metrics = ShardMetrics::for_shard();
     metrics.set_partition_levels(&partitions::GaugeShare {
@@ -371,6 +403,19 @@ fn given_fresh_uploads_when_they_settle_should_record_the_size_of_each_stored_ob
 fn given_remote_reads_of_two_sweeps_when_scraping_should_add_the_counts_and_show_the_last_level() {
     let metrics = ShardMetrics::for_shard();
     let reads = partitions::RemoteReadMetrics {
+        local_block_hits: 1,
+        local_block_misses: 2,
+        local_block_evictions: 3,
+        remote_block_evictions: 4,
+        local_read_ahead_hits: 5,
+        unread_ahead_evictions: 6,
+        cache_hit_bytes: 7,
+        ahead_hit_bytes: 8,
+        local_device_bytes: 9,
+        local_bypass_bytes: 10,
+        local_demand_bytes_in_flight: 11,
+        local_ahead_bytes_in_flight: 12,
+        block_bytes_in_flight: 13,
         block_hits: 3,
         block_misses: 2,
         read_ahead_hits: 1,
@@ -395,6 +440,19 @@ fn given_remote_reads_of_two_sweeps_when_scraping_should_add_the_counts_and_show
     prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
     for line in [
         "remote_read_block_hits_total 6",
+        "local_read_block_hits_total 2",
+        "local_read_block_misses_total 4",
+        "local_read_block_evictions_total 6",
+        "remote_read_block_evictions_total 8",
+        "local_read_ahead_hits_total 10",
+        "read_ahead_unread_evictions_total 12",
+        "poll_cache_hit_bytes_total 14",
+        "poll_ahead_hit_bytes_total 16",
+        "poll_device_read_bytes_total 18",
+        "poll_bypass_read_bytes_total 20",
+        "local_read_demand_bytes_in_flight 11",
+        "local_read_ahead_bytes_in_flight 12",
+        "read_cache_block_bytes_in_flight 13",
         "remote_read_block_misses_total 4",
         "remote_read_ahead_hits_total 2",
         "remote_read_blocks_fetched_ahead_total 8",
