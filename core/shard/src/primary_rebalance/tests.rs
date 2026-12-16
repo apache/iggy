@@ -219,18 +219,40 @@ fn owner_of<SB: SuperblockStore>(
     (shard, inboxes[0].take().unwrap())
 }
 
+/// The coordinator hears that the partition of `plan` is in `view`.
+fn report_partition_view<SB: SuperblockStore>(
+    shard: &TestShard<SB>,
+    plan: &PartitionPrimaryTransfer,
+    view: u32,
+) {
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: plan.configuration_epoch,
+            view,
+        }]);
+}
+
 fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryRebalanceHeader {
     let namespace = IggyNamespace::new(1, 1, 0);
     // The coordinator names the source and target from the committed members.
-    shard.plane.metadata().mux_stm.streams().seed_namespace(
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let plan = PartitionPrimaryTransfer {
         namespace,
-        namespace.inner(),
-        PARTITION_VIEW,
-    );
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        target: TARGET,
+    };
+    report_partition_view(shard, &plan, PARTITION_VIEW);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
     let mut probe = probe_header(consensus, NONCE);
     probe.namespace = namespace.inner();
-    probe.created_revision = CREATED_REVISION;
+    probe.created_revision = plan.created_revision;
     probe.partition_view = PARTITION_VIEW;
     probe.commit = COMMITTED;
     probe.kind = if phase == MovePhase::Capture {
@@ -252,13 +274,7 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
         pending: BTreeMap::from([(
             namespace,
             PendingMove {
-                plan: PartitionPrimaryTransfer {
-                    namespace,
-                    created_revision: CREATED_REVISION,
-                    configuration_epoch: 0,
-                    view: PARTITION_VIEW,
-                    target: TARGET,
-                },
+                plan,
                 probe,
                 phase,
                 since: Instant::now(),

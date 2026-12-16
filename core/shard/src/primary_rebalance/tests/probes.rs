@@ -112,7 +112,7 @@ async fn given_primary_frontier_when_target_confirms_it_should_grant_the_source_
     assert_eq!(grant.view, METADATA_VIEW);
     assert_eq!(grant.nonce, NONCE);
     assert_eq!(grant.namespace, probe.namespace);
-    assert_eq!(grant.created_revision, CREATED_REVISION);
+    assert_eq!(grant.created_revision, probe.created_revision);
     assert_eq!(grant.partition_view, PARTITION_VIEW);
     assert_eq!(grant.target, TARGET);
     shard.on_primary_rebalance(reply, Vec::new()).await;
@@ -135,7 +135,7 @@ async fn given_primary_frontier_when_target_confirms_it_should_grant_the_source_
         panic!("a grant must yield a transfer");
     };
     assert_eq!(namespace.inner(), probe.namespace);
-    assert_eq!(request.created_revision, CREATED_REVISION);
+    assert_eq!(request.created_revision, grant.created_revision);
     assert_eq!(request.expected_view, PARTITION_VIEW);
     assert_eq!(request.target, TARGET);
     assert_eq!(
@@ -207,13 +207,14 @@ async fn given_the_coordinator_leads_the_partition_when_target_confirms_it_shoul
 fn arm_source_at_the_coordinator(shard: &TestShard) -> PrimaryRebalanceHeader {
     let mut reply = arm(shard, MovePhase::Probe);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
-    // The coordinator leads the metadata view, so it leads this partition view too.
-    let led_view = METADATA_VIEW;
-    assert_eq!(consensus.primary_index(led_view), consensus.replica());
+    let led_view = (PARTITION_VIEW..=PARTITION_VIEW + u32::from(REPLICAS))
+        .find(|view| consensus.primary_index(*view) == consensus.replica())
+        .unwrap();
     let mut state = shard.primary_rebalance.borrow_mut();
     let pending = state.pending.values_mut().next().unwrap();
     pending.plan.view = led_view;
     pending.probe.partition_view = led_view;
+    report_partition_view(shard, &pending.plan, led_view);
     reply.partition_view = led_view;
     reply
 }
@@ -638,6 +639,27 @@ async fn given_a_target_that_turned_unfit_since_the_last_tick_when_its_probe_ans
             "{case}"
         );
     }
+}
+
+/// An election can end the planned view between two ticks. A grant for it
+/// moves nothing, so the target must not answer for what the election chose.
+#[compio::test]
+async fn given_a_planned_view_that_an_election_ended_when_the_target_answers_ready_should_not_grant()
+ {
+    let (shard, _inbox) = owner();
+    let reply = arm(&shard, MovePhase::Probe);
+    let plan = {
+        let state = shard.primary_rebalance.borrow();
+        state.pending.values().next().unwrap().plan
+    };
+    report_partition_view(&shard, &plan, PARTITION_VIEW + 1);
+
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+
+    assert_eq!(shard.bus.sent.borrow().len(), 0);
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert!(!state.grants.contains(CededView::from(&reply)));
 }
 
 /// The coordinator judges its own node by what its shards note, which the

@@ -37,7 +37,7 @@ fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryReba
         consensus,
         shard.plane.partitions().config().segment_size,
     );
-    partition.set_created_revision(CREATED_REVISION);
+    partition.set_created_revision(probe.created_revision);
     (partition, probe)
 }
 
@@ -1088,7 +1088,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(partition_history_ready(&partition, &probe));
     assert!(!partition_ready(&partition, &probe, false));
     let request = PreparedPrimaryTransfer {
-        created_revision: CREATED_REVISION,
+        created_revision: probe.created_revision,
         configuration_epoch: 0,
         expected_view: PARTITION_VIEW,
         target: TARGET,

@@ -2014,9 +2014,14 @@ where
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             }
-            let Some(source) = state.pending.get(&namespace).and_then(|pending| {
-                self.partition_primary_node(header.namespace, pending.plan.view)
-            }) else {
+            let Some(source) = state
+                .pending
+                .get(&namespace)
+                .filter(|pending| self.planned_view_current(&pending.plan))
+                .and_then(|pending| {
+                    self.partition_primary_node(header.namespace, pending.plan.view)
+                })
+            else {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             };
@@ -2037,6 +2042,16 @@ where
                 .borrow_mut()
                 .forget_unsent_grant(&grant);
         }
+    }
+
+    /// Whether the view that `plan` takes the primary from still runs, as far
+    /// as reports show. A grant for a view that an election ended moves
+    /// nothing, and the watch of that move would blame its target.
+    fn planned_view_current(&self, plan: &PartitionPrimaryTransfer) -> bool {
+        self.plane
+            .metadata()
+            .partition_placement_view(plan.namespace, plan.created_revision)
+            .is_some_and(|current| CededView::from(&current) == CededView::from(plan))
     }
 
     /// Whether `target` is still fit for a primary after the round planned its
