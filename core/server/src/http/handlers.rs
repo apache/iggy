@@ -2427,7 +2427,8 @@ pub(in crate::http) async fn create_pat(
         error @ (WriteError::Rejected(_)
         | WriteError::MalformedMember(_)
         | WriteError::Evicted(_)
-        | WriteError::Unavailable) => error,
+        | WriteError::Unavailable
+        | WriteError::PayloadTooLarge) => error,
     })?;
     let reply =
         build_raw_pat_reply(&request_header, committed, raw_token).map_err(WriteError::Rejected)?;
