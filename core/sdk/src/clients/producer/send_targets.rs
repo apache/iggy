@@ -151,6 +151,8 @@ pub fn error_with_messages(error: IggyError, messages: Vec<IggyMessage>) -> Iggy
 
 impl ProducerCore {
     /// See [`ProducerCoreBackend::target_partition`](super::ProducerCoreBackend::target_partition).
+    /// A lookup that fails for good fails the batch: the send would only ask the same again, and
+    /// at a shutdown that takes another operation deadline.
     pub(super) async fn target(
         &self,
         stream: &Identifier,
@@ -174,10 +176,16 @@ impl ProducerCore {
             return Ok(explicit_partition(&partitioning)
                 .map_or(SendTarget::Unknown, SendTarget::Partition));
         }
-        Ok(self
-            .counted_target(stream, topic, &partitioning, false)
+        match self
+            .settled_target(stream, topic, &partitioning, false)
             .await
-            .unwrap_or(SendTarget::Unknown))
+        {
+            // Over HTTP the server picks the partition.
+            Err(IggyError::FeatureUnavailable) => Ok(SendTarget::Unknown),
+            target => {
+                target.map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()))
+            }
+        }
     }
 
     /// See [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition).
@@ -194,18 +202,31 @@ impl ProducerCore {
         if self.partitioner.is_some() || counted.kind == PartitioningKind::PartitionId {
             return self.target(stream, topic, msgs, partitioning).await;
         }
+        self.settled_target(stream, topic, &counted, true)
+            .await
+            .map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()))
+    }
+
+    /// [`Self::counted_target`], asked again after each refusal until the write retries end.
+    async fn settled_target(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Partitioning,
+        fresh: bool,
+    ) -> Result<SendTarget, IggyError> {
         let mut retry = 0_u32;
         loop {
-            match self.counted_target(stream, topic, &counted, true).await {
+            match self
+                .counted_target(stream, topic, partitioning, fresh)
+                .await
+            {
                 Err(error)
                     if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
                 {
                     retry = retry.saturating_add(1);
                 }
-                result => {
-                    return result
-                        .map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()));
-                }
+                result => return result,
             }
         }
     }

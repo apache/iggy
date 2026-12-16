@@ -29,15 +29,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::time::Instant;
 
-/// What refused a batch after the write retries ended. The batches that wait behind it fail
-/// without a request, because each refusal took up to a whole operation deadline.
+/// What refused a batch or left it unanswered after the write retries ended. The batches that
+/// wait behind it fail without a request, because each such write took up to a whole operation
+/// deadline.
 #[derive(Default)]
 pub(super) struct LastRefusals(Mutex<HashMap<Refused, Refusal>>);
 
 #[derive(PartialEq, Eq, Hash)]
 struct Refused {
-    stream: Identifier,
-    topic: Identifier,
+    topic: Destination,
     /// The partition that refused a write, `None` when no partition of the topic is known.
     partition_id: Option<u32>,
 }
@@ -49,11 +49,17 @@ struct Refusal {
     topic_order: Option<Weak<Destination>>,
 }
 
+/// The topic of a batch, the same for every name that its waiting batches give it.
+struct Topic {
+    name: Destination,
+    order: Option<Weak<Destination>>,
+}
+
 impl ProducerCore {
     /// Sends a background batch that comes to its write without a partition. Once the write
     /// retries ended, the batch fails at once when its own partition refused an earlier one, and
     /// the batches of the other partitions are still written. The batches that the server places
-    /// are sent for one more operation deadline after the first refusal.
+    /// are sent for one more operation deadline after the first refusal or missing answer.
     pub(super) async fn send_unrouted(
         &self,
         stream: &Identifier,
@@ -63,27 +69,50 @@ impl ProducerCore {
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         if !self.retries_ended() {
-            return self
+            let sent = self
                 .send_until_settled(stream, topic, partitioning, chunk, messages)
                 .await;
+            if took_a_deadline(&sent)
+                && self.retries_ended()
+                && let Ok(refusable) = self.refusable_topic(stream, topic).await
+            {
+                let selected = (partitioning.kind == PartitioningKind::PartitionId)
+                    .then(|| explicit_partition(partitioning))
+                    .flatten();
+                self.last_refusals.add(&refusable, selected);
+            }
+            return sent;
         }
         with_binary_deadline(binary_operation_deadline(), async {
-            let selected = self.last_partition(stream, topic, partitioning).await?;
+            let refusable = self.refusable_topic(stream, topic).await?;
+            let selected = self
+                .last_partition(stream, topic, &refusable, partitioning)
+                .await?;
             chunk.selected = selected;
             let sent = self
                 .send_until_settled(stream, topic, partitioning, chunk, messages)
                 .await;
-            if matches!(sent, Err(IggyError::TransientNotAccepted)) {
-                let mut from = Instant::now();
-                if selected.is_none() {
-                    // The server can pick another partition for the next batch.
-                    from += OPERATION_TIMEOUT;
-                }
-                self.note_refusal(stream, topic, selected, from);
+            if took_a_deadline(&sent) {
+                self.last_refusals.add(&refusable, selected);
             }
             sent
         })
         .await
+    }
+
+    async fn refusable_topic(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+    ) -> Result<Topic, IggyError> {
+        let name = self
+            .requested_topic(&Arc::new(stream.clone()), &Arc::new(topic.clone()))
+            .await?;
+        let order = self.topic_orders.live_order(&name);
+        Ok(Topic {
+            name: order.as_deref().cloned().unwrap_or(name),
+            order: order.as_ref().map(Arc::downgrade),
+        })
     }
 
     /// The partition of a batch after the retries ended, `None` when the server picks it.
@@ -91,11 +120,12 @@ impl ProducerCore {
         &self,
         stream: &Identifier,
         topic: &Identifier,
+        refusable: &Topic,
         partitioning: &Partitioning,
     ) -> Result<Option<u32>, IggyError> {
         let selected = if partitioning.kind == PartitioningKind::PartitionId {
             explicit_partition(partitioning)
-        } else if self.last_refusals.cover(stream, topic, None) {
+        } else if self.last_refusals.cover(refusable, None) {
             return Err(IggyError::TransientNotAccepted);
         } else {
             match self
@@ -106,40 +136,46 @@ impl ProducerCore {
                 Err(IggyError::FeatureUnavailable) => None,
                 Err(error) => {
                     if error == IggyError::TransientNotAccepted {
-                        self.note_refusal(stream, topic, None, Instant::now());
+                        self.last_refusals.add_from(refusable, None, Instant::now());
                     }
                     return Err(error);
                 }
             }
         };
-        if selected.is_some() && self.last_refusals.cover(stream, topic, selected) {
+        if selected.is_some() && self.last_refusals.cover(refusable, selected) {
             return Err(IggyError::TransientNotAccepted);
         }
         Ok(selected)
     }
+}
 
-    fn note_refusal(
-        &self,
-        stream: &Identifier,
-        topic: &Identifier,
-        partition_id: Option<u32>,
-        from: Instant,
-    ) {
-        let refusal = Refusal {
-            from,
-            topic_order: self
-                .topic_orders
-                .live_order(stream, topic)
-                .map(|order| Arc::downgrade(&order)),
-        };
-        self.last_refusals
-            .add(Refused::of(stream, topic, partition_id), refusal);
-    }
+/// Whether a write failed in a way that the next one to its partition can repeat, after up to a
+/// whole operation deadline.
+const fn took_a_deadline(sent: &Result<SendMessagesResponse, IggyError>) -> bool {
+    matches!(
+        sent,
+        Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted)
+    )
 }
 
 impl LastRefusals {
+    /// Notes a write to `partition_id`, `None` when the server picked the partition.
+    fn add(&self, topic: &Topic, partition_id: Option<u32>) {
+        let mut from = Instant::now();
+        if partition_id.is_none() {
+            // The server can pick another partition for the next batch.
+            from += OPERATION_TIMEOUT;
+        }
+        self.add_from(topic, partition_id, from);
+    }
+
     /// Keeps an earlier refusal that still holds.
-    fn add(&self, refused: Refused, refusal: Refusal) {
+    fn add_from(&self, topic: &Topic, partition_id: Option<u32>, from: Instant) {
+        let refused = Refused::of(topic, partition_id);
+        let refusal = Refusal {
+            from,
+            topic_order: topic.order.clone(),
+        };
         let mut refusals = self.refusals();
         if refusals.get(&refused).is_none_or(Refusal::ended) {
             let _: Option<Refusal> = refusals.insert(refused, refusal);
@@ -147,9 +183,9 @@ impl LastRefusals {
     }
 
     /// Whether a batch for this target fails without a request by now.
-    fn cover(&self, stream: &Identifier, topic: &Identifier, partition_id: Option<u32>) -> bool {
+    fn cover(&self, topic: &Topic, partition_id: Option<u32>) -> bool {
         self.refusals()
-            .get(&Refused::of(stream, topic, partition_id))
+            .get(&Refused::of(topic, partition_id))
             .is_some_and(|refusal| !refusal.ended() && refusal.from <= Instant::now())
     }
 
@@ -167,10 +203,9 @@ impl Refusal {
 }
 
 impl Refused {
-    fn of(stream: &Identifier, topic: &Identifier, partition_id: Option<u32>) -> Self {
+    fn of(topic: &Topic, partition_id: Option<u32>) -> Self {
         Self {
-            stream: stream.clone(),
-            topic: topic.clone(),
+            topic: topic.name.clone(),
             partition_id,
         }
     }

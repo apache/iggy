@@ -376,11 +376,31 @@ impl ProducerCore {
         if let Some(partition_id) = chunk.selected {
             partitioning = partitioning.with_selected(partition_id);
         }
-        let result = self
-            .try_send_messages(stream, topic, &mut partitioning, messages)
-            .await;
+        let result = if self.direct_config.is_none() && self.over_http().await? {
+            // Boxed, so a path that only HTTP takes does not grow the future of every send.
+            Box::pin(self.send_over_http(stream, topic, &mut partitioning, messages)).await
+        } else {
+            self.try_send_messages(stream, topic, &mut partitioning, messages)
+                .await
+        };
         chunk.transforms = partitioning.transforms();
         result
+    }
+
+    /// Sends one chunk of a background write over HTTP, where a request without an answer has no
+    /// deadline of its own. The outcome of one that still waits at the last deadline is unknown.
+    async fn send_over_http(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        tokio::select! {
+            biased;
+            sent = self.try_send_messages(stream, topic, partitioning, messages) => sent,
+            () = self.last_deadline() => Err(IggyError::TransientNotCommitted),
+        }
     }
 
     /// Sends one chunk with the producer section of its partition. See
@@ -563,6 +583,10 @@ impl ProducerCore {
         fresh: bool,
     ) -> Result<u32, IggyError> {
         super::with_client!(self, client => client.select_send_partition(stream, topic, partitioning, fresh).await)
+    }
+
+    async fn over_http(&self) -> Result<bool, IggyError> {
+        super::with_client!(self, client => Ok(client.is_http().await))
     }
 
     /// Frees the lane of an uncertain chunk that this producer sends again.
@@ -952,7 +976,8 @@ impl ProducerCore {
         *self.write_retries_ended.borrow()
     }
 
-    /// Returns one operation deadline after the retries end.
+    /// Returns one operation deadline after the retries end, or at the deadline in force when they
+    /// ended before the call.
     async fn last_deadline(&self) {
         let mut ended = self.write_retries_ended.subscribe();
         if ended.wait_for(|ended| *ended).await.is_ok() {
@@ -1726,7 +1751,8 @@ mod tests {
     use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
     use iggy_common::{
         Aes256GcmEncryptor, BatchProducer, Client, EncryptorKind, HttpClientConfig, Identifier,
-        IggyDuration, IggyError, IggyMessage, Partitioner, Partitioning, Sizeable, UserClient,
+        IggyDuration, IggyError, IggyMessage, PartitionContext, Partitioner, Partitioning,
+        PartitioningKind, Sizeable, UserClient,
     };
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};

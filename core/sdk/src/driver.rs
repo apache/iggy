@@ -787,10 +787,10 @@ impl OperationDriver {
         let fetch = call.fetch.is_some();
         let committing = call.committing();
         let watched = self.watched_route(call, &hop);
-        let (frame, ticket) = call.frame(ticket, context, started.lineage)?;
+        let (frame, ticket, partition) = call.frame(ticket, context, started.lineage)?;
         let request = frame.header;
         // An unbound link closes once a request leaves it unanswered.
-        let watched = watched.filter(|_| request.session != 0);
+        let watched = partition.zip(watched).filter(|_| request.session != 0);
         // A committing request whose caller leaves gets one reply to its cancel, which settles it.
         let late = ticket
             .settlement()
@@ -841,22 +841,17 @@ impl OperationDriver {
         self.settle(call, &hop, result, sent).await
     }
 
-    /// The partition and route that [`Self::watch_route`] follows while
-    /// `call` waits for its reply on `hop`: those of a replicated write that
-    /// the driver routes by epoch routes.
-    fn watched_route(
-        &self,
-        call: &Call,
-        hop: &Hop,
-    ) -> Option<(PartitionKey, PartitionEpochRouteResponse)> {
+    /// The route that [`Self::watch_route`] follows while `call` waits for
+    /// its reply on `hop`: that of a replicated partition write that the
+    /// driver routes by epoch routes.
+    fn watched_route(&self, call: &Call, hop: &Hop) -> Option<PartitionEpochRouteResponse> {
         if call.fetch.is_some()
             || operation_for_code(call.code) == Operation::NonReplicated
             || self.session.uses_static_routes()
         {
             return None;
         }
-        let partition = call.partition.as_ref()?;
-        hop.route.map(|route| (partition.key.clone(), route))
+        hop.route
     }
 
     /// The reply that `send` waits for, or `None` once [`Self::watch_route`]
@@ -864,7 +859,7 @@ impl OperationDriver {
     async fn reply_or_move(
         &self,
         send: impl Future<Output = Result<Reply, IggyError>>,
-        watched: Option<(PartitionKey, PartitionEpochRouteResponse)>,
+        watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
         lineage: u64,
         deadline: Instant,
     ) -> Option<Result<Reply, IggyError>> {
@@ -873,7 +868,7 @@ impl OperationDriver {
         };
         tokio::select! {
             result = send => Some(result),
-            () = self.watch_route(&key, route, lineage, deadline) => None,
+            () = self.watch_route(key, route, lineage, deadline) => None,
         }
     }
 
@@ -2170,14 +2165,15 @@ impl Call {
             .map_or(0, |partition| partition.key.partition_id)
     }
 
-    /// The frame of the call and its ticket. The call freezes again only
-    /// after it started over, and only in the `lineage` that it started in.
+    /// The frame of the call, its ticket and the partition of a partition
+    /// call. The call freezes again only after it started over, and only in
+    /// the `lineage` that it started in.
     fn frame(
         &mut self,
         ticket: LaneTicket,
         context: PartitionContext,
         lineage: u64,
-    ) -> Result<(Frame, &mut LaneTicket), Next> {
+    ) -> Result<(Frame, &mut LaneTicket, Option<&PartitionKey>), Next> {
         let payload = self.deferred_payload();
         let ticket = self.ticket.insert(ticket);
         let payload = payload.map_err(|error| {
@@ -2208,7 +2204,8 @@ impl Call {
             // without changing the request identity used to match replies.
             frame.body = payload;
         }
-        Ok((frame, ticket))
+        let partition = self.partition.as_ref().map(|partition| &partition.key);
+        Ok((frame, ticket, partition))
     }
 
     fn deferred_payload(&self) -> Result<Option<Bytes>, IggyError> {

@@ -49,6 +49,10 @@ fn default_tick_lateness_p99_max() -> IggyDuration {
     parse_default(SERVER_CONFIG.cluster.overload.tick_lateness_p_99_max)
 }
 
+fn default_entry_interval() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.overload.entry_interval)
+}
+
 fn default_recovery_interval() -> IggyDuration {
     parse_default(SERVER_CONFIG.cluster.overload.recovery_interval)
 }
@@ -77,16 +81,23 @@ pub struct ClusterOverloadConfig {
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]
     pub window: IggyDuration,
-    /// A shard is overloaded when fewer than this percentage of the consensus
-    /// ticks that `window` holds ran in it. From 1 to 100.
+    /// A window is late when fewer than this percentage of the consensus
+    /// ticks it holds ran in it. From 1 to 100.
     #[serde(default = "default_ticks_run_percent_min")]
     pub ticks_run_percent_min: u8,
-    /// A shard is also overloaded when the 99th percentile of how late its
-    /// ticks ran in a window exceeds this. Nonzero.
+    /// A window is also late when the 99th percentile of how late its ticks
+    /// ran exceeds this. Nonzero.
     #[serde(default = "default_tick_lateness_p99_max")]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]
     pub tick_lateness_p99_max: IggyDuration,
+    /// A shard is overloaded once every window of this span was late, so a
+    /// burst of work that ends sooner moves no primary. At least `window`, and
+    /// rounded up to whole windows.
+    #[serde(default = "default_entry_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub entry_interval: IggyDuration,
     /// An overloaded shard recovers once every window of this span ran enough
     /// ticks with the 99th percentile of their lateness at most
     /// `recovery_tick_lateness_p99_max`. At least `window`.
@@ -108,6 +119,7 @@ impl Default for ClusterOverloadConfig {
             window: default_window(),
             ticks_run_percent_min: default_ticks_run_percent_min(),
             tick_lateness_p99_max: default_tick_lateness_p99_max(),
+            entry_interval: default_entry_interval(),
             recovery_interval: default_recovery_interval(),
             recovery_tick_lateness_p99_max: default_recovery_tick_lateness_p99_max(),
         }
@@ -129,6 +141,8 @@ impl ClusterOverloadConfig {
             Some("tick_lateness_p99_max must be nonzero")
         } else if recovery_lateness_max > lateness_max {
             Some("recovery_tick_lateness_p99_max must not exceed tick_lateness_p99_max")
+        } else if self.entry_interval.get_duration() < window {
+            Some("entry_interval must be at least window")
         } else if self.recovery_interval.get_duration() < window {
             Some("recovery_interval must be at least window")
         } else {
@@ -165,6 +179,8 @@ mod tests {
             "over 100 percent",
             "zero lateness",
             "recovery lateness above lateness",
+            "entry shorter than window",
+            "zero entry",
             "recovery shorter than window",
         ] {
             let mut config = ClusterOverloadConfig::default();
@@ -175,6 +191,8 @@ mod tests {
                 "recovery lateness above lateness" => {
                     config.recovery_tick_lateness_p99_max = millis(300);
                 }
+                "entry shorter than window" => config.entry_interval = millis(9_000),
+                "zero entry" => config.entry_interval = millis(0),
                 "recovery shorter than window" => config.recovery_interval = millis(9_000),
                 _ => unreachable!("{broken}"),
             }
@@ -183,11 +201,23 @@ mod tests {
     }
 
     #[test]
+    fn given_an_entry_interval_that_is_no_multiple_of_the_window_when_validating_should_accept_it()
+    {
+        let config = ClusterOverloadConfig {
+            entry_interval: millis(25_000),
+            ..ClusterOverloadConfig::default()
+        };
+
+        config.validate().expect("the detector rounds it up");
+    }
+
+    #[test]
     fn given_a_zero_window_when_validating_should_skip_the_other_bounds() {
         let config = ClusterOverloadConfig {
             window: millis(0),
             ticks_run_percent_min: 0,
             tick_lateness_p99_max: millis(0),
+            entry_interval: millis(0),
             recovery_interval: millis(0),
             recovery_tick_lateness_p99_max: millis(1),
         };

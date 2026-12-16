@@ -106,7 +106,7 @@ async fn given_a_node_that_lost_a_primary_no_move_planned_when_it_answers_ready_
     assert!(!backoff.blocks(watch_end));
     assert_eq!(
         backoff.wait, MOVE_HOLD_INTERVAL,
-        "one move at a time after the watch"
+        "one move first after the watch"
     );
     assert_eq!(lost_primaries(&shard), NONE);
     assert!(!backoff_of(&shard, 0).blocks(answered_at));
@@ -177,11 +177,10 @@ async fn given_a_node_that_lost_a_primary_when_it_answers_not_ready_should_not_h
     assert!(!backoff_of(&shard, SOURCE).blocks(recovered_at));
 }
 
-/// A node that sheds its load gets its primaries back one at a time once it
-/// recovers, unless it went silent meanwhile and returns like one that
-/// restarted.
+/// A node that sheds its load gets one primary back first once it recovers,
+/// unless it went silent meanwhile and returns like one that restarted.
 #[compio::test]
-async fn given_a_node_that_shed_its_primaries_when_it_answers_ready_again_should_get_one_move_at_a_time()
+async fn given_a_node_that_shed_its_primaries_when_it_answers_ready_again_should_get_one_move_first()
  {
     for silent in [false, true] {
         let (shard, _inbox) = coordinator_with_live_peers();
@@ -253,9 +252,9 @@ async fn given_this_node_lost_a_primary_when_its_shard_notes_it_after_a_peer_rep
 }
 
 /// A loss while this node is overloaded is explained by the overload. Once it
-/// recovers it gets one move at a time.
+/// recovers it gets one move first.
 #[compio::test]
-async fn given_this_node_overloaded_when_it_recovers_should_get_one_move_at_a_time() {
+async fn given_this_node_overloaded_when_it_recovers_should_get_one_move_first() {
     let (shard, _inbox) = coordinator_with_live_peers();
     let overloaded_at = shard.bus.monotonic_now();
     set_overloaded(&shard, true);

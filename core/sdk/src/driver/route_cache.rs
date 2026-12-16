@@ -133,6 +133,10 @@ pub struct RouteCache {
 }
 
 impl RouteCache {
+    /// The partition count that the newest usable route of a topic names, unless all usable
+    /// routes of the topic are idle for longer than [`ROUTE_IDLE_MAX`]. The topic can grow
+    /// meanwhile, and the write that looks its idle route up would learn it only after its key
+    /// was mapped with the old count.
     pub(crate) fn partition_count(
         &self,
         stream_id: &Identifier,
@@ -140,9 +144,14 @@ impl RouteCache {
         fence: u64,
         watermark: u64,
     ) -> Option<u32> {
-        self.topic(stream_id, topic_id)?
+        let usable = self
+            .topic(stream_id, topic_id)?
             .values()
-            .filter(|entry| entry.is_usable(fence, watermark))
+            .filter(|entry| entry.is_usable(fence, watermark));
+        if !usable.clone().any(|entry| self.confirmed(entry)) {
+            return None;
+        }
+        usable
             .max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))
             .map(|entry| entry.cached.route.partitions_count)
     }
@@ -963,6 +972,35 @@ mod tests {
         assert_eq!(
             cache.partition_count(&topic.stream_id, &topic.topic_id, FENCE + 1, METADATA_OP),
             None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_idle_routes_when_counting_partitions_should_need_a_lookup_unless_a_primary_answered()
+     {
+        let (mut cache, old) = cached(1, 0);
+        let newest = PartitionEpochRouteResponse {
+            partitions_count: PARTITIONS_COUNT + 2,
+            metadata_op: METADATA_OP + 1,
+            primary_replica: old.primary_replica + 1,
+            ..old
+        };
+        cache.merge(&key(PARTITION_ID + 1), newest, FENCE).unwrap();
+        let topic = key(PARTITION_ID);
+        let count = |routes: &RouteCache| {
+            routes.partition_count(&topic.stream_id, &topic.topic_id, FENCE, METADATA_OP)
+        };
+        tokio::time::advance(ROUTE_IDLE_MAX).await;
+        assert_eq!(count(&cache), Some(newest.partitions_count));
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(count(&cache), None);
+
+        cache.confirm(old.primary_replica);
+        assert_eq!(
+            count(&cache),
+            Some(newest.partitions_count),
+            "a topic in use keeps the newest count that it saw"
         );
     }
 

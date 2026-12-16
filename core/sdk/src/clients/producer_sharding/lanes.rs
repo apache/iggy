@@ -451,7 +451,11 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     else {
         return None;
     };
-    let cause = if **cause == IggyError::TransientNotAccepted {
+    let cause = if matches!(
+        **cause,
+        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+    ) {
+        // The next write was never sent, so its own outcome is known.
         IggyError::TransientNotAccepted
     } else if let IggyError::OperationUncertain(op) | IggyError::LaneBlocked(op) = **cause {
         IggyError::LaneBlocked(op)
