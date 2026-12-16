@@ -21,7 +21,7 @@
 use crate::http::http_client::HttpClient;
 use crate::prelude::{
     HttpClientConfig, IggyByteSize, IggyError, IggyTimestamp, Partition, PartitionContext,
-    PolledMessages, StreamDetails, TopicDetails,
+    PolledMessages, StreamDetails, Topic, TopicDetails,
 };
 use reqwest::Url;
 use std::collections::BTreeMap;
@@ -163,14 +163,31 @@ impl Reply {
     }
 
     pub(super) fn stream() -> Self {
+        Self::stream_of(&[])
+    }
+
+    /// A stream whose topics are `names`, with their positions as ids.
+    pub fn stream_of(names: &[String]) -> Self {
+        let topics: Vec<_> = (0..)
+            .zip(names)
+            .map(|(id, name)| Topic {
+                id,
+                created_at: IggyTimestamp::zero(),
+                name: name.clone(),
+                size: IggyByteSize::default(),
+                messages_count: 0,
+                partitions_count: 1,
+                options: BTreeMap::default(),
+            })
+            .collect();
         let stream = StreamDetails {
             id: STREAM_ID,
             created_at: IggyTimestamp::zero(),
             name: "stream".to_owned(),
             size: IggyByteSize::default(),
             messages_count: 0,
-            topics_count: 0,
-            topics: Vec::new(),
+            topics_count: u32::try_from(topics.len()).unwrap(),
+            topics,
             options: BTreeMap::default(),
         };
         Self {

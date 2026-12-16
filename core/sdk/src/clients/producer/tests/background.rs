@@ -376,6 +376,33 @@ async fn given_an_http_server_that_stalls_when_another_name_of_a_waiting_topic_c
     assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
 }
 
+#[tokio::test]
+async fn given_many_waiting_topics_of_one_stream_when_a_name_comes_over_http_should_read_the_stream_once()
+ {
+    const TOPICS: u32 = 100;
+    const NAMED: u32 = 42;
+    let topics: Vec<_> = (0..TOPICS).map(|id| format!("topic-{id}")).collect();
+    let server = ScriptedServer::start(vec![Reply::stream_of(&topics)]).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let stream = producer.core.stream_id.clone();
+    let mut waiting = Vec::new();
+    for id in 0..TOPICS {
+        let topic = Arc::new(Identifier::numeric(id).unwrap());
+        waiting.push(producer.core.topic_order(&stream, &topic).await.unwrap());
+    }
+    let named = Arc::new(Identifier::named(&topics[NAMED as usize]).unwrap());
+
+    let shared = producer.core.topic_order(&stream, &named).await.unwrap();
+
+    assert!(Arc::ptr_eq(&shared, &waiting[NAMED as usize]));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].line.starts_with("GET /streams/1 "),
+        "{requests:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_once() {
     let (cluster, plain) = connected_producer().await;

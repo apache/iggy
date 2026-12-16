@@ -20,14 +20,11 @@
 use super::{ProducerCore, write_retry_pause};
 use crate::client_wrappers::client_wrapper::TopicIdentity;
 use crate::clients::producer_sharding::Destination;
-use futures::stream::{self, StreamExt};
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::time::{sleep, timeout_at};
-
-const IDENTITY_LOOKUPS_IN_FLIGHT: usize = 16;
 
 /// How many names [`LiveTopics`] holds before it drops the ones without a batch.
 const PRUNE_FROM: usize = 64;
@@ -113,16 +110,11 @@ impl ProducerCore {
         names: Vec<Destination>,
         identities: &mut Identities,
     ) -> Result<(), IggyError> {
-        let mut lookups = stream::iter(names)
-            .map(|name| async move {
-                let identity = crate::clients::with_client!(self, client => {
-                    client.topic_identity(&name.stream, &name.topic).await
-                });
-                (name, identity)
-            })
-            .buffer_unordered(IDENTITY_LOOKUPS_IN_FLIGHT);
+        let answers = crate::clients::with_client!(self, client => {
+            Ok::<_, IggyError>(client.topic_identities(names).await)
+        })?;
         let mut failure = None;
-        while let Some((name, identity)) = lookups.next().await {
+        for (name, identity) in answers {
             match identity {
                 Ok(identity) => {
                     let _: Option<Option<TopicIdentity>> = identities.insert(name, identity);
