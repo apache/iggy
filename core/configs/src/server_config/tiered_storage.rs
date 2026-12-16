@@ -494,10 +494,10 @@ pub struct TierJobsConfig {
     pub parts_in_flight: u32,
     /// Jobs of the copies of the segments of the geo peers that keep a copy,
     /// in each tier service of a shard: the copies inside this cluster's
-    /// store and the reads and writes of their manifests, and the reads of
-    /// each peer's objects. A copy inside the store holds no byte of the
-    /// node, so these have slots of their own and never wait behind a
-    /// segment upload.
+    /// store, and the objects of each peer that stream through the node. A
+    /// copy inside the store holds no byte of the node, so these have slots
+    /// of their own and never wait behind a segment upload. The small reads
+    /// and the manifest writes of the copies have slots apart from them.
     #[serde(default = "default_peer_copies")]
     pub peer_copies: u32,
 }
