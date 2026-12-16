@@ -73,6 +73,54 @@ async fn given_a_route_idle_past_its_limit_when_its_primary_moved_should_look_it
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_silent_metadata_primary_when_an_idle_route_needs_a_lookup_should_ask_the_next_replica()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.send_messages().await.unwrap();
+    let warm_lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len();
+    sleep(route_cache::ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(Answer::Silence, ENDLESS),
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() <= ROUTE_PROGRESS_INTERVAL + Duration::from_millis(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let lookups = endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)[warm_lookups..]);
+    assert_eq!(lookups.len(), 2, "{lookups:?}");
+    assert_eq!(lookups[0], endpoint(metadata_primary));
+    assert_ne!(lookups[1], endpoint(metadata_primary));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_replicas_slower_than_their_share_when_looking_a_route_up_should_wait_for_the_last_one()
+ {
+    let f = Fixture::new().await;
+    f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
+    let answer_the_last = async {
+        eventually("every replica got the lookup", || {
+            f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len() == usize::from(REPLICAS)
+        })
+        .await;
+        sleep(ROUTE_PROGRESS_INTERVAL + Duration::from_secs(1)).await;
+        f.cluster.release_latest(GET_PARTITION_EPOCH_ROUTE_CODE);
+    };
+
+    let (result, ()) = tokio::join!(f.send_messages(), answer_the_last);
+
+    result.unwrap();
+    assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_route_whose_primary_keeps_answering_when_sending_past_the_idle_limit_should_not_look_it_up_again()
  {
     const SENDS: usize = 4;

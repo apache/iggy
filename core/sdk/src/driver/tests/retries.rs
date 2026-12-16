@@ -239,20 +239,25 @@ async fn given_a_silent_partition_primary_when_the_deadline_passes_should_retain
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_silent_replica_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
+async fn given_silent_replicas_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
     let f = Fixture::new().await;
-    f.cluster.script(
-        &endpoint(0),
-        GET_PARTITION_EPOCH_ROUTE_CODE,
-        [Answer::Silence],
-    );
+    for replica in 0..REPLICAS {
+        f.cluster.script(
+            &endpoint(replica),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [Answer::Silence],
+        );
+    }
 
     let result = f.send_messages().await;
 
     assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
     // Lets a frame that left after the deadline reach its replica.
     sleep(CALLER_TIMEOUT).await;
-    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+    assert_eq!(
+        f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
+        usize::from(REPLICAS)
+    );
     assert!(f.sends().is_empty());
 }
 

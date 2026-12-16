@@ -1575,7 +1575,8 @@ impl OperationDriver {
     /// Asks one ready replica at a time for the route of `key`, in id order.
     /// The first one is the replica that a refusal named, else the metadata
     /// primary. An answer older than the cached route goes to the next one,
-    /// and so does one without an incarnation, which names no history yet.
+    /// and so does one without an incarnation, which names no history yet. A
+    /// silent replica holds up the next one for [`lookup_deadline`] only.
     /// A lookup that no replica answers usably ends with 58, which the caller
     /// retries until its deadline. A client with no ready replica, no session
     /// and no credentials cannot get a route, because the server refuses it
@@ -1606,10 +1607,11 @@ impl OperationDriver {
         replicas.rotate_left(start);
         let mut refusals = 0;
         let voters = replicas.len();
-        for replica in replicas {
+        for (asked, replica) in replicas.into_iter().enumerate() {
             let Ok(link) = self.links.link(Target::Replica(replica)) else {
                 continue;
             };
+            let answer_by = lookup_deadline(deadline, voters - asked);
             let legacy = self.session.uses_static_routes();
             let code = if legacy {
                 GET_PARTITION_ROUTE_CODE
@@ -1617,7 +1619,7 @@ impl OperationDriver {
                 GET_PARTITION_EPOCH_ROUTE_CODE
             };
             let answer = self
-                .read(&link, code, body.clone(), lineage, deadline)
+                .read(&link, code, body.clone(), lineage, answer_by)
                 .await
                 .and_then(|answer| {
                     if legacy {
@@ -2287,6 +2289,19 @@ fn patched_username(options: &WireOptions) -> Option<&str> {
         .into_iter()
         .find(|entry| entry.key == key && entry.value_kind.0 == HeaderKind::String.as_code())
         .and_then(|entry| std::str::from_utf8(entry.value).ok())
+}
+
+/// When a route lookup gives up on a replica with `replicas` left to ask, this
+/// one included. Each gets an equal share of the time to `deadline`, at most
+/// [`ROUTE_PROGRESS_INTERVAL`], and the last one gets the rest.
+fn lookup_deadline(deadline: Instant, replicas: usize) -> Instant {
+    let replicas = u32::try_from(replicas).unwrap_or(u32::MAX);
+    if replicas <= 1 {
+        return deadline;
+    }
+    let now = Instant::now();
+    let share = deadline.saturating_duration_since(now) / replicas;
+    now + share.min(ROUTE_PROGRESS_INTERVAL)
 }
 
 const fn is_sign_in(code: u32) -> bool {
