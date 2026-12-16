@@ -29,7 +29,8 @@ use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
+use partitions::IggyPartition;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -378,7 +379,7 @@ where
             match op {
                 ReconcileOp::InsertOwned {
                     namespace,
-                    mut partition,
+                    partition,
                     epoch,
                 } => {
                     // The shutdown drain owns a fixed set of partition owners.
@@ -439,14 +440,7 @@ where
                         drop(partition);
                         continue;
                     }
-                    self.prepare_partition_mount(partition.as_mut());
-                    let _: LocalIdx = partitions.insert(namespace, *partition);
-                    self.shards_table.insert(
-                        namespace,
-                        PartitionLocation::new(ShardId::new(self_shard_id), epoch),
-                    );
-                    self.metrics.record_partition_materialised();
-                    let _: bool = self.redispatch_parked_frames(namespace, epoch);
+                    self.mount_partition(namespace, *partition, epoch);
                 }
                 ReconcileOp::InsertRouted {
                     namespace,
@@ -528,6 +522,39 @@ where
             // redundant handler borrows on a bulk DeleteStream.
             let _: bool = self.signal_reconcile_wake();
         }
+    }
+
+    fn mount_partition(
+        &self,
+        namespace: IggyNamespace,
+        mut partition: IggyPartition<B, SB>,
+        epoch: u64,
+    ) where
+        M: StreamsFrontend,
+    {
+        self.prepare_partition_mount(&mut partition);
+        let recovering = partition.consensus().is_storage_recovering();
+        let partitions = self.plane.partitions();
+        if let Err(error) = partitions.try_insert(namespace, partition) {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                ns_raw = namespace.inner(),
+                %error,
+                "deferring partition mount until its repair floor fits"
+            );
+            partitions.await_load(namespace);
+            return;
+        }
+        if recovering {
+            self.metrics.record_recovering_partition_mount();
+        }
+        self.shards_table.insert(
+            namespace,
+            PartitionLocation::new(ShardId::new(self.id), epoch),
+        );
+        self.metrics.record_partition_materialised();
+        let _: bool = self.redispatch_parked_frames(namespace, epoch);
     }
 
     fn refresh_topic_options(&self, namespace: IggyNamespace, epoch: u64)

@@ -40,6 +40,7 @@ mod certificates;
 mod consensus_message;
 pub mod crypto;
 pub mod diagnostics;
+pub mod disk_io;
 mod disk_usage;
 pub mod executor;
 pub mod fatal;

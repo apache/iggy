@@ -559,7 +559,8 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
             checkpoint_start: None,
             front_gap_start: crate::segment_recovery::read_gap_start(
                 &config.get_messages_path(1, 1, 0, front.start_offset),
-                front.start_offset,
+                front,
+                config.disk_io,
             )
             .await
             .unwrap(),

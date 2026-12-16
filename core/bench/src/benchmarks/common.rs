@@ -81,6 +81,10 @@ pub fn rate_limit_per_actor(total_rate: Option<IggyByteSize>, actors: u32) -> Op
     })
 }
 
+const fn stream_index(actor_id: u32, streams: u32) -> u32 {
+    1 + (actor_id - 1) % streams
+}
+
 pub async fn init_consumer_groups(
     client_factory: &Arc<dyn ClientFactory>,
     args: &IggyBenchArgs,
@@ -140,7 +144,7 @@ pub fn build_producer_futures(
                 BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::PerProducer)
             };
 
-            let stream_idx = 1 + ((producer_id - 1) % streams);
+            let stream_idx = stream_index(producer_id, streams);
             let stream_id = format!("bench-stream-{stream_idx}");
 
             async move {
@@ -172,6 +176,11 @@ pub fn build_consumer_futures(
     warmup: BenchmarkWarmup,
 ) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send + use<>> {
     let cg_count = args.number_of_consumer_groups();
+    let streams = if cg_count > 0 {
+        cg_count
+    } else {
+        args.streams()
+    };
     let consumers = args.consumers();
     let actors = args.producers() + args.consumers();
     let messages_per_batch = args.messages_per_batch();
@@ -180,6 +189,7 @@ pub fn build_consumer_futures(
     let kind = args.kind();
     let pretty = args.pretty;
     let poll_options = args.poll_options();
+    let offsets = args.offsets();
     let polling_kind = if cg_count > 0 {
         PollingKind::Next
     } else {
@@ -215,11 +225,7 @@ pub fn build_consumer_futures(
             } else {
                 BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::PerConsumer)
             };
-            let stream_idx = if cg_count > 0 {
-                1 + ((consumer_id - 1) % cg_count)
-            } else {
-                consumer_id
-            };
+            let stream_idx = stream_index(consumer_id, streams);
             let stream_id = format!("bench-stream-{stream_idx}");
             // Groups are created as `BASE + 1..=cg_count`, one per stream, so the
             // consumer must land on the group of the stream it polls.
@@ -243,6 +249,7 @@ pub fn build_consumer_futures(
                     sampling_time,
                     moving_average_window,
                     polling_kind,
+                    offsets,
                     poll_options,
                     limit_bytes_per_second: rate_limit,
                     origin_timestamp_latency_calculation,
@@ -270,7 +277,7 @@ pub fn build_producing_consumers_futures(
         .map(|actor_id| {
             let client_factory_clone = client_factory.clone();
             let args_clone = args.clone();
-            let stream_idx = 1 + ((actor_id - 1) % streams);
+            let stream_idx = stream_index(actor_id, streams);
             let stream_id = format!("bench-stream-{stream_idx}");
 
             let send_finish_condition = BenchmarkFinishCondition::new(
@@ -342,7 +349,7 @@ pub fn build_producing_consumer_groups_futures(
         .map(|actor_id| {
             let client_factory_clone = client_factory.clone();
             let args_clone = args.clone();
-            let stream_idx = 1 + ((actor_id - 1) % cg_count);
+            let stream_idx = stream_index(actor_id, cg_count);
             let stream_id = format!("bench-stream-{stream_idx}");
 
             let should_produce = actor_id <= producers;
@@ -416,4 +423,22 @@ pub fn build_producing_consumer_groups_futures(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn pinned_consumers_share_the_requested_streams() {
+        let args = IggyBenchArgs::try_parse_from(
+            "iggy-bench pc -s 2 -c 5 --offset-pattern random tcp".split_ascii_whitespace(),
+        )
+        .unwrap();
+        let streams: Vec<_> = (1..=args.consumers())
+            .map(|consumer_id| stream_index(consumer_id, args.streams()))
+            .collect();
+        assert_eq!(streams, [1, 2, 1, 2, 1]);
+    }
 }

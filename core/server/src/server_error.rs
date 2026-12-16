@@ -38,6 +38,9 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ServerError {
+    /// The streams volume failed the configured I/O mode's startup check.
+    #[error("partition disk I/O probe failed: {0}")]
+    DiskIoProbe(#[source] std::io::Error),
     /// Boot found a data directory in a storage format this build does not take:
     /// the marker file names another format, or files lie there without a marker.
     #[error(

@@ -1,0 +1,437 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Local files participate in the same reads, admission and eviction as objects.
+//! An active tail can change while a read waits, so only its committed bytes
+//! are returned and none of its short block is retained.
+
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use iggy_object_store::ObjectPrefix;
+use server_common::disk_io::{BLOCK_SIZE, BytePermit, DataFile, DiskIo, covering_extent};
+use server_common::iobuf::{Frozen, IOV_MAX, Owned};
+use tracing::warn;
+
+use super::{
+    AheadFetch, BlockSender, BlockSource, FetchKind, Flight, HeldBlocks, NextSegment, OWN_STORE,
+    ObjectId, ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
+};
+use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, REPLY_COPY_STRIDE};
+use crate::remote_segments::ReadPolicy;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LocalSegmentId(u64);
+
+impl LocalSegmentId {
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A snapshot of one committed end. A path can name another segment after
+/// an install, even at the same offset.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalSegment {
+    identity: LocalSegmentId,
+    committed: u64,
+    sealed: bool,
+}
+
+#[cfg(test)]
+impl Default for LocalSegment {
+    fn default() -> Self {
+        Self::new(LocalSegmentId::next(), 0, false)
+    }
+}
+
+impl LocalSegment {
+    pub(crate) const fn new(identity: LocalSegmentId, committed: u64, sealed: bool) -> Self {
+        Self {
+            identity,
+            committed,
+            sealed,
+        }
+    }
+
+    pub(super) const fn object(self) -> ObjectId {
+        ObjectId {
+            store: OWN_STORE,
+            owner: 0,
+            name: ObjectName::Local {
+                identity: self.identity,
+                sealed: self.sealed,
+            },
+            end: Some(self.committed),
+        }
+    }
+}
+
+struct Cached {
+    cache: Rc<ReadCache>,
+    prefix: ObjectPrefix,
+    segment: LocalSegment,
+    policy: ReadPolicy,
+}
+
+/// A poll's read-only handle. Bulk scans and buffered nodes bypass the cache.
+pub struct LocalFile {
+    file: DataFile,
+    cached: Option<Cached>,
+}
+
+impl LocalFile {
+    pub(crate) fn new(
+        file: DataFile,
+        cache: Option<Rc<ReadCache>>,
+        prefix: ObjectPrefix,
+        segment: LocalSegment,
+        policy: ReadPolicy,
+    ) -> Self {
+        Self {
+            file,
+            cached: cache.map(|cache| Cached {
+                cache,
+                prefix,
+                segment,
+                policy,
+            }),
+        }
+    }
+
+    pub(crate) const fn uncached(file: DataFile) -> Self {
+        Self { file, cached: None }
+    }
+
+    /// The last incomplete block of the active file always bypasses the cache.
+    pub(crate) fn active_tail_start(&self) -> Option<u64> {
+        let cached = self.cached.as_ref()?;
+        let segment = cached.segment;
+        let tail = segment.committed % cached.cache.block_bytes;
+        (!segment.sealed && tail != 0).then_some(segment.committed - tail)
+    }
+
+    pub(crate) async fn read_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+        self.read(offset, length, None, None).await
+    }
+
+    pub(crate) async fn read(
+        &self,
+        offset: u64,
+        length: usize,
+        next: Option<NextSegment<'_>>,
+        poll_offset: Option<u64>,
+    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+        self.read_with_reservation(offset, length, next, poll_offset, 0)
+            .await
+    }
+
+    pub(crate) async fn read_with_reservation(
+        &self,
+        offset: u64,
+        length: usize,
+        next: Option<NextSegment<'_>>,
+        poll_offset: Option<u64>,
+        prepaid: usize,
+    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+        let Some(Cached {
+            cache,
+            prefix,
+            segment,
+            policy,
+        }) = &self.cached
+        else {
+            return read_file(&self.file, offset, length).await;
+        };
+        let end = offset
+            .checked_add(length as u64)
+            .filter(|end| *end <= segment.committed)
+            .ok_or(DiskFault::Unreadable)?;
+        let settings = policy.current(None);
+        if settings.left_shard() {
+            return Err(DiskFault::Retryable);
+        }
+        let owner = ReadOwner {
+            store: OWN_STORE,
+            prefix: *prefix,
+        };
+        let reading = cache
+            .keeps_fetched()
+            .then(|| cache.reading(owner, &settings))
+            .flatten();
+        if let Some(reading) = reading
+            && (segment.sealed
+                || offset / cache.block_bytes < segment.committed / cache.block_bytes)
+        {
+            let cached_end = self.active_tail_start().map_or(end, |tail| end.min(tail));
+            let range = offset..cached_end;
+            let source = BlockSource::Local(&self.file);
+            let object = segment.object();
+            if cached_end == end
+                && length <= REPLY_COPY_STRIDE
+                && let Some(bytes) =
+                    cache.cached(&reading, object, source, &range, next, poll_offset)
+            {
+                return Ok(bytes);
+            }
+            if let Some(mut held) = cache
+                .blocks(reading, object, source, &range, next, poll_offset)
+                .await?
+                && held.reserve_copy(length, prepaid)?
+            {
+                let _tail_permit = if cached_end < end {
+                    let tail =
+                        usize::try_from(end - cached_end).map_err(|_| DiskFault::Unreadable)?;
+                    let (bytes, permit) = self.bypass(cache, cached_end, tail).await?;
+                    held.blocks.push(Bytes::from_owner(bytes));
+                    Some(permit)
+                } else {
+                    None
+                };
+                return assemble(
+                    &held.blocks,
+                    held.first,
+                    cache.block_bytes,
+                    &(offset..end),
+                    REPLY_COPY_STRIDE,
+                )
+                .await
+                .map_err(|_| DiskFault::Unreadable);
+            }
+        }
+        self.bypass(cache, offset, length)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn bypass(
+        &self,
+        cache: &ReadCache,
+        offset: u64,
+        length: usize,
+    ) -> Result<(Frozen<BLOCK_SIZE>, BytePermit), DiskFault> {
+        let (_, _, extent) = covering_extent(offset, length).map_err(|_| DiskFault::Unreadable)?;
+        let permit = cache.demand.acquire(extent).await;
+        let bytes = read_file(&self.file, offset, length).await?;
+        let mut counted = cache.counted.get();
+        counted.local_bypass_bytes += length as u64;
+        cache.counted.set(counted);
+        Ok((bytes, permit))
+    }
+
+    pub(crate) fn forget(&self, offset: u64, length: usize) {
+        let Some(Cached { cache, segment, .. }) = &self.cached else {
+            return;
+        };
+        let object = segment.object();
+        let range = offset..offset.saturating_add(length as u64);
+        let Some(blocks) = object.blocks_of(&range, cache.block_bytes) else {
+            return;
+        };
+        let mut held = cache.cache.borrow_mut();
+        for index in blocks {
+            held.remove(&object.block(index, cache.block_bytes));
+        }
+    }
+}
+
+impl HeldBlocks {
+    // Cover any destination bytes the caller has not reserved before the
+    // copy yields. Never wait for room while holding hits.
+    fn reserve_copy(&mut self, length: usize, prepaid: usize) -> Result<bool, DiskFault> {
+        if length <= REPLY_COPY_STRIDE {
+            return Ok(true);
+        }
+        let bytes = Frozen::<BLOCK_SIZE>::allocation_size(length).ok_or(DiskFault::Unreadable)?;
+        Ok(self
+            .permit
+            .as_mut()
+            .is_some_and(|permit| permit.try_grow(bytes.saturating_sub(prepaid), true)))
+    }
+}
+
+impl Flight {
+    pub(super) async fn fetch_local(
+        mut self,
+        source: LocalSource,
+        senders: &mut impl Iterator<Item = BlockSender>,
+    ) -> Result<(), DiskFault> {
+        let super::Fetched::Blocks(run) = &self.fetched else {
+            return Err(DiskFault::Unreadable);
+        };
+        let block_bytes = self.cache.block_bytes;
+        let range = self.object.bytes_of(run, block_bytes);
+        let budget = match self.kind {
+            FetchKind::Demand => &self.cache.demand,
+            FetchKind::Ahead => &self.cache.speculative,
+        };
+        let size = usize::try_from(range.end - range.start)
+            .ok()
+            .and_then(|size| size.checked_next_multiple_of(BLOCK_SIZE))
+            .ok_or(DiskFault::Unreadable)?;
+        let _permit = budget.acquire(size).await;
+        if self.reading.left_shard() {
+            return Err(DiskFault::Retryable);
+        }
+        let file = match source {
+            LocalSource::Open(file) => file,
+            LocalSource::Next(path) => DataFile::open(path, DiskIo::Direct)
+                .await
+                .map_err(|_| DiskFault::Retryable)?,
+        };
+        let mut remaining = run.clone();
+        while !remaining.is_empty() {
+            let missing = match self.kind {
+                FetchKind::Ahead => {
+                    if self.reading.left_shard() {
+                        break;
+                    }
+                    let Some(missing) = self.submit_ahead(&mut remaining) else {
+                        break;
+                    };
+                    missing
+                }
+                FetchKind::Demand => {
+                    let start = remaining.start;
+                    remaining.start = remaining
+                        .end
+                        .min(start.saturating_add(read_width(block_bytes)));
+                    start..remaining.start
+                }
+            };
+            let missing_range = self.object.bytes_of(&missing, block_bytes);
+            let blocks = read_blocks(&file, missing_range, block_bytes).await?;
+            if self.kind == FetchKind::Demand {
+                let mut fetching = self.cache.fetching.borrow_mut();
+                for index in missing.clone() {
+                    let _: Option<super::BlockFetch> =
+                        fetching.remove(&self.object.block(index, block_bytes));
+                }
+                // A failed checksum can start a replacement read before this
+                // flight ends. Drop must only retire the unfinished suffix.
+                self.fetched = super::Fetched::Blocks(remaining.clone());
+            }
+            self.cache.keep(
+                self.kind,
+                &self.reading,
+                self.object,
+                &super::Fetched::Blocks(missing),
+                &blocks,
+            );
+            deliver(senders, blocks);
+        }
+        Ok(())
+    }
+
+    // Demand can fill any part of a queued run while the file or byte
+    // permit is pending. Only the part submitted now is safe to join.
+    fn submit_ahead(&self, remaining: &mut Range<u64>) -> Option<Range<u64>> {
+        let block_bytes = self.cache.block_bytes;
+        let cache = self.cache.cache.borrow();
+        let fetching = self.cache.fetching.borrow();
+        let missing = |index: &u64| {
+            let key = self.object.block(*index, block_bytes);
+            !cache.holds(&key) && !fetching.contains_key(&key)
+        };
+        let start = remaining.find(missing)?;
+        let limit = remaining
+            .end
+            .min(start.saturating_add(read_width(block_bytes)));
+        let end = (remaining.start..limit)
+            .find(|index| !missing(index))
+            .unwrap_or(limit);
+        remaining.start = end;
+        let mut ahead = self.cache.fetching_ahead.borrow_mut();
+        for index in start..end {
+            if let Some(slot) = ahead.get_mut(&self.object.block(index, block_bytes)) {
+                *slot = AheadFetch::Submitted(None);
+            }
+        }
+        Some(start..end)
+    }
+}
+
+pub(super) enum LocalSource {
+    Open(DataFile),
+    Next(String),
+}
+
+async fn read_file(
+    file: &DataFile,
+    offset: u64,
+    length: usize,
+) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+    file.read_range(offset, length).await.map_err(|error| {
+        warn!(target: "iggy.partitions.diag", plane = "partitions", offset, length, %error, "local segment read failed");
+        DiskFault::Retryable
+    })
+}
+
+// A submitted run must fit one readv. Bound the initialized memory compio
+// needs before that submission, even for thousands of small blocks.
+fn read_width(block_bytes: u64) -> u64 {
+    (DISK_POLL_CHUNK_MAX / block_bytes).clamp(1, IOV_MAX as u64)
+}
+
+async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> RunOutcome {
+    let count = (range.end - range.start).div_ceil(block_bytes);
+    // Sequential read-ahead usually advances by one block. A scalar read
+    // fills spare capacity without initializing a readv buffer first.
+    if count == 1 {
+        let length = usize::try_from(range.end - range.start).map_err(|_| DiskFault::Unreadable)?;
+        let block = read_file(file, range.start, length).await?;
+        return Ok(vec![Bytes::from_owner(block)]);
+    }
+    debug_assert!(count <= read_width(block_bytes));
+    let count = usize::try_from(count).map_err(|_| DiskFault::Unreadable)?;
+    let start = range.start;
+    let mut buffers = Vec::with_capacity(count);
+    for index in 0..count {
+        let logical = block_bytes.min(range.end - start - index as u64 * block_bytes);
+        let capacity = usize::try_from(logical)
+            .map_err(|_| DiskFault::Unreadable)?
+            .next_multiple_of(BLOCK_SIZE);
+        // compio builds readv's iovecs from initialized slices.
+        buffers.push(Owned::zeroed(capacity));
+    }
+    let (read, buffers) = file.read_vectored_at(start, buffers).await.map_err(|error| {
+            warn!(target: "iggy.partitions.diag", plane = "partitions", start, %error, "direct segment read failed");
+            DiskFault::Retryable
+        })?;
+    if (read as u64) < range.end - start {
+        warn!(target: "iggy.partitions.diag", plane = "partitions", start, read, required = range.end - start, "short direct segment read");
+        return Err(DiskFault::Retryable);
+    }
+    let mut blocks = Vec::with_capacity(count);
+    for (index, buffer) in (0..).zip(buffers) {
+        let at = start + index * block_bytes;
+        let logical =
+            usize::try_from(block_bytes.min(range.end - at)).map_err(|_| DiskFault::Unreadable)?;
+        if buffer.as_slice().len() < logical {
+            return Err(DiskFault::Retryable);
+        }
+        blocks.push(Bytes::from_owner(buffer).slice(..logical));
+    }
+    Ok(blocks)
+}

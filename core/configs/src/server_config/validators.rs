@@ -31,6 +31,7 @@ use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
 use err_trail::ErrContext;
 use iggy_common::{IggyExpiry, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{
     CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT, MIN_COMMIT_BATCH_FRAME_SIZE,
     MIN_CONSUMER_SESSION_HEARTBEAT_SIZE,
@@ -163,6 +164,9 @@ impl ServerConfig {
         self.partition.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate partition config")
         })?;
+        if self.partition.disk_io == DiskIo::Direct {
+            self.tiered_storage.validate_direct_cache()?;
+        }
         self.logging.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate logging config")
         })?;

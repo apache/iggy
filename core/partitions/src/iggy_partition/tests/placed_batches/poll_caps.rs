@@ -17,6 +17,107 @@
 
 use super::*;
 use crate::placed_read::pack_of;
+use server_common::disk_io::{ByteBudget, DiskIo};
+use server_common::iobuf::Frozen;
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
+
+#[compio::test]
+async fn direct_placed_poll_only_pins_the_requested_journal_entry() {
+    const BATCHES: u64 = 128;
+    let mut partition = test_partition_with_replicas(3);
+    partition.set_disk_io(DiskIo::Direct);
+    partition.set_places_batches(true);
+    for offset in 0..BATCHES {
+        let prepare = placed_segment_prepare(offset + 1, 0, offset);
+        partition
+            .log
+            .journal()
+            .inner
+            .append(prepare.into_frozen())
+            .await
+            .unwrap();
+    }
+    partition.offset.store(BATCHES - 1, Ordering::Release);
+    partition.dirty_offset.store(BATCHES - 1, Ordering::Relaxed);
+    partition.note_committed_seeded();
+    let offset = BATCHES / 2;
+    let args = PollingArgs::new(iggy_common::PollingStrategy::offset(offset), 1, false);
+    let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    let PollTier::Placed { placed, .. } = &plan.tier else {
+        panic!("a placed batch requires a placed read");
+    };
+    assert_eq!(placed.resident.len(), 1);
+    assert_eq!(placed.resident.capacity(), 1);
+    let entry = &placed.resident[0];
+    let batch = PlacedBatch::decode(&entry[size_of::<PrepareHeader>()..]).unwrap();
+    assert_eq!(batch.header.base_offset, offset);
+    let bytes = entry.allocation_bytes() + size_of::<Frozen<MESSAGE_ALIGN>>();
+    assert!(
+        plan.reserve_snapshot(&ByteBudget::new(bytes as u64 - 1))
+            .is_none()
+    );
+    let budget = ByteBudget::new(bytes as u64);
+    let permit = plan.reserve_snapshot(&budget).unwrap();
+    assert_eq!(budget.used(), bytes as u64);
+    drop((plan, permit));
+    let args = PollingArgs::new(iggy_common::PollingStrategy::offset(offset), 10, false);
+    let plan = partition.build_poll_plan_with_limits(
+        PollingConsumer::Consumer(1, 0),
+        &args,
+        false,
+        usize::MAX,
+        2 * bytes,
+    );
+    let PollTier::Placed { placed, .. } = &plan.tier else {
+        panic!("a placed batch requires a placed read");
+    };
+    assert_eq!(placed.resident.len(), 2);
+    assert!(placed.resident_limited);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
+async fn maximum_capacity_snapshot_can_pack_a_whole_batch_when_alone() {
+    let mut partition = test_partition_with_replicas(3);
+    partition.set_disk_io(DiskIo::Direct);
+    partition.set_places_batches(true);
+    let prepare = checksummed_segment_prepare(1, 0, 0, &vec![7; 512 * 1024]);
+    let mut buffer = Owned::<MESSAGE_ALIGN>::with_capacity(IMMEDIATE_REPLY_BYTES);
+    buffer.extend_from_slice(prepare.as_slice());
+    let journal = &partition.log.journal().inner;
+    journal.append(buffer.into()).await.unwrap();
+    journal
+        .append(placed_segment_prepare(2, 0, 1).into_frozen())
+        .await
+        .unwrap();
+    partition.offset.store(1, Ordering::Release);
+    partition.dirty_offset.store(1, Ordering::Relaxed);
+    partition.note_committed_seeded();
+    let args = PollingArgs::new(iggy_common::PollingStrategy::first(), 1, false);
+    let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    assert!(matches!(plan.tier, PollTier::Placed { .. }));
+    let budget = ByteBudget::new(IMMEDIATE_REPLY_BYTES as u64);
+    let busy = budget.try_acquire(1).unwrap();
+    assert!(plan.reserve_snapshot(&budget).is_none());
+    drop(busy);
+    let mut permit = plan.reserve_snapshot(&budget).unwrap();
+    assert!(budget.used() > IMMEDIATE_REPLY_BYTES as u64);
+    let selected = plan.execute_immediate(&mut permit).await;
+    let reply = selected.reserve_reply(permit).unwrap().finish().await;
+    assert_eq!(reply.last_matching_offset(), Some(0));
+    assert_eq!(reply.fragments[0].as_slice(), prepare.body());
+    assert!(budget.used() <= IMMEDIATE_REPLY_BYTES as u64);
+    drop(reply);
+    assert_eq!(budget.used(), 0);
+
+    let (last, records, truncated) = polled_within(&mut partition, 0, IMMEDIATE_REPLY_BYTES).await;
+    assert_eq!(last, Some(0));
+    assert_eq!(records, prepare.body());
+    assert!(
+        truncated,
+        "a deferred poll must return the prefix instead of waiting for its minimum count"
+    );
+}
 
 /// Batches wider than a page, so that each one adds to the buffer of a poll.
 fn wide_batches() -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {

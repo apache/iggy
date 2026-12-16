@@ -58,6 +58,7 @@ pub(super) const QUIC_ADDRESS: &str = "quic.address";
 /// Vars used by sibling binaries (iggy CLI) or test/CI-only. These suppress
 /// unknown-name warnings but are not advertised by the server.
 const SERVER_SCAN_ONLY_ENV_VARS: &[&str] = &[
+    "IGGY_REQUIRE_DIRECT_IO",
     "IGGY_TEST_VERBOSE",
     "IGGY_TEST_CLUSTER_NODES",
     "IGGY_TEST_CLEANUP_DISABLED",
@@ -1421,6 +1422,7 @@ mod tests {
     fn server_process_env_vars_include_every_scan_only_name() {
         let process_names = server_process_env_vars().collect::<std::collections::HashSet<_>>();
         for name in [
+            "IGGY_REQUIRE_DIRECT_IO",
             "IGGY_TEST_VERBOSE",
             "IGGY_TEST_CLUSTER_NODES",
             "IGGY_TEST_CLEANUP_DISABLED",

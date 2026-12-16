@@ -1282,6 +1282,12 @@ repair_memory_bytes_max = "1 GiB"
 # near the measured barrier duration.
 wal_group_commit_delay_micros = 0
 
+# "direct" bypasses the page cache for all topics' segment bodies and both
+# partition WAL data files. The boot probe requires Linux 6.5 or newer
+# (or backports of cachestat and STATX_DIOALIGN) and filesystem support.
+# Indexes, frontiers and metadata stay buffered. Change only at restart.
+disk_io = "buffered"
+
 # Verify the checksum of batches read from segment storage. A mismatch is reported rather than served.
 validate_checksum = true
 
@@ -1349,8 +1355,9 @@ offset_reservation_lease = 65536
 # Entries the evicted ring retains with their batches in memory per
 # multi-replica partition for journal repair after a peer rejoins. Larger
 # widens the window a restarting peer can be served from memory, at the cost of
-# pinned memory per partition. Must be > 0 and <= 65536. Single-replica
-# partitions retain nothing regardless. The ops whose batches the ring released
+# pinned memory per partition. Must be > 0 and <= 65536. Direct mode also
+# keeps a poll-only ring on single-replica partitions. Buffered mode
+# keeps no ring for these partitions. The ops whose batches the ring released
 # to their segments do not count here. The ring keeps up to 16384 of them, 288
 # bytes each, and repair reads their batches back from disk.
 evicted_ring_capacity = 65536
@@ -1391,8 +1398,10 @@ evicted_ring_bytes_max = "64 MiB"
 #    entries. Then the partitions release the commands that a WAL checkpoint
 #    covers, and queue a checkpoint for the others. A dropped entry or command
 #    sends a lagging replica to state transfer.
-# Every ring keeps its newest entry. When those entries alone exceed the
-# share, every ring holds that entry only, and the server logs a warning.
+# Each repair ring keeps its newest entry. In buffered mode these entries
+# can exceed the share and the server logs a warning. Direct mode reserves
+# space for repair history before accepting writes or loading partitions.
+# A single replica can shed its entire separate poll ring.
 # partition_repair_ring_budget_bytes reports the share of a shard.
 # partition_repair_ring_charged_bytes, partition_journal_resident_bytes and
 # partition_journal_command_bytes report what each holder charges to it, and
@@ -1781,25 +1790,28 @@ handshake_grace = "10 s"
 # partitions. Each share is a limit on what that partition keeps, not a
 # reservation: what a quiet partition leaves unused is there for the others. A
 # topic that sets none is bounded by this budget alone.
+# Direct mode also uses this cache for local segment reads without a backend.
 #read_cache_size = "64 MiB"
 # The piece of a segment that the cache fetches and keeps. A smaller block
 # wastes less on a small or random read. A larger block means fewer entries
 # and suits consumers that read forward. Adjacent missing blocks are fetched
-# in one request either way. From 64 KiB to 1 MiB.
+# in one request either way. From 64 KiB to 1 MiB. Direct mode requires a
+# multiple of 4096 bytes even when read_cache_size is zero.
 #read_cache_block_size = "256 KiB"
 # When polls read a segment in order, the shard fetches up to this many bytes
 # past the last poll before a poll asks for them, in whole blocks. These
-# fetches take the speculative fetch caps of [tiered_storage.jobs]: at most
-# 'speculative_fetches' of them at once from each store, the node's own, with
-# the copies of peers it keeps, and each geo peer's, each at most
-# 'speculative_fetch_bytes'. One starts only while no fetch that a poll waits
-# for is queued, and it can run beside the ones that already run. A poll that
-# reaches bytes a started one fetches waits for it instead of fetching them
-# again, until 1 s after it started, and for at most half of the time that the
-# poll has left. "0" turns readahead off. Otherwise at least 2 blocks, and at
-# most an eighth of 'read_cache_size', the part of the cache where the fetched
-# bytes wait for their poll. A topic can override it with its own 'read_ahead'
-# option.
+# fetches take slots of 'jobs.speculative_fetches', which each store counts for
+# itself: the node's own, with the copies of peers it keeps and local segments,
+# and each geo peer's. Store readahead waits for queued demand fetches and
+# limits each request to 'jobs.speculative_fetch_bytes'. A poll that reaches
+# bytes a started one fetches waits for it instead of fetching them again,
+# until 1 s after it started, and for at most half of the time that the poll
+# has left.
+# Local readahead has its own queue with that byte limit across all reads
+# in flight. If a single block exceeds the limit, that block runs alone.
+# "0" turns readahead off. Otherwise at least 2 blocks, and at most an eighth of
+# 'read_cache_size', the part of the cache where the fetched bytes wait for
+# their poll. A topic can override it with its own 'read_ahead' option.
 #read_ahead = "2 MiB"
 # The shortest time between the starts of two uploads of fresh objects on one
 # shard, so a shard creates at most one object per interval, plus the objects

@@ -54,7 +54,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::with_binary_deadline;
 use integration::harness::TestHarness;
-use integration::harness::disk::PARTITION_RECOVERED_MARKER;
+use integration::harness::disk::{PARTITION_RECOVERED_MARKER, SegmentReader};
 use integration::iggy_harness;
 use journal::partition_journal::{FRONTIER_FILE_NAME, PARTITION_WAL_BLOCK_SIZE};
 use secrecy::SecretString;
@@ -246,11 +246,12 @@ async fn verify_lost_reply_restart(harness: &mut TestHarness) {
     }
     let mut shared = bind(addr, session).await;
     let expected = receipt_until_committed(&mut shared, &header, &body).await;
-    let directory = harness
-        .node(0)
-        .data_path()
-        .join("streams/0/topics/0/partitions/0");
-    let bytes = std::fs::read(directory.join("00000000000000000000.log")).unwrap();
+    let root = harness.node(0).data_path();
+    let directory = root.join("streams/0/topics/0/partitions/0");
+    let bytes = SegmentReader::new(&root)
+        .unwrap()
+        .read(&directory.join("00000000000000000000.log"))
+        .unwrap();
     assert!(
         iggy_binary_protocol::batch::decode_batch_slice(&bytes).is_ok(),
         "durable segment must decode before crash"

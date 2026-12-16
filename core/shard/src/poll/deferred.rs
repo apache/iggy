@@ -53,7 +53,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::PollMetadata;
 use partitions::{
     DISK_POLL_CHUNK_MAX, IggyPartition, Partition, PollPlan, PollReadResult, PollVisibility,
-    PollingArgs, PollingConsumer,
+    PollingArgs, PollingConsumer, ReservedPollReply,
 };
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -1669,10 +1669,8 @@ where
             refused_at.unwrap_or_else(|| self.bus.monotonic_micros()),
             id,
         );
-        let refused_bytes = refused_at.map(|_| self.read_reservation(&waiter));
-        if let Some(read_bytes) = refused_bytes
-            && !self.deferred_polls.read_turn(place, read_bytes)
-        {
+        let read_bytes = self.read_reservation(&waiter);
+        if refused_at.is_some() && !self.deferred_polls.read_turn(place, read_bytes) {
             self.deferred_polls
                 .queue_read(id, waiter, place, read_bytes);
             return;
@@ -1681,11 +1679,12 @@ where
             &waiter.request.options,
             self.deferred_polls.config.borrow().max_read_bytes,
         );
-        let Some(plan) = self.plane.partitions().build_poll_snapshot_within(
+        let Some(plan) = self.plane.partitions().build_poll_snapshot_with_limits(
             &waiter.namespace,
             waiter.request.consumer,
             &waiter.request.args,
             max_selected_bytes,
+            read_bytes / READ_BUDGET_PARTS,
         ) else {
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
             return;
@@ -1701,7 +1700,6 @@ where
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
             return;
         };
-        let read_bytes = refused_bytes.unwrap_or_else(|| self.read_reservation(&waiter));
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
             if refused_at.is_none() {
                 let _: u64 = self.metrics.deferred_polls.read_waits.inc();
@@ -1711,24 +1709,24 @@ where
             return;
         };
         let (plan, max_bytes) = self.bound_read(plan, &mut waiter, reservation.bytes);
-        let completion =
-            match self
-                .poll_completions
-                .try_reserve_deferred(waiter.namespace, id, reservation)
-            {
-                Ok(completion) => completion,
-                Err(error) => {
-                    self.reject_deferred_poll(id, &waiter, error);
-                    return;
-                }
-            };
+        let completion = match self.poll_completions.try_reserve_deferred(
+            waiter.namespace,
+            id,
+            Some(reservation),
+        ) {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.reject_deferred_poll(id, &waiter, error);
+                return;
+            }
+        };
         waiter.last_visibility = Some(visibility);
         waiter.running = true;
         self.deferred_polls.park(id, waiter);
         self.bus.spawn(async move {
             let result = plan.execute_with_limit(max_bytes, max_selected_bytes).await;
             drop(cold);
-            completion.complete(result);
+            completion.complete(result).await;
         });
     }
 
@@ -1862,11 +1860,20 @@ where
             || waiter.terminal
             || self.bus.monotonic_micros() >= waiter.request.deadline
         {
-            // Charge what the reply carries, not what the read walked over. A
-            // selection that borrows journal buffers can still pin more than
-            // the reservation, so copy it out instead of refusing a serveable
-            // poll.
-            if result.retained_bytes() > max_read_bytes {
+            if matches!(waiter.request.context.quota, PollQuotaIdentity::User(_))
+                && self.poll_completions.reply_budget().is_some()
+            {
+                let Some(reserved) = self.poll_completions.reserve_reply(result, &waiter.reply)
+                else {
+                    self.remove_deferred_poll(id, &waiter);
+                    return;
+                };
+                let ReservedPollReply::Ready(ready) = reserved else {
+                    self.pack_deferred_reply(id, waiter, reserved);
+                    return;
+                };
+                result = ready;
+            } else if result.retained_bytes() > max_read_bytes {
                 result = result.compacted();
             }
             self.finish_deferred_poll(id, waiter, result).await;
@@ -1882,6 +1889,33 @@ where
         if changed {
             state.enqueue(id);
         }
+    }
+
+    fn pack_deferred_reply(&self, id: u64, mut waiter: Waiter, reserved: ReservedPollReply) {
+        match self
+            .poll_completions
+            .try_reserve_deferred(waiter.namespace, id, None)
+        {
+            Ok(completion) => {
+                waiter.running = true;
+                self.deferred_polls.park(id, waiter);
+                self.bus.spawn(completion.complete_reserved(reserved));
+            }
+            Err(error) => self.reject_deferred_poll(id, &waiter, error),
+        }
+    }
+
+    pub(super) async fn on_deferred_reply_packed(&self, id: u64, result: PollReadResult) {
+        let waiter = self.deferred_polls.state.borrow_mut().waiters.remove(&id);
+        let Some(waiter) = waiter else {
+            let _: u64 = self.metrics.deferred_polls.late.inc();
+            return;
+        };
+        if self.peer_log_moved_under_read(waiter.namespace, &result) {
+            self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
+            return;
+        }
+        self.finish_deferred_poll(id, waiter, result).await;
     }
 
     fn remove_deferred_poll(&self, id: u64, waiter: &Waiter) {

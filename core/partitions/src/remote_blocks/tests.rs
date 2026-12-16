@@ -36,6 +36,32 @@ use crate::placed_read::REWRITE_YIELD_BYTES;
 use crate::read_runtime::CompioRuntime;
 use crate::{ExecutorObjects, RemoteSegments};
 
+mod local;
+
+#[compio::test]
+async fn a_mixed_remote_read_reserves_its_hits_without_blocking_complete_hits() {
+    let store = Store::holding(OBJECT_LEN);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, 0), 2 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
+    read(&remote, 0..1).await.unwrap();
+
+    let open = store.close();
+    let mut mixed = Box::pin(read(&remote, BLOCK - 1..BLOCK + 1));
+    assert!(futures::poll!(mixed.as_mut()).is_pending());
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    assert_eq!(read(&remote, 0..1).now_or_never(), Some(Ok(expected(0..1))));
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 2 * BLOCK);
+    let mut miss = Box::pin(read(&remote, 2 * BLOCK..2 * BLOCK + 1));
+    assert!(futures::poll!(miss.as_mut()).is_pending());
+    assert_eq!(cache.fetching.borrow().len(), 1);
+    assert_eq!(read(&remote, 0..0).now_or_never(), Some(Ok(Vec::new())));
+    drop(miss);
+    drop(mixed);
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 0);
+    open.send(()).unwrap();
+    settle().await;
+}
+
 const BLOCK_LEN: usize = 256 * 1024;
 const BLOCK: u64 = BLOCK_LEN as u64;
 /// Five whole blocks and a short one.
@@ -346,7 +372,7 @@ async fn read_on(
             source,
             range.start,
             len,
-            Some(next),
+            Some(NextSegment::Remote(remote, next)),
             None,
             &PartitionReadSettings::SHARD,
         )
@@ -1650,18 +1676,20 @@ async fn given_readahead_of_a_peer_into_the_next_object_when_the_own_store_reads
 async fn given_a_long_term_index_read_twice_when_reading_should_ask_the_store_once_for_the_whole_object()
  {
     let store = Store::holding(30_000);
-    let remote = remote(&store, Rc::new(Silent), CACHE_BYTES, 0);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, 0), 4 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
     let log = RemoteRange {
         keyed_end_offset: Some(99),
         ..source()
     };
 
-    for _ in 0..2 {
-        let index = remote
-            .read_long_term_index(&log, 4 * BLOCK, &PartitionReadSettings::SHARD)
-            .await;
-        assert_eq!(index.as_deref(), Ok(&expected(0..30_000)[..]));
-    }
+    let read = || remote.read_long_term_index(&log, 4 * BLOCK, &PartitionReadSettings::SHARD);
+    assert_eq!(read().await.as_deref(), Ok(&expected(0..30_000)[..]));
+    let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
+    let cached = read()
+        .now_or_never()
+        .expect("a cached index waited for a permit");
+    assert_eq!(cached.as_deref(), Ok(&expected(0..30_000)[..]));
 
     assert_eq!(store.asked(), [(0, 4 * BLOCK)]);
     let key = layout().long_term_key(&LongTermKey {
@@ -1728,7 +1756,8 @@ async fn given_no_cache_budget_when_reading_an_index_or_a_log_twice_should_ask_t
 async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_the_store_once_and_return_the_object_s_bytes()
  {
     let store = Store::holding(OBJECT_LEN);
-    let remote = remote(&store, Rc::new(Silent), CACHE_BYTES, READ_AHEAD);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, READ_AHEAD), 4 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
     let ranges = [
         100..200,
         BLOCK - 5..BLOCK + 5,
@@ -1736,13 +1765,14 @@ async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_
         OBJECT_LEN - 10..OBJECT_LEN,
     ];
 
-    for _ in 0..2 {
-        for range in ranges.clone() {
-            let read = remote
-                .read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD)
-                .await;
-            assert_eq!(read.as_deref(), Ok(&expected(range)[..]));
-        }
+    for range in ranges {
+        let read = || remote.read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD);
+        assert_eq!(read().await.as_deref(), Ok(&expected(range.clone())[..]));
+        let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
+        let cached = read()
+            .now_or_never()
+            .expect("a cached fresh range waited for a permit");
+        assert_eq!(cached.as_deref(), Ok(&expected(range)[..]));
     }
 
     // Each block once, the last one cut where the object ends.
@@ -2495,8 +2525,12 @@ async fn given_a_partition_that_left_the_shard_when_its_poll_reads_on_after_its_
         .await
         .unwrap();
 
+    let uncached = RemoteSegments::new(store.clone(), layout());
+    let log = source();
+    let waiting = uncached.read(&log, 0, 1, None, None, &settings);
     left.set();
     remote.forget_reader(source().key.prefix);
+    assert!(matches!(waiting.await, Err(DiskFault::Retryable)));
     let under = PartitionReadSettings {
         limit: Some(BLOCK_LEN),
         ..settings.clone()

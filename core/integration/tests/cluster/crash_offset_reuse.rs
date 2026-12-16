@@ -26,9 +26,9 @@
 //! offset RESERVATION in the partition superblock, claimed by the append fence
 //! before any of them exist and read back by boot.
 //!
-//! A kill of the process alone does not lose those writes: the OS still holds
-//! them, and the restart keeps them. A power loss does, so the crash in these
-//! cases also cuts the WAL back to its published frontier.
+//! A process kill can lose sends still queued in memory. Recovery keeps valid
+//! records that reached the WAL. To model power loss we also cut the WAL back
+//! to its published frontier.
 
 use std::path::Path;
 use std::time::Duration;
@@ -39,13 +39,16 @@ use integration::harness::disk::{
     drop_unpublished_partition_wal_tail, read_partition_wal_frontier,
 };
 use integration::iggy_harness;
+use journal::partition_journal::PARTITION_WAL_BLOCK_SIZE;
 use tokio::time::sleep;
+
+use crate::server::http_client::HttpClient;
+use crate::server::tiered_storage_fs::metric;
 
 const STREAM_NAME: &str = "offset-reuse-stream";
 const TOPIC_NAME: &str = "offset-reuse-topic";
 const PARTITION_ID: u32 = 0;
-/// Confirmed sends before the crash; small enough to stay far below the
-/// 1024-message / 1 MiB flush thresholds, so nothing reaches the segments.
+/// Stay below both ordinary flush thresholds (1024 messages and 1 MiB).
 const PRE_CRASH_SENDS: u32 = 5;
 const CONSUMER_ID: u32 = 7;
 /// A payload no earlier send used, so a poll cannot pass by matching something
@@ -283,10 +286,8 @@ async fn given_confirmed_sends_below_flush_threshold_when_a_solo_node_is_killed_
          silently different data"
     );
 
-    // The shape this boot WROTE is only paid for by the boot that reads it back:
-    // nothing reached a segment before the crash, so the re-anchor emptied the
-    // chain and had to plant at the append point rather than leave the segment
-    // named 0 with the first mint a lease block inside it.
+    // Dropping the unpublished WAL tail empties the chain. The new segment
+    // must start at the reserved append point to keep the gap between files.
     let bases = segment_base_offsets(harness.test_dir());
     assert!(
         bases.iter().any(|&base| base > highest_confirmed),
@@ -455,10 +456,8 @@ async fn given_a_stored_consumer_position_when_polling_across_a_reservation_hole
     );
 }
 
-/// The same consumer when only the process dies. The OS still holds the
-/// confirmed records, the restart keeps them, and the chain below the hole is
-/// not empty. So the consumer first reads the message it had not reached, where
-/// it was confirmed, and only then crosses the hole.
+/// A process kill leaves written, unpublished records for recovery. The
+/// consumer must read the remaining message before crossing the hole.
 #[iggy_harness(cluster_nodes = 1)]
 async fn given_a_stored_consumer_position_when_a_killed_node_keeps_its_tail_should_read_it_before_the_hole(
     harness: &mut TestHarness,
@@ -467,8 +466,26 @@ async fn given_a_stored_consumer_position_when_a_killed_node_keeps_its_tail_shou
     let stored = store_position_below_the_tail(harness, &consumer).await;
     let highest_confirmed = stored + 1;
 
+    // The offset file can overtake the sends. The writer reports bytes only
+    // after completing the bodies and WAL. The first five operations on this
+    // fresh partition each write one reference block, without a barrier.
+    let http = HttpClient::login_root(harness).await;
+    let expected = u64::from(PRE_CRASH_SENDS) * PARTITION_WAL_BLOCK_SIZE as u64;
+    let deadline = tokio::time::Instant::now() + SERVE_TIMEOUT;
+    loop {
+        let written = metric(&http, "partition_wal_disk_bytes").await;
+        if written >= expected {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected} WAL bytes before SIGKILL, found {written}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
     harness.kill_node(0).expect("SIGKILL the only node");
-    let published = read_partition_wal_frontier(&harness.node(0).data_path()).unwrap_or(0);
+    let published = read_partition_wal_frontier(&harness.node(0).data_path())
+        .expect("a published segment frontier");
     assert!(
         published <= highest_confirmed,
         "the premise: no publication covers the last confirmed message, so only the \
