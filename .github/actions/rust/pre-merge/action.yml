@@ -98,7 +98,7 @@ runs:
         curl -fsSL --retry 5 --retry-all-errors -o "$cargo_sort_archive" \
           "https://github.com/DevinR528/cargo-sort/releases/download/v${CARGO_SORT_VERSION}/cargo-sort-x86_64-unknown-linux-gnu.tar.gz"
         echo "${CARGO_SORT_SHA256}  ${cargo_sort_archive}" | sha256sum -c -
-        tar -xzf "$cargo_sort_archive" -C "$HOME/.cargo/bin" cargo-sort
+        tar -xzf "$cargo_sort_archive" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-sort
         cargo sort --version
 
     - name: Install cargo-machete
@@ -140,7 +140,7 @@ runs:
       id: rail
       if: inputs.task == 'test-build' && inputs.test-scope == 'affected'
       continue-on-error: true
-      uses: loadingalias/cargo-rail-action@409962f05d90a78aae995ef6b1c8466010c0a460 # v10.1.1
+      uses: loadingalias/cargo-rail-action@fd41439dfa862939e6928cb98d7e76de580f673c # v12.0.0
       with:
         since: ${{ inputs.stack-base }}
 
@@ -202,7 +202,7 @@ runs:
         echo "::notice::Checking published crates against MSRV ${MSRV}"
         rustup toolchain install "$MSRV" --profile minimal --no-self-update
         cargo "+$MSRV" check --locked --all-features \
-          -p iggy -p iggy_common -p iggy_binary_protocol -p iggy-cli
+          -p iggy -p iggy_common -p iggy_binary_protocol -p iggy_ipc -p iggy-cli
       shell: bash
 
     - name: Cargo fmt

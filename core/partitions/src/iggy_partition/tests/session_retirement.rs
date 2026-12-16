@@ -573,6 +573,65 @@ async fn given_retirement_debt_when_session_requests_arrive_should_refuse_them_u
     assert_eq!(wire.retirement_paid_through, DEBT_OP);
 }
 
+/// Every replica applies a payment, and one that takes the partition over
+/// also applies what the primary before it committed. Only the primary that
+/// commits the payment counts it.
+#[compio::test]
+async fn given_a_retirement_payment_when_replicas_apply_it_should_count_it_on_the_primary_that_commits_it()
+ {
+    const DEBT_OP: u64 = 40;
+    const PAYMENT: u64 = 1;
+    const NEXT_VIEW: u32 = 1;
+    let (mut primary, _) = recording_partition_at(0, 3);
+    let signals = Rc::new(crate::types::CommitSignals::default());
+    primary.set_commit_signals(Rc::clone(&signals));
+    let namespace = primary.namespace();
+    primary
+        .on_request(retirement_payment(namespace, &[], DEBT_OP), None)
+        .await;
+    let bytes = primary.log.journal().inner.repair_entry(PAYMENT).unwrap();
+    let mut prepare = Message::<PrepareHeader>::new(bytes.len());
+    prepare.as_mut_slice().copy_from_slice(bytes.as_slice());
+    assert_eq!(signals.retirement_debts_paid.get(), 0, "prepared, not paid");
+
+    primary.consensus.advance_commit_max(PAYMENT);
+    primary.commit_journal(&repair_config()).await;
+    assert_eq!(primary.retirement_paid_through, DEBT_OP);
+    assert_eq!(signals.retirement_debts_paid.take(), 1);
+    for (debt_op, paid) in [(DEBT_OP, 0), (DEBT_OP + 1, 1)] {
+        primary
+            .on_request(retirement_payment(namespace, &[], debt_op), None)
+            .await;
+        let op = primary.consensus.sequencer().current_sequence();
+        primary.consensus.advance_commit_max(op);
+        primary.commit_journal(&repair_config()).await;
+        assert_eq!(primary.consensus.commit_min(), op);
+        assert_eq!(
+            signals.retirement_debts_paid.take(),
+            paid,
+            "a payment of a debt already paid"
+        );
+    }
+
+    for takes_over in [false, true] {
+        let (mut backup, _) = recording_partition_at(1, 3);
+        backup.set_commit_signals(Rc::clone(&signals));
+        backup.on_replicate(prepare.clone()).await;
+        if takes_over {
+            backup.consensus.set_view(NEXT_VIEW);
+            assert!(backup.consensus.is_primary());
+        }
+        backup.consensus.advance_commit_max(PAYMENT);
+        backup.commit_journal(&repair_config()).await;
+        assert_eq!(backup.retirement_paid_through, DEBT_OP);
+        assert_eq!(
+            signals.retirement_debts_paid.get(),
+            0,
+            "takes_over={takes_over}"
+        );
+    }
+}
+
 #[compio::test]
 async fn given_retirement_debt_when_writes_are_in_flight_should_pay_behind_them() {
     const DEBT_OP: u64 = 40;

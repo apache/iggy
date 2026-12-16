@@ -334,6 +334,7 @@ impl IggyClient {
     /// - `max_pending_operation_bytes`: positive usize. Frozen mutation headers and bodies. Default: `67108864` (64 MiB).
     /// - `heartbeat_interval`: [`NonZeroIggyDuration`]. Client heartbeat period. Default: `5s`.
     /// - `nodelay`: `bool`. Disable Nagle's algorithm (`TCP_NODELAY`). Default: `false`.
+    /// - `ipc`: bool. Allow the client to move a connection to a server on the same host to the shared memory link. Default: `false`.
     ///
     /// ```no_run
     /// use iggy::prelude::*;

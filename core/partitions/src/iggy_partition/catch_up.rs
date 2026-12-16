@@ -50,10 +50,14 @@ impl CatchUp {
     /// whether a journal repair runs.
     pub fn observe(&self, now: Instant, commit_min: u64, commit_max: u64, repairing: bool) {
         let trailing = commit_min < commit_max;
-        let trailing_since = trailing.then(|| self.trailing_since.get().unwrap_or(now));
-        self.trailing_since.set(trailing_since);
+        // A trail that ended since the last observation still counts.
+        let trail_start = self
+            .trailing_since
+            .get()
+            .or_else(|| trailing.then_some(now));
+        self.trailing_since.set(trail_start.filter(|_| trailing));
         let trailed_long =
-            trailing_since.is_some_and(|since| now.duration_since(since) > CATCH_UP_TRAIL_MAX);
+            trail_start.is_some_and(|since| now.duration_since(since) > CATCH_UP_TRAIL_MAX);
         if trailed_long || repairing {
             self.unsteady_at.set(Some(now));
         }
@@ -167,6 +171,33 @@ mod tests {
 
         assert!(!catch_up.steady_for(caught_up_at + INTERVAL / 2, INTERVAL));
         assert!(catch_up.steady_for(caught_up_at + INTERVAL, INTERVAL));
+    }
+
+    #[test]
+    fn given_a_trail_past_the_maximum_when_first_observed_caught_up_should_be_unsteady_for_the_interval()
+     {
+        let catch_up = CatchUp::default();
+        let start = Instant::now();
+        observe_trailing(&catch_up, start, true, false);
+        let caught_up_at = start + CATCH_UP_TRAIL_MAX + Duration::from_millis(1);
+
+        observe_trailing(&catch_up, caught_up_at, false, false);
+
+        assert!(!catch_up.steady_for(caught_up_at, INTERVAL));
+        assert!(!catch_up.steady_for(caught_up_at + INTERVAL / 2, INTERVAL));
+        assert!(catch_up.steady_for(caught_up_at + INTERVAL, INTERVAL));
+    }
+
+    #[test]
+    fn given_a_trail_within_the_maximum_when_caught_up_should_stay_steady() {
+        let catch_up = CatchUp::default();
+        let start = Instant::now();
+        observe_trailing(&catch_up, start, true, false);
+        let caught_up_at = start + CATCH_UP_TRAIL_MAX;
+
+        observe_trailing(&catch_up, caught_up_at, false, false);
+
+        assert!(catch_up.steady_for(caught_up_at, INTERVAL));
     }
 
     #[test]

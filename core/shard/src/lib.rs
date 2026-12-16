@@ -184,6 +184,7 @@ mod ticks;
 mod view_changes;
 mod view_fences;
 mod vsr_dispatch;
+mod warn_pace;
 
 use view_fences::{
     anchor_view_fence_from_start_view, anchor_view_fence_from_view_log, fence_view_window_below,
@@ -194,6 +195,7 @@ use vsr_dispatch::{
     dispatch_partition_wire_actions_batched, dispatch_vsr_actions, read_settings_of,
     send_replayed_prepare,
 };
+use warn_pace::WarnPace;
 
 /// The consensus planes of a shard, metadata and partitions, behind one mux
 /// that hands each frame to the plane of its group.
@@ -707,6 +709,15 @@ pub enum ListClientsReply {
     /// The number of connected clients only, for the readers that need no
     /// client details.
     Count(Sender<usize>),
+    /// Ask the owning shard for the TCP peer of an IPC upgrade.
+    BoundTcpAddress {
+        /// The transport id returned with the key.
+        connection_id: u128,
+        /// The VSR id of the client.
+        client_id: u128,
+        /// Gets the address only if the connection is still bound to this client.
+        reply: Sender<Option<std::net::SocketAddr>>,
+    },
 }
 
 /// Best-effort client list plus whether every shard answered.
@@ -1533,6 +1544,13 @@ pub enum LifecycleFrame {
         /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
+    /// Shard 0 hands the shard a frame about shared memory clients: the
+    /// setup of a client whose handshake shard 0 accepted, or the node of
+    /// a client process that is dead. Shard 0 refuses the client of a
+    /// dropped setup, so that client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again on its next sweep.
+    #[cfg(target_os = "linux")]
+    Ipc(message_bus::installer::ipc::IpcFrame),
     /// A non-owning shard forwards a replica send to the owning shard's
     /// local bus; the owning shard then takes the fast path.
     ForwardReplicaSend {
@@ -2647,33 +2665,6 @@ enum ChunkReply {
     Unavailable {
         transient: bool,
     },
-}
-
-/// Shard ticks between two lines of one paced warning: ten seconds of
-/// [`CONSENSUS_TICK_INTERVAL`] ticks.
-const WARN_PACE_TICKS: u64 = 1_000;
-
-/// Rate limit for one recurring warning: at most one line per
-/// [`WARN_PACE_TICKS`]. Paced by shard ticks rather than wall-clock time, so a
-/// simulator replay logs the same lines.
-#[derive(Clone, Copy, Debug, Default)]
-struct WarnPace {
-    logged_at: Option<u64>,
-}
-
-impl WarnPace {
-    /// Whether a line may print at `tick`. Admitting one starts the next quiet
-    /// window.
-    fn admit(&mut self, tick: u64) -> bool {
-        if self
-            .logged_at
-            .is_some_and(|logged_at| tick.saturating_sub(logged_at) < WARN_PACE_TICKS)
-        {
-            return false;
-        }
-        self.logged_at = Some(tick);
-        true
-    }
 }
 
 /// One shard of a node: its consensus planes, the partitions that it owns
@@ -5041,9 +5032,6 @@ where
     reconcile_partition_view_divergence(shard, partition, pending.as_ref()).await;
     anchor_view_fence_from_view_log(partition, pending.as_ref()).await;
 }
-
-#[cfg(test)]
-mod warn_pace_tests;
 
 #[cfg(test)]
 mod persist_gate_tests;

@@ -48,6 +48,11 @@ Environment:
   APT_DOWNLOAD_TIMEOUT       Seconds allowed per later download attempt (default: 90)
   APT_DOWNLOAD_ATTEMPTS      Download attempts before giving up (default: 2)
   APT_INSTALL_TIMEOUT        Seconds allowed for package configuration (default: 180)
+
+Packages the host already has are skipped, and the script exits early when
+nothing is missing. A package without an architecture qualifier counts as
+installed only for the native architecture or "all". When packages are
+missing and sudo is not available, the script names them and fails.
 USAGE
 }
 
@@ -61,6 +66,49 @@ case "${1:-}" in
     exit 1
     ;;
 esac
+
+# Skip the packages the host already has. A self-hosted runner without sudo
+# then passes when its image ships everything, and a hosted runner saves the
+# index update when nothing is missing.
+native_arch=$(dpkg --print-architecture)
+
+package_installed() {
+  local package=$1
+  if [[ "$package" == *:* ]]; then
+    dpkg-query -W -f='${db:Status-Status}\n' "$package" 2>/dev/null | grep -qx installed
+  else
+    dpkg-query -W -f='${Architecture} ${db:Status-Status}\n' "$package" 2>/dev/null |
+      grep -Eqx "(${native_arch}|all) installed"
+  fi
+}
+
+# Arguments keep their order, so an option stays next to its value.
+args=()
+missing=()
+option_value=0
+for arg in "$@"; do
+  if [ "$option_value" -eq 1 ]; then
+    args+=("$arg")
+    option_value=0
+  elif [[ "$arg" == -* ]]; then
+    args+=("$arg")
+    case "$arg" in
+      -o|-c|-t|--option|--config-file|--target-release|--default-release) option_value=1 ;;
+    esac
+  elif ! package_installed "$arg"; then
+    args+=("$arg")
+    missing+=("$arg")
+  fi
+done
+if [ "${#missing[@]}" -eq 0 ]; then
+  echo "All requested packages are already installed"
+  exit 0
+fi
+if ! sudo -n true 2>/dev/null; then
+  echo "::error::Missing packages ${missing[*]}, and this runner has no sudo to install them"
+  exit 1
+fi
+set -- "${args[@]}"
 
 update_timeout="${APT_UPDATE_TIMEOUT:-60}"
 update_attempts="${APT_UPDATE_ATTEMPTS:-2}"

@@ -138,16 +138,19 @@ pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
 }
 
 /// The topic's partition count for client-side produce partitioning: the
-/// count of a usable cached route, else a fresh one.
-async fn topic_partition_count<B: BinaryClient>(
+/// count of a usable cached route, else the one from the topic details. With
+/// `fresh`, always the latter.
+#[doc(hidden)]
+pub async fn send_partition_count<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
+    fresh: bool,
 ) -> Result<u32, IggyError> {
-    match client.routed_partition_count(stream_id, topic_id) {
-        Some(count) => Ok(count),
-        None => fresh_topic_partition_count(client, stream_id, topic_id).await,
+    if !fresh && let Some(count) = client.routed_partition_count(stream_id, topic_id) {
+        return Ok(count);
     }
+    fresh_topic_partition_count(client, stream_id, topic_id).await
 }
 
 /// The partition count from a fresh read of the topic details. A send that
@@ -173,7 +176,17 @@ pub struct BinarySendPartitioning<'a> {
     selected: Option<Cow<'a, Partitioning>>,
     refreshed: bool,
     producer: Option<BatchProducer>,
+    transforms: SendTransforms,
+    /// The client layers that the send is inside of now.
+    layer: u8,
 }
+
+/// How many client layers, from the outermost, transformed the messages of a
+/// chunk. A resend of the chunk carries it, so that each layer transforms the
+/// messages once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendTransforms(u8);
 
 impl<'a> BinarySendPartitioning<'a> {
     #[must_use]
@@ -183,7 +196,38 @@ impl<'a> BinarySendPartitioning<'a> {
             selected: None,
             refreshed: false,
             producer: None,
+            transforms: SendTransforms(0),
+            layer: 0,
         }
+    }
+
+    /// A send of messages that an earlier send of the chunk left with `transforms`.
+    #[must_use]
+    pub const fn with_transforms(mut self, transforms: SendTransforms) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    #[must_use]
+    pub const fn transforms(&self) -> SendTransforms {
+        self.transforms
+    }
+
+    /// Enters the next client layer of the send. Returns whether the messages
+    /// still owe that layer its transform.
+    pub const fn enter_layer(&mut self) -> bool {
+        let owed = self.layer >= self.transforms.0;
+        self.layer = self.layer.saturating_add(1);
+        owed
+    }
+
+    /// Records that the layer entered last transformed the messages.
+    pub fn transformed_layer(&mut self) {
+        self.transforms.0 = self.transforms.0.max(self.layer);
+    }
+
+    pub const fn leave_layer(&mut self) {
+        self.layer = self.layer.saturating_sub(1);
     }
 
     /// The producer counts its sequence per partition, so `original` must
@@ -195,13 +239,14 @@ impl<'a> BinarySendPartitioning<'a> {
         self
     }
 
-    /// Sends to a partition picked by [`select_send_partition`] before the send.
-    /// A missing partition still permits one fresh selection, as for a send
-    /// that picks its partition itself.
+    /// Sends to a partition that the caller picked before the send. A missing
+    /// partition fails the send, because only the caller can order the messages
+    /// in the partition that replaces it.
     #[must_use]
     pub fn with_selected(mut self, partition_id: u32) -> Self {
         if self.original.kind != PartitioningKind::PartitionId {
             self.selected = Some(Cow::Owned(Partitioning::partition_id(partition_id)));
+            self.refreshed = true;
         }
         self
     }
@@ -239,8 +284,9 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     if partitioning.original.kind == PartitioningKind::PartitionId {
                         Cow::Borrowed(partitioning.original)
                     } else {
-                        let count = topic_partition_count(client, stream_id, topic_id).await?;
-                        Cow::Owned(Partitioning::partition_id(select_partition(
+                        let count =
+                            send_partition_count(client, stream_id, topic_id, false).await?;
+                        Cow::Owned(Partitioning::partition_id(select_counted_partition(
                             client,
                             stream_id,
                             topic_id,
@@ -277,14 +323,15 @@ pub async fn send_binary_messages<B: BinaryClient>(
                         partitioning.refreshed = true;
                         let count =
                             fresh_topic_partition_count(client, stream_id, topic_id).await?;
-                        partitioning.selected =
-                            Some(Cow::Owned(Partitioning::partition_id(select_partition(
+                        partitioning.selected = Some(Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
                                 client,
                                 stream_id,
                                 topic_id,
                                 partitioning.original,
                                 count,
-                            )?)));
+                            )?,
+                        )));
                     }
                     result => {
                         return result.map(|response| committed_send_confirmations(&response));
@@ -315,15 +362,14 @@ pub async fn select_send_partition<B: BinaryClient>(
             .map(u32::from_le_bytes)
             .ok_or(IggyError::InvalidCommand);
     }
-    let count = if fresh {
-        fresh_topic_partition_count(client, stream_id, topic_id).await?
-    } else {
-        topic_partition_count(client, stream_id, topic_id).await?
-    };
-    select_partition(client, stream_id, topic_id, partitioning, count)
+    let count = send_partition_count(client, stream_id, topic_id, fresh).await?;
+    select_counted_partition(client, stream_id, topic_id, partitioning, count)
 }
 
-fn select_partition<B: BinaryClient>(
+/// The partition of `count` that a send with a balanced or keyed `partitioning` goes to. A
+/// balanced pick moves the topic's cursor on.
+#[doc(hidden)]
+pub fn select_counted_partition<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,

@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::clients::client::IggyClient;
+use crate::driver::CallFailure;
 use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::quic::quic_client::QuicClient;
@@ -35,8 +36,9 @@ use iggy_common::{
     AssignmentVersion, BinaryClient, BinaryOperationLineage, BinarySendPartitioning,
     BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
     IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
-    PollingStrategy, SendMessagesResponse, SystemClient, fetch_binary_messages, group_cache_key,
-    select_send_partition, send_binary_messages, sync_group_assignment,
+    PollingStrategy, SendMessagesResponse, SystemClient, binary_operation_deadline,
+    fetch_binary_messages, group_cache_key, select_counted_partition, select_send_partition,
+    send_binary_messages, send_partition_count, sync_group_assignment,
 };
 
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
@@ -93,6 +95,17 @@ pub enum ClientWrapper {
     Quic(QuicClient),
     /// The client of the binary protocol over WebSocket.
     WebSocket(WebSocketClient),
+}
+
+/// What tells one topic of the cluster from another, however a request names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicIdentity {
+    /// The incarnation of its first partition.
+    Incarnation(u64),
+    Numbers {
+        stream: u32,
+        topic: u32,
+    },
 }
 
 impl ClientWrapper {
@@ -201,6 +214,109 @@ impl ClientWrapper {
         }
     }
 
+    /// The partition count that a balanced or keyed send picks its partition from. See
+    /// [`send_partition_count`].
+    pub(crate) async fn send_partition_count(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        fresh: bool,
+    ) -> Result<u32, IggyError> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(
+                    client
+                        .client
+                        .read()
+                        .await
+                        .send_partition_count(stream, topic, fresh),
+                )
+                .await
+            }
+            Self::Http(_) => Err(IggyError::FeatureUnavailable),
+            Self::Tcp(client) => send_partition_count(client, stream, topic, fresh).await,
+            Self::Quic(client) => send_partition_count(client, stream, topic, fresh).await,
+            Self::WebSocket(client) => send_partition_count(client, stream, topic, fresh).await,
+        }
+    }
+
+    /// The identity of a topic, `None` when there is no such topic.
+    pub(crate) async fn topic_identity(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+    ) -> Result<Option<TopicIdentity>, IggyError> {
+        let deadline = binary_operation_deadline();
+        let incarnation = match self {
+            Self::Iggy(client) => {
+                return Box::pin(client.client.read().await.topic_identity(stream, topic)).await;
+            }
+            Self::Http(client) => {
+                let (Some(stream_details), Some(topic_details)) = (
+                    client.get_stream(stream).await?,
+                    client.get_topic(stream, topic).await?,
+                ) else {
+                    return Ok(None);
+                };
+                return Ok(Some(TopicIdentity::Numbers {
+                    stream: stream_details.id,
+                    topic: topic_details.id,
+                }));
+            }
+            Self::Tcp(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+            Self::Quic(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+            Self::WebSocket(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+        }?;
+        Ok(incarnation.map(TopicIdentity::Incarnation))
+    }
+
+    /// The partition of `count` that a send with a balanced or keyed `partitioning` goes to.
+    /// See [`select_counted_partition`].
+    pub(crate) async fn select_counted_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Partitioning,
+        count: u32,
+    ) -> Result<u32, IggyError> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.select_counted_partition(
+                    stream,
+                    topic,
+                    partitioning,
+                    count,
+                ))
+                .await
+            }
+            Self::Http(_) => Err(IggyError::FeatureUnavailable),
+            Self::Tcp(client) => {
+                select_counted_partition(client, stream, topic, partitioning, count)
+            }
+            Self::Quic(client) => {
+                select_counted_partition(client, stream, topic, partitioning, count)
+            }
+            Self::WebSocket(client) => {
+                select_counted_partition(client, stream, topic, partitioning, count)
+            }
+        }
+    }
+
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         match self {
             Self::Iggy(client) => Box::pin(client.client.read().await.keepalive()).await,
@@ -221,6 +337,24 @@ impl ClientWrapper {
             Self::Tcp(client) => client.retains_operation(op),
             Self::Quic(client) => client.retains_operation(op),
             Self::WebSocket(client) => client.retains_operation(op),
+        }
+    }
+
+    /// [`Client::resolve_operation`], which also tells what ended a replay that proved no
+    /// outcome.
+    pub(crate) async fn replay_operation(
+        &self,
+        op: u64,
+        deadline: Instant,
+    ) -> Result<(), CallFailure> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.replay_operation(op, deadline)).await
+            }
+            Self::Http(client) => Ok(client.resolve_operation(op, deadline).await?),
+            Self::Tcp(client) => client.driver.replay(op, deadline.into()).await,
+            Self::Quic(client) => client.driver.replay(op, deadline.into()).await,
+            Self::WebSocket(client) => client.driver.replay(op, deadline.into()).await,
         }
     }
 

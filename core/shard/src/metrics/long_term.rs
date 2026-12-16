@@ -197,9 +197,10 @@ impl ShardMetrics {
         )
     }
 
-    /// Count one retirement debt that this node paid as a partition primary.
-    pub fn record_retirement_debt_paid(&self) {
-        let _: u64 = self.retirement_debts_paid_total.inc();
+    /// Count `paid` retirement debts that this shard paid as a partition
+    /// primary.
+    pub(crate) fn record_retirement_debts_paid(&self, paid: u64) {
+        let _: u64 = self.retirement_debts_paid_total.inc_by(paid);
     }
 
     /// Test-only read, mirroring the siblings.

@@ -39,12 +39,17 @@ on:
         type: string
         required: true
       publish_crates:
-        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common)"
+        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common, rust-ipc)"
         type: string
         required: false
         default: ""
       publish_dockerhub:
         description: "Docker images to publish (comma-separated: rust-server, rust-mcp, rust-bench-dashboard, rust-kafka-gateway, web-ui)"
+        type: string
+        required: false
+        default: ""
+      ui_version:
+        description: "Stable Web UI version used for the approved server chart, if different from the Web UI manifest"
         type: string
         required: false
         default: ""
@@ -156,6 +161,30 @@ jobs:
           echo "Commit details:"
           git log -1 --pretty=format:"  Author: %an <%ae>%n  Date: %ad%n  Subject: %s" "$COMMIT"
 
+      - name: Check the server chart Web UI version before publishing
+        if: >-
+          !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+          contains(inputs.publish_dockerhub, 'rust-server')
+        env:
+          REVISION: ${{ steps.resolve.outputs.commit }}
+          UI_VERSION: ${{ inputs.ui_version }}
+          COMPONENTS: ${{ inputs.publish_dockerhub }}
+        run: |
+          set -euo pipefail
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          server=$(git show "$REVISION:core/server/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+          if [[ "$server" =~ $stable ]]; then
+            manifest=$(git show "$REVISION:core/web_ui/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+            UI_VERSION=${UI_VERSION:-$manifest}
+            if [[ ! "$UI_VERSION" =~ $stable || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+              echo "::error::Set ui_version to the approved stable Dioxus Web UI release after 0.5.0."
+              exit 1
+            fi
+            if [[ ",${COMPONENTS//[[:space:]]/}," != *,web-ui,* || "$UI_VERSION" != "$manifest" ]]; then
+              docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+            fi
+          fi
+
   validate-licenses:
     name: Validate third-party licenses (release gate)
     needs: validate
@@ -247,7 +276,7 @@ jobs:
 
             // Parse Rust crates
             ('${{ inputs.publish_crates }}').split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
-              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common'].includes(crate)) wants.push(crate);
+              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common','rust-ipc'].includes(crate)) wants.push(crate);
               else core.warning(`Unknown crate: ${crate}`);
             });
 
@@ -1035,6 +1064,21 @@ jobs:
             Commit: ${{ needs.validate.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
 
+  helm-charts:
+    name: Helm charts
+    needs: [validate, docker-manifests]
+    if: >-
+      !cancelled() && needs.docker-manifests.result == 'success' &&
+      !inputs.dry_run && !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+      (contains(inputs.publish_dockerhub, 'rust-server') || contains(inputs.publish_dockerhub, 'rust-kafka-gateway'))
+    uses: ./.github/workflows/helm.yml
+    permissions:
+      contents: read
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+      components: ${{ inputs.publish_dockerhub }}
+      ui_version: ${{ inputs.ui_version }}
+
   # Non-Docker, non-Rust publishing (Python, Node, Java, C#, Go, Swift SDKs)
   # Note: This job runs in parallel with Docker publishing - no dependency between them
   publish:
@@ -1362,6 +1406,7 @@ jobs:
         publish-rust-crates,
         publish-docker,
         docker-manifests,
+        helm-charts,
         publish,
       ]
     if: ${{ !cancelled() && needs.validate.outputs.has_targets == 'true' }}
@@ -1529,6 +1574,15 @@ jobs:
                 skipped)   echo "⏭️ **Manifest creation was skipped**" ;;
               esac
               echo
+              if [ "${{ needs.helm-charts.result }}" != "skipped" ]; then
+                echo "### Helm Charts"
+                case "${{ needs.helm-charts.result }}" in
+                  success)   echo "Stable Helm charts packaged as workflow artifacts: ${{ needs.helm-charts.outputs.chart_count }}" ;;
+                  failure)   echo "❌ **Helm chart packaging failed - check logs for details**" ;;
+                  cancelled) echo "🚫 **Helm chart packaging was cancelled**" ;;
+                esac
+                echo
+              fi
             fi
 
             # SDK publishing status
@@ -1565,6 +1619,7 @@ jobs:
         publish-rust-crates,
         publish-docker,
         docker-manifests,
+        helm-charts,
         publish,
         summary,
       ]

@@ -55,7 +55,11 @@ async fn given_a_primary_that_holds_a_send_when_the_partition_moves_should_resen
     assert_eq!(sends[1].body, sends[2].body);
     assert_eq!(
         endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
-        [endpoint(metadata_primary), endpoint(metadata_primary)]
+        [
+            endpoint(metadata_primary),
+            endpoint(metadata_primary),
+            endpoint(MOVED.primary_replica)
+        ]
     );
     assert!(f.driver.links.ready_replicas().contains(&PRIMARY));
 }
@@ -182,4 +186,100 @@ async fn given_a_primary_that_refuses_in_a_newer_view_when_retrying_should_look_
         endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)[warm_lookups..]),
         [endpoint(metadata_primary)]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_metadata_primary_when_a_held_send_waits_should_ask_another_replica_for_the_route()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.send_messages().await.unwrap();
+    f.script_sends([Answer::Silence]);
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(Answer::Silence, 64),
+    );
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    f.cluster.script(
+        &endpoint(MOVED.primary_replica),
+        SEND_MESSAGES_CODE,
+        [Answer::Commit(COMMIT)],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() < 4 * ROUTE_PROGRESS_INTERVAL,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [
+            endpoint(PRIMARY),
+            endpoint(PRIMARY),
+            endpoint(MOVED.primary_replica)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_replica_that_keeps_naming_the_old_route_when_a_held_send_waits_should_take_the_move_from_another()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    assert_ne!(metadata_primary, MOVED.primary_replica);
+    f.send_messages().await.unwrap();
+    f.script_sends([Answer::Silence]);
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(route_body(ROUTE), ENDLESS),
+    );
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    f.cluster.script(
+        &endpoint(MOVED.primary_replica),
+        SEND_MESSAGES_CODE,
+        [Answer::Commit(COMMIT)],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() < 2 * ROUTE_PROGRESS_INTERVAL,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [
+            endpoint(PRIMARY),
+            endpoint(PRIMARY),
+            endpoint(MOVED.primary_replica)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_replica_that_names_another_history_when_a_held_send_waits_should_keep_waiting() {
+    let f = Fixture::new().await;
+    f.send_messages().await.unwrap();
+    f.script_sends([Answer::Silence]);
+    *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        view: MOVED.view,
+        primary_replica: MOVED.primary_replica,
+        ..RECREATED
+    });
+
+    let result = f.send_messages().await;
+
+    let sends = f.sends();
+    assert_eq!(
+        result.unwrap_err(),
+        IggyError::OperationUncertain(sends[1].header.request)
+    );
+    assert_eq!(endpoints(&sends), [endpoint(PRIMARY), endpoint(PRIMARY)]);
 }

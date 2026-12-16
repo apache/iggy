@@ -105,6 +105,9 @@ hwlocality = { workspace = true }
 [target.'cfg(target_env = "musl")'.dependencies]
 hwlocality = { workspace = true, features = ["vendored"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+iggy_ipc = { workspace = true }
+
 [build-dependencies]
 vergen-git2 = { workspace = true }
 

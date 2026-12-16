@@ -730,3 +730,76 @@ fn capture_repair_requests(bus: &IggyMessageBus) -> Rc<RefCell<Vec<(u8, RequestP
     }));
     requests
 }
+
+/// The request for an op that the view proof climbed to is a request of its
+/// own, so the stall retry waits by how late that op arrived.
+#[compio::test]
+async fn given_a_view_proof_that_climbs_when_its_op_arrives_late_should_wait_longer_before_asking_again()
+ {
+    const APPLIED: u64 = 2;
+    const NEW_HEAD: u64 = 6;
+    const NEW_VIEW: u32 = 3;
+    const NEW_PRIMARY: u8 = 0;
+    const WAITED_TICKS: u32 = 50;
+    const RETRY_TICKS: u32 = 1_000;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let requests = capture_repair_requests(&bus);
+    crate::test_support::connect_replica_on(&bus, NEW_PRIMARY, 1);
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, NEW_HEAD).await;
+    let applied = usize::try_from(APPLIED).unwrap();
+    let mut partition =
+        repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+    partition.set_repair(None);
+    for prepare in &prepares[..applied] {
+        partition.on_replicate(prepare.clone()).await;
+    }
+    partition.consensus().advance_commit_max(APPLIED);
+    partition
+        .commit_journal(owner.plane.partitions().config())
+        .await;
+    owner.plane.partitions().remove(&namespace).unwrap();
+    owner.plane.partitions().insert(namespace, partition);
+    owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            NEW_VIEW,
+            NEW_HEAD,
+            NEW_HEAD,
+            &[*prepares.last().unwrap().header()],
+        ))
+        .await;
+    for prepare in prepares[applied..prepares.len() - 1].iter().rev() {
+        owner
+            .on_repair_prepare(as_repair_prepare(prepare.clone()))
+            .await;
+    }
+    let last = requests
+        .borrow()
+        .last()
+        .map(|(peer, request)| (*peer, request.from_op));
+    assert_eq!(
+        last,
+        Some((NEW_PRIMARY, NEW_HEAD)),
+        "the climbed proof op is requested"
+    );
+
+    for _ in 0..WAITED_TICKS {
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .age_repair_request();
+    }
+    owner
+        .on_repair_prepare(as_repair_prepare(prepares.last().unwrap().clone()))
+        .await;
+
+    let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        2 * WAITED_TICKS
+    );
+}

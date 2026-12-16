@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::handoffs::{answer_heartbeats, insert_led_partition};
+use super::handoffs::{answer_heartbeats, insert_led_partition, insert_partition};
 use super::*;
 
 /// Mark the pump of this shard overloaded, or recovered.
-fn set_overloaded(shard: &TestShard, overloaded: bool) {
+pub(super) fn set_overloaded(shard: &TestShard, overloaded: bool) {
     let _: i64 = shard.senders[usize::from(shard.id)]
         .placement()
         .pump_overloaded
@@ -60,7 +60,7 @@ fn given_an_overloaded_node_when_it_leads_partitions_should_hand_them_off_withou
 
     assert_eq!(transfers_pending(&shard, &namespaces), namespaces.len());
     assert!(!shard.is_leaving());
-    assert!(shard.refuses_handoffs());
+    assert!(shard.node_handoff_state().refuses_handoffs());
 }
 
 #[test]
@@ -87,6 +87,56 @@ fn given_an_overloaded_node_when_its_drain_outlasts_the_grant_of_a_node_that_lea
     assert_eq!(transfers_pending(&shard, &[namespace]), 1);
 }
 
+/// The partitions of this shard that the next tick skips.
+fn asleep(shard: &TestShard) -> Vec<IggyNamespace> {
+    let partitions = shard.plane.partitions();
+    (0..partitions.slot_count())
+        .filter_map(|slot| partitions.sleeper(slot, partitions.tick_clock().now()))
+        .map(|sleeper| sleeper.namespace)
+        .collect()
+}
+
+fn send_to_sleep(shard: &TestShard, namespaces: &[IggyNamespace]) {
+    for namespace in namespaces {
+        shard.plane.partitions().settle(namespace, Some(u64::MAX));
+    }
+}
+
+#[test]
+fn given_quiet_partitions_when_an_overloaded_node_hands_off_should_wake_only_those_it_gives_up() {
+    const SOURCE_VIEW: u32 = 1;
+    let (shard, _inbox) = owner();
+    let led = IggyNamespace::new(1, 1, 0);
+    let followed = IggyNamespace::new(1, 1, 1);
+    insert_led_partition(&shard, led);
+    insert_partition(&shard, followed, SOURCE_VIEW);
+    set_overloaded(&shard, true);
+
+    send_to_sleep(&shard, &[led, followed]);
+    shard.tick_primary_shedding();
+    assert!(shedding(&shard));
+    shard.tick_primary_handoff();
+    assert_eq!(
+        asleep(&shard),
+        [led, followed],
+        "the pass waits for heartbeat answers"
+    );
+
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    send_to_sleep(&shard, &[led, followed]);
+    shard.tick_primary_handoff();
+    assert_eq!(asleep(&shard), [followed]);
+
+    send_to_sleep(&shard, &[led]);
+    shard.tick_primary_handoff();
+    assert_eq!(
+        asleep(&shard),
+        [led, followed],
+        "the pass waits for the view change"
+    );
+    assert_eq!(transfers_pending(&shard, &[led]), 1);
+}
+
 #[test]
 fn given_a_healthy_node_when_it_leads_partitions_should_keep_them() {
     let (shard, _inbox) = owner();
@@ -99,7 +149,7 @@ fn given_a_healthy_node_when_it_leads_partitions_should_keep_them() {
 
     assert_eq!(transfers_pending(&shard, &[namespace]), 0);
     assert!(!shard.primary_handoff_pending());
-    assert!(!shard.refuses_handoffs());
+    assert!(!shard.node_handoff_state().refuses_handoffs());
 }
 
 #[test]

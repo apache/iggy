@@ -16,8 +16,11 @@
 // under the License.
 
 use bon::Builder;
-use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
+use iggy::prelude::{
+    DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, TcpClientConfig, TcpClientReconnectionConfig,
+};
 use iggy_common::TransportProtocol;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// The user that a client logs in as right after it connects.
@@ -51,6 +54,10 @@ impl AutoLoginConfig {
 /// A client that the harness connects to a server at start. The TLS fields
 /// apply to TCP and WebSocket only.
 #[derive(Debug, Clone, Builder)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool switches one independent option of the test client, and tests set them by field name through the bon builder, so an enum would change the public config"
+)]
 pub struct ClientConfig {
     /// The transport. Default TCP.
     #[builder(default)]
@@ -58,6 +65,14 @@ pub struct ClientConfig {
     /// Sets `TCP_NODELAY` on a TCP client. Default `false`.
     #[builder(default)]
     pub tcp_nodelay: bool,
+    /// Whether a TCP client moves to the shared memory link of the server.
+    /// Default `false`.
+    #[builder(default)]
+    pub ipc: bool,
+    /// Whether the TCP client dials no lost connection again. It still dials
+    /// TCP once when a shared memory link closes. Default `false`.
+    #[builder(default)]
+    pub reconnection_disabled: bool,
     /// Whether the client connects over TLS. Default `false`.
     #[builder(default)]
     pub tls_enabled: bool,
@@ -149,6 +164,21 @@ impl ClientConfig {
         self
     }
 
+    /// Lets the TCP client move its connection to the shared memory link.
+    #[must_use]
+    pub const fn with_ipc(mut self) -> Self {
+        self.ipc = true;
+        self
+    }
+
+    /// The TCP client dials no lost connection again. It still dials TCP
+    /// once when a shared memory link closes.
+    #[must_use]
+    pub const fn with_reconnection_disabled(mut self) -> Self {
+        self.reconnection_disabled = true;
+        self
+    }
+
     /// Connects over TLS to the server name `domain`. `ca_file` is the CA to
     /// trust, and `validate` turns on the check of the server certificate.
     #[must_use]
@@ -182,11 +212,32 @@ impl ClientConfig {
         self.auto_login = Some(AutoLoginConfig::root());
         self
     }
+
+    pub(crate) fn tcp_client_config(&self, server_address: SocketAddr) -> TcpClientConfig {
+        TcpClientConfig {
+            server_address: server_address.to_string(),
+            nodelay: self.tcp_nodelay,
+            ipc_enabled: self.ipc,
+            tls_enabled: self.tls_enabled,
+            tls_domain: self.tls_domain.clone().unwrap_or_default(),
+            tls_ca_file: self
+                .tls_ca_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            tls_validate_certificate: self.tls_validate_certificate,
+            reconnection: TcpClientReconnectionConfig {
+                enabled: !self.reconnection_disabled,
+                ..TcpClientReconnectionConfig::default()
+            },
+            ..TcpClientConfig::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_client_config() {
@@ -200,6 +251,23 @@ mod tests {
         let tls = ClientConfig::tcp().with_tls("localhost", None, false);
         assert!(tls.tls_enabled);
         assert_eq!(tls.tls_domain, Some("localhost".to_string()));
+    }
+
+    #[test]
+    fn test_with_ipc() {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let tcp = ClientConfig::tcp().tcp_client_config(address);
+        assert_eq!(tcp.server_address, address.to_string());
+        assert!(!tcp.ipc_enabled);
+        assert!(tcp.reconnection.enabled);
+
+        let ipc = ClientConfig::tcp().with_ipc().tcp_client_config(address);
+        assert!(ipc.ipc_enabled);
+
+        let once = ClientConfig::tcp()
+            .with_reconnection_disabled()
+            .tcp_client_config(address);
+        assert!(!once.reconnection.enabled);
     }
 
     #[test]

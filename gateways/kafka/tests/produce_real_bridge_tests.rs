@@ -706,6 +706,8 @@ async fn given_iggy_out_of_reach_past_the_deadline_when_the_client_retries_shoul
     let relay = OutageRelay::start(&server).await;
     let mut config = server.test_config();
     config.address.clone_from(&relay.address);
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let state = gateway_on(config, 1).await;
     // Each request here comes on a new connection, so only a producer id keeps one Iggy session.
     let id = issued_producer_id(&state).await;

@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use std::collections::BTreeMap;
 
 use crate::RepairConclusion;
 
@@ -1007,6 +1008,7 @@ async fn given_a_request_answered_late_should_wait_twice_as_long_before_asking_a
     const ANSWER_TICKS: u32 = 7;
     let mut partition = test_partition();
     partition.set_repair(Some(armed_session(3, 0)));
+    assert_eq!(partition.note_requested_ops(1, 3), None);
     assert_eq!(partition.repair_answer_wait_ticks(RETRY_TICKS), 0);
     for _ in 0..ANSWER_TICKS {
         partition.age_repair_request();
@@ -1033,6 +1035,58 @@ async fn given_a_request_answered_late_should_wait_twice_as_long_before_asking_a
         partition.repair_answer_wait_ticks(RETRY_TICKS),
         RETRY_TICKS << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
     );
+}
+
+/// A frame that answers an earlier request says nothing about how long the
+/// latest one waits.
+#[compio::test]
+async fn given_a_frame_outside_the_latest_request_when_it_arrives_late_should_not_count_as_its_answer()
+ {
+    const RETRY_TICKS: u32 = 1_000;
+    const WAITED_TICKS: u32 = 50;
+    const COMMITTED: u64 = 1;
+    const TO_OP: u64 = 6;
+    let mut chain = BTreeMap::new();
+    let mut parent = 0;
+    for op in 1..=5 {
+        let prepare = sealed_prepare(op, parent, op);
+        parent = prepare.header().checksum;
+        chain.insert(op, prepare);
+    }
+    for (case, late_op) in [
+        ("committed", COMMITTED),
+        ("held below the request", 2),
+        ("held past the request", 4),
+        ("missing past the request", 5),
+    ] {
+        let mut partition = test_partition();
+        for op in [1, 2, 4] {
+            let journal = &partition.log.journal().inner;
+            journal
+                .append(chain[&op].clone().into_frozen())
+                .await
+                .unwrap();
+        }
+        partition
+            .consensus()
+            .restore_commit_state(COMMITTED, COMMITTED);
+        partition.set_repair(Some(armed_session(TO_OP, 0)));
+        assert_eq!(partition.note_requested_ops(3, 3), None);
+
+        partition
+            .apply_repaired_prepare(chain[&late_op].clone())
+            .await;
+        for _ in 0..WAITED_TICKS {
+            partition.age_repair_request();
+        }
+        partition.apply_repaired_prepare(chain[&3].clone()).await;
+
+        assert_eq!(
+            partition.repair_answer_wait_ticks(RETRY_TICKS),
+            2 * WAITED_TICKS,
+            "{case}"
+        );
+    }
 }
 
 /// A donor serves a window from its bottom up, so a request ends below the

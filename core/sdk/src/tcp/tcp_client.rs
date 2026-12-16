@@ -114,6 +114,13 @@ impl TcpClient {
                  The server identity will not be verified."
             );
         }
+        #[cfg(not(all(feature = "ipc", target_os = "linux")))]
+        if config.ipc_enabled {
+            warn!(
+                "This build has no shared memory link, so the client uses TCP. \
+                 The link needs the ipc feature on Linux."
+            );
+        }
         let session = Arc::new(SessionOwner::with_pending_operations(
             config.auto_login.clone(),
             config.pending_operations,
@@ -128,6 +135,28 @@ impl TcpClient {
             config,
             driver: OperationDriver::new(links),
         })
+    }
+
+    /// Whether the connection to the server on the host of this client uses
+    /// the shared memory link. A client moves at most one connection, the
+    /// first one whose server accepts the move, because it shares a host with
+    /// at most one server of the cluster. The connections to the other
+    /// servers stay on TCP. False before the move, while that connection is
+    /// down or back on TCP, and always on a system that is not Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn uses_ipc(&self) -> bool {
+        self.driver.links().uses_ipc()
+    }
+
+    /// Counts TCP starts on the connection that moved to shared memory,
+    /// bootstrap TCP links and roster changes that remove or replace the
+    /// owner of the link. A change means traffic may have used TCP even
+    /// when [`Self::uses_ipc`] returns true at both observations.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn tcp_link_starts(&self) -> u64 {
+        self.driver.links().tcp_link_starts()
     }
 
     #[cfg(test)]
@@ -814,6 +843,39 @@ mod tests {
             assert_eq!(client.get_state().await, ClientState::Authenticated);
             assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_seed_endpoints_when_the_first_leaves_an_explicit_sign_in_unanswered_should_sign_in_on_the_next()
+     {
+        for connect_first in [false, true] {
+            let cluster = FakeCluster::new(2);
+            cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+            let client = TcpClient::from_links(ReplicaLinks::new(
+                cluster.dialer(),
+                format!("{},{}", endpoint(0), endpoint(1)),
+                policy(),
+                Arc::new(SessionOwner::new(AutoLogin::Disabled)),
+            ));
+            if connect_first {
+                client.connect().await.unwrap();
+            }
+            let started = Instant::now();
+
+            client.login_user(USERNAME, PASSWORD).await.unwrap();
+
+            assert!(
+                started.elapsed() < OPERATION_TIMEOUT,
+                "connect_first={connect_first}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                cluster.codes(&endpoint(1)).first(),
+                Some(&LOGIN_REGISTER_CODE),
+                "connect_first={connect_first}"
+            );
         }
     }
 
