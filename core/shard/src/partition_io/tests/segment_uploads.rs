@@ -602,6 +602,21 @@ async fn given_reads_past_the_burst_when_an_upload_asks_the_pace_should_wait_for
     assert!(asked_at.elapsed() >= Duration::from_millis(100));
 }
 
+#[compio::test]
+async fn given_an_upload_that_gives_up_a_read_when_another_asks_the_pace_should_not_wait_for_it() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let pace = owner.segment_upload_pace();
+    pace.admit(UPLOAD_BURST_BYTES).await;
+
+    drop(pace.admit(UPLOAD_RATE_MIN * 3_600));
+    let next = pace.admit(1);
+
+    compio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .unwrap();
+}
+
 /// A time `lag` after the newest message of the fixture's oldest segment.
 fn after_oldest_segment(owner: &IoTestShard, lag: Duration) -> IggyTimestamp {
     let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();

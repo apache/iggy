@@ -70,15 +70,24 @@ pub const UPLOAD_RETRY_CAP: Duration = Duration::from_secs(60);
 pub const UPLOAD_LAG_ALARM: Duration = Duration::from_mins(10);
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
+const MICROS_PER_SEC: u128 = 1_000_000;
 
-/// A budget in bytes that refills at a rate up to [`UPLOAD_BURST_BYTES`].
+/// A budget in bytes that refills at a rate up to [`UPLOAD_BURST_BYTES`], and
+/// the reads that wait for their bytes, in the order they asked.
 #[derive(Debug)]
 pub struct ReadBudget {
     rate_per_sec: u64,
-    /// Below zero while reads that were admitted wait for their bytes.
+    /// Below zero after a read larger than the burst.
     tokens: i128,
     refilled_at: Instant,
+    /// The reads that were not granted yet, each with its bytes.
+    queue: VecDeque<(ReadTicket, u64)>,
+    next_ticket: u64,
 }
+
+/// A read that asked a [`ReadBudget`] for its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTicket(u64);
 
 impl ReadBudget {
     pub fn full(rate_per_sec: u64, now: Instant) -> Self {
@@ -86,17 +95,49 @@ impl ReadBudget {
             rate_per_sec,
             tokens: i128::from(UPLOAD_BURST_BYTES),
             refilled_at: now,
+            queue: VecDeque::new(),
+            next_ticket: 0,
         }
     }
 
-    /// Take `bytes` for a read. Returns how long the read has to wait for
-    /// them, after the reads that took theirs before it.
-    pub fn take(&mut self, bytes: u64, now: Instant) -> Duration {
+    /// Put a read of `bytes` behind the ones that asked before it.
+    pub fn ask(&mut self, bytes: u64) -> ReadTicket {
+        let ticket = ReadTicket(self.next_ticket);
+        self.next_ticket += 1;
+        self.queue.push_back((ticket, bytes));
+        ticket
+    }
+
+    /// How long the read of `ticket` still has to wait, zero once it was
+    /// granted. Grants what the budget holds at `now` to the first reads of
+    /// the queue, whichever of them asks, so one that resumes late holds up
+    /// none of the others.
+    pub fn wait(&mut self, ticket: ReadTicket, now: Instant) -> Duration {
         self.refill(now);
-        self.tokens -= i128::from(bytes);
-        let owed = u128::try_from(-self.tokens).unwrap_or(0);
-        let nanos = (owed * NANOS_PER_SEC).div_ceil(u128::from(self.rate_per_sec));
-        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+        while let Some(&(_, bytes)) = self.queue.front()
+            && self.tokens >= i128::from(bytes.min(UPLOAD_BURST_BYTES))
+        {
+            self.tokens -= i128::from(bytes);
+            let _: Option<(ReadTicket, u64)> = self.queue.pop_front();
+        }
+        let Some(place) = self.queue.iter().position(|&(queued, _)| queued == ticket) else {
+            return Duration::ZERO;
+        };
+        let asked: i128 = self
+            .queue
+            .range(..=place)
+            .map(|&(_, bytes)| i128::from(bytes))
+            .sum();
+        let owed = u128::try_from(asked - self.tokens).unwrap_or(0);
+        // Rounded up to what every timer can tell apart: a shorter sleep could
+        // end at the time it began.
+        let micros = (owed * MICROS_PER_SEC).div_ceil(u128::from(self.rate_per_sec));
+        Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+    }
+
+    /// Forget a read that was given up before it was granted.
+    pub fn leave(&mut self, ticket: ReadTicket) {
+        self.queue.retain(|&(queued, _)| queued != ticket);
     }
 
     /// Refill at `rate_per_sec` from `now` on.
@@ -146,17 +187,41 @@ impl<B> PacedReads<B> {
 
 impl<B: MessageBus + Clone + 'static> UploadPace for PacedReads<B> {
     fn admit(&self, bytes: u64) -> LocalBoxFuture<'static, ()> {
-        let wait = self
-            .budget
-            .borrow_mut()
-            .take(bytes, self.bus.monotonic_now());
+        let read = PacedRead {
+            ticket: self.budget.borrow_mut().ask(bytes),
+            budget: Rc::clone(&self.budget),
+        };
         let bus = self.bus.clone();
         async move {
-            if !wait.is_zero() {
+            loop {
+                // Asked again after each sleep: after a pause of the shard
+                // every read that waits wakes at once.
+                let wait = read.wait(bus.monotonic_now());
+                if wait.is_zero() {
+                    return;
+                }
                 bus.sleep(wait).await;
             }
         }
         .boxed_local()
+    }
+}
+
+/// A read in the queue of a [`ReadBudget`], which leaves it when dropped.
+struct PacedRead {
+    budget: Rc<RefCell<ReadBudget>>,
+    ticket: ReadTicket,
+}
+
+impl PacedRead {
+    fn wait(&self, now: Instant) -> Duration {
+        self.budget.borrow_mut().wait(self.ticket, now)
+    }
+}
+
+impl Drop for PacedRead {
+    fn drop(&mut self) {
+        self.budget.borrow_mut().leave(self.ticket);
     }
 }
 
@@ -442,10 +507,16 @@ mod tests {
         IggyNamespace::new(0, 0, 1)
     }
 
+    /// Ask for a read of `bytes`, and how long it waits.
+    fn take(budget: &mut ReadBudget, bytes: u64, now: Instant) -> Duration {
+        let ticket = budget.ask(bytes);
+        budget.wait(ticket, now)
+    }
+
     /// A budget of one MiB per second with nothing left in it.
     fn drained(now: Instant) -> ReadBudget {
         let mut budget = ReadBudget::full(MIB, now);
-        assert_eq!(budget.take(UPLOAD_BURST_BYTES, now), Duration::ZERO);
+        assert_eq!(take(&mut budget, UPLOAD_BURST_BYTES, now), Duration::ZERO);
         budget
     }
 
@@ -465,10 +536,10 @@ mod tests {
         let start = Instant::now();
         let mut budget = drained(start);
 
-        assert_eq!(budget.take(MIB, start), Duration::from_secs(1));
-        assert_eq!(budget.take(MIB, start), Duration::from_secs(2));
+        assert_eq!(take(&mut budget, MIB, start), Duration::from_secs(1));
+        assert_eq!(take(&mut budget, MIB, start), Duration::from_secs(2));
         let later = start + Duration::from_secs(2);
-        assert_eq!(budget.take(MIB, later), Duration::from_secs(1));
+        assert_eq!(take(&mut budget, MIB, later), Duration::from_secs(1));
     }
 
     #[test]
@@ -477,23 +548,26 @@ mod tests {
         let mut budget = drained(start);
         let resumed = start + Duration::from_secs(3_600);
 
-        assert_eq!(budget.take(UPLOAD_BURST_BYTES, resumed), Duration::ZERO);
-        assert_eq!(budget.take(MIB, resumed), Duration::from_secs(1));
+        assert_eq!(
+            take(&mut budget, UPLOAD_BURST_BYTES, resumed),
+            Duration::ZERO
+        );
+        assert_eq!(take(&mut budget, MIB, resumed), Duration::from_secs(1));
     }
 
     #[test]
     fn given_calls_closer_than_one_token_when_refilling_should_not_lose_the_time_between_them() {
         let start = Instant::now();
         let mut budget = ReadBudget::full(100, start);
-        budget.take(UPLOAD_BURST_BYTES, start);
+        take(&mut budget, UPLOAD_BURST_BYTES, start);
         let step = Duration::from_millis(4);
 
         for call in 1..=5 {
-            budget.take(0, start + step * call);
+            take(&mut budget, 0, start + step * call);
         }
 
         assert_eq!(
-            budget.take(2, start + step * 5),
+            take(&mut budget, 2, start + step * 5),
             Duration::ZERO,
             "20 ms at 100 bytes per second"
         );
@@ -503,12 +577,12 @@ mod tests {
     fn given_a_read_that_waits_when_the_rate_rises_should_pay_the_rest_at_the_new_rate() {
         let start = Instant::now();
         let mut budget = drained(start);
-        budget.take(4 * MIB, start);
+        take(&mut budget, 4 * MIB, start);
 
         let later = start + Duration::from_secs(2);
         budget.set_rate(2 * MIB, later);
 
-        assert_eq!(budget.take(0, later), Duration::from_secs(1));
+        assert_eq!(take(&mut budget, 0, later), Duration::from_secs(1));
     }
 
     #[test]
@@ -516,7 +590,39 @@ mod tests {
         let start = Instant::now();
         let mut budget = drained(start + Duration::from_secs(1));
 
-        assert_eq!(budget.take(MIB, start), Duration::from_secs(1));
+        assert_eq!(take(&mut budget, MIB, start), Duration::from_secs(1));
+    }
+
+    /// The reads wake in the opposite order of the one they asked in.
+    #[test]
+    fn given_reads_that_wake_together_after_a_pause_when_they_resume_should_not_pass_the_burst() {
+        let start = Instant::now();
+        let mut budget = drained(start);
+        let mut waiting: Vec<_> = (0..8).map(|_| budget.ask(MIB)).collect();
+        waiting.reverse();
+        let resumed = start + Duration::from_secs(3_600);
+
+        waiting.retain(|&ticket| !budget.wait(ticket, resumed).is_zero());
+
+        assert_eq!(waiting.len() as u64, 8 - UPLOAD_BURST_BYTES / MIB);
+        for second in 1..=4 {
+            let now = resumed + Duration::from_secs(second);
+            waiting.retain(|&ticket| !budget.wait(ticket, now).is_zero());
+            assert_eq!(waiting.len() as u64, 4 - second, "one MiB a second");
+        }
+    }
+
+    #[test]
+    fn given_a_read_that_is_given_up_when_another_waits_should_not_make_it_wait_longer() {
+        let start = Instant::now();
+        let mut budget = drained(start);
+        let given_up = budget.ask(MIB);
+        let next = budget.ask(MIB);
+        assert_eq!(budget.wait(next, start), Duration::from_secs(2));
+
+        budget.leave(given_up);
+
+        assert_eq!(budget.wait(next, start), Duration::from_secs(1));
     }
 
     #[test]
@@ -623,8 +729,8 @@ mod tests {
         }
 
         let mut budget = pacing.budget.borrow_mut();
-        budget.take(UPLOAD_BURST_BYTES, start);
-        let waits = (0..uploads).map(|_| budget.take(MIB, start));
+        take(&mut budget, UPLOAD_BURST_BYTES, start);
+        let waits = (0..uploads).map(|_| take(&mut budget, MIB, start));
 
         assert!(waits.max().unwrap() < Duration::from_secs(1));
     }
