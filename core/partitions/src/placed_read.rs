@@ -767,7 +767,9 @@ impl PlacedReadPlan {
                 continue;
             }
             let count = segment.size / PLACED_BATCH_SIZE as u64;
-            let mut index = wanted.first_index(&file, count).await?;
+            let mut index = wanted
+                .first_index(&file, segment.start_offset, count)
+                .await?;
             while index < count && !wanted.is_full() {
                 let batches = PLACED_PER_READ.min(count - index);
                 for (batch, _) in
@@ -966,7 +968,9 @@ impl PlacedReadPlan {
                 continue;
             }
             let count = segment.size / PLACED_BATCH_SIZE as u64;
-            let mut index = start.first_index(&file, count).await?;
+            let mut index = start
+                .first_index(&file, segment.start_offset, count)
+                .await?;
             while index < count {
                 let batches = PLACED_PER_READ.min(count - index);
                 for batch in read_placed(&file, index, batches).await? {
@@ -1486,7 +1490,15 @@ impl Wanted<'_> {
 
     /// The index of the first of `count` placed batches in `file` that the
     /// walk reads: the last one that starts at or before the poll's start.
-    async fn first_index(&self, file: &LocalFile, count: u64) -> Result<u64, DiskFault> {
+    async fn first_index(
+        &self,
+        file: &LocalFile,
+        start_offset: u64,
+        count: u64,
+    ) -> Result<u64, DiskFault> {
+        if matches!(self.query, MessageLookup::Offset { offset, .. } if offset <= start_offset) {
+            return Ok(0);
+        }
         let (mut low, mut high) = (0, count);
         let tail = file
             .active_tail_start()
@@ -2854,10 +2866,13 @@ mod tests {
         for offset in 0..batches.len() as u64 {
             let wanted = Wanted::reading_from(offset, batches.len() as u64 - 1);
             assert_eq!(
-                wanted.first_index(&active, batches.len() as u64).await,
+                wanted.first_index(&active, 0, batches.len() as u64).await,
                 Ok(offset)
             );
-            assert_eq!(cache.take_metrics().local_bypass_bytes, size);
+            assert_eq!(
+                cache.take_metrics().local_bypass_bytes,
+                if offset == 0 { 0 } else { size }
+            );
         }
         assert_eq!(
             DataFile::open(path, DiskIo::Direct)

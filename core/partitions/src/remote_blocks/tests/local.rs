@@ -27,6 +27,7 @@ use server_common::iobuf::IOV_MAX;
 
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage};
 use crate::log::SegmentedLog;
+use crate::poll_plan::DISK_POLL_CHUNK_MAX;
 use crate::remote_blocks::local::LocalSource;
 use crate::remote_segments::ReadPolicy;
 use crate::segment::Segment;
@@ -133,6 +134,31 @@ async fn committed_blocks_survive_growth_and_roll_but_a_short_tail_waits_for_the
     let bypass = cache.take_metrics();
     assert_eq!(bypass.cached_bytes, 0);
     assert_eq!(bypass.local_bypass_bytes, PAGE);
+}
+
+#[compio::test]
+async fn given_a_cached_prefix_when_crossing_the_active_tail_should_read_only_the_overlapping_page()
+{
+    const OVERLAP: usize = 1024;
+    const LENGTH: usize = 64 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    if !direct_test_supported(dir.path()).await {
+        return;
+    }
+    let path = dir.path().join("segment.log");
+    let committed = 2 * BLOCK - PAGE;
+    let bytes = object(committed);
+    fs::write(&path, &bytes).unwrap();
+    let cache = ReadCache::new(settings(CACHE_BYTES, 0));
+    let segment = LocalSegment::new(LocalSegmentId::next(), committed, false);
+    let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
+    file.read_range(0, 1).await.unwrap();
+    let end = BLOCK_LEN + OVERLAP;
+    let mut read = Box::pin(file.read_range((end - LENGTH) as u64, LENGTH));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert_eq!(cache.take_metrics().local_demand_bytes_in_flight, PAGE);
+    assert_eq!(read.await.unwrap().as_slice(), &bytes[end - LENGTH..end]);
+    assert_eq!(cache.take_metrics().cached_bytes, BLOCK);
 }
 
 #[compio::test]
@@ -427,9 +453,21 @@ fn oversubscribed_readers_stop_speculation_until_their_share_fits_a_block() {
     let streams: Vec<_> = (0..reader_count)
         .map(|_| LocalSegment::new(LocalSegmentId::next(), 64 * PAGE, true).object())
         .collect();
+    let owner = ReadOwner {
+        store: OWN_STORE,
+        prefix: source().key.prefix,
+    };
+    let reading = cache.reading(owner, &PartitionReadSettings::SHARD).unwrap();
     let read = |object, block| {
         let range = block * PAGE..(block + 1) * PAGE;
-        cache.look_up(object, block..=block, &range, Some(block), 4, |_, _| {})
+        cache.look_up(
+            object,
+            block..=block,
+            &range,
+            Some(block),
+            &reading,
+            |_, _| {},
+        )
     };
     for block in 0..10 {
         for &stream in &streams {
@@ -443,6 +481,52 @@ fn oversubscribed_readers_stop_speculation_until_their_share_fits_a_block() {
         read(streams[0], block);
     }
     assert_eq!(read(streams[0], 20), 4);
+}
+
+#[test]
+fn given_two_local_readers_when_the_partition_has_two_ahead_slots_should_share_them() {
+    const PARTITION_BYTES: usize = 2 * AHEAD_SHARE * BLOCK_SIZE;
+    let cache = ReadCache::new(disk_settings(3 * PARTITION_BYTES));
+    let owner = ReadOwner {
+        store: OWN_STORE,
+        prefix: source().key.prefix,
+    };
+    let policy = PartitionReadSettings::new(Some(PARTITION_BYTES), None);
+    let reading = cache.reading(owner, &policy).unwrap();
+    let other = cache
+        .reading(
+            ReadOwner {
+                prefix: ObjectPrefix {
+                    partition_id: owner.prefix.partition_id + 1,
+                    ..owner.prefix
+                },
+                ..owner
+            },
+            &policy,
+        )
+        .unwrap();
+    let streams = [&reading, &reading, &other].map(|reader| {
+        (
+            reader,
+            LocalSegment::new(LocalSegmentId::next(), 64 * PAGE, true).object(),
+        )
+    });
+    for block in 0..8 {
+        for (reader, object) in streams {
+            let range = block * PAGE..(block + 1) * PAGE;
+            let window = cache.look_up(
+                object,
+                block..=block,
+                &range,
+                Some(block),
+                reader,
+                |_, _| {},
+            );
+            if block >= 2 {
+                assert_eq!(window, if reader.owner == owner { 1 } else { 2 });
+            }
+        }
+    }
 }
 
 #[compio::test]
@@ -593,9 +677,10 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
         return;
     }
     let path = dir.path().join("segment.log");
-    fs::write(&path, object(4 * PAGE)).unwrap();
+    let length = DISK_POLL_CHUNK_MAX + 2 * PAGE;
+    fs::write(&path, object(length)).unwrap();
     let cache = ReadCache::new(disk_settings(BUDGET));
-    let segment = LocalSegment::new(LocalSegmentId::next(), 4 * PAGE, true);
+    let segment = LocalSegment::new(LocalSegmentId::next(), length, true);
     let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
     let owner = ReadOwner {
         store: OWN_STORE,
@@ -603,7 +688,7 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
     };
     let reading = cache.reading(owner, &PartitionReadSettings::SHARD).unwrap();
     let object = segment.object();
-    let fetched = Fetched::Blocks(0..2);
+    let fetched = Fetched::Blocks(0..length / PAGE);
     cache.fetching_ahead.borrow_mut().extend(
         fetched
             .keys(object, PAGE)
@@ -635,6 +720,15 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
             Some(AheadFetch::Submitted)
         ),
         "read-ahead reread the block that demand filled"
+    );
+    let last = length / PAGE - 1;
+    assert!(matches!(
+        cache.fetching_ahead.borrow().get(&object.block(last, PAGE)),
+        Some(AheadFetch::Queued)
+    ));
+    assert_eq!(
+        file.read_range(length - 1, 1).await.unwrap().as_slice(),
+        expected(length - 1..length)
     );
     let mut first = Box::pin(file.read_range(PAGE, 1));
     let mut second = Box::pin(file.read_range(PAGE + 1, 1));

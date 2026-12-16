@@ -33,7 +33,7 @@ use super::{
     AheadFetch, BlockSource, FetchKind, Flight, NextSegment, OWN_STORE, ObjectId, ObjectName,
     ReadCache, ReadOwner, RunOutcome, assemble,
 };
-use crate::poll_plan::{DiskFault, REPLY_COPY_STRIDE};
+use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, REPLY_COPY_STRIDE};
 use crate::remote_segments::ReadPolicy;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -172,30 +172,47 @@ impl LocalFile {
             && (segment.sealed
                 || offset / cache.block_bytes < segment.committed / cache.block_bytes)
         {
-            let range = offset..end;
+            let cached_end = self.active_tail_start().map_or(end, |tail| end.min(tail));
+            let range = offset..cached_end;
             let source = BlockSource::Local(&self.file);
             let object = segment.object();
-            if length <= REPLY_COPY_STRIDE
+            if cached_end == end
+                && length <= REPLY_COPY_STRIDE
                 && let Some(bytes) =
                     cache.cached(&reading, object, source, &range, next, poll_offset)
             {
                 return Ok(bytes);
             }
-            if let Some(held) = cache
+            if let Some(mut held) = cache
                 .blocks(reading, object, source, &range, next, poll_offset)
                 .await?
             {
+                if cached_end < end {
+                    let tail =
+                        usize::try_from(end - cached_end).map_err(|_| DiskFault::Unreadable)?;
+                    let bytes = self.bypass(cache, cached_end, tail).await?;
+                    held.blocks.push(Bytes::from_owner(bytes));
+                }
                 return assemble(
                     &held.blocks,
                     held.first,
                     cache.block_bytes,
-                    &range,
+                    &(offset..end),
                     REPLY_COPY_STRIDE,
                 )
                 .await
                 .map_err(|_| DiskFault::Unreadable);
             }
         }
+        self.bypass(cache, offset, length).await
+    }
+
+    async fn bypass(
+        &self,
+        cache: &ReadCache,
+        offset: u64,
+        length: usize,
+    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
         let (_, _, extent) = covering_extent(offset, length).map_err(|_| DiskFault::Unreadable)?;
         let _permit = cache.demand.acquire(extent).await;
         let bytes = read_file(&self.file, offset, length).await?;
@@ -285,9 +302,13 @@ impl Flight {
             !cache.holds(&key) && !fetching.contains_key(&key)
         };
         let start = remaining.find(missing)?;
-        let end = remaining
+        let limit = remaining
+            .end
+            .min(start.saturating_add(read_width(block_bytes)));
+        let end = (remaining.start..limit)
             .find(|index| !missing(index))
-            .unwrap_or(remaining.end);
+            .unwrap_or(limit);
+        remaining.start = end;
         let mut ahead = self.cache.fetching_ahead.borrow_mut();
         for index in start..end {
             if let Some(slot) = ahead.get_mut(&self.object.block(index, block_bytes)) {
@@ -314,6 +335,12 @@ async fn read_file(
     })
 }
 
+// A submitted run must fit one readv. Bound the initialized memory compio
+// needs before that submission, even for thousands of small blocks.
+fn read_width(block_bytes: u64) -> u64 {
+    (DISK_POLL_CHUNK_MAX / block_bytes).clamp(1, IOV_MAX as u64)
+}
+
 async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> RunOutcome {
     let count = (range.end - range.start).div_ceil(block_bytes);
     // Sequential read-ahead usually advances by one block. A scalar read
@@ -327,7 +354,7 @@ async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> Ru
     let mut offset = range.start;
     while offset < range.end {
         let remaining = (range.end - offset).div_ceil(block_bytes);
-        let width = remaining.min(IOV_MAX as u64);
+        let width = remaining.min(read_width(block_bytes));
         let mut buffers =
             Vec::with_capacity(usize::try_from(width).map_err(|_| DiskFault::Unreadable)?);
         let start = offset;

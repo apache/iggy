@@ -1326,7 +1326,8 @@ async fn given_no_cache_budget_when_reading_an_index_or_a_log_twice_should_ask_t
 async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_the_store_once_and_return_the_object_s_bytes()
  {
     let store = Store::holding(OBJECT_LEN);
-    let remote = remote(&store, Rc::new(Silent), CACHE_BYTES, READ_AHEAD);
+    let cache = ReadCache::with_demand_limit(settings(CACHE_BYTES, READ_AHEAD), 4 * BLOCK);
+    let remote = RemoteSegments::new(store.clone(), layout()).with_cache(Rc::new(Silent), &cache);
     let ranges = [
         100..200,
         BLOCK - 5..BLOCK + 5,
@@ -1334,13 +1335,14 @@ async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_
         OBJECT_LEN - 10..OBJECT_LEN,
     ];
 
-    for _ in 0..2 {
-        for range in ranges.clone() {
-            let read = remote
-                .read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD)
-                .await;
-            assert_eq!(read.as_deref(), Ok(&expected(range)[..]));
-        }
+    for range in ranges {
+        let read = || remote.read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD);
+        assert_eq!(read().await.as_deref(), Ok(&expected(range.clone())[..]));
+        let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
+        let cached = read()
+            .now_or_never()
+            .expect("a cached fresh range waited for a permit");
+        assert_eq!(cached.as_deref(), Ok(&expected(range)[..]));
     }
 
     // Each block once, the last one cut where the object ends.
