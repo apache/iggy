@@ -176,6 +176,35 @@ fn given_a_refusal_or_a_mismatch_when_composing_should_abort_the_upload_and_not_
     }
 }
 
+/// The part copies run side by side, and the source that does not match
+/// never will.
+#[test]
+fn given_a_mismatch_beside_a_transient_failure_when_composing_should_return_the_mismatch() {
+    let mismatch: fn() -> ObjectStoreError = || ObjectStoreError::ChecksumMismatch {
+        key: "peers/dc-a/2.log".to_owned(),
+    };
+    for errors in [[lost, mismatch], [mismatch, lost]] {
+        let (bus, store) = parts_store();
+        let (sources, joined) = sources(store.provider(), 2);
+        let scripts = [FAST, FAST * 2]
+            .into_iter()
+            .zip(errors)
+            .map(|(answer_after, error)| Script {
+                answer_after,
+                ..Script::of(Outcome::Refuse(error))
+            });
+        store.provider().part_scripts.borrow_mut().extend(scripts);
+
+        let refused = bus.run(compose(&store, &sources, &joined)).unwrap_err();
+
+        assert!(
+            matches!(refused, ObjectStoreError::ChecksumMismatch { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(requests(store.provider()), [1, 2, 0, 1, 0]);
+    }
+}
+
 /// The store keeps the parts of an upload, and bills them, until the upload
 /// ends.
 #[test]

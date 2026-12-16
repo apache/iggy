@@ -22,8 +22,8 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use iggy_object_store::{
-    ComposeSource, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions, StoredPart,
-    compose_unsupported,
+    ComposeSource, ErrorClass, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions,
+    StoredPart, compose_unsupported,
 };
 use message_bus::MessageBus;
 
@@ -121,7 +121,8 @@ where
         composed
     }
 
-    /// The first part copy that fails goes to `failed`. No other is sent
+    /// The first part copy that fails goes to `failed`, unless one fails for
+    /// good after another that a retry could end. No other part is sent
     /// after it, and those already sent run to their end: the store copies a
     /// part on when its request is dropped, and can keep it past the abort.
     async fn copies_and_completion(
@@ -150,7 +151,13 @@ where
                     Err(refused) => Err(refused),
                 };
                 copied.map(Some).or_else(|error| {
-                    let _: &mut ObjectStoreError = failed.borrow_mut().get_or_insert(error);
+                    let mut failed = failed.borrow_mut();
+                    if failed
+                        .as_ref()
+                        .is_none_or(|earlier| is_transient(earlier) && !is_transient(&error))
+                    {
+                        *failed = Some(error);
+                    }
                     Ok(None)
                 })
             });
@@ -180,4 +187,11 @@ where
             }
         })
     }
+}
+
+/// Whether another attempt at a compose can end `error`. A mismatch comes
+/// from the sources, so none can.
+fn is_transient(error: &ObjectStoreError) -> bool {
+    error.class() == ErrorClass::Transient
+        && !matches!(error, ObjectStoreError::ChecksumMismatch { .. })
 }
