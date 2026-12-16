@@ -1044,17 +1044,44 @@ where
     pub(crate) fn on_peer_copy_finished(&self, finished: FinishedPeerCopy) {
         let started = {
             let mut copies = self.peer_copies.partitions.borrow_mut();
-            let Some(copy) = copies.get_mut(&finished.namespace).filter(|copy| {
-                copy.created_revision == finished.created_revision
-                    && copy
-                        .running
-                        .as_ref()
-                        .is_some_and(|pass| pass.id == finished.pass)
-            }) else {
+            let Some(copy) = copies
+                .get_mut(&finished.namespace)
+                .filter(|copy| copy.created_revision == finished.created_revision)
+            else {
                 return;
             };
-            copy.end_pass();
+            let in_flight = copy
+                .running
+                .as_ref()
+                .is_some_and(|pass| pass.id == finished.pass);
+            if in_flight {
+                copy.end_pass();
+            }
             let outcome = finished.outcome;
+            // Also from a pass that the shard ended before this frame came:
+            // the removal goes on without it.
+            if outcome.removing && copy.removal_checked_at.is_some() {
+                tracing::info!(
+                    shard = self.id,
+                    namespace_raw = finished.namespace.inner(),
+                    origin = copy.origin,
+                    "the copy of a shadow partition is being removed; the partition reads the \
+                     peer's store until the removal ends"
+                );
+            }
+            if outcome.removing {
+                copy.installed = None;
+                copy.removal_checked_at = None;
+                let _: bool = self.plane.partitions().set_peer_copy(
+                    &finished.namespace,
+                    copy.created_revision,
+                    None,
+                    &[],
+                );
+            }
+            if !in_flight {
+                return;
+            }
             self.metrics.record_peer_copy(
                 &copy.origin,
                 outcome.copied_segments,
@@ -1070,24 +1097,6 @@ where
                     origin = copy.origin,
                     error,
                     "a pass of the copy of a shadow partition stopped; the next pass goes on"
-                );
-            }
-            if outcome.removing && copy.removal_checked_at.is_some() {
-                tracing::info!(
-                    shard = self.id,
-                    namespace_raw = finished.namespace.inner(),
-                    origin = copy.origin,
-                    "the copy of a shadow partition is being removed; the partition reads the \
-                     peer's store until the removal ends"
-                );
-            }
-            if outcome.removing {
-                copy.installed = None;
-                let _: bool = self.plane.partitions().set_peer_copy(
-                    &finished.namespace,
-                    copy.created_revision,
-                    None,
-                    &[],
                 );
             }
             copy.pending = outcome.pending;
