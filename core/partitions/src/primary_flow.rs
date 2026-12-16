@@ -17,7 +17,7 @@
 
 use ahash::AHashMap;
 use server_common::sharding::IggyNamespace;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Ticks that a backup leaves the ops it lacks to the primary after its last
 /// ready answer to a probe.
@@ -42,10 +42,14 @@ pub const PRIMARY_FLOW_STALL_TICKS: u64 = 2_000;
 /// fetches the ops that the replay sends anyway.
 ///
 /// Kept apart from the partitions, because only a backup that lags gets
-/// probed, and never iterated, so its hash order cannot reach the simulator
-/// schedule.
+/// probed. Only [`Self::expire`] iterates it, and it only removes, so the hash
+/// order cannot reach the simulator schedule.
 #[derive(Debug, Default)]
-pub struct PrimaryFlows(RefCell<AHashMap<IggyNamespace, ProbeAnswer>>);
+pub struct PrimaryFlows {
+    answers: RefCell<AHashMap<IggyNamespace, ProbeAnswer>>,
+    /// The tick from which the next [`Self::expire`] sweeps.
+    next_expiry: Cell<u64>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ProbeAnswer {
@@ -68,13 +72,20 @@ impl PrimaryFlows {
     /// primary of `view` at tick `now`: the held prefix, or `None` when it
     /// answered that it cannot take prepares.
     pub fn note_answer(&self, namespace: IggyNamespace, view: u32, held_op: Option<u64>, now: u64) {
-        let mut answers = self.0.borrow_mut();
+        let mut answers = self.answers.borrow_mut();
         let Some(held_op) = held_op else {
             let _: Option<ProbeAnswer> = answers.remove(&namespace);
             return;
         };
+        // Probes that stopped for the whole stall limit start a new flow.
         let held_grew_at = match answers.get(&namespace) {
-            Some(last) if last.view == view && held_op <= last.held_op => last.held_grew_at,
+            Some(last)
+                if last.view == view
+                    && held_op <= last.held_op
+                    && now.saturating_sub(last.answered_at) < PRIMARY_FLOW_STALL_TICKS =>
+            {
+                last.held_grew_at
+            }
             _ => now,
         };
         let _: Option<ProbeAnswer> = answers.insert(
@@ -93,24 +104,33 @@ impl PrimaryFlows {
     /// within [`PRIMARY_FLOW_ANSWER_TICKS`], and its held prefix grew within
     /// [`PRIMARY_FLOW_STALL_TICKS`].
     ///
-    /// Drops an answer older than the stall limit. A younger one stays even
-    /// once it says no more, so that the next answer with the same held
-    /// prefix cannot restart the stall limit.
+    /// An answer stays even once it says no more, so that the next answer
+    /// with the same held prefix cannot restart the stall limit.
+    #[must_use]
     pub fn replays_missing_ops(&self, namespace: IggyNamespace, view: u32, now: u64) -> bool {
-        let mut answers = self.0.borrow_mut();
-        let Some(answer) = answers.get(&namespace).copied() else {
-            return false;
-        };
-        if now.saturating_sub(answer.answered_at) >= PRIMARY_FLOW_STALL_TICKS {
-            let _: Option<ProbeAnswer> = answers.remove(&namespace);
-            return false;
+        self.answers
+            .borrow()
+            .get(&namespace)
+            .is_some_and(|answer| answer.replays_missing_ops(view, now))
+    }
+
+    /// Drop the answers older than [`PRIMARY_FLOW_STALL_TICKS`] at tick
+    /// `now`, at most once per [`PRIMARY_FLOW_ANSWER_TICKS`]. A backup that
+    /// caught up is asked about its answer no more.
+    pub fn expire(&self, now: u64) {
+        if now < self.next_expiry.get() {
+            return;
         }
-        answer.replays_missing_ops(view, now)
+        self.next_expiry
+            .set(now.saturating_add(PRIMARY_FLOW_ANSWER_TICKS));
+        self.answers
+            .borrow_mut()
+            .retain(|_, answer| now.saturating_sub(answer.answered_at) < PRIMARY_FLOW_STALL_TICKS);
     }
 
     /// Forget the answer of the backup of `namespace`.
     pub fn forget(&self, namespace: IggyNamespace) {
-        let _: Option<ProbeAnswer> = self.0.borrow_mut().remove(&namespace);
+        let _: Option<ProbeAnswer> = self.answers.borrow_mut().remove(&namespace);
     }
 }
 
@@ -203,10 +223,10 @@ mod tests {
     }
 
     #[test]
-    fn given_an_answer_older_than_the_stall_limit_should_drop_it() {
+    fn given_an_answer_older_than_the_stall_limit_when_the_backup_answers_again_should_start_a_new_flow()
+     {
         let flows = PrimaryFlows::default();
         flows.note_answer(namespace(), VIEW, Some(7), 0);
-        assert!(!flows.replays_missing_ops(namespace(), VIEW, PRIMARY_FLOW_STALL_TICKS));
 
         flows.note_answer(namespace(), VIEW, Some(7), PRIMARY_FLOW_STALL_TICKS);
 
@@ -214,6 +234,32 @@ mod tests {
             flows.replays_missing_ops(namespace(), VIEW, PRIMARY_FLOW_STALL_TICKS),
             "probes that stopped for the whole stall limit start a new flow"
         );
+    }
+
+    #[test]
+    fn given_answers_when_expiring_should_drop_only_those_older_than_the_stall_limit() {
+        let flows = PrimaryFlows::default();
+        let fresh = IggyNamespace::new(1, 1, 1);
+        flows.note_answer(namespace(), VIEW, Some(7), 0);
+        flows.note_answer(fresh, VIEW, Some(7), PRIMARY_FLOW_STALL_TICKS - 1);
+
+        flows.expire(PRIMARY_FLOW_STALL_TICKS);
+
+        let answers = flows.answers.borrow();
+        assert!(!answers.contains_key(&namespace()));
+        assert!(answers.contains_key(&fresh));
+    }
+
+    #[test]
+    fn given_an_expiry_when_expiring_again_within_the_answer_ticks_should_not_sweep() {
+        let flows = PrimaryFlows::default();
+        flows.expire(0);
+        flows.note_answer(namespace(), VIEW, Some(7), 0);
+
+        flows.expire(PRIMARY_FLOW_ANSWER_TICKS - 1);
+        assert_eq!(flows.answers.borrow().len(), 1);
+        flows.expire(PRIMARY_FLOW_STALL_TICKS);
+        assert!(flows.answers.borrow().is_empty());
     }
 
     #[test]

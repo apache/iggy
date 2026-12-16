@@ -146,7 +146,7 @@ where
     /// finds every copy whose acknowledgements still wait.
     unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
     awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
-    fence_published: Rc<Cell<bool>>,
+    commit_signals: Rc<crate::types::CommitSignals>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
     /// Where the partitions here read their remote segments from. `None` on a
@@ -418,7 +418,7 @@ where
             consumer_group_offsets_dirty: Rc::default(),
             unsettled_history: RefCell::default(),
             awaiting_load: RefCell::default(),
-            fence_published: Rc::default(),
+            commit_signals: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
             remote_segments: RefCell::new(None),
@@ -560,6 +560,12 @@ where
             held_op,
             self.tick_clock.now(),
         );
+    }
+
+    /// Drop the probe answers of backups that no primary probed for
+    /// [`crate::PRIMARY_FLOW_STALL_TICKS`].
+    pub fn expire_primary_flows(&self) {
+        self.primary_flows.expire(self.tick_clock.now());
     }
 
     /// Whether a repair request of the backup `partition` of `namespace` now
@@ -1459,7 +1465,7 @@ where
         self.install_loopback_notifier(namespace, &partition);
         partition.publish_current_offset();
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
-        partition.set_fence_published_flag(Rc::clone(&self.fence_published));
+        partition.set_commit_signals(Rc::clone(&self.commit_signals));
         if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
             let _: bool = self.unsettled_history.borrow_mut().insert(namespace);
         }
@@ -1545,7 +1551,13 @@ where
 
     /// Whether a partition here published a fence since the last call.
     pub fn take_fence_published(&self) -> bool {
-        self.fence_published.replace(false)
+        self.commit_signals.fence_published.replace(false)
+    }
+
+    /// How many session retirement debts the partitions here paid as
+    /// primaries since the last call.
+    pub fn take_retirement_debts_paid(&self) -> u64 {
+        self.commit_signals.retirement_debts_paid.take()
     }
 
     /// Check if a namespace exists.
@@ -1807,10 +1819,10 @@ where
         })
     }
 
-    /// The partition of `namespace` for a read that changes nothing, such as
-    /// the oracle of a simulation. Unlike [`Self::get_by_ns`] it does NOT
-    /// wake the partition, so an observer cannot hide a missed wake-up.
-    #[cfg(any(test, feature = "simulator"))]
+    /// The partition of `namespace` for a read that changes nothing, such as a
+    /// scan of the whole shard or the oracle of a simulation. Unlike
+    /// [`Self::get_by_ns`] it does NOT wake the partition, so a scan leaves
+    /// quiet partitions asleep and an observer cannot hide a missed wake-up.
     pub fn peek_by_ns(&self, namespace: &IggyNamespace) -> Option<&IggyPartition<B, SB>> {
         self.find(*namespace)
     }

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::shedding::set_overloaded;
 use super::*;
 
 fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
@@ -36,7 +37,7 @@ fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryReba
         consensus,
         shard.plane.partitions().config().segment_size,
     );
-    partition.set_created_revision(CREATED_REVISION);
+    partition.set_created_revision(probe.created_revision);
     (partition, probe)
 }
 
@@ -215,7 +216,7 @@ pub(super) fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) 
 }
 
 /// A group in normal status in `view`, with its metadata and its route.
-fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
+pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
     let streams = shard.plane.metadata().mux_stm.streams();
     streams.seed_namespace(namespace, namespace.inner(), 0);
     let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
@@ -580,6 +581,172 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_th
     assert!(!entries[0].acks_fenced());
 }
 
+/// A backup declines the handoff of a partition that it could not lead at
+/// once: one whose known commits it lacks or repairs, one it did not keep up
+/// with lately, and on primary probation one that saw no traffic. A commit
+/// that it holds and has yet to apply is no reason.
+#[compio::test]
+async fn given_a_partition_this_node_did_not_keep_up_with_when_a_primary_heartbeats_should_reply_with_the_leaving_flag()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    for (case, commit, declines) in [
+        ("kept up", 0, false),
+        ("commit held", 1, false),
+        ("commit missing", 1, true),
+        ("repairing", 0, true),
+        ("state transfer", 0, true),
+        ("repaired lately", 0, true),
+        ("idle on probation", 0, true),
+        ("traffic on probation", 0, false),
+    ] {
+        let (shard, _inbox) = owner();
+        // The reply leaves through the outbox, and the bus of these tests
+        // takes rebalance frames only.
+        shard.bus.disconnected.set(true);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, SOURCE_VIEW);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let now = shard.bus.monotonic_now();
+        match case {
+            "kept up" | "commit missing" => {}
+            "commit held" => journal_prepare(partition, namespace, commit).await,
+            "repairing" => partition.set_repair(Some(partitions::RepairSession {
+                nonce: NONCE,
+                view: SOURCE_VIEW,
+                from_op: 1,
+                commit_to_op: 1,
+                fetch_to_op: 1,
+                floor: None,
+                peer: SOURCE,
+                idle_ticks: 0,
+                floor_pulled_from: 0,
+                requested_from: Some(1),
+            })),
+            "state transfer" => partition.consensus().begin_state_transfer_await(),
+            "repaired lately" => {
+                partition.catch_up.observe(
+                    now.checked_sub(STABLE_INTERVAL / 2).unwrap(),
+                    0,
+                    0,
+                    true,
+                );
+            }
+            "idle on probation" => shard.note_primary_lost(namespace, SOURCE_VIEW),
+            "traffic on probation" => {
+                shard.note_primary_lost(namespace, SOURCE_VIEW);
+                apply_traffic_until_now(partition);
+            }
+            _ => unreachable!(),
+        }
+        let entry = CommitEntry::new(
+            namespace.inner(),
+            partition.consensus().partition_incarnation(),
+            SOURCE_VIEW,
+            commit,
+            1,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let entries = &replies.peers[&SOURCE];
+        assert_eq!(entries.len(), 1, "{case}");
+        assert_eq!(entries[0].leaving(), declines, "{case}");
+    }
+}
+
+/// Hold the prepare `op` of `namespace` without its commit.
+async fn journal_prepare(
+    partition: &IggyPartition<Rc<RecordingBus>>,
+    namespace: IggyNamespace,
+    op: u64,
+) {
+    let prepare = Message::<PrepareHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = Operation::SendMessages;
+            header.group = namespace.inner();
+            header.op = op;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+        },
+    );
+    partition
+        .log
+        .journal()
+        .inner
+        .append(prepare.into_frozen())
+        .await
+        .unwrap();
+}
+
+/// The node-wide part of the answer is read once for a batch, and each
+/// partition of it still answers for itself.
+#[compio::test]
+async fn given_a_batch_of_heartbeats_when_one_partition_lags_should_decline_only_its_handoff() {
+    const SOURCE_VIEW: u32 = 1;
+    for overloaded in [false, true] {
+        let (shard, _inbox) = owner();
+        let namespaces = [0, 1, 2].map(|partition| IggyNamespace::new(1, 1, partition));
+        let lagging = namespaces[1];
+        for namespace in namespaces {
+            insert_partition(&shard, namespace, SOURCE_VIEW);
+        }
+        let partitions = shard.plane.partitions();
+        partitions.get_by_ns(&lagging).unwrap().catch_up.observe(
+            shard.bus.monotonic_now(),
+            0,
+            0,
+            true,
+        );
+        set_overloaded(&shard, overloaded);
+        let heartbeats = namespaces.map(|namespace| {
+            CommitEntry::new(
+                namespace.inner(),
+                partitions
+                    .get_by_ns(&namespace)
+                    .unwrap()
+                    .consensus()
+                    .partition_incarnation(),
+                SOURCE_VIEW,
+                0,
+                1,
+                HeartbeatState::Busy,
+                SOURCE,
+                0,
+            )
+        });
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &heartbeats).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let declined: Vec<_> = replies.peers[&SOURCE]
+            .iter()
+            .filter(|entry| entry.leaving())
+            .map(|entry| IggyNamespace::from_raw(entry.group))
+            .collect();
+        let expected = if overloaded {
+            namespaces.to_vec()
+        } else {
+            vec![lagging]
+        };
+        assert_eq!(declined, expected, "overloaded={overloaded}");
+    }
+}
+
 /// The in-sync mask of a quiet group still names a node that went away after
 /// the last heartbeat of the group. A handoff to it would wait for the status
 /// timeout of its view change.
@@ -921,7 +1088,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(partition_history_ready(&partition, &probe));
     assert!(!partition_ready(&partition, &probe, false));
     let request = PreparedPrimaryTransfer {
-        created_revision: CREATED_REVISION,
+        created_revision: probe.created_revision,
         configuration_epoch: 0,
         expected_view: PARTITION_VIEW,
         target: TARGET,

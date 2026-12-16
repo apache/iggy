@@ -39,6 +39,7 @@ describe('deserializeClient', () => {
     [1, 'tcp'],
     [2, 'quic'],
     [4, 'ws'],
+    [5, 'ipc'],
     [3, 'unknown_transport_3'],
   ] as const) {
     it(`maps transport code ${code} to ${expected}`, () => {

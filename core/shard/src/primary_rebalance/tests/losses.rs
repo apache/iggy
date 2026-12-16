@@ -16,6 +16,7 @@
 // under the License.
 
 use super::rounds::coordinator_with_primaries_on_source;
+use super::shedding::set_overloaded;
 use super::*;
 
 const PARTITIONS: usize = 3;
@@ -51,10 +52,13 @@ fn answer(shard: &TestShard, node: u8, sent_at: Instant, ready: bool) {
     peer.live_at = Some(sent_at);
 }
 
-/// A coordinator whose peers all answered a probe just now.
+/// A coordinator whose peers all answered a probe just now, and whose view
+/// is old enough for every report to have come round.
 fn coordinator_with_live_peers() -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = coordinator_with_primaries_on_source(PARTITIONS);
     let now = shard.bus.monotonic_now();
+    shard.primary_rebalance.borrow_mut().view_since =
+        now.checked_sub(report_stale_after(PARTITIONS)).unwrap();
     for node in 0..REPLICAS {
         answer(&shard, node, now.checked_sub(PROBE_INTERVAL).unwrap(), true);
     }
@@ -108,6 +112,52 @@ async fn given_a_node_that_lost_a_primary_no_move_planned_when_it_answers_ready_
     assert!(!backoff_of(&shard, 0).blocks(answered_at));
 }
 
+/// The moves to a node that the verdict holds back and that wait for a
+/// capture or a target probe end with the verdict.
+#[compio::test]
+async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_those_not_granted() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let lost_at = shard.bus.monotonic_now();
+    let answered_at = lost_at + PROBE_INTERVAL;
+    let granted = IggyNamespace::new(1, 1, 2);
+    {
+        let streams = shard.plane.metadata().mux_stm.streams();
+        let probe = probe_header(shard.plane.metadata().consensus.as_ref().unwrap(), NONCE);
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for (partition, phase) in [(1, MovePhase::Capture), (2, MovePhase::Transfer)] {
+            let namespace = IggyNamespace::new(1, 1, partition);
+            state.pending.insert(
+                namespace,
+                PendingMove {
+                    plan: PartitionPrimaryTransfer {
+                        namespace,
+                        created_revision: streams
+                            .created_revision_for_namespace(namespace)
+                            .unwrap(),
+                        configuration_epoch: 0,
+                        view: PARTITION_VIEW,
+                        target: SOURCE,
+                    },
+                    probe,
+                    phase,
+                    since: answered_at,
+                },
+            );
+        }
+    }
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    answer(&shard, SOURCE, answered_at, true);
+    tick_at(&shard, answered_at).await;
+
+    assert!(backoff_of(&shard, SOURCE).blocks(answered_at));
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(
+        state.pending.keys().copied().collect::<Vec<_>>(),
+        vec![granted]
+    );
+}
+
 /// A node that sheds its load or leaves hands its primaries off on purpose
 /// and answers as not ready meanwhile.
 #[compio::test]
@@ -125,6 +175,101 @@ async fn given_a_node_that_lost_a_primary_when_it_answers_not_ready_should_not_h
     answer(&shard, SOURCE, recovered_at, true);
     tick_at(&shard, recovered_at).await;
     assert!(!backoff_of(&shard, SOURCE).blocks(recovered_at));
+}
+
+/// A node that sheds its load gets its primaries back one at a time once it
+/// recovers, unless it went silent meanwhile and returns like one that
+/// restarted.
+#[compio::test]
+async fn given_a_node_that_shed_its_primaries_when_it_answers_ready_again_should_get_one_move_at_a_time()
+ {
+    for silent in [false, true] {
+        let (shard, _inbox) = coordinator_with_live_peers();
+        let lost_at = shard.bus.monotonic_now();
+        report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+        let shedding_at = lost_at + PROBE_INTERVAL;
+        answer(&shard, SOURCE, shedding_at, false);
+        tick_at(&shard, shedding_at).await;
+        assert_eq!(
+            backoff_of(&shard, SOURCE).wait,
+            Duration::ZERO,
+            "silent={silent}"
+        );
+        if silent {
+            tick_at(&shard, shedding_at + PROBE_TIMEOUT + PROBE_INTERVAL).await;
+        }
+
+        let recovered_at = lost_at + MOVE_HOLD_INTERVAL;
+        answer(&shard, SOURCE, recovered_at, true);
+        tick_at(&shard, recovered_at).await;
+
+        let backoff = backoff_of(&shard, SOURCE);
+        assert!(!backoff.blocks(recovered_at), "silent={silent}");
+        let expected = if silent {
+            Duration::ZERO
+        } else {
+            MOVE_HOLD_INTERVAL
+        };
+        assert_eq!(backoff.wait, expected, "silent={silent}");
+    }
+}
+
+/// The shards of this node can see a view change after a peer reported it,
+/// so the coordinator judges its own node by the loss that they note.
+#[compio::test]
+async fn given_this_node_lost_a_primary_when_its_shard_notes_it_after_a_peer_report_should_move_it_nothing_for_the_watch()
+ {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let created_revision = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace,
+            created_revision,
+            configuration_epoch: 0,
+            view: VIEW_OF_NODE_0,
+        }]);
+    let reported_at = shard.bus.monotonic_now();
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0 + 1);
+    tick_at(&shard, reported_at).await;
+    assert!(!backoff_of(&shard, 0).blocks(reported_at));
+
+    shard.note_primary_lost(namespace, VIEW_OF_NODE_0 + 1);
+    let judged_at = reported_at + PROBE_INTERVAL;
+    tick_at(&shard, judged_at).await;
+
+    let backoff = backoff_of(&shard, 0);
+    assert!(backoff.blocks(judged_at));
+    assert!(!backoff.blocks(judged_at + MOVE_WATCH_INTERVAL));
+    assert_eq!(backoff.wait, MOVE_HOLD_INTERVAL);
+}
+
+/// A loss while this node is overloaded is explained by the overload. Once it
+/// recovers it gets one move at a time.
+#[compio::test]
+async fn given_this_node_overloaded_when_it_recovers_should_get_one_move_at_a_time() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let overloaded_at = shard.bus.monotonic_now();
+    set_overloaded(&shard, true);
+    shard.note_primary_lost(IggyNamespace::new(1, 1, 0), VIEW_OF_NODE_0);
+    tick_at(&shard, overloaded_at).await;
+    assert_eq!(backoff_of(&shard, 0).wait, Duration::ZERO);
+
+    set_overloaded(&shard, false);
+    let recovered_at = overloaded_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+
+    let backoff = backoff_of(&shard, 0);
+    assert!(!backoff.blocks(recovered_at));
+    assert_eq!(backoff.wait, MOVE_HOLD_INTERVAL);
 }
 
 /// A node that was down or cut off returns like one that restarted.
@@ -162,6 +307,24 @@ async fn given_a_node_that_answered_no_recent_probe_when_it_loses_a_primary_shou
     assert_eq!(lost_primaries(&shard), NONE);
 }
 
+/// A coordinator did not see the grants of the one before it, so a view that
+/// ended before its reports came round proves no loss.
+#[compio::test]
+async fn given_a_new_coordinator_when_a_primary_leaves_a_node_should_note_the_loss_only_after_its_reports_came_round()
+ {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let view_since = shard.bus.monotonic_now();
+    shard.primary_rebalance.borrow_mut().view_since = view_since;
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), NONE);
+
+    let came_round = view_since + report_stale_after(PARTITIONS);
+    shard.bus.now.set(Some(came_round));
+    answer(&shard, SOURCE, came_round, true);
+    report_view(&shard, 1, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+}
+
 #[compio::test]
 async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_primary() {
     for case in [
@@ -193,14 +356,19 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                 shard
                     .primary_rebalance
                     .borrow_mut()
-                    .granted
-                    .push((namespace, PARTITION_VIEW, now));
+                    .grants
+                    .record(CededView::from(&plan), now);
             }
-            "watched move" => shard
-                .primary_rebalance
-                .borrow_mut()
-                .moves
-                .push(MovedPrimary { plan, since: now }),
+            "watched move" => {
+                shard.primary_rebalance.borrow_mut().moves.insert(
+                    namespace,
+                    MovedPrimary {
+                        plan,
+                        granted_at: now,
+                        since: now,
+                    },
+                );
+            }
             "same primary" => report.1 = PARTITION_VIEW + u32::from(REPLICAS),
             "new configuration" => report.0 = 1,
             "older view" => report.1 = PARTITION_VIEW - 1,
@@ -210,5 +378,104 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
         report_view(&shard, 0, report.0, report.1);
 
         assert_eq!(lost_primaries(&shard), NONE, "{case}");
+    }
+}
+
+/// The views of a partition start again when it is created again or moves to
+/// other voters, so a grant of an earlier history does not explain a loss.
+#[compio::test]
+async fn given_a_grant_of_another_history_when_a_partition_loses_its_primary_should_note_the_loss()
+{
+    for case in [
+        "earlier incarnation",
+        "another configuration",
+        "earlier view",
+        "other partition",
+    ] {
+        for watched in [false, true] {
+            let (shard, _inbox) = coordinator_with_live_peers();
+            let namespace = IggyNamespace::new(1, 1, 0);
+            let created_revision = shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .created_revision_for_namespace(namespace)
+                .unwrap();
+            let mut plan = PartitionPrimaryTransfer {
+                namespace,
+                created_revision,
+                configuration_epoch: 0,
+                view: PARTITION_VIEW,
+                target: 0,
+            };
+            match case {
+                "earlier incarnation" => plan.created_revision -= 1,
+                "another configuration" => plan.configuration_epoch += 1,
+                "earlier view" => plan.view -= 1,
+                "other partition" => plan.namespace = IggyNamespace::new(1, 1, 1),
+                _ => unreachable!(),
+            }
+            let now = shard.bus.monotonic_now();
+            {
+                let mut state = shard.primary_rebalance.borrow_mut();
+                if watched {
+                    state.moves.insert(
+                        plan.namespace,
+                        MovedPrimary {
+                            plan,
+                            granted_at: now,
+                            since: now,
+                        },
+                    );
+                } else {
+                    state.grants.record(CededView::from(&plan), now);
+                }
+            }
+
+            report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+            assert_eq!(
+                lost_primaries(&shard),
+                vec![SOURCE],
+                "{case}, watched={watched}"
+            );
+        }
+    }
+}
+
+/// A transfer that timed out can be granted again while its first grant is
+/// still in the log.
+#[test]
+fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other() {
+    let granted_at = Instant::now();
+    let granted_again_at = granted_at + TRANSFER_TIMEOUT + PROBE_INTERVAL;
+    let plan = PartitionPrimaryTransfer {
+        namespace: IggyNamespace::new(1, 1, 0),
+        created_revision: CREATED_REVISION,
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        target: TARGET,
+    };
+    let ceded = CededView::from(&plan);
+    for forgotten in [false, true] {
+        let mut grants = GrantLog::default();
+        grants.record(ceded, granted_at);
+        grants.record(ceded, granted_again_at);
+
+        if forgotten {
+            grants.forget(ceded);
+        } else {
+            grants.expire(granted_again_at + PROBE_TIMEOUT);
+        }
+        assert!(grants.contains(ceded), "forgotten={forgotten}");
+
+        let last = if forgotten {
+            granted_at
+        } else {
+            granted_again_at
+        };
+        grants.expire(last + TRANSFER_TIMEOUT + PROBE_TIMEOUT + PROBE_INTERVAL);
+        assert!(!grants.contains(ceded), "forgotten={forgotten}");
     }
 }

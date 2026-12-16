@@ -160,7 +160,7 @@ where
             proof_walk: (0, 0),
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
-            proof_walk_requested: Cell::new((0, None)),
+            requested_ops: Cell::default(),
             storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
@@ -191,7 +191,7 @@ where
             truncated_since_scan: Cell::new(false),
             offset_reservations_scan_state: None,
             consumer_group_offsets_dirty: Rc::default(),
-            fence_published: Rc::default(),
+            commit_signals: Rc::default(),
             consumer_offset_dirs_dirty: std::array::from_fn(|_| Cell::new(false)),
             consumer_offset_dirs_touched: std::array::from_fn(|_| Cell::new(None)),
             #[cfg(test)]
@@ -623,7 +623,7 @@ where
         self.required_metadata_frontier =
             self.required_metadata_frontier.max(transition.metadata_op);
         self.pending_history_transition.set(None);
-        self.fence_published.set(true);
+        self.commit_signals.fence_published.set(true);
         Ok(())
     }
 
@@ -677,7 +677,7 @@ where
             .borrow_mut()
             .remove(&ConsumerGroupId(group_id as usize));
         self.mark_consumer_group_offsets_dirty();
-        self.fence_published.set(true);
+        self.commit_signals.fence_published.set(true);
         self.publish_poll_visibility();
         Ok(())
     }

@@ -1,0 +1,1002 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Writes of a background worker: the partition it targets and the retries of a write.
+
+use super::*;
+use iggy_common::SendMessagesResponse;
+
+fn partitioned_producer(
+    client: IggyRwLock<ClientWrapper>,
+    partitioner: Arc<CountingPartitioner>,
+) -> IggyProducerBuilder {
+    IggyProducerBuilder::new(
+        client,
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioner(partitioner)
+}
+
+/// Picks partition 1 and counts its calls.
+#[derive(Debug, Default)]
+struct CountingPartitioner(AtomicUsize);
+
+impl Partitioner for CountingPartitioner {
+    fn calculate_partition_id(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _messages: &[IggyMessage],
+    ) -> Result<u32, IggyError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_each_partitioning_when_a_worker_asks_for_the_target_should_name_its_partition() {
+    let (cluster, producer) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..4).map(|_| Answer::Body(topic_body(2))),
+    );
+    let target = |partitioning: Partitioning| {
+        producer.core.target_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(partitioning)),
+        )
+    };
+
+    assert_eq!(
+        target(Partitioning::balanced()).await.unwrap(),
+        SendTarget::Picked {
+            partition_id: 0,
+            partitions_count: 2
+        }
+    );
+    assert_eq!(
+        target(Partitioning::balanced()).await.unwrap(),
+        SendTarget::Picked {
+            partition_id: 1,
+            partitions_count: 2
+        }
+    );
+    assert_eq!(
+        target(Partitioning::partition_id(1)).await.unwrap(),
+        SendTarget::Partition(1)
+    );
+    let keyed = target(Partitioning::messages_key_str("order-42").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            keyed,
+            SendTarget::Keyed {
+                partition_id: 0 | 1,
+                partitions_count: 2
+            }
+        ),
+        "{keyed:?}"
+    );
+    assert_eq!(
+        target(Partitioning::messages_key_str("order-42").unwrap())
+            .await
+            .unwrap(),
+        keyed
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_picked_partition_that_is_gone_when_a_worker_writes_to_it_should_return_the_batch_for_another()
+ {
+    const PAYLOAD: &[u8] = b"plaintext of the record";
+    for idempotent in [false, true] {
+        let (cluster, plain) = connected_producer().await;
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+        ));
+        let mut builder = background_builder(plain.core.client.clone()).encryptor(encryptor);
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+        let balanced = Some(Arc::new(Partitioning::balanced()));
+        cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(1))]);
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Refuse(missing_partition(1)), confirmation_on(0, 0)],
+        );
+
+        let gone = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                PartitionBatch::new(vec![message(PAYLOAD)]),
+                balanced.clone(),
+                1,
+            )
+            .await;
+
+        let Err(PartitionSendError::Missing { batch, error }) = gone else {
+            panic!("idempotent={idempotent}: {gone:?}");
+        };
+        assert_eq!(cause_of(Err(error)), missing_partition(1));
+        assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+        assert_eq!(cluster.count(GET_TOPIC_CODE), 0);
+
+        let target = producer
+            .core
+            .retarget_partition(
+                producer.stream(),
+                producer.topic(),
+                batch.messages(),
+                balanced.clone(),
+            )
+            .await;
+        let written = producer
+            .core
+            .send_to_partition(producer.stream(), producer.topic(), batch, balanced, 0)
+            .await;
+
+        assert_eq!(
+            target.unwrap(),
+            SendTarget::Picked {
+                partition_id: 0,
+                partitions_count: 1
+            }
+        );
+        assert!(written.is_ok(), "idempotent={idempotent}: {written:?}");
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(
+            sent_partition(&sends[1].body),
+            WirePartitioning::PartitionId(0)
+        );
+        assert_eq!(
+            sends[0].body.len(),
+            sends[1].body.len(),
+            "idempotent={idempotent}: the messages are encrypted once"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_is_gone_when_a_worker_asks_for_another_target_should_fail_the_batch() {
+    let (cluster, producer) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        [Answer::Refuse(IggyError::Unauthorized)],
+    );
+
+    let target = producer
+        .core
+        .retarget_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(Partitioning::balanced())),
+        )
+        .await;
+
+    assert_eq!(
+        cause_of(target.map(|target| panic!("{target:?}"))),
+        IggyError::Unauthorized
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_a_picked_partition_is_gone_should_fail_the_batch() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [Answer::Refuse(missing_partition(1))],
+    );
+    producer.core.end_write_retries();
+
+    let result = producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(b"new")]),
+            Some(Arc::new(Partitioning::balanced())),
+            1,
+        )
+        .await;
+
+    let Err(PartitionSendError::Failed(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(cause_of(Err(error)), missing_partition(1));
+}
+
+/// Two names of one topic have one producer each, so nothing but the worker keeps their order.
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_named_by_name_and_by_number_when_the_first_write_is_refused_should_write_in_send_order()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals
+            .take(REFUSALS)
+            .chain([confirmation(0), confirmation(1)]),
+    );
+    let named = |name: &str| Arc::new(Identifier::named(name).unwrap());
+    let numbered = || Arc::new(Identifier::numeric(1).unwrap());
+
+    producer
+        .send_to(
+            named("stream"),
+            named("topic"),
+            vec![message(b"first")],
+            None,
+        )
+        .await
+        .unwrap();
+    producer
+        .send_to(numbered(), numbered(), vec![message(b"second")], None)
+        .await
+        .unwrap();
+    tokio::time::timeout(100 * OPERATION_TIMEOUT, async {
+        while cluster.count(SEND_MESSAGES_CODE) < REFUSALS + 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both are written");
+    producer.shutdown().await;
+
+    let sends = cluster.received(SEND_MESSAGES_CODE);
+    let carries =
+        |payload: &[u8], body: &[u8]| body.windows(payload.len()).any(|window| window == payload);
+    let (last, earlier) = sends.split_last().unwrap();
+    assert!(earlier.iter().all(|sent| carries(b"first", &sent.body)));
+    assert!(carries(b"second", &last.body));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_waiting_batches_when_another_name_of_their_topic_comes_should_share_their_order() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let named = Arc::new(Identifier::named("topic").unwrap());
+    let other = Arc::new(Identifier::numeric(2).unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+
+    let waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    let same_kind = producer.core.topic_order(&stream, &other).await.unwrap();
+    assert!(!Arc::ptr_eq(&same_kind, &waiting));
+    assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
+    drop(same_kind);
+    let shared = producer.core.topic_order(&stream, &named).await.unwrap();
+
+    assert!(Arc::ptr_eq(&shared, &waiting));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_batches_of_another_topic_when_a_name_of_the_other_kind_comes_should_keep_its_own_order()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let named = Arc::new(Identifier::named("other").unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+    let waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    let route = cluster.route.lock().unwrap().unwrap();
+    let other_topic = PartitionEpochRouteResponse {
+        incarnation: route.incarnation + 1,
+        ..route
+    };
+    cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [other_topic, route].map(|route| Answer::Body(route.to_bytes().to_vec())),
+    );
+
+    let own = producer.core.topic_order(&stream, &named).await.unwrap();
+
+    assert!(!Arc::ptr_eq(&own, &waiting));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_no_answer_about_another_name_when_its_batches_are_written_should_stop_waiting() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let named = Arc::new(Identifier::named("topic").unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+    let waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    *cluster.route.lock().unwrap() = None;
+    let started = Instant::now();
+
+    let blocked = producer.core.topic_order(&stream, &named).await;
+    assert_eq!(blocked.unwrap_err(), IggyError::TransientNotAccepted);
+    assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
+
+    let written = async {
+        tokio::time::sleep(OPERATION_TIMEOUT / 2).await;
+        drop(waiting);
+    };
+    let (own, ()) = tokio::join!(producer.core.topic_order(&stream, &named), written);
+
+    assert_eq!(own.unwrap().topic, named);
+    assert!(started.elapsed() < 2 * OPERATION_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_once() {
+    let (cluster, plain) = connected_producer().await;
+    let partitioner = Arc::new(CountingPartitioner::default());
+    let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone()).build();
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation_on(1, 0)]);
+    let batch = PartitionBatch::new(vec![message(b"new")]);
+
+    let target = producer
+        .core
+        .target_partition(producer.stream(), producer.topic(), batch.messages(), None)
+        .await;
+    let result = producer
+        .core
+        .send_to_partition(producer.stream(), producer.topic(), batch, None, 1)
+        .await;
+
+    assert_eq!(target.unwrap(), SendTarget::Partition(1));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sent_partition(&cluster.received(SEND_MESSAGES_CODE)[0].body),
+        WirePartitioning::PartitionId(1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partitioner_and_an_encryptor_when_a_worker_asks_for_the_target_should_leave_the_pick_to_the_send()
+ {
+    let (_cluster, plain) = connected_producer().await;
+    let partitioner = Arc::new(CountingPartitioner::default());
+    let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+        Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+    ));
+    let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone())
+        .encryptor(encryptor)
+        .build();
+
+    let target = producer
+        .core
+        .target_partition(
+            producer.stream(),
+            producer.topic(),
+            &[message(b"new")],
+            None,
+        )
+        .await;
+
+    assert_eq!(target.unwrap(), SendTarget::Unknown);
+    assert_eq!(partitioner.0.load(Ordering::SeqCst), 0);
+}
+
+/// Fails its first call and picks partition 0 after it.
+#[derive(Debug, Default)]
+struct FailingOncePartitioner(AtomicUsize);
+
+impl Partitioner for FailingOncePartitioner {
+    fn calculate_partition_id(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _messages: &[IggyMessage],
+    ) -> Result<u32, IggyError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(IggyError::InvalidCommand)
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partitioner_that_fails_when_a_worker_targets_a_batch_should_report_it_without_another_call()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let partitioner = Arc::new(FailingOncePartitioner::default());
+    let (failures, failed) = flume::unbounded();
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioner(partitioner.clone())
+    .background(
+        BackgroundConfig::builder()
+            .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+            .build(),
+    )
+    .build();
+
+    producer.send(vec![message(b"new")]).await.unwrap();
+    producer.shutdown().await;
+
+    let failure = failed.try_recv().expect("the batch fails");
+    assert_eq!(*failure.cause, IggyError::InvalidCommand);
+    assert_eq!(failure.messages.len(), 1);
+    assert_eq!(failure.messages[0].payload, Bytes::from_static(b"new"));
+    assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
+#[tokio::test]
+async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_name_the_partition()
+{
+    let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+
+    let target = producer
+        .core
+        .target_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(Partitioning::partition_id(3))),
+        )
+        .await;
+
+    assert_eq!(target.unwrap(), SendTarget::Partition(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_should_look_up_the_topic_once()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..4).map(|_| Answer::Body(topic_body(2))),
+    );
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .batch_length(4)
+                .linger_time(IggyDuration::new_from_secs(60))
+                .build(),
+        )
+        .build();
+
+    for key in ["a", "b", "c", "d"] {
+        let partitioning = Partitioning::messages_key_str(key).unwrap();
+        producer
+            .send_with_partitioning(vec![message(b"new")], Some(Arc::new(partitioning)))
+            .await
+            .unwrap();
+    }
+    producer.shutdown().await;
+
+    assert_eq!(cluster.received(GET_TOPIC_CODE).len(), 1);
+    assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 4);
+}
+
+/// More refusals than one operation deadline retries.
+const REFUSALS: usize = 120;
+
+#[tokio::test(start_paused = true)]
+async fn given_a_background_write_refused_past_its_deadline_when_the_partition_accepts_should_deliver_it()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(REFUSALS).chain([confirmation(0)]),
+    );
+    let started = Instant::now();
+
+    let result = producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(b"new")]),
+            None,
+            0,
+        )
+        .await
+        .map_err(PartitionSendError::into_error);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(started.elapsed() > OPERATION_TIMEOUT);
+    assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), REFUSALS + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_background_write_with_an_unknown_outcome_when_a_replay_proves_the_commit_should_not_send_it_again()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [Answer::Silence, confirmation(0)],
+    );
+
+    let result = producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(b"new")]),
+            None,
+            0,
+        )
+        .await
+        .map_err(PartitionSendError::into_error);
+
+    assert!(result.is_ok(), "{result:?}");
+    let requests: Vec<_> = cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent.header.request)
+        .collect();
+    assert!(requests.len() >= 2, "{requests:?}");
+    assert!(requests.iter().all(|request| *request == requests[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_a_background_write_is_refused_should_report_it() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(REFUSALS).chain([confirmation(0)]),
+    );
+    producer.core.end_write_retries();
+
+    let result = producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(b"new")]),
+            None,
+            0,
+        )
+        .await
+        .map_err(PartitionSendError::into_error);
+
+    let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
+        panic!("expected a failed send, got {result:?}");
+    };
+    assert_eq!(*cause, IggyError::TransientNotAccepted);
+    assert!(cluster.received(SEND_MESSAGES_CODE).len() < REFUSALS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_retries_end_should_keep_the_operation_without_a_resend()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_n(Answer::Silence, 8),
+    );
+    let end_retries = async {
+        eventually("the write is sent", || {
+            cluster.received(SEND_MESSAGES_CODE).len() == 1
+        })
+        .await;
+        producer.core.end_write_retries();
+    };
+
+    let (result, ()) = tokio::join!(
+        producer.core.send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(b"new")]),
+            None,
+            0,
+        ),
+        end_retries
+    );
+
+    let cause = cause_of(result.map_err(PartitionSendError::into_error));
+    let IggyError::OperationUncertain(op) = cause else {
+        panic!("expected an unknown outcome, got {cause:?}");
+    };
+    assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 1);
+    assert!(
+        producer
+            .core
+            .client
+            .read()
+            .await
+            .retains_operation(op)
+            .await
+    );
+}
+
+/// A background write to partition 0 of the topic of `producer`.
+async fn write(
+    producer: &IggyProducer,
+    payload: &'static [u8],
+) -> Result<SendMessagesResponse, IggyError> {
+    producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            PartitionBatch::new(vec![message(payload)]),
+            None,
+            0,
+        )
+        .await
+        .map_err(PartitionSendError::into_error)
+}
+
+fn missing_partition(partition_id: u32) -> IggyError {
+    IggyError::PartitionNotFound(
+        partition_id as usize,
+        Identifier::numeric(1).unwrap(),
+        Identifier::numeric(1).unwrap(),
+    )
+}
+
+fn cause_of(result: Result<SendMessagesResponse, IggyError>) -> IggyError {
+    match result {
+        Err(IggyError::ProducerSendFailed { cause, .. }) => *cause,
+        other => panic!("expected a failed send, got {other:?}"),
+    }
+}
+
+fn sent_requests(cluster: &FakeCluster) -> Vec<u64> {
+    cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent.header.request)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_its_replay_is_refused_should_replay_it_until_it_commits()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::once(Answer::Silence)
+            .chain(refusals.take(REFUSALS))
+            .chain([confirmation(0), confirmation(1)]),
+    );
+
+    write(&producer, b"1").await.unwrap();
+    write(&producer, b"2").await.unwrap();
+
+    let requests = sent_requests(&cluster);
+    let (first, second) = requests.split_at(requests.len() - 1);
+    assert_eq!(first.len(), REFUSALS + 2);
+    assert!(
+        first.iter().all(|request| *request == first[0]),
+        "{first:?}"
+    );
+    assert_ne!(second[0], first[0]);
+    let sections = sent_producers(&cluster);
+    let id = sections[0].producer_id();
+    assert_eq!(sections[0], super::producer(id, 0, 0));
+    assert_eq!(
+        *sections.last().unwrap(),
+        super::producer(id, 0, 1),
+        "the next chunk follows the replayed one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_the_session_is_replaced_should_resend_the_same_section()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Silence,
+            Answer::Refuse(IggyError::StaleClient),
+            Answer::Refuse(IggyError::TransientNotAccepted),
+            confirmation(0),
+        ],
+    );
+
+    let result = write(&producer, b"1").await;
+
+    assert!(result.is_ok(), "{result:?}");
+    let requests = sent_requests(&cluster);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests[0], requests[1]);
+    assert_ne!(
+        requests[1], requests[2],
+        "the new session has a new request"
+    );
+    let sections = sent_producers(&cluster);
+    assert!(
+        sections.iter().all(|section| *section == sections[0]),
+        "{sections:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_background_write_with_an_unknown_outcome_when_its_replay_is_refused_for_good_should_report_it()
+ {
+    for (idempotent, refusal) in [
+        (false, IggyError::Unauthorized),
+        (true, IggyError::ProducerEpochFenced),
+    ] {
+        let (cluster, plain) = connected_producer().await;
+        let mut builder = background_builder(plain.core.client.clone());
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Silence, Answer::Refuse(refusal.clone())],
+        );
+
+        let failed = cause_of(write(&producer, b"1").await);
+        let next = cause_of(write(&producer, b"2").await);
+
+        let requests = sent_requests(&cluster);
+        assert_eq!(requests.len(), 2, "{refusal}: {requests:?}");
+        assert_eq!(failed, IggyError::OperationUncertain(requests[0]));
+        assert_eq!(
+            next,
+            if idempotent {
+                IggyError::ProducerEpochFenced
+            } else {
+                IggyError::LaneBlocked(requests[0])
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_an_uncertain_write_blocks_the_next_one_should_report_the_blocker_without_a_replay()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_n(Answer::Silence, 8),
+    );
+    producer.core.end_write_retries();
+    let uncertain = cause_of(write(&producer, b"1").await);
+    let sends = sent_requests(&cluster);
+    assert_eq!(uncertain, IggyError::OperationUncertain(sends[0]));
+    let started = Instant::now();
+
+    let blocked = cause_of(write(&producer, b"2").await);
+
+    assert_eq!(blocked, IggyError::LaneBlocked(sends[0]));
+    assert!(started.elapsed() < OPERATION_TIMEOUT);
+    assert_eq!(sent_requests(&cluster), sends);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_pause_before_a_rewrite_when_the_retries_end_should_stop_waiting_and_not_write() {
+    /// Deep enough into the backoff for a pause of up to its cap.
+    const RETRY: u32 = 16;
+
+    let (_cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let started = Instant::now();
+
+    let (writes_again, ()) = tokio::join!(producer.core.pause_before_rewrite(RETRY), async {
+        producer.core.end_write_retries();
+    });
+
+    assert!(!writes_again);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(!producer.core.pause_before_rewrite(0).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_send_waiting_for_the_space_of_a_refused_write_when_retries_end_should_queue_it_and_shut_down()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let batch_bytes = ShardMessage {
+        stream: Arc::new(Identifier::numeric(1).unwrap()),
+        topic: Arc::new(Identifier::numeric(1).unwrap()),
+        messages: vec![message(b"a")],
+        partitioning: None,
+    }
+    .get_size_bytes();
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioning(Partitioning::partition_id(0))
+    .background(
+        BackgroundConfig::builder()
+            .max_buffer_size(batch_bytes)
+            .build(),
+    )
+    .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(100 * REFUSALS),
+    );
+    producer.send(vec![message(b"a")]).await.unwrap();
+    eventually("the write is refused", || {
+        !cluster.received(SEND_MESSAGES_CODE).is_empty()
+    })
+    .await;
+    let end_retries = async {
+        tokio::time::sleep(OPERATION_TIMEOUT).await;
+        producer.end_write_retries();
+    };
+
+    let started = Instant::now();
+
+    let (queued, ()) = tokio::join!(producer.send(vec![message(b"b")]), end_retries);
+
+    queued.unwrap();
+    assert!(
+        started.elapsed() < 3 * OPERATION_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(OPERATION_TIMEOUT, producer.shutdown())
+        .await
+        .expect("the shutdown ends within one deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_client_that_encrypts_when_a_worker_picks_the_partition_and_resends_should_encrypt_once()
+ {
+    const PAYLOAD: &[u8] = b"plaintext of the record";
+    for idempotent in [false, true] {
+        let (cluster, _plain) = connected_producer().await;
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+        ));
+        let encrypting = IggyClient::create(
+            ClientWrapper::Tcp(TcpClient::from_links(connected(&cluster, 1).await)),
+            None,
+            Some(encryptor),
+        );
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            (0..4).map(|_| Answer::Body(topic_body(1))),
+        );
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                Answer::Refuse(IggyError::TransientNotAccepted),
+                confirmation(0),
+            ],
+        );
+        let mut builder = background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+            .partitioning(Partitioning::balanced());
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+
+        producer.send(vec![message(PAYLOAD)]).await.unwrap();
+        producer.shutdown().await;
+
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(sends.len(), 2, "idempotent={idempotent}");
+        assert!(
+            !sends[0]
+                .body
+                .windows(PAYLOAD.len())
+                .any(|window| window == PAYLOAD),
+            "idempotent={idempotent}"
+        );
+        assert_eq!(
+            sends[0].body.len(),
+            sends[1].body.len(),
+            "idempotent={idempotent}"
+        );
+    }
+}
+
+fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
+    background_builder(client).build()
+}
+
+fn background_builder(client: IggyRwLock<ClientWrapper>) -> IggyProducerBuilder {
+    IggyProducerBuilder::new(
+        client,
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioning(Partitioning::partition_id(0))
+    .background(BackgroundConfig::builder().build())
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_idempotent_writes_of_many_workers_when_their_partition_refuses_at_the_stop_should_not_wait_for_each_other()
+ {
+    const WORKERS: usize = 5;
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(WORKERS * REFUSALS * 100),
+    );
+    let started = Instant::now();
+    producer.end_write_retries();
+
+    let writes = (0..WORKERS).map(|_| write(&producer, b"payload"));
+    let results = futures::future::join_all(writes).await;
+
+    for result in results {
+        assert_eq!(cause_of(result), IggyError::TransientNotAccepted);
+    }
+    assert!(
+        started.elapsed() <= 2 * OPERATION_TIMEOUT + Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}

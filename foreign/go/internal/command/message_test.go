@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/apache/iggy/foreign/go/contracts"
@@ -191,6 +193,59 @@ func TestSerialize_SendMessagesMatchesTheGoldenVector(t *testing.T) {
 	}
 }
 
+// TestSerialize_SendMessagesChecksumsTheFramesBehindUserHeaders pins the walk that gathers the frame checksums: the user headers of a frame move every frame after it, and the checksums of a long batch pass through more than one block
+func TestSerialize_SendMessagesChecksumsTheFramesBehindUserHeaders(t *testing.T) {
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(2))
+	// The first block also holds the header meta fields, so it takes fewer checksums than the blocks after it
+	firstBlock := (checksumBlockSize - batch.ChecksumMetaSize) / frameChecksumSize
+	nextBlock := checksumBlockSize / frameChecksumSize
+	for _, count := range []int{3, firstBlock, firstBlock + 1, firstBlock + nextBlock, firstBlock + nextBlock + 1, 1000} {
+		messages := make([]iggcon.IggyMessage, count)
+		for i := range messages {
+			messages[i] = iggcon.IggyMessage{
+				Header:      iggcon.MessageHeader{Id: iggcon.MessageID{byte(i), byte(i >> 8), 1}},
+				Payload:     bytes.Repeat([]byte{byte(i)}, 8+i%5),
+				UserHeaders: bytes.Repeat([]byte{0xAB}, 7*((i+1)%3)),
+			}
+		}
+		request := SendMessages{
+			StreamId:     streamId,
+			TopicId:      topicId,
+			Partitioning: iggcon.None(),
+			Messages:     messages,
+			Compression:  iggcon.MESSAGE_COMPRESSION_NONE,
+		}
+
+		serialized, err := request.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		metadataLength := binary.LittleEndian.Uint32(serialized[0:4])
+		record := serialized[4+metadataLength:]
+		header, err := batch.DecodeHeader(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var frameChecksums []byte
+		for frames := record[batch.HeaderSize:]; len(frames) > 0; {
+			frame, err := batch.DecodeMessageHeader(frames)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frameChecksums = append(frameChecksums, frames[:8]...)
+			frames = frames[batch.MessageHeaderSize+int(frame.PayloadLength)+int(frame.UserHeadersLength):]
+		}
+		if len(frameChecksums) != 8*count {
+			t.Fatalf("the record holds %d frames, want %d", len(frameChecksums)/8, count)
+		}
+		if got := header.Checksum(frameChecksums); got != header.BatchChecksum {
+			t.Errorf("%d messages: batch checksum = %d, recomputed %d", count, header.BatchChecksum, got)
+		}
+	}
+}
+
 func TestSerialize_SendMessagesRequest(t *testing.T) {
 	message1 := generateTestMessage(t, "data1")
 	streamId, _ := iggcon.NewIdentifier("test_stream_id")
@@ -338,6 +393,56 @@ func TestSerialize_SendMessagesRejectsATimestampDeltaPastU32(t *testing.T) {
 	}
 }
 
+// sharedPayloadBatch is a batch of 2,048 messages that share one payload of 1 MiB, so it takes little memory and encodes to 2 GiB, which an int of 32 bits cannot count
+func sharedPayloadBatch() SendMessages {
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(1))
+	payload := make([]byte, 1<<20)
+	messages := make([]iggcon.IggyMessage, 2048)
+	for i := range messages {
+		messages[i] = iggcon.IggyMessage{Header: iggcon.MessageHeader{Id: iggcon.MessageID{1}}, Payload: payload}
+	}
+	return SendMessages{
+		StreamId:     streamId,
+		TopicId:      topicId,
+		Partitioning: iggcon.PartitionId(0),
+		Messages:     messages,
+		Compression:  iggcon.MESSAGE_COMPRESSION_NONE,
+	}
+}
+
+// TestSerialize_SendMessagesRejectsATimestampDeltaBeforeItReservesBytes pins the order of the sizing pass: a batch with a timestamp delta past u32 fails before the buffer grows for it, also where the size of the batch overflows an int
+func TestSerialize_SendMessagesRejectsATimestampDeltaBeforeItReservesBytes(t *testing.T) {
+	request := sharedPayloadBatch()
+	request.Messages[0].Header.OriginTimestamp = uint64(math.MaxUint32) + 1
+
+	buffer := make([]byte, 0, 64)
+	encoded, err := request.AppendBinary(buffer)
+	if err == nil || !strings.Contains(err.Error(), "origin timestamp") {
+		t.Fatalf("a timestamp delta past u32 must fail the encode, got %v", err)
+	}
+	if cap(encoded) != cap(buffer) {
+		t.Errorf("the encoder reserved %d bytes for a batch that it refuses", cap(encoded))
+	}
+}
+
+// TestSerialize_SendMessagesRejectsABatchLongerThanASlice pins the size arithmetic of the sizing pass: a request that an int cannot count fails the encode instead of a reservation of a wrapped size
+func TestSerialize_SendMessagesRejectsABatchLongerThanASlice(t *testing.T) {
+	if strconv.IntSize > 32 {
+		t.Skip("a batch that fits in memory overflows only an int of 32 bits")
+	}
+	request := sharedPayloadBatch()
+
+	buffer := make([]byte, 0, 64)
+	encoded, err := request.AppendBinary(buffer)
+	if err == nil {
+		t.Fatal("a request longer than a slice must fail the encode")
+	}
+	if cap(encoded) != cap(buffer) {
+		t.Errorf("the encoder reserved %d bytes for a batch that it refuses", cap(encoded))
+	}
+}
+
 func TestSerialize_SendMessagesCompressesThePayloadCoherently(t *testing.T) {
 	// A compressible payload above the 32-byte floor.
 	payload := bytes.Repeat([]byte("abcdefgh"), 32)
@@ -410,6 +515,113 @@ func TestSerialize_SendMessagesSkipsCompressionBelowTheFloor(t *testing.T) {
 	}
 	if !bytes.Equal(request.Messages[0].Payload, []byte("short")) {
 		t.Fatal("a payload under 32 bytes must pass through uncompressed")
+	}
+}
+
+// TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer pins the encoder's promise: a buffer that has held a request has room for the next one and for the scratch its batch checksum is hashed in
+func TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer(t *testing.T) {
+	numericId, _ := iggcon.NewIdentifier(uint32(1))
+	namedId, _ := iggcon.NewIdentifier("test_stream_id")
+	key, err := iggcon.EntityIdString("test_messages_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := func(count int) []iggcon.IggyMessage {
+		out := make([]iggcon.IggyMessage, count)
+		for i := range out {
+			out[i] = iggcon.IggyMessage{
+				Header:      iggcon.MessageHeader{OriginTimestamp: uint64(1000 + i)},
+				Payload:     bytes.Repeat([]byte{byte(i)}, 64+i%32),
+				UserHeaders: bytes.Repeat([]byte{0xAB}, i%8),
+			}
+		}
+		return out
+	}
+	for name, request := range map[string]*SendMessages{
+		"one message":           {StreamId: numericId, TopicId: numericId, Partitioning: iggcon.PartitionId(1), Messages: messages(1)},
+		"a batch of a thousand": {StreamId: namedId, TopicId: namedId, Partitioning: key, Messages: messages(1000)},
+	} {
+		var buf []byte
+		// AllocsPerRun discards its warm-up run, which is the one that grows the buffer
+		if allocs := testing.AllocsPerRun(100, func() {
+			if buf, err = request.AppendBinary(buf[:0]); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Errorf("%s: %v allocations, want none", name, allocs)
+		}
+	}
+}
+
+// TestSerialize_SendMessagesKeepsAGrownBufferWithinItsCeiling pins the growth of a pooled buffer: a batch that fits the ceiling grows the buffer that a shorter batch left, and the grown buffer stays within the ceiling
+func TestSerialize_SendMessagesKeepsAGrownBufferWithinItsCeiling(t *testing.T) {
+	const ceiling = 4 << 20
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(1))
+	payload := make([]byte, 204)
+	batchOf := func(count int) *SendMessages {
+		messages := make([]iggcon.IggyMessage, count)
+		for i := range messages {
+			messages[i] = iggcon.IggyMessage{Header: iggcon.MessageHeader{Id: iggcon.MessageID{1}}, Payload: payload}
+		}
+		return &SendMessages{StreamId: streamId, TopicId: topicId, Partitioning: iggcon.PartitionId(0), Messages: messages}
+	}
+	shorter, longer := batchOf(13500), batchOf(16384)
+
+	buffer, err := shorter.AppendBinaryWithin(nil, ceiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := cap(buffer)
+	if left+left/4 <= ceiling {
+		t.Fatalf("a quarter over the %d bytes of the shorter batch must pass the ceiling", left)
+	}
+	buffer, err = longer.AppendBinaryWithin(buffer[:0], ceiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(buffer) <= left || len(buffer) > ceiling {
+		t.Fatalf("the longer batch is %d bytes, it must pass the %d of the shorter one and fit the ceiling", len(buffer), left)
+	}
+	if cap(buffer) > ceiling {
+		t.Errorf("the buffer grew to %d bytes, past the ceiling of %d", cap(buffer), ceiling)
+	}
+	want, err := longer.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buffer, want) {
+		t.Error("the grown buffer must hold the request that a fresh buffer holds")
+	}
+}
+
+// TestReserve_GrowsByAQuarterUpToTheCeiling pins the capacity that a buffer takes when a request does not fit it
+func TestReserve_GrowsByAQuarterUpToTheCeiling(t *testing.T) {
+	const length, ceiling = 8, 1000
+	for name, test := range map[string]struct{ capacity, size, want int }{
+		"a request that fits keeps the buffer":                 {100, 92, 100},
+		"a little more takes a quarter more":                   {100, 93, 125},
+		"more than a quarter takes the request":                {100, 400, 408},
+		"the quarter stops at the ceiling":                     {900, 893, 1000},
+		"a request of the ceiling takes the ceiling":           {900, 992, 1000},
+		"a request past the ceiling takes a quarter more":      {900, 993, 1125},
+		"a request far past the ceiling takes its own length":  {900, 2000, 2008},
+		"a buffer past the ceiling grows as if without a pool": {1200, 1193, 1500},
+	} {
+		buffer := make([]byte, length, test.capacity)
+		for i := range buffer {
+			buffer[i] = byte(i + 1)
+		}
+
+		grown := reserve(buffer, test.size, ceiling)
+
+		if cap(grown) != test.want {
+			t.Errorf("%s: capacity %d, want %d", name, cap(grown), test.want)
+		}
+		if !bytes.Equal(grown, buffer) {
+			t.Errorf("%s: the bytes ahead of the request changed to %v", name, grown)
+		}
 	}
 }
 

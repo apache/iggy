@@ -201,7 +201,9 @@ macro_rules! impl_binary_client {
                 let result = iggy_common::with_binary_lineage(Some(attempt.lineage()), async {
                     tokio::time::timeout_at(
                         iggy_common::binary_operation_deadline(),
-                        iggy_common::binary_sign_in(self, credentials),
+                        self.driver.links().sign_in_on_each_endpoint(|| {
+                            iggy_common::binary_sign_in(self, credentials.clone())
+                        }),
                     )
                     .await
                     .map_err(|_| iggy_common::IggyError::TransientNotAccepted)?

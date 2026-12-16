@@ -15,48 +15,92 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{ShardMessage, ShardMessageWithPermit};
-use crate::clients::producer::{ProducerCoreBackend, SendTarget};
+mod topic;
+
+use super::{Destination, ShardMessage, ShardMessageWithPermit};
+use crate::clients::producer::{
+    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, error_with_messages,
+};
 use crate::clients::producer_error_callback::ErrorCtx;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
-use iggy_common::{Identifier, IggyError, Partitioning, with_binary_lineage};
-use std::collections::{HashSet, VecDeque};
+use iggy_common::{IggyError, with_binary_lineage};
+use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use std::task::Poll;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use topic::{Numbered, Start, TopicLanes};
 use tracing::error;
 
-/// The writes of one worker. The batches of one partition go one at a time, in the order the
-/// worker routed them, and the batches of different partitions go independently, so a partition
-/// that answers late holds up only its own batches.
+/// How often a batch takes another partition after its partition went away. Each time means that
+/// the topic lost partitions again, so a batch that needs more has a backend that keeps naming a
+/// missing one.
+const MAX_REROUTES: usize = 3;
+
+/// The writes of one worker. The batches of one partition of a topic go one at a time, in the
+/// order the worker routed them, and the batches of different partitions go independently, so a
+/// partition that answers late holds up only its own batches. A topic whose target lookups take
+/// long holds up only its own batches too.
 pub(super) struct PartitionLanes<C> {
     core: Arc<C>,
     slots: Arc<Semaphore>,
     err_sender: flume::Sender<ErrorCtx>,
     merge_bytes_max: u64,
-    waiting: VecDeque<Waiting>,
-    busy: HashSet<u32>,
-    alone_in_flight: bool,
-    writes: FuturesUnordered<BoxFuture<'static, Lane>>,
+    topics: HashMap<Arc<Destination>, TopicLanes>,
+    /// The writes that can start, in the order they became ready.
+    ready: VecDeque<(Arc<Destination>, Start)>,
+    /// The wait for a slot while `ready` has a write and no slot is free. The batches stay in
+    /// their lanes meanwhile, so they count as queued and can still merge.
+    slot: Option<BoxFuture<'static, Option<OwnedSemaphorePermit>>>,
+    lookups: FuturesUnordered<BoxFuture<'static, Targeted>>,
+    writes: FuturesUnordered<BoxFuture<'static, Written>>,
+    queued: usize,
+    routed: u64,
+    finishing: bool,
 }
 
-/// What a finished write frees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Lane {
-    Partition(u32),
-    /// A write of a [`SendTarget::Unknown`] batch, which runs with no other write.
-    Alone,
+/// What the worker waits for.
+pub(super) enum Event {
+    Targeted(Box<Targeted>),
+    Written(Written),
+    Slot(Option<OwnedSemaphorePermit>),
 }
 
-struct Waiting {
-    batch: ShardMessageWithPermit,
-    target: SendTarget,
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    First,
+    /// After a partition of the topic went away.
+    Again,
 }
 
-enum Pick {
-    Idle(u32),
-    Busy,
-    Retargeted,
+/// A target lookup that finished.
+pub(super) struct Targeted {
+    topic: Arc<Destination>,
+    numbered: Numbered,
+    target: Result<SendTarget, IggyError>,
+}
+
+/// A write that finished.
+pub(super) struct Written {
+    topic: Arc<Destination>,
+    start: Start,
+    end: WriteEnd,
+}
+
+enum WriteEnd {
+    /// The write is done, and its failure is reported.
+    Done,
+    /// The write failed, its failure is reported, and the next write of the same start most
+    /// likely fails with the error here, after up to a whole operation deadline.
+    Refused(IggyError),
+    /// The partition of the batches is gone, so nothing of them was written.
+    Missing {
+        batches: Vec<Numbered>,
+        /// What the batches fail with when they get no other partition.
+        error: IggyError,
+    },
 }
 
 impl<C: ProducerCoreBackend> PartitionLanes<C> {
@@ -73,230 +117,375 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             slots,
             err_sender,
             merge_bytes_max,
-            waiting: VecDeque::new(),
-            busy: HashSet::new(),
-            alone_in_flight: false,
+            topics: HashMap::new(),
+            ready: VecDeque::new(),
+            slot: None,
+            lookups: FuturesUnordered::new(),
             writes: FuturesUnordered::new(),
+            queued: 0,
+            routed: 0,
+            finishing: false,
         }
     }
 
-    pub(super) fn waiting(&self) -> usize {
-        self.waiting.len()
+    /// The batches routed whose write did not start.
+    pub(super) const fn queued(&self) -> usize {
+        self.queued
     }
 
-    pub(super) fn writing(&self) -> bool {
-        !self.writes.is_empty()
+    /// Whether [`Self::next_event`] has something to wait for.
+    pub(super) fn pending(&self) -> bool {
+        !self.lookups.is_empty() || !self.writes.is_empty() || self.slot.is_some()
     }
 
-    /// Asks the backend where each batch goes, then starts every write that may start.
-    pub(super) async fn route(&mut self, batches: Vec<ShardMessageWithPermit>) {
+    /// Asks the backend where each batch goes. The batches of a topic keep the order of
+    /// `batches`, and [`Self::next_event`] yields the answers as they come.
+    pub(super) fn route(&mut self, batches: Vec<ShardMessageWithPermit>) {
         for batch in batches {
-            let target = target_of(&*self.core, &batch).await;
-            self.waiting.push_back(Waiting { batch, target });
+            let seq = self.routed;
+            self.routed += 1;
+            self.queued += 1;
+            let topic = Arc::clone(&batch.topic_order);
+            self.topics
+                .entry(Arc::clone(&topic))
+                .or_default()
+                .arrive(seq);
+            self.look_up(topic, Numbered { seq, batch }, Lookup::First);
         }
-        self.start_ready().await;
     }
 
-    /// The next write to finish, or `None` when none is in flight.
-    pub(super) async fn next_written(&mut self) -> Option<Lane> {
-        self.writes.next().await
-    }
-
-    /// Frees the lane of a finished write and starts the writes that waited for it.
-    pub(super) async fn written(&mut self, lane: Lane) {
-        match lane {
-            Lane::Partition(partition_id) => {
-                let _: bool = self.busy.remove(&partition_id);
+    /// The next of the events that the worker waits for, or `None` when it waits for none.
+    pub(super) async fn next_event(&mut self) -> Option<Event> {
+        poll_fn(|context| {
+            if let Poll::Ready(Some(targeted)) = self.lookups.poll_next_unpin(context) {
+                return Poll::Ready(Some(Event::Targeted(Box::new(targeted))));
             }
-            Lane::Alone => self.alone_in_flight = false,
+            if let Poll::Ready(Some(written)) = self.writes.poll_next_unpin(context) {
+                return Poll::Ready(Some(Event::Written(written)));
+            }
+            if let Some(slot) = &mut self.slot
+                && let Poll::Ready(permit) = slot.poll_unpin(context)
+            {
+                self.slot = None;
+                return Poll::Ready(Some(Event::Slot(permit)));
+            }
+            if self.pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        })
+        .await
+    }
+
+    /// Takes in an event, then starts every write that may start.
+    pub(super) async fn handle(&mut self, event: Event) {
+        match event {
+            Event::Targeted(targeted) => {
+                self.targeted(*targeted).await;
+                // Batches whose targets are known together can share a write.
+                while let Some(Some(next)) = self.lookups.next().now_or_never() {
+                    self.targeted(next).await;
+                }
+            }
+            Event::Written(written) => self.written(written).await,
+            Event::Slot(permit) => self.start_next(permit),
         }
-        self.start_ready().await;
+        self.start_ready();
     }
 
     /// Writes everything routed so far, and retries none of it once it fails.
     pub(super) async fn finish(&mut self) {
+        self.finishing = true;
         self.core.end_write_retries();
-        self.start_ready().await;
-        while let Some(lane) = self.writes.next().await {
-            self.written(lane).await;
+        self.start_ready();
+        while let Some(event) = self.next_event().await {
+            self.handle(event).await;
         }
     }
 
-    async fn start_ready(&mut self) {
-        // Partitions with an earlier batch still waiting, which a later batch must not pass.
-        let mut held = HashSet::new();
-        let mut picks_busy = false;
-        let mut index = 0;
-        while index < self.waiting.len() && !self.alone_in_flight {
-            match self.waiting[index].target {
-                SendTarget::Partition(partition_id) => {
-                    if self.busy.contains(&partition_id) || held.contains(&partition_id) {
-                        let _: bool = held.insert(partition_id);
-                        index += 1;
-                    } else if let Some(batch) = self.take_lane(index, partition_id) {
-                        self.start(batch, Some(partition_id));
-                    }
-                }
-                SendTarget::Picked(candidate) => {
-                    let pick = if picks_busy {
-                        Pick::Busy
-                    } else {
-                        self.pick_idle(index, candidate, &held).await
-                    };
-                    match pick {
-                        Pick::Idle(partition_id) => {
-                            if let Some(waiting) = self.waiting.remove(index) {
-                                self.start(waiting.batch, Some(partition_id));
-                            }
-                        }
-                        Pick::Busy => {
-                            picks_busy = true;
-                            index += 1;
-                        }
-                        Pick::Retargeted => {}
-                    }
-                }
-                SendTarget::Unknown => {
-                    if index == 0
-                        && self.writes.is_empty()
-                        && let Some(waiting) = self.waiting.pop_front()
-                    {
-                        self.start(waiting.batch, None);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Asks the backend again while its pick has a write in flight. Every pick of a balanced
-    /// destination moves on to the next partition, so one more pick than there are partitions
-    /// in use finds an idle one if there is any.
-    async fn pick_idle(&mut self, index: usize, candidate: u32, held: &HashSet<u32>) -> Pick {
-        let mut pick = candidate;
-        let mut asks = self.busy.len() + held.len();
-        loop {
-            if !self.busy.contains(&pick) && !held.contains(&pick) {
-                return Pick::Idle(pick);
-            }
-            if asks == 0 {
-                break;
-            }
-            asks -= 1;
-            match target_of(&*self.core, &self.waiting[index].batch).await {
-                SendTarget::Picked(next) => pick = next,
-                other @ (SendTarget::Unknown | SendTarget::Partition(_)) => {
-                    self.waiting[index].target = other;
-                    return Pick::Retargeted;
-                }
-            }
-        }
-        self.waiting[index].target = SendTarget::Picked(pick);
-        Pick::Busy
-    }
-
-    /// Removes the batch at `index` and merges into it the batches of its partition that wait
-    /// right behind it in that partition's order.
-    fn take_lane(&mut self, index: usize, partition_id: u32) -> Option<ShardMessageWithPermit> {
-        let mut first = self.waiting.remove(index)?.batch;
-        let mut next = index;
-        while next < self.waiting.len() {
-            let waiting = &self.waiting[next];
-            match waiting.target {
-                SendTarget::Partition(other) if other == partition_id => {
-                    if !first.merges_with(&waiting.batch, self.merge_bytes_max) {
-                        break;
-                    }
-                    if let Some(behind) = self.waiting.remove(next) {
-                        first.merge(behind.batch);
-                    }
-                }
-                SendTarget::Partition(_) | SendTarget::Picked(_) => next += 1,
-                SendTarget::Unknown => break,
-            }
-        }
-        Some(first)
-    }
-
-    fn start(&mut self, batch: ShardMessageWithPermit, partition_id: Option<u32>) {
-        let lane = if let Some(partition_id) = partition_id {
-            let _: bool = self.busy.insert(partition_id);
-            Lane::Partition(partition_id)
-        } else {
-            self.alone_in_flight = true;
-            Lane::Alone
+    async fn targeted(&mut self, targeted: Targeted) {
+        let Targeted {
+            topic,
+            numbered,
+            target,
+        } = targeted;
+        let Some(lanes) = self.topics.get_mut(&topic) else {
+            return;
         };
-        let core = self.core.clone();
-        let slots = self.slots.clone();
-        let err_sender = self.err_sender.clone();
-        self.writes.push(Box::pin(async move {
-            // The semaphore is never closed, so the wait ends with a permit.
-            let _slot = slots.acquire_owned().await.ok();
-            write(&*core, batch, partition_id, &err_sender).await;
-            lane
+        let target = match (target, &numbered.batch.missing) {
+            // A write to another partition is a retry, and those ended. A send that picks the
+            // partition itself would transform the messages again.
+            (Ok(target), Some(error))
+                if self.finishing
+                    || self.core.write_retries_ended()
+                    || target == SendTarget::Unknown =>
+            {
+                Err(error.clone())
+            }
+            (target, _) => target,
+        };
+        match target {
+            Ok(target) => lanes.targeted(numbered, target),
+            Err(error) => {
+                lanes.discard(numbered.seq);
+                self.queued -= 1;
+                report_unsent(error, numbered.batch, &self.err_sender).await;
+            }
+        }
+        self.collect_ready(&topic);
+    }
+
+    async fn written(&mut self, written: Written) {
+        let Written { topic, start, end } = written;
+        let retries_ended = self.finishing || self.core.write_retries_ended();
+        let Some(lanes) = self.topics.get_mut(&topic) else {
+            return;
+        };
+        match (start, end) {
+            (_, WriteEnd::Done) => lanes.finish(start),
+            (_, WriteEnd::Refused(error)) => {
+                // One deadline each would add up to a shutdown that takes as many as batches wait.
+                if retries_ended {
+                    lanes.refuse(start, error);
+                }
+                lanes.finish(start);
+            }
+            (Start::Partition(partition_id), WriteEnd::Missing { mut batches, error })
+                if !retries_ended
+                    && batches
+                        .iter()
+                        .all(|numbered| numbered.batch.reroutes < MAX_REROUTES) =>
+            {
+                self.queued += batches.len();
+                for Numbered { batch, .. } in &mut batches {
+                    batch.reroutes += 1;
+                    batch.missing = Some(error.clone());
+                }
+                for numbered in lanes.reroute(partition_id, batches) {
+                    self.look_up(Arc::clone(&topic), numbered, Lookup::Again);
+                }
+            }
+            (_, WriteEnd::Missing { batches, error }) => {
+                lanes.finish(start);
+                for numbered in batches {
+                    report_unsent(error.clone(), numbered.batch, &self.err_sender).await;
+                }
+            }
+        }
+        self.collect_ready(&topic);
+    }
+
+    /// Moves the writes of `topic` that became ready to the end of the line, and forgets a topic
+    /// without batches.
+    fn collect_ready(&mut self, topic: &Arc<Destination>) {
+        let Some(lanes) = self.topics.get_mut(topic) else {
+            return;
+        };
+        for start in lanes.take_ready() {
+            self.ready.push_back((Arc::clone(topic), start));
+        }
+        if lanes.is_empty() {
+            let _: Option<TopicLanes> = self.topics.remove(topic);
+        }
+    }
+
+    fn start_ready(&mut self) {
+        while self.slot.is_none() && !self.ready.is_empty() {
+            match Arc::clone(&self.slots).try_acquire_owned() {
+                Ok(permit) => self.start_next(Some(permit)),
+                Err(_) => {
+                    // The semaphore is never closed, so the wait ends with a permit.
+                    self.slot = Some(
+                        Arc::clone(&self.slots)
+                            .acquire_owned()
+                            .map(Result::ok)
+                            .boxed(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Starts the first write in line, and returns the slot when none is left.
+    fn start_next(&mut self, permit: Option<OwnedSemaphorePermit>) {
+        while let Some((topic, start)) = self.ready.pop_front() {
+            let Some(lanes) = self.topics.get_mut(&topic) else {
+                continue;
+            };
+            let Some(batches) = lanes.start(start, self.merge_bytes_max) else {
+                continue;
+            };
+            let refusal = lanes.refusal(start).cloned();
+            self.queued -= batches.len();
+            let core = Arc::clone(&self.core);
+            let err_sender = self.err_sender.clone();
+            self.writes.push(Box::pin(async move {
+                let _permit = permit;
+                let end = if let Some(error) = refusal {
+                    for numbered in batches {
+                        report_unsent(error.clone(), numbered.batch, &err_sender).await;
+                    }
+                    WriteEnd::Done
+                } else {
+                    write(&*core, batches, start, &err_sender).await
+                };
+                Written { topic, start, end }
+            }));
+            return;
+        }
+    }
+
+    fn look_up(&self, topic: Arc<Destination>, numbered: Numbered, lookup: Lookup) {
+        let core = Arc::clone(&self.core);
+        self.lookups.push(Box::pin(async move {
+            let target = target_of(&*core, &numbered.batch, lookup).await;
+            Targeted {
+                topic,
+                numbered,
+                target,
+            }
         }));
     }
 }
 
-async fn target_of<C: ProducerCoreBackend>(core: &C, batch: &ShardMessageWithPermit) -> SendTarget {
-    with_binary_lineage(
-        batch.lineage,
-        core.target_partition(
-            &batch.inner.stream,
-            &batch.inner.topic,
-            &batch.inner.messages,
-            batch.inner.partitioning.clone(),
-        ),
-    )
-    .await
-}
-
-/// Writes one batch and reports a failure to the error callback. The byte-budget permits of the
-/// batch stay charged until the write returns.
-async fn write<C: ProducerCoreBackend>(
+async fn target_of<C: ProducerCoreBackend>(
     core: &C,
-    batch: ShardMessageWithPermit,
-    partition_id: Option<u32>,
-    err_sender: &flume::Sender<ErrorCtx>,
-) {
+    batch: &ShardMessageWithPermit,
+    lookup: Lookup,
+) -> Result<SendTarget, IggyError> {
     let ShardMessage {
         stream,
         topic,
         messages,
         partitioning,
-    } = batch.inner;
-    let result = match partition_id {
-        Some(partition_id) => {
-            with_binary_lineage(
-                batch.lineage,
-                core.send_to_partition(
-                    &stream,
-                    &topic,
-                    messages,
-                    partitioning.clone(),
-                    partition_id,
-                ),
-            )
-            .await
+    } = &batch.inner;
+    with_binary_lineage(batch.lineage, async {
+        match lookup {
+            Lookup::First => {
+                core.target_partition(stream, topic, messages, partitioning.clone())
+                    .await
+            }
+            Lookup::Again => {
+                core.retarget_partition(stream, topic, messages, partitioning.clone())
+                    .await
+            }
         }
-        None => {
-            with_binary_lineage(
-                batch.lineage,
-                core.send_internal(&stream, &topic, messages, partitioning.clone()),
-            )
-            .await
+    })
+    .await
+}
+
+/// Writes batches of one destination in one request, and reports a failure to the error callback.
+/// Each batch keeps its byte-budget permits until the write returns. Batches whose partition is
+/// gone come back instead.
+async fn write<C: ProducerCoreBackend>(
+    core: &C,
+    mut batches: Vec<Numbered>,
+    start: Start,
+    err_sender: &flume::Sender<ErrorCtx>,
+) -> WriteEnd {
+    let lengths: Vec<usize> = batches
+        .iter()
+        .map(|numbered| numbered.batch.inner.messages.len())
+        .collect();
+    let mut messages = Vec::new();
+    for numbered in &mut batches {
+        if messages.is_empty() {
+            messages = std::mem::take(&mut numbered.batch.inner.messages);
+        } else {
+            messages.append(&mut numbered.batch.inner.messages);
         }
-    };
-    if let Err(error) = result {
-        report_failure(error, stream, topic, partitioning, err_sender).await;
     }
+    let Some(Numbered { batch: first, .. }) = batches.first() else {
+        return WriteEnd::Done;
+    };
+    let ShardMessage {
+        stream,
+        topic,
+        partitioning,
+        ..
+    } = &first.inner;
+    let result = with_binary_lineage(first.lineage, async {
+        match start {
+            Start::Partition(partition_id) => {
+                let batch = PartitionBatch::resumed(messages, first.transforms);
+                core.send_to_partition(stream, topic, batch, partitioning.clone(), partition_id)
+                    .await
+            }
+            Start::Alone => core
+                .send_internal(stream, topic, messages, partitioning.clone())
+                .await
+                .map_err(PartitionSendError::Failed),
+        }
+    })
+    .await;
+    match result {
+        Ok(_) => WriteEnd::Done,
+        Err(PartitionSendError::Failed(error)) => {
+            let next = next_failure(&error);
+            report_failure(error, &first.inner, err_sender).await;
+            next.map_or(WriteEnd::Done, WriteEnd::Refused)
+        }
+        Err(PartitionSendError::Missing { batch, error }) => {
+            let (mut unwritten, transforms) = batch.into_parts();
+            for (numbered, length) in batches.iter_mut().zip(lengths).rev() {
+                let kept = unwritten.len().saturating_sub(length);
+                numbered.batch.inner.messages = unwritten.split_off(kept);
+                numbered.batch.transforms = transforms;
+            }
+            WriteEnd::Missing { batches, error }
+        }
+    }
+}
+
+/// What a write right after one that failed with `error` fails with, or `None` when the failure
+/// says nothing about the next write.
+fn next_failure(error: &IggyError) -> Option<IggyError> {
+    let IggyError::ProducerSendFailed {
+        cause,
+        stream_name,
+        topic_name,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let cause = if **cause == IggyError::TransientNotAccepted {
+        IggyError::TransientNotAccepted
+    } else if let IggyError::OperationUncertain(op) | IggyError::LaneBlocked(op) = **cause {
+        IggyError::LaneBlocked(op)
+    } else {
+        return None;
+    };
+    Some(IggyError::ProducerSendFailed {
+        cause: Box::new(cause),
+        failed: Arc::default(),
+        uncertain: 0,
+        committed: Arc::default(),
+        stream_name: stream_name.clone(),
+        topic_name: topic_name.clone(),
+    })
+}
+
+/// Reports a batch that no request carried. The backend never saw its messages fail, so `error`
+/// does not hold them.
+async fn report_unsent(
+    error: IggyError,
+    mut batch: ShardMessageWithPermit,
+    err_sender: &flume::Sender<ErrorCtx>,
+) {
+    let messages = std::mem::take(&mut batch.inner.messages);
+    report_failure(
+        error_with_messages(error, messages),
+        &batch.inner,
+        err_sender,
+    )
+    .await;
 }
 
 async fn report_failure(
     error: IggyError,
-    stream: Arc<Identifier>,
-    topic: Arc<Identifier>,
-    partitioning: Option<Arc<Partitioning>>,
+    batch: &ShardMessage,
     err_sender: &flume::Sender<ErrorCtx>,
 ) {
     if let IggyError::ProducerSendFailed {
@@ -310,11 +499,11 @@ async fn report_failure(
     {
         let ctx = ErrorCtx {
             cause: cause.to_owned(),
-            stream,
+            stream: Arc::clone(&batch.stream),
             stream_name: stream_name.to_string(),
-            topic,
+            topic: Arc::clone(&batch.topic),
             topic_name: topic_name.to_string(),
-            partitioning,
+            partitioning: batch.partitioning.clone(),
             messages: failed.clone(),
             committed: committed.clone(),
         };
@@ -327,289 +516,4 @@ async fn report_failure(
 }
 
 #[cfg(test)]
-#[expect(
-    unused_results,
-    reason = "test code discards the results that it does not assert on"
-)]
-mod tests {
-    use super::super::{Shard, ShardMessage, ShardMessageWithPermit};
-    use crate::clients::producer::{ProducerCoreBackend, SendTarget, no_confirmations};
-    use crate::clients::producer_config::BackgroundConfig;
-    use bytes::Bytes;
-    use iggy_common::{
-        Identifier, IggyByteSize, IggyDuration, IggyError, IggyMessage, Partitioning,
-        PartitioningKind, SendMessagesResponse,
-    };
-    use std::collections::HashMap;
-    use std::future::ready;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-    use tokio::sync::{Semaphore, broadcast};
-    use tokio::time::{sleep, timeout};
-
-    /// Partition ids name fixed targets, a messages key names no partition, and no partitioning
-    /// picks round-robin over `partitions`. A write to a gated partition waits for a permit.
-    #[derive(Debug)]
-    struct GatedBackend {
-        partitions: u32,
-        cursor: AtomicU32,
-        gates: HashMap<u32, Arc<Semaphore>>,
-        events: Mutex<Vec<String>>,
-    }
-
-    impl GatedBackend {
-        fn new(partitions: u32, gated: &[u32]) -> Self {
-            Self {
-                partitions,
-                cursor: AtomicU32::new(0),
-                gates: gated
-                    .iter()
-                    .map(|partition_id| (*partition_id, Arc::new(Semaphore::new(0))))
-                    .collect(),
-                events: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn release(&self, partition_id: u32) {
-            self.gates[&partition_id].add_permits(1);
-        }
-
-        fn events(&self) -> Vec<String> {
-            self.events.lock().unwrap().clone()
-        }
-
-        fn record(&self, event: &str, lane: &str, messages: &[IggyMessage]) {
-            let payloads: String = messages
-                .iter()
-                .map(|message| String::from_utf8_lossy(&message.payload).into_owned())
-                .collect();
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("{event} {lane} {payloads}"));
-        }
-    }
-
-    impl ProducerCoreBackend for GatedBackend {
-        async fn send_internal(
-            &self,
-            _stream: &Identifier,
-            _topic: &Identifier,
-            msgs: Vec<IggyMessage>,
-            _partitioning: Option<Arc<Partitioning>>,
-        ) -> Result<SendMessagesResponse, IggyError> {
-            self.record("start", "alone", &msgs);
-            sleep(Duration::from_millis(20)).await;
-            self.record("end", "alone", &msgs);
-            Ok(no_confirmations())
-        }
-
-        fn target_partition(
-            &self,
-            _stream: &Identifier,
-            _topic: &Identifier,
-            _msgs: &[IggyMessage],
-            partitioning: Option<Arc<Partitioning>>,
-        ) -> impl Future<Output = SendTarget> + Send {
-            let target = match partitioning.as_deref() {
-                Some(partitioning) if partitioning.kind == PartitioningKind::PartitionId => {
-                    let bytes = partitioning.value[..4].try_into().unwrap();
-                    SendTarget::Partition(u32::from_le_bytes(bytes))
-                }
-                Some(_) => SendTarget::Unknown,
-                None => {
-                    SendTarget::Picked(self.cursor.fetch_add(1, Ordering::SeqCst) % self.partitions)
-                }
-            };
-            ready(target)
-        }
-
-        async fn send_to_partition(
-            &self,
-            _stream: &Identifier,
-            _topic: &Identifier,
-            msgs: Vec<IggyMessage>,
-            _partitioning: Option<Arc<Partitioning>>,
-            partition_id: u32,
-        ) -> Result<SendMessagesResponse, IggyError> {
-            let lane = format!("p{partition_id}");
-            self.record("start", &lane, &msgs);
-            if let Some(gate) = self.gates.get(&partition_id) {
-                gate.acquire().await.unwrap().forget();
-            }
-            self.record("end", &lane, &msgs);
-            Ok(no_confirmations())
-        }
-    }
-
-    /// A worker that routes every send on its own, with lane merges up to `merge_bytes`.
-    fn worker(backend: &Arc<GatedBackend>, merge_bytes: usize) -> (Shard, broadcast::Sender<()>) {
-        let config = BackgroundConfig::builder()
-            .batch_length(1)
-            .batch_size(merge_bytes)
-            .linger_time(IggyDuration::new_from_secs(60))
-            .max_buffer_size(IggyByteSize::from(0))
-            .max_in_flight(0)
-            .build();
-        let (stop_tx, stop_rx) = broadcast::channel(1);
-        let shard = Shard::new(
-            backend.clone(),
-            Arc::new(config),
-            Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-            flume::unbounded().0,
-            stop_rx,
-        );
-        (shard, stop_tx)
-    }
-
-    async fn send(shard: &Shard, payload: &'static str, partitioning: Option<Partitioning>) {
-        let message = IggyMessage::builder()
-            .payload(Bytes::from_static(payload.as_bytes()))
-            .build()
-            .unwrap();
-        let batch = ShardMessage {
-            stream: Arc::new(Identifier::numeric(1).unwrap()),
-            topic: Arc::new(Identifier::numeric(1).unwrap()),
-            messages: vec![message],
-            partitioning: partitioning.map(Arc::new),
-        };
-        shard
-            .send(ShardMessageWithPermit::new(batch, None))
-            .await
-            .unwrap();
-    }
-
-    async fn wait_for(backend: &GatedBackend, event: &str) {
-        timeout(Duration::from_secs(2), async {
-            while !backend.events().iter().any(|seen| seen == event) {
-                sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("no `{event}` in {:?}", backend.events()));
-    }
-
-    #[tokio::test]
-    async fn given_an_unanswered_partition_when_another_partition_has_a_batch_should_write_it() {
-        let backend = Arc::new(GatedBackend::new(2, &[0]));
-        let (shard, stop_tx) = worker(&backend, 0);
-
-        send(&shard, "a", Some(Partitioning::partition_id(0))).await;
-        send(&shard, "b", Some(Partitioning::partition_id(1))).await;
-        wait_for(&backend, "end p1 b").await;
-
-        assert_eq!(backend.events(), ["start p0 a", "start p1 b", "end p1 b"]);
-        backend.release(0);
-        stop_tx.send(()).unwrap();
-        shard.handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn given_an_unanswered_partition_when_more_batches_wait_for_it_should_write_them_in_order()
-     {
-        let backend = Arc::new(GatedBackend::new(2, &[0]));
-        let (shard, stop_tx) = worker(&backend, 0);
-
-        for payload in ["a", "b", "c"] {
-            send(&shard, payload, Some(Partitioning::partition_id(0))).await;
-        }
-        wait_for(&backend, "start p0 a").await;
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(backend.events(), ["start p0 a"]);
-        for _ in 0..3 {
-            backend.release(0);
-        }
-        stop_tx.send(()).unwrap();
-        shard.handle.await.unwrap();
-
-        assert_eq!(
-            backend.events(),
-            [
-                "start p0 a",
-                "end p0 a",
-                "start p0 b",
-                "end p0 b",
-                "start p0 c",
-                "end p0 c"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn given_batches_waiting_for_a_partition_when_its_write_returns_should_merge_them() {
-        let backend = Arc::new(GatedBackend::new(2, &[0]));
-        let (shard, stop_tx) = worker(&backend, 1024 * 1024);
-
-        for payload in ["a", "b", "c"] {
-            send(&shard, payload, Some(Partitioning::partition_id(0))).await;
-        }
-        wait_for(&backend, "start p0 a").await;
-        backend.release(0);
-        backend.release(0);
-        stop_tx.send(()).unwrap();
-        shard.handle.await.unwrap();
-
-        assert_eq!(
-            backend.events(),
-            ["start p0 a", "end p0 a", "start p0 bc", "end p0 bc"]
-        );
-    }
-
-    #[tokio::test]
-    async fn given_a_picked_partition_with_a_write_in_flight_when_a_batch_has_no_partition_should_pick_another()
-     {
-        let backend = Arc::new(GatedBackend::new(3, &[0]));
-        let (shard, stop_tx) = worker(&backend, 0);
-
-        for payload in ["a", "b", "c", "d"] {
-            send(&shard, payload, None).await;
-            sleep(Duration::from_millis(10)).await;
-        }
-        wait_for(&backend, "end p1 d").await;
-
-        let events = backend.events();
-        assert_eq!(
-            events.iter().filter(|event| event.contains("p0")).count(),
-            1,
-            "{events:?}"
-        );
-        backend.release(0);
-        stop_tx.send(()).unwrap();
-        shard.handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn given_a_batch_without_a_known_partition_when_writes_are_in_flight_should_write_it_alone()
-     {
-        let backend = Arc::new(GatedBackend::new(2, &[0]));
-        let (shard, stop_tx) = worker(&backend, 0);
-
-        send(&shard, "a", Some(Partitioning::partition_id(0))).await;
-        send(
-            &shard,
-            "u",
-            Some(Partitioning::messages_key_str("key").unwrap()),
-        )
-        .await;
-        send(&shard, "b", Some(Partitioning::partition_id(1))).await;
-        wait_for(&backend, "start p0 a").await;
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(backend.events(), ["start p0 a"]);
-        backend.release(0);
-        stop_tx.send(()).unwrap();
-        shard.handle.await.unwrap();
-
-        assert_eq!(
-            backend.events(),
-            [
-                "start p0 a",
-                "end p0 a",
-                "start alone u",
-                "end alone u",
-                "start p1 b",
-                "end p1 b"
-            ]
-        );
-    }
-}
+mod tests;

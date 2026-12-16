@@ -32,6 +32,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getMe = 20
     case getClient = 21
     case getClients = 22
+    case getIpcKey = 23
     case getUser = 31
     case getUsers = 32
     case createUser = 33
@@ -104,6 +105,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getMe: "me"
         case .getClient: "client.get"
         case .getClients: "client.list"
+        case .getIpcKey: "ipc.key"
         case .getUser: "user.get"
         case .getUsers: "user.list"
         case .createUser: "user.create"
