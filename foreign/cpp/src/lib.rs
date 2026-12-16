@@ -49,7 +49,9 @@ use client::{
 };
 use consumer::IggyConsumer;
 use geo_consumer::{GeoConsumer, GeoOrigin};
-use messages::{BatchPositions, Checkpoint, Continuation, default_poll_options, make_message};
+use messages::{
+    BatchPositions, Checkpoint, Continuation, copy_bytes, default_poll_options, make_message,
+};
 use pending_poll::PendingPoll;
 use producer::Producer;
 use reader::PartitionReader;
@@ -1997,6 +1999,7 @@ mod ffi {
         /// without `close` moves no offset back.
         fn close(self: &PartitionReader, error_info: &mut ErrorInfo) -> Result<()>;
 
+        fn copy_bytes(bytes: &[u8]) -> Vec<u8>;
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
         fn send_messages(
