@@ -689,9 +689,10 @@ impl PrimaryRebalance {
         });
     }
 
-    /// A grant the bus refused never reached the source, so no view change can
-    /// follow it. The move ends at once instead of holding its place until the
-    /// transfer timeout, and a loss of the view it named counts again.
+    /// A grant the bus or a shard inbox refused never reached the source, so no
+    /// view change can follow it. The move ends at once instead of holding its
+    /// place until the transfer timeout, and a loss of the view it named counts
+    /// again.
     fn forget_unsent_grant(&mut self, grant: &PrimaryRebalanceHeader) {
         let namespace = IggyNamespace::from_raw(grant.namespace);
         if self.pending.get(&namespace).is_some_and(|pending| {
@@ -1817,7 +1818,9 @@ where
             return;
         }
         if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus) {
-            self.send_local_rebalance(
+            // A probe the inbox refused expires the coordinator's move after
+            // `PROBE_TIMEOUT`.
+            let _: bool = self.send_local_rebalance(
                 self.rebalance_partition_shard(header.namespace),
                 if header.kind == PrimaryRebalanceKind::SourceProbe {
                     LocalRebalance::Capture(header)
@@ -2036,7 +2039,7 @@ where
         if header.replica != consensus.primary_node(header.view) || !consensus_ready(consensus) {
             return;
         }
-        self.send_local_rebalance(
+        let queued = self.send_local_rebalance(
             self.rebalance_partition_shard(header.namespace),
             LocalRebalance::Transfer {
                 namespace: IggyNamespace::from_raw(header.namespace),
@@ -2049,6 +2052,12 @@ where
                 },
             },
         );
+        // Another coordinator's move expires after `TRANSFER_TIMEOUT`.
+        if !queued && header.replica == consensus.node_id() {
+            self.primary_rebalance
+                .borrow_mut()
+                .forget_unsent_grant(&header);
+        }
     }
 
     pub(crate) async fn on_local_rebalance(&self, frame: LocalRebalance) {
@@ -2298,13 +2307,14 @@ where
             .unwrap_or_else(|| self.partition_shards.shard_for(&namespace))
     }
 
-    fn send_local_rebalance(&self, shard: u16, frame: LocalRebalance) {
+    /// Returns false when the frame did not reach the inbox of `shard`.
+    fn send_local_rebalance(&self, shard: u16, frame: LocalRebalance) -> bool {
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             self.metrics.record_frame_drop(
                 crate::metrics::frame_drop_variant::PRIMARY_REBALANCE,
                 crate::metrics::frame_drop_reason::UNROUTABLE,
             );
-            return;
+            return false;
         };
         // Every phase is bounded by a coordinator deadline; a full inbox
         // abandons this attempt without retaining another queue of work.
@@ -2315,7 +2325,9 @@ where
                 crate::metrics::frame_drop_variant::PRIMARY_REBALANCE,
                 crate::coordinator::classify_try_send_err(&error),
             );
+            return false;
         }
+        true
     }
 
     fn credit_backup_freshness(
@@ -2422,8 +2434,8 @@ where
         opened
     }
 
-    /// Returns false when the frame did not leave this node. `statuses` rides
-    /// only on a metadata probe or reply.
+    /// Returns false when the frame did not leave this node, or did not reach
+    /// its own inbox. `statuses` rides only on a metadata probe or reply.
     async fn send_rebalance(
         &self,
         target: u8,
@@ -2469,8 +2481,7 @@ where
                 });
         }
         if target == header.replica {
-            self.send_local_rebalance(0, LocalRebalance::Wire(header));
-            return true;
+            return self.send_local_rebalance(0, LocalRebalance::Wire(header));
         }
         let body = encode_status_entries(statuses);
         let size = HEADER_SIZE + body.len();

@@ -174,18 +174,7 @@ async fn given_a_grant_frame_when_its_sender_is_not_the_ready_metadata_primary_s
 async fn given_the_coordinator_leads_the_partition_when_target_confirms_it_should_grant_through_its_own_ingress()
  {
     let (shard, inbox) = owner();
-    let mut reply = arm(&shard, MovePhase::Probe);
-    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
-    // The coordinator leads the metadata view, so it leads this partition view too.
-    let led_view = METADATA_VIEW;
-    assert_eq!(consensus.primary_index(led_view), consensus.replica());
-    {
-        let mut state = shard.primary_rebalance.borrow_mut();
-        let pending = state.pending.values_mut().next().unwrap();
-        pending.plan.view = led_view;
-        pending.probe.partition_view = led_view;
-    }
-    reply.partition_view = led_view;
+    let reply = arm_source_at_the_coordinator(&shard);
     shard.on_primary_rebalance(reply, Vec::new()).await;
     assert!(
         shard.bus.sent.borrow().is_empty(),
@@ -208,8 +197,60 @@ async fn given_the_coordinator_leads_the_partition_when_target_confirms_it_shoul
     let LocalRebalance::Transfer { request, .. } = *frame else {
         panic!("a grant must yield a transfer");
     };
-    assert_eq!(request.expected_view, led_view);
+    assert_eq!(request.expected_view, reply.partition_view);
     assert_eq!(request.target, TARGET);
+}
+
+/// A move of a partition that the coordinator leads, and the target's ready
+/// reply to its probe.
+fn arm_source_at_the_coordinator(shard: &TestShard) -> PrimaryRebalanceHeader {
+    let mut reply = arm(shard, MovePhase::Probe);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    // The coordinator leads the metadata view, so it leads this partition view too.
+    let led_view = METADATA_VIEW;
+    assert_eq!(consensus.primary_index(led_view), consensus.replica());
+    let mut state = shard.primary_rebalance.borrow_mut();
+    let pending = state.pending.values_mut().next().unwrap();
+    pending.plan.view = led_view;
+    pending.probe.partition_view = led_view;
+    reply.partition_view = led_view;
+    reply
+}
+
+#[compio::test]
+async fn given_a_full_inbox_when_the_coordinator_grants_its_own_partition_should_forget_the_move() {
+    for hop in ["metadata owner", "partition owner"] {
+        let (shard, inbox) = owner();
+        let reply = arm_source_at_the_coordinator(&shard);
+        let fill_inbox = || {
+            shard.senders[0]
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::PrimaryRebalance(
+                    Box::new(LocalRebalance::Wire(reply)),
+                )))
+                .unwrap();
+        };
+        match hop {
+            "metadata owner" => {
+                fill_inbox();
+                shard.on_primary_rebalance(reply, Vec::new()).await;
+            }
+            "partition owner" => {
+                shard.on_primary_rebalance(reply, Vec::new()).await;
+                let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(grant)) =
+                    inbox.try_recv().unwrap()
+                else {
+                    panic!("the grant must enter the metadata owner's inbox");
+                };
+                fill_inbox();
+                shard.on_local_rebalance(*grant).await;
+            }
+            _ => unreachable!(),
+        }
+
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.pending.is_empty(), "{hop}");
+        assert!(!state.grants.contains(CededView::from(&reply)), "{hop}");
+    }
 }
 
 #[compio::test]
