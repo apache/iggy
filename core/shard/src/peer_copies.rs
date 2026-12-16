@@ -943,7 +943,6 @@ where
                 copy_root,
                 wanted,
                 committed,
-                origin_retired: peer.retired(),
                 held: copy.held.clone(),
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),

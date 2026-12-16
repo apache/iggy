@@ -663,7 +663,6 @@ struct Pass {
     /// The committed peer manifest, the wanted one unless a test says
     /// otherwise.
     committed: Option<PartitionManifest>,
-    origin_retired: bool,
     held: Option<HeldCopy>,
     pending: Vec<PendingDelete>,
     failing: BTreeMap<(u64, u64), u64>,
@@ -680,7 +679,6 @@ impl Pass {
         Self {
             committed: Some(wanted.clone()),
             wanted,
-            origin_retired: false,
             held: None,
             pending: Vec::new(),
             failing: BTreeMap::new(),
@@ -706,7 +704,6 @@ impl Pass {
         Self {
             committed: Some(wanted.clone()),
             wanted,
-            origin_retired: false,
             held: outcome.held.clone(),
             pending: outcome.pending.clone(),
             failing: outcome.failed.iter().map(|segment| (*segment, 0)).collect(),
@@ -729,7 +726,6 @@ impl Pass {
             copy_root: copy_root(),
             wanted: self.wanted,
             committed: self.committed,
-            origin_retired: self.origin_retired,
             held: self.held,
             pending: self.pending,
             failing: self.failing,
@@ -1282,7 +1278,6 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         copy_root: copy_root(),
         committed: Some(wanted.clone()),
         wanted,
-        origin_retired: false,
         held: None,
         pending: Vec::new(),
         failing: BTreeMap::new(),
@@ -2590,7 +2585,6 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         copy_root: copy_root(),
         wanted: manifest(None, &[(0, 9)]),
         committed: Some(manifest(None, &[(0, 9)])),
-        origin_retired: false,
         held: None,
         pending: Vec::new(),
         failing: BTreeMap::new(),
