@@ -278,8 +278,8 @@ fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
 /// A handoff is a view change through the partition I/O lane. It starts as
 /// many per tick as a failover casts votes, and it holds as many in flight as
 /// a failover holds view changes.
-#[test]
-fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass() {
+#[compio::test]
+async fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass() {
     let (shard, _inbox) = owner();
     let partitions = shard.plane.partitions();
     let namespaces: Vec<_> = (0..crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX + 2)
@@ -322,6 +322,7 @@ fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass()
     assert!(shard.primary_handoff_pending());
 
     partitions.remove(&deferred()[0]).unwrap();
+    sweep_partitions(&shard).await;
     shard.tick_primary_handoff();
     assert_eq!(
         deferred().len(),
@@ -332,8 +333,8 @@ fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass()
 
 /// View changes that a peer or a failover started load the same I/O lane, so
 /// they count against the limit of the pass.
-#[test]
-fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pass_until_one_ends()
+#[compio::test]
+async fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pass_until_one_ends()
  {
     let (shard, _inbox) = owner();
     let partitions = shard.plane.partitions();
@@ -354,6 +355,7 @@ fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pas
             .primary_transfer_pending()
     };
 
+    sweep_partitions(&shard).await;
     shard.begin_primary_handoff();
     answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
     shard.tick_primary_handoff();
@@ -361,19 +363,19 @@ fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pas
     assert!(shard.primary_handoff_pending());
 
     partitions.remove(&changing[0]).unwrap();
+    sweep_partitions(&shard).await;
     shard.tick_primary_handoff();
     assert!(deferred(), "one view change ended");
 }
 
 /// A view change whose target never answers outlives its status timeout. It
 /// then waits for its peers, not for the I/O lane, so it stops holding the pass.
-#[test]
-fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_start_the_pass()
+#[compio::test]
+async fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_start_the_pass()
  {
     let (shard, _inbox) = owner();
     let partitions = shard.plane.partitions();
     let led = IggyNamespace::new(1, 1, 0);
-    insert_led_partition(&shard, led);
     let stalled: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
         .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
         .collect();
@@ -391,6 +393,8 @@ fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_
         assert_eq!(consensus.status(), Status::ViewChange);
     }
 
+    sweep_partitions(&shard).await;
+    insert_led_partition(&shard, led);
     shard.begin_primary_handoff();
     answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
     shard.tick_primary_handoff();
@@ -401,6 +405,13 @@ fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_
             .unwrap()
             .primary_transfer_pending()
     );
+}
+
+/// One sweep of the partitions on this shard, whose frames reach no peer.
+async fn sweep_partitions(shard: &TestShard) {
+    shard.bus.disconnected.set(true);
+    assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+    shard.bus.disconnected.set(false);
 }
 
 /// Partitions each node took from the pass in progress.

@@ -2307,24 +2307,11 @@ where
         if waiting {
             return;
         }
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = if remaining.is_empty() {
-            0
-        } else {
-            partitions
-                .namespaces()
-                .filter_map(|namespace| partitions.peek_by_ns(namespace))
-                .filter(|partition| {
-                    partition.primary_transfer_pending()
-                        || partition.consensus().view_change_in_flight()
-                })
-                .count()
-        };
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || inflight >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
+                || self.partition_view_moves_inflight.get()
+                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
             {
                 return;
             }
@@ -2358,7 +2345,8 @@ where
             {
                 given[usize::from(target)] += 1;
                 started += 1;
-                inflight += 1;
+                self.partition_view_moves_inflight
+                    .set(self.partition_view_moves_inflight.get() + 1);
                 // The transfer starts before it expires, and its view change
                 // gets one more grant to end.
                 handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
