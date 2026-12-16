@@ -642,7 +642,8 @@ pub struct CopyPassOutcome {
     /// The refusals of a copy inside the store that this pass met first, by
     /// their reason. Each holds for the passes of the peer for a while.
     pub refused: BTreeMap<CopyFallback, usize>,
-    /// The keys of `pending`.
+    /// The keys of `pending` without the ones the pass deleted, which leave
+    /// `pending` as it ends.
     queued: HashSet<String>,
 }
 
@@ -856,6 +857,11 @@ impl CopyPass {
             }
         };
         outcome.count(self.progress.counts.take());
+        // Once, however many batches of deletes ended.
+        let queued = &outcome.queued;
+        outcome
+            .pending
+            .retain(|pending| queued.contains(&pending.key));
         // The pass may have unlisted them long after it started.
         let queued_here = |pending: &&mut PendingDelete| pending.since >= self.now;
         for pending in outcome.pending.iter_mut().filter(queued_here) {
@@ -1656,8 +1662,9 @@ impl CopyPass {
                 .await
                 .map_err(|error| format!("deleting copied objects failed: {error}"))?;
             outcome.deleted += batch.len();
-            let batch: HashSet<&str> = batch.iter().map(String::as_str).collect();
-            outcome.unqueue(|key| batch.contains(key));
+            for key in batch {
+                let _: bool = outcome.queued.remove(key);
+            }
         }
         Ok(())
     }

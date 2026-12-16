@@ -370,9 +370,12 @@ impl PeerCopyStore for Bucket {
     fn delete<'a>(
         &'a self,
         keys: &'a [String],
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if keys.iter().any(|key| self.queues(key, token)) {
+                return future::pending().await;
+            }
             let refuse = *self.refuse.borrow();
             if refuse.is_some_and(|refused| keys.iter().any(|key| key.ends_with(refused))) {
                 return Err(ObjectStoreError::Unavailable("refused".to_owned()));

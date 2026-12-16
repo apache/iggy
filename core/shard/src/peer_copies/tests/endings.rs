@@ -450,29 +450,43 @@ fn given_a_load_that_lasts_when_it_queues_an_object_should_wait_the_grace_from_t
     assert_eq!(since, BTreeSet::from([loaded_at]));
 }
 
-/// The keys to delete fill two requests, and the store refuses the second.
+/// The keys to delete fill two requests. The store refuses the second, or the
+/// pass is cancelled while it waits.
 #[test]
-fn given_deletes_that_fail_after_the_first_request_when_passing_should_count_the_ones_that_ended() {
-    let own = Bucket::default();
-    let peer = peer_with(&[(0, 9)]);
-    let first = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
-    *own.refuse.borrow_mut() = Some("last");
-    let mut pass = Pass::after(&first, manifest(None, &[(0, 9)]), 12 * HOUR);
-    pass.pending = (0..MAX_KEYS_PER_REQUEST)
-        .map(|key| key.to_string())
-        .chain(["last".to_owned()])
-        .map(|key| PendingDelete {
-            key,
-            since: 10 * HOUR,
-        })
-        .collect();
+fn given_deletes_that_stop_after_the_first_request_when_passing_should_count_the_ones_that_ended() {
+    for cancelled in [false, true] {
+        let own = Bucket::default();
+        let peer = peer_with(&[(0, 9)]);
+        let first = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+        if cancelled {
+            *own.queued.borrow_mut() = Some("last".to_owned());
+        } else {
+            *own.refuse.borrow_mut() = Some("last");
+        }
+        let mut pass = Pass::after(&first, manifest(None, &[(0, 9)]), 12 * HOUR);
+        pass.pending = (0..MAX_KEYS_PER_REQUEST)
+            .map(|key| key.to_string())
+            .chain(["last".to_owned()])
+            .map(|key| PendingDelete {
+                key,
+                since: 10 * HOUR,
+            })
+            .collect();
+        let scopes = PassScopes::default();
+        let mut run = pass.copy_pass().run(&own, None, &scopes).boxed_local();
 
-    let outcome = pass.run(&own, None);
+        let ended = run.as_mut().now_or_never();
+        assert_eq!(ended.is_none(), cancelled);
+        let outcome = ended.unwrap_or_else(|| {
+            scopes.cancel();
+            run.now_or_never().expect("the pass ends")
+        });
 
-    assert!(outcome.error.is_some());
-    assert_eq!(outcome.deleted, MAX_KEYS_PER_REQUEST);
-    let pending: Vec<&str> = outcome.pending.iter().map(|it| it.key.as_str()).collect();
-    assert_eq!(pending, ["last"]);
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.deleted, MAX_KEYS_PER_REQUEST);
+        let pending: Vec<&str> = outcome.pending.iter().map(|it| it.key.as_str()).collect();
+        assert_eq!(pending, ["last"], "cancelled: {cancelled}");
+    }
 }
 
 /// The first copy of the segment failed here and a retry listed it, before a
