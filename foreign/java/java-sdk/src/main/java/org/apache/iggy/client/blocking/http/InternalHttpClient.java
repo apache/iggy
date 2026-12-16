@@ -168,8 +168,11 @@ final class InternalHttpClient implements Closeable {
         this.url = url;
         this.httpClient = createHttpClient(connectionTimeout, requestTimeout, tlsCertificate);
         this.deferredHttpClient = createDeferredHttpClient(connectionTimeout, tlsCertificate);
-        this.freeSpaceRetryBudgetNanos =
-                requestTimeout.orElse(DEFAULT_FREE_SPACE_RETRY_BUDGET).toNanos();
+        // A timeout of zero disables it, as in Apache HttpClient.
+        this.freeSpaceRetryBudgetNanos = requestTimeout
+                .filter(timeout -> !timeout.isZero())
+                .orElse(DEFAULT_FREE_SPACE_RETRY_BUDGET)
+                .toNanos();
     }
 
     private static CloseableHttpClient createHttpClient(
@@ -494,7 +497,12 @@ final class InternalHttpClient implements Closeable {
     }
 
     String executeWithStringResponse(ClassicHttpRequest request) {
-        return executeRequest(request, response -> {
+        return executeWithStringResponse(request, retryDeadlineNanos());
+    }
+
+    /** Starts no resend of a 507 past {@code deadlineNanos}, so the requests of one call can share a budget. */
+    String executeWithStringResponse(ClassicHttpRequest request, long deadlineNanos) {
+        return executeRequest(request, deadlineNanos, response -> {
             handleErrorResponse(response);
             return new String(response.getEntity().getContent().readAllBytes());
         });
@@ -541,6 +549,11 @@ final class InternalHttpClient implements Closeable {
         return response;
     }
 
+    /** When the budget for the resends of a 507 ends, for a request that starts now. */
+    long retryDeadlineNanos() {
+        return System.nanoTime() + freeSpaceRetryBudgetNanos;
+    }
+
     private static CloseableHttpClient createDeferredHttpClient(
             Optional<Duration> connectionTimeout, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
@@ -569,13 +582,17 @@ final class InternalHttpClient implements Closeable {
         return timer;
     }
 
+    private <T> T executeRequest(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
+        return executeRequest(request, retryDeadlineNanos(), responseHandler);
+    }
+
     /**
      * Sends a request. A 507 that carries {@code FREE_SPACE_RESERVE_REACHED} proves that the server stored
      * nothing, so the request is sent again as a new one after a pause that doubles up to one second, until a
-     * retry would start past the request timeout.
+     * retry would start past {@code deadlineNanos}.
      */
-    private <T> T executeRequest(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
-        long deadlineNanos = System.nanoTime() + freeSpaceRetryBudgetNanos;
+    private <T> T executeRequest(
+            ClassicHttpRequest request, long deadlineNanos, HttpClientResponseHandler<T> responseHandler) {
         long pauseMillis = FREE_SPACE_FIRST_PAUSE_MILLIS;
         while (true) {
             try {

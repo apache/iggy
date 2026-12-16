@@ -273,8 +273,10 @@ class MessagesHttpClient implements MessagesClient {
     @Override
     public SendMessagesResponse sendMessages(
             StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
+        var context = sendContext(streamId, topicId, partitioning);
+        long deadlineNanos = httpClient.retryDeadlineNanos();
         try {
-            return post(streamId, topicId, partitioning, messages);
+            return post(streamId, topicId, new SendMessages(partitioning, messages, context), deadlineNanos);
         } catch (IggyServerException error) {
             if (error.getErrorCode() != IggyErrorCode.HISTORY_UNAVAILABLE) {
                 throw error;
@@ -283,17 +285,19 @@ class MessagesHttpClient implements MessagesClient {
             // automatic resend after an attempt that may have committed as 57 instead. So one
             // resend under the contexts read again cannot duplicate the batch. The binary
             // transports resend once the same way.
-            return post(streamId, topicId, partitioning, messages);
+            var refreshed = sendContext(streamId, topicId, partitioning);
+            if (deadlineNanos - System.nanoTime() <= 0) {
+                throw error;
+            }
+            return post(streamId, topicId, new SendMessages(partitioning, messages, refreshed), deadlineNanos);
         }
     }
 
-    private SendMessagesResponse post(
-            StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
-        var command = new SendMessages(partitioning, messages, sendContext(streamId, topicId, partitioning));
+    private SendMessagesResponse post(StreamId streamId, TopicId topicId, SendMessages command, long deadlineNanos) {
         var request = httpClient.preparePostRequest(path(streamId, topicId), command);
         String body;
         try {
-            body = httpClient.executeWithStringResponse(request);
+            body = httpClient.executeWithStringResponse(request, deadlineNanos);
         } catch (IggyServerException error) {
             // The partition was recreated after its topic was read.
             if (error.getErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE) {
