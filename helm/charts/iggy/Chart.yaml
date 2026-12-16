@@ -18,13 +18,34 @@
 ---
 apiVersion: v2
 name: iggy
-description: A Helm chart for Apache Iggy server and web-ui
+description: Run the Apache Iggy server and optional Web UI on Kubernetes
 type: application
 version: 0.9.0
-appVersion: "0.10.0"
+appVersion: "0.10.1-edge.4"
+kubeVersion: ">=1.18.0-0"
+home: https://iggy.apache.org/
+icon: https://raw.githubusercontent.com/apache/iggy/master/assets/logo/SVG/iggy-apache-sygnet-color-lightbg.svg
 sources:
   - https://github.com/apache/iggy
 keywords:
+  - apache
   - iggy
   - messages
   - streaming
+maintainers:
+  - name: Apache Iggy PMC
+    email: dev@iggy.apache.org
+    url: https://iggy.apache.org/
+annotations:
+  artifacthub.io/category: streaming-messaging
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://iggy.apache.org/docs/server/helm
+    - name: Mailing List
+      url: https://iggy.apache.org/community/mailing-lists/
+    - name: Source
+      url: https://github.com/apache/iggy/tree/master/helm/charts/iggy
+  artifacthub.io/recommendations: |
+    - url: https://artifacthub.io/packages/helm/apache-iggy/iggy-kafka-gateway
+    - url: https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors

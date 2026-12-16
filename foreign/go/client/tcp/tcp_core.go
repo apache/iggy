@@ -334,12 +334,14 @@ func acquireRequestBuf() *[]byte {
 	return requestBufPool.Get().(*[]byte)
 }
 
+// maxPooledBufSize is the most capacity a buffer may have and still go back
+// to a pool. Producer batches routinely grow to megabytes and reusing them
+// is the point of pooling; the ceiling only stops a pathological frame from
+// pinning memory for the process lifetime.
+const maxPooledBufSize = 4 * 1024 * 1024
+
 func releaseRequestBuf(bp *[]byte) {
-	// Producer batches routinely grow to megabytes and reusing them is the
-	// point of the pool; the ceiling only stops a pathological frame from
-	// pinning memory for the process lifetime.
-	const maxPooled = 4 * 1024 * 1024
-	if cap(*bp) > maxPooled {
+	if cap(*bp) > maxPooledBufSize {
 		return
 	}
 	*bp = (*bp)[:0]

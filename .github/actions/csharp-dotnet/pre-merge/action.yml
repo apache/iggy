@@ -27,7 +27,10 @@ runs:
   using: "composite"
   steps:
     - name: Setup .NET
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
+      # Self-hosted runners have no sudo to write /usr/share/dotnet.
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
       with:
         dotnet-version: |
           8.0.x

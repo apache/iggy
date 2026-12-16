@@ -66,6 +66,7 @@ use super::{ActorContext, TransportConn, TransportListener};
 use crate::config::QuicTuning;
 use crate::framing;
 use crate::lifecycle::connection_registry::BusMessage;
+use crate::transports::tls::server_config_builder;
 use async_channel::Sender;
 use compio::BufResult;
 use compio::io::AsyncWriteExt;
@@ -762,7 +763,7 @@ pub fn server_config_with_cert(
     key_der: rustls::pki_types::PrivateKeyDer<'static>,
     tuning: &QuicTuning,
 ) -> Result<compio_quic::ServerConfig, rustls::Error> {
-    let mut rustls_cfg = rustls::ServerConfig::builder()
+    let mut rustls_cfg = server_config_builder()?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)?;
     rustls_cfg.max_early_data_size = 0; // 0-RTT off by default
