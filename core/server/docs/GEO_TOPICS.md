@@ -654,7 +654,9 @@ its first, which counts in the separate `jobs.second_attempts`.
 A copy inside the store holds no byte of the node and keeps its slot until the store answers, so
 these jobs never wait behind the node's own segment uploads, and the node's own uploads, merges
 and sweeps never wait behind them. A copy that streams through the node also takes a slot of
-`jobs.uploads` for its put, as an upload does.
+`jobs.uploads` for its put, as an upload does, and keeps it until the peer's bucket gave the whole
+object. While that bucket answers slowly, such copies can hold every upload slot of the shard, and
+the node's own segment uploads wait for them.
 
 A copy inside the store between two regions takes as long as the provider takes to move the
 object, and a peer that merges its long-term segments brings a burst of merged segments to copy
@@ -2431,7 +2433,9 @@ producers on 64 partitions, 17 % of sends were refused once at the defaults.
 
 The other `[tiered_storage]` keys apply to geo topics as they do to tiered topics: the timeouts
 and retries of store calls, and the job caps of `[tiered_storage.jobs]`. Each shard runs one tier
-service per peer with the same caps, so a slow peer takes no slot from the cluster's own bucket.
+service per peer with the same caps, so the reads of a slow peer take no slot of the cluster's own
+bucket. A copy of `keep_copy` that streams through the node takes one of `jobs.uploads` too, see
+[How fast the copy keeps up](#how-fast-the-copy-keeps-up).
 
 These values are fixed in this version: 4 MiB per fresh object before it closes early, 3 attempts
 and 10 seconds per fresh object, 64 MiB per long-term segment, 10 minutes before an unnamed fresh
