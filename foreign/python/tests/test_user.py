@@ -433,27 +433,31 @@ class TestLoginIdentity:
     ):
         """Test that a token created with a short finite expiry stops logging in."""
         name = unique_name(min_bytes=16, max_bytes=30)
-        personal_access_token = await iggy_client.create_personal_access_token(
-            name, IggyExpiry.ExpireDuration(timedelta(seconds=5))
-        )
+        # Connect before starting the five-second lifetime, so a slow connection
+        # cannot consume it before the first login.
+        client = await _connect_on_transport("tcp")
         try:
-            client = await _connect_on_transport("tcp")
-            try:
-                identity = await client.login_with_personal_access_token(
-                    personal_access_token
-                )
-                assert identity.access_token is None
-                await asyncio.sleep(6)
-                with pytest.raises(IggyError) as expired:
-                    await client.login_with_personal_access_token(personal_access_token)
-                assert expired.value.code == 53
-            finally:
-                await client.shutdown()
+            await client.ping()
+            personal_access_token = await iggy_client.create_personal_access_token(
+                name, IggyExpiry.ExpireDuration(timedelta(seconds=5))
+            )
+            identity = await client.login_with_personal_access_token(
+                personal_access_token
+            )
+            assert identity.access_token is None
+            await asyncio.sleep(6)
+            with pytest.raises(IggyError) as expired:
+                await client.login_with_personal_access_token(personal_access_token)
+            assert expired.value.code == 53
         finally:
-            # The server's expiry cleaner may already have removed the token.
-            names = [t.name for t in await iggy_client.get_personal_access_tokens()]
-            if name in names:
+            await client.shutdown()
+            # The server's expiry cleaner may remove the token first, which makes
+            # this delete fail with code 20. Only that case is expected.
+            try:
                 await iggy_client.delete_personal_access_token(name)
+            except IggyError as cleanup:
+                if cleanup.code != 20:
+                    raise
 
     @pytest.mark.parametrize(
         "token",

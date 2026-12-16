@@ -1445,6 +1445,9 @@ impl IggyClient {
     /// Raises:
     ///     `ValueError`: If the expiry is invalid.
     ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket.
+    ///         The client may replay the same request on its own before it raises, so
+    ///         the final answer can be code 51 from that replay even though the first
+    ///         attempt was never answered.
     ///         The token may exist, and its value is lost. Until the operation is
     ///         resolved or abandoned, every later metadata call on this client raises
     ///         `lane_blocked` with the earlier operation's ID, including
@@ -1463,7 +1466,9 @@ impl IggyClient {
     ///         On TCP, QUIC, and WebSocket, an empty name or a name over 255 bytes
     ///         raises code 4 before anything is sent. On TCP, QUIC, and WebSocket,
     ///         a name from 1 to 255 bytes is accepted. On HTTP, a name outside 3 to
-    ///         30 bytes is refused with code 300.
+    ///         30 bytes is refused with code 300. On HTTP, a lost reply can also
+    ///         return code 57 while the server has already created the token. Check
+    ///         `get_personal_access_tokens()` for the name before calling create again.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[str]", imports=("collections.abc")))]
     fn create_personal_access_token<'a>(
         &self,
