@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout, timeout_at};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use topic_orders::TopicOrders;
 use tracing::{error, info, trace};
 
@@ -151,6 +151,14 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
     /// at once. A background worker calls it when it stops, so its last writes end within one
     /// operation deadline. The default does nothing.
     fn end_write_retries(&self) {}
+
+    /// Whether the retries of background writes ended. A worker then writes none of the batches
+    /// that wait behind a refused or uncertain write in its partition and reports them, so they
+    /// do not take one operation deadline each. The default says no, and a worker that stops does
+    /// the same without asking.
+    fn write_retries_ended(&self) -> bool {
+        false
+    }
 }
 
 /// Where a batch goes, as [`ProducerCoreBackend::target_partition`] tells a background worker
@@ -204,6 +212,7 @@ impl MockProducerCoreBackend {
         mock.expect_target_partition()
             .returning(|_, _, _, _| Box::pin(async { Ok(SendTarget::Unknown) }));
         mock.expect_end_write_retries().returning(|| ());
+        mock.expect_write_retries_ended().returning(|| false);
         mock
     }
 }
@@ -435,7 +444,13 @@ impl ProducerCore {
         let explicit = Partitioning::partition_id(partition_id);
         let topic_producer = idempotence.topic_producer(stream, topic);
         let lock = topic_producer.sequence(partition_id);
-        let mut sequence = lock.lock().await;
+        // The chunk before this one can come from another worker, and at the shutdown each
+        // would add its own deadline to the wait of the next.
+        let mut sequence = tokio::select! {
+            biased;
+            sequence = lock.lock() => sequence,
+            () = self.last_deadline() => return Err(IggyError::TransientNotAccepted),
+        };
         self.ensure_producer_id(&topic_producer).await?;
         // Every resend carries this section, also after a chunk of another
         // partition moved the producer to a new epoch.
@@ -759,6 +774,10 @@ impl ProducerCoreBackend for ProducerCore {
     fn end_write_retries(&self) {
         let _: bool = self.write_retries_ended.send_replace(true);
     }
+
+    fn write_retries_ended(&self) -> bool {
+        self.retries_ended()
+    }
 }
 
 impl ProducerCore {
@@ -921,6 +940,14 @@ impl ProducerCore {
     /// nothing again.
     fn retries_ended(&self) -> bool {
         *self.write_retries_ended.borrow()
+    }
+
+    /// Returns one operation deadline after the retries end.
+    async fn last_deadline(&self) {
+        let mut ended = self.write_retries_ended.subscribe();
+        if ended.wait_for(|ended| *ended).await.is_ok() {
+            sleep_until(operation_deadline()).await;
+        }
     }
 
     /// Waits before retry `retry` of a background write. Returns false as soon as the retries
@@ -1242,8 +1269,9 @@ fn write_retry_pause(retry: u32) -> Duration {
 ///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
 ///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
 ///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
-///   of that partition keep their order. Once the retries end, each send behind a write that is
-///   still uncertain fails with `LaneBlocked(op)` at once.
+///   of that partition keep their order. Once the retries end, the sends that wait in a partition
+///   whose write was refused fail with the same cause, and the ones behind a write that is still
+///   uncertain fail with `LaneBlocked(op)`. None of them was sent.
 ///
 /// # Idempotent sends
 ///
@@ -1618,7 +1646,8 @@ impl IggyProducer {
     }
 
     /// Ends the retries of background writes, as [`shutdown()`](Self::shutdown) does first: a
-    /// write that fails from then on goes to the error callback at once. A refused write keeps
+    /// write that fails from then on goes to the error callback at once, with the sends that wait
+    /// behind it in its partition. A refused write keeps
     /// its buffer space while it retries, so a send that waits for that space can wait until the
     /// partition accepts. A caller that shares the producer calls this before it waits for its
     /// other senders to finish. A direct producer has no background writes, so this does

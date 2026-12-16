@@ -22,7 +22,8 @@
 
 use super::MAX_REROUTES;
 use crate::clients::producer::{
-    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, no_confirmations,
+    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, error_with_messages,
+    no_confirmations,
 };
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
@@ -35,11 +36,14 @@ use iggy_common::{
     SendMessagesResponse,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::time::{sleep, timeout};
+
+/// How long a test waits for what must happen, also on a busy host.
+const WAIT_MAX: Duration = Duration::from_secs(30);
 
 /// Partition ids name fixed targets, a balanced partitioning names no partition, and no
 /// partitioning picks round-robin over `partitions`. A messages key maps its first byte over
@@ -51,9 +55,12 @@ struct GatedBackend {
     partitions: u32,
     existing: AtomicU32,
     recount: AtomicU32,
+    /// The partitions whose writes fail, and the cause.
+    failing: HashMap<u32, IggyError>,
     cursor: AtomicU32,
     keyed_count: AtomicU32,
     asks: AtomicU32,
+    stopping: AtomicBool,
     gates: HashMap<u32, Arc<Semaphore>>,
     lookup_gate: Semaphore,
     retarget_gate: Semaphore,
@@ -66,9 +73,11 @@ impl GatedBackend {
             partitions,
             existing: AtomicU32::new(partitions),
             recount: AtomicU32::new(partitions),
+            failing: HashMap::new(),
             cursor: AtomicU32::new(0),
             keyed_count: AtomicU32::new(partitions),
             asks: AtomicU32::new(0),
+            stopping: AtomicBool::new(false),
             gates: gated
                 .iter()
                 .map(|partition_id| (*partition_id, Arc::new(Semaphore::new(0))))
@@ -196,8 +205,21 @@ impl ProducerCoreBackend for GatedBackend {
                 error: send_failed(missing_partition(partition_id)),
             });
         }
+        if let Some(cause) = self.failing.get(&partition_id) {
+            self.record("failed", &lane, batch.messages());
+            let error = error_with_messages(send_failed(cause.clone()), batch.into_messages());
+            return Err(error.into());
+        }
         self.record("end", &lane, batch.messages());
         Ok(no_confirmations())
+    }
+
+    fn end_write_retries(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn write_retries_ended(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 }
 
@@ -298,13 +320,33 @@ fn key(key: &str) -> Partitioning {
 }
 
 async fn wait_for(backend: &GatedBackend, event: &str) {
-    timeout(Duration::from_secs(2), async {
-        while !backend.events().iter().any(|seen| seen == event) {
+    wait_until(backend, event, || {
+        backend.events().iter().any(|seen| seen == event)
+    })
+    .await;
+}
+
+/// Waits until the worker asked for the targets of `count` batches. It places them all before it
+/// looks at the end of a write.
+async fn wait_for_asks(backend: &GatedBackend, count: u32) {
+    wait_until(backend, "target lookup", || {
+        backend.asks.load(Ordering::SeqCst) == count
+    })
+    .await;
+}
+
+async fn wait_for_stop(backend: &GatedBackend) {
+    wait_until(backend, "stop", || backend.stopping.load(Ordering::SeqCst)).await;
+}
+
+async fn wait_until(backend: &GatedBackend, what: &str, reached: impl Fn() -> bool + Send + Sync) {
+    timeout(WAIT_MAX, async {
+        while !reached() {
             sleep(Duration::from_millis(2)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no `{event}` in {:?}", backend.events()));
+    .unwrap_or_else(|_| panic!("no `{what}` in {:?}", backend.events()));
 }
 
 async fn stop(shard: Shard, stop_tx: &broadcast::Sender<()>) {
@@ -367,6 +409,7 @@ async fn given_batches_waiting_for_a_partition_when_its_write_returns_should_mer
     for payload in ["b", "c"] {
         send(&shard, payload, Some(Partitioning::partition_id(0))).await;
     }
+    wait_for_asks(&backend, 3).await;
     backend.release(0);
     backend.release(0);
     stop_tx.send(()).unwrap();
@@ -384,11 +427,15 @@ async fn given_a_picked_partition_with_a_write_in_flight_when_a_batch_has_no_par
     let backend = Arc::new(GatedBackend::new(3, &[0]));
     let (shard, stop_tx) = worker(&backend, 0);
 
-    for payload in ["a", "b", "c", "d"] {
+    for (payload, written) in [
+        ("a", "start p0 a"),
+        ("b", "end p1 b"),
+        ("c", "end p2 c"),
+        ("d", "end p1 d"),
+    ] {
         send(&shard, payload, None).await;
-        sleep(Duration::from_millis(10)).await;
+        wait_for(&backend, written).await;
     }
-    wait_for(&backend, "end p1 d").await;
 
     let events = backend.events();
     assert_eq!(
@@ -440,7 +487,7 @@ async fn given_explicit_batches_around_a_balanced_batch_of_one_partition_when_it
     send(&shard, "a", Some(Partitioning::partition_id(0))).await;
     send(&shard, "b", None).await;
     send(&shard, "c", Some(Partitioning::partition_id(0))).await;
-    sleep(Duration::from_millis(20)).await;
+    wait_for_asks(&backend, 4).await;
     for _ in 0..4 {
         backend.release(0);
     }
@@ -488,7 +535,7 @@ async fn given_a_slow_target_lookup_when_a_write_ends_should_start_the_batch_beh
     send(&shard, "b", Some(Partitioning::partition_id(0))).await;
     wait_for(&backend, "start p0 a").await;
     send(&shard, "k", Some(key("slow"))).await;
-    sleep(Duration::from_millis(20)).await;
+    wait_for_asks(&backend, 3).await;
     backend.release(0);
     wait_for(&backend, "start p0 b").await;
 
@@ -507,8 +554,7 @@ async fn given_every_partition_busy_when_balanced_batches_wait_should_ask_for_ea
         send(&shard, payload, None).await;
     }
     wait_for(&backend, "start p1 b").await;
-    sleep(Duration::from_millis(20)).await;
-    assert_eq!(backend.asks.load(Ordering::SeqCst), 4);
+    wait_for_asks(&backend, 4).await;
     for _ in 0..4 {
         backend.release(0);
         backend.release(1);
@@ -536,7 +582,7 @@ async fn given_a_balanced_batch_without_an_idle_partition_when_a_balanced_batch_
     send(&shard, "b", Some(Partitioning::partition_id(1))).await;
     send(&shard, "x", None).await;
     send_to(&shard, 2, "y", None).await;
-    timeout(Duration::from_secs(2), async {
+    timeout(WAIT_MAX, async {
         while !backend
             .events()
             .iter()
@@ -587,7 +633,7 @@ async fn given_a_batch_whose_target_lookup_fails_when_it_is_routed_should_report
 
     send(&shard, "r", Some(key("refused"))).await;
     send(&shard, "a", Some(Partitioning::partition_id(1))).await;
-    let failure = timeout(Duration::from_secs(2), failed.recv_async())
+    let failure = timeout(WAIT_MAX, failed.recv_async())
         .await
         .unwrap()
         .unwrap();
@@ -663,7 +709,7 @@ async fn given_merged_batches_whose_partition_is_gone_when_they_move_should_keep
     for payload in ["b", "c"] {
         send(&shard, payload, Some(key("a"))).await;
     }
-    sleep(Duration::from_millis(20)).await;
+    wait_for_asks(&backend, 3).await;
     backend.release(1);
     wait_for(&backend, "start p1 bc").await;
     backend.existing.store(1, Ordering::SeqCst);
@@ -693,7 +739,7 @@ async fn given_a_backend_that_names_the_missing_partition_again_when_a_batch_mov
     let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
 
     send(&shard, "k", Some(key("a"))).await;
-    let failure = timeout(Duration::from_secs(2), failed.recv_async())
+    let failure = timeout(WAIT_MAX, failed.recv_async())
         .await
         .unwrap()
         .unwrap();
@@ -721,7 +767,7 @@ async fn given_a_batch_whose_partition_is_gone_when_the_worker_stops_should_repo
     send(&shard, "k", Some(key("a"))).await;
     wait_for(&backend, "start p1 k").await;
     stop_tx.send(()).unwrap();
-    sleep(Duration::from_millis(20)).await;
+    wait_for_stop(&backend).await;
     backend.release(1);
     shard.handle.await.unwrap();
 
@@ -729,6 +775,152 @@ async fn given_a_batch_whose_partition_is_gone_when_the_worker_stops_should_repo
     assert_eq!(*failure.cause, missing_partition(1));
     assert_eq!(failure.messages[0].payload, Bytes::from_static(b"k"));
     assert_eq!(backend.events(), ["start p1 k", "missing p1 k"]);
+}
+
+/// The payloads and causes of the failures that a stopped worker reported.
+fn failures(failed: &flume::Receiver<ErrorCtx>) -> Vec<(Bytes, IggyError)> {
+    failed
+        .drain()
+        .map(|failure| (failure.messages[0].payload.clone(), *failure.cause))
+        .collect()
+}
+
+#[tokio::test]
+async fn given_batches_behind_a_refusing_partition_when_the_worker_stops_should_wait_for_one_refusal()
+ {
+    let mut backend = GatedBackend::new(2, &[0]);
+    backend.failing.insert(0, IggyError::TransientNotAccepted);
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+    for payload in ["a", "b", "c"] {
+        send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+    }
+    send(&shard, "x", Some(Partitioning::partition_id(1))).await;
+    wait_for(&backend, "end p1 x").await;
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(0);
+    timeout(WAIT_MAX, shard.handle)
+        .await
+        .expect("the batches behind the refusal need no write")
+        .unwrap();
+
+    let refused = |payload: &'static str| {
+        (
+            Bytes::from_static(payload.as_bytes()),
+            IggyError::TransientNotAccepted,
+        )
+    };
+    assert_eq!(failures(&failed), ["a", "b", "c"].map(refused));
+}
+
+#[tokio::test]
+async fn given_batches_behind_a_refusing_partition_when_only_the_retries_ended_should_report_them()
+{
+    let mut backend = GatedBackend::new(2, &[0]);
+    backend.failing.insert(0, IggyError::TransientNotAccepted);
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+    for payload in ["a", "b", "c"] {
+        send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+    }
+    wait_for_asks(&backend, 3).await;
+    backend.end_write_retries();
+    backend.release(0);
+
+    for payload in ["a", "b", "c"] {
+        let failure = timeout(WAIT_MAX, failed.recv_async())
+            .await
+            .expect("the batches behind the refusal need no write")
+            .unwrap();
+        assert_eq!(failure.messages[0].payload, payload.as_bytes());
+    }
+    stop(shard, &stop_tx).await;
+}
+
+#[tokio::test]
+async fn given_a_partition_with_an_unknown_outcome_when_the_worker_stops_should_write_balanced_batches_to_the_others()
+ {
+    let mut backend = GatedBackend::new(2, &[0, 1]);
+    backend.failing.insert(0, IggyError::OperationUncertain(7));
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+    for payload in ["a", "b", "c", "d"] {
+        send(&shard, payload, None).await;
+    }
+    send(&shard, "e", Some(Partitioning::partition_id(0))).await;
+    wait_for(&backend, "start p0 a").await;
+    wait_for(&backend, "start p1 b").await;
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(0);
+    wait_for(&backend, "failed p0 a").await;
+    backend.gates[&1].add_permits(3);
+    timeout(WAIT_MAX, shard.handle).await.unwrap().unwrap();
+
+    assert_eq!(
+        failures(&failed),
+        [
+            (Bytes::from_static(b"a"), IggyError::OperationUncertain(7)),
+            (Bytes::from_static(b"e"), IggyError::LaneBlocked(7)),
+        ]
+    );
+    for written in ["end p1 b", "end p1 c", "end p1 d"] {
+        assert!(backend.events().iter().any(|event| event == written));
+    }
+}
+
+#[tokio::test]
+async fn given_balanced_batches_when_every_partition_refuses_after_the_stop_should_report_them_all()
+{
+    let mut backend = GatedBackend::new(2, &[0, 1]);
+    backend.failing = HashMap::from([0, 1].map(|id| (id, IggyError::TransientNotAccepted)));
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+    for payload in ["a", "b", "c", "d", "e"] {
+        send(&shard, payload, None).await;
+    }
+    wait_for(&backend, "start p1 b").await;
+    stop_tx.send(()).unwrap();
+    wait_for_stop(&backend).await;
+    backend.release(0);
+    backend.release(1);
+    timeout(WAIT_MAX, shard.handle)
+        .await
+        .expect("no batch waits for a partition that refuses")
+        .unwrap();
+
+    let mut payloads: Vec<_> = failures(&failed)
+        .into_iter()
+        .map(|(payload, _)| payload)
+        .collect();
+    payloads.sort_unstable();
+    assert_eq!(payloads, ["a", "b", "c", "d", "e"]);
+}
+
+#[tokio::test]
+async fn given_batches_behind_a_refused_write_when_the_worker_runs_should_write_each() {
+    let mut backend = GatedBackend::new(1, &[0]);
+    backend.failing.insert(0, IggyError::TransientNotAccepted);
+    let backend = Arc::new(backend);
+    let (shard, stop_tx, _failed) = reporting_worker(&backend, 0);
+
+    for payload in ["a", "b"] {
+        send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+    }
+    backend.release(0);
+    wait_for(&backend, "start p0 b").await;
+    backend.release(0);
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        ["start p0 a", "failed p0 a", "start p0 b", "failed p0 b"]
+    );
 }
 
 #[tokio::test]
@@ -770,7 +962,7 @@ async fn given_one_slot_held_by_an_unanswered_partition_when_batches_for_others_
             "b",
             Some(Partitioning::partition_id(partition_id + 1)),
         );
-        timeout(Duration::from_secs(2), batch).await.unwrap();
+        timeout(WAIT_MAX, batch).await.unwrap();
     }
     let extra = send(&shard, "c", Some(Partitioning::partition_id(1)));
 
@@ -793,7 +985,7 @@ async fn given_batches_that_wait_for_a_slot_when_it_frees_should_merge_them() {
     for payload in ["b", "c"] {
         send(&shard, payload, Some(Partitioning::partition_id(1))).await;
     }
-    sleep(Duration::from_millis(20)).await;
+    wait_for_asks(&backend, 3).await;
     backend.release(0);
     stop(shard, &stop_tx).await;
 

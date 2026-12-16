@@ -970,3 +970,33 @@ fn background_builder(client: IggyRwLock<ClientWrapper>) -> IggyProducerBuilder 
     .partitioning(Partitioning::partition_id(0))
     .background(BackgroundConfig::builder().build())
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_idempotent_writes_of_many_workers_when_their_partition_refuses_at_the_stop_should_not_wait_for_each_other()
+ {
+    const WORKERS: usize = 5;
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(WORKERS * REFUSALS * 100),
+    );
+    let started = Instant::now();
+    producer.end_write_retries();
+
+    let writes = (0..WORKERS).map(|_| write(&producer, b"payload"));
+    let results = futures::future::join_all(writes).await;
+
+    for result in results {
+        assert_eq!(cause_of(result), IggyError::TransientNotAccepted);
+    }
+    assert!(
+        started.elapsed() <= 2 * OPERATION_TIMEOUT + Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}

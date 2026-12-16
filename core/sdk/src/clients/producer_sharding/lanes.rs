@@ -92,6 +92,9 @@ pub(super) struct Written {
 enum WriteEnd {
     /// The write is done, and its failure is reported.
     Done,
+    /// The write failed, its failure is reported, and the next write of the same start most
+    /// likely fails with the error here, after up to a whole operation deadline.
+    Refused(IggyError),
     /// The partition of the batches is gone, so nothing of them was written.
     Missing {
         batches: Vec<Numbered>,
@@ -213,7 +216,11 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         let target = match (target, &numbered.batch.missing) {
             // A write to another partition is a retry, and those ended. A send that picks the
             // partition itself would transform the messages again.
-            (Ok(target), Some(error)) if self.finishing || target == SendTarget::Unknown => {
+            (Ok(target), Some(error))
+                if self.finishing
+                    || self.core.write_retries_ended()
+                    || target == SendTarget::Unknown =>
+            {
                 Err(error.clone())
             }
             (target, _) => target,
@@ -231,13 +238,21 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
 
     async fn written(&mut self, written: Written) {
         let Written { topic, start, end } = written;
+        let retries_ended = self.finishing || self.core.write_retries_ended();
         let Some(lanes) = self.topics.get_mut(&topic) else {
             return;
         };
         match (start, end) {
             (_, WriteEnd::Done) => lanes.finish(start),
+            (_, WriteEnd::Refused(error)) => {
+                // One deadline each would add up to a shutdown that takes as many as batches wait.
+                if retries_ended {
+                    lanes.refuse(start, error);
+                }
+                lanes.finish(start);
+            }
             (Start::Partition(partition_id), WriteEnd::Missing { mut batches, error })
-                if !self.finishing
+                if !retries_ended
                     && batches
                         .iter()
                         .all(|numbered| numbered.batch.reroutes < MAX_REROUTES) =>
@@ -295,19 +310,26 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     /// Starts the first write in line, and returns the slot when none is left.
     fn start_next(&mut self, permit: Option<OwnedSemaphorePermit>) {
         while let Some((topic, start)) = self.ready.pop_front() {
-            let Some(batches) = self
-                .topics
-                .get_mut(&topic)
-                .and_then(|lanes| lanes.start(start, self.merge_bytes_max))
-            else {
+            let Some(lanes) = self.topics.get_mut(&topic) else {
                 continue;
             };
+            let Some(batches) = lanes.start(start, self.merge_bytes_max) else {
+                continue;
+            };
+            let refusal = lanes.refusal(start).cloned();
             self.queued -= batches.len();
             let core = Arc::clone(&self.core);
             let err_sender = self.err_sender.clone();
             self.writes.push(Box::pin(async move {
                 let _permit = permit;
-                let end = write(&*core, batches, start, &err_sender).await;
+                let end = if let Some(error) = refusal {
+                    for numbered in batches {
+                        report_unsent(error.clone(), numbered.batch, &err_sender).await;
+                    }
+                    WriteEnd::Done
+                } else {
+                    write(&*core, batches, start, &err_sender).await
+                };
                 Written { topic, start, end }
             }));
             return;
@@ -400,8 +422,9 @@ async fn write<C: ProducerCoreBackend>(
     match result {
         Ok(_) => WriteEnd::Done,
         Err(PartitionSendError::Failed(error)) => {
+            let next = next_failure(&error);
             report_failure(error, &first.inner, err_sender).await;
-            WriteEnd::Done
+            next.map_or(WriteEnd::Done, WriteEnd::Refused)
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
@@ -413,6 +436,35 @@ async fn write<C: ProducerCoreBackend>(
             WriteEnd::Missing { batches, error }
         }
     }
+}
+
+/// What a write right after one that failed with `error` fails with, or `None` when the failure
+/// says nothing about the next write.
+fn next_failure(error: &IggyError) -> Option<IggyError> {
+    let IggyError::ProducerSendFailed {
+        cause,
+        stream_name,
+        topic_name,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let cause = if **cause == IggyError::TransientNotAccepted {
+        IggyError::TransientNotAccepted
+    } else if let IggyError::OperationUncertain(op) | IggyError::LaneBlocked(op) = **cause {
+        IggyError::LaneBlocked(op)
+    } else {
+        return None;
+    };
+    Some(IggyError::ProducerSendFailed {
+        cause: Box::new(cause),
+        failed: Arc::default(),
+        uncertain: 0,
+        committed: Arc::default(),
+        stream_name: stream_name.clone(),
+        topic_name: topic_name.clone(),
+    })
 }
 
 /// Reports a batch that no request carried. The backend never saw its messages fail, so `error`
