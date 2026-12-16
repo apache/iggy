@@ -33,6 +33,10 @@
 //! off at the loss answered no recent probe, and returns as before, and so
 //! does one that goes silent before it answers ready again.
 //!
+//! A coordinator notes no loss until the reports of its view came round once.
+//! It did not see the grants of the coordinator before it, and may remember
+//! views from an earlier time in that role.
+//!
 //! The coordinator judges its own node by the losses that the partition shards
 //! of the node note, since a peer can report the view change before they see it.
 
@@ -152,6 +156,9 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
+        if self.reports_stale_before(&state, now).is_none() {
+            return;
+        }
         let members = consensus.members();
         let own = members.node(consensus.replica());
         for report in views {

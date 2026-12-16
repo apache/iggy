@@ -1401,11 +1401,7 @@ where
                 state.next_quorum_scan = now + PROBE_INTERVAL;
             }
             let streams = metadata.mux_stm.streams();
-            // Reports from before this view came through the last metadata
-            // primary, so they get as long as this view's own to come round.
-            let stale_before = now
-                .checked_sub(report_stale_after(streams.partition_status_count()))
-                .filter(|cutoff| *cutoff >= state.view_since);
+            let stale_before = self.reports_stale_before(state, now);
             let PrimaryRebalance {
                 replication,
                 replication_pass,
@@ -1421,6 +1417,24 @@ where
                 *replication = counts;
             }
         }
+    }
+
+    /// The time before which a partition report counts as stale, or `None`
+    /// while the reports of this view may not have come round once. Those from
+    /// before it came through the last metadata primary.
+    pub(super) fn reports_stale_before(
+        &self,
+        state: &PrimaryRebalance,
+        now: Instant,
+    ) -> Option<Instant> {
+        let reports = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .partition_status_count();
+        now.checked_sub(report_stale_after(reports))
+            .filter(|cutoff| *cutoff >= state.view_since)
     }
 
     /// Drop the moves whose planned view ended or whose phase timed out, and

@@ -52,10 +52,13 @@ fn answer(shard: &TestShard, node: u8, sent_at: Instant, ready: bool) {
     peer.live_at = Some(sent_at);
 }
 
-/// A coordinator whose peers all answered a probe just now.
+/// A coordinator whose peers all answered a probe just now, and whose view
+/// is old enough for every report to have come round.
 fn coordinator_with_live_peers() -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = coordinator_with_primaries_on_source(PARTITIONS);
     let now = shard.bus.monotonic_now();
+    shard.primary_rebalance.borrow_mut().view_since =
+        now.checked_sub(report_stale_after(PARTITIONS)).unwrap();
     for node in 0..REPLICAS {
         answer(&shard, node, now.checked_sub(PROBE_INTERVAL).unwrap(), true);
     }
@@ -302,6 +305,24 @@ async fn given_a_node_that_answered_no_recent_probe_when_it_loses_a_primary_shou
     report_view(&shard, 0, 0, VIEW_OF_NODE_0);
 
     assert_eq!(lost_primaries(&shard), NONE);
+}
+
+/// A coordinator did not see the grants of the one before it, so a view that
+/// ended before its reports came round proves no loss.
+#[compio::test]
+async fn given_a_new_coordinator_when_a_primary_leaves_a_node_should_note_the_loss_only_after_its_reports_came_round()
+ {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let view_since = shard.bus.monotonic_now();
+    shard.primary_rebalance.borrow_mut().view_since = view_since;
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), NONE);
+
+    let came_round = view_since + report_stale_after(PARTITIONS);
+    shard.bus.now.set(Some(came_round));
+    answer(&shard, SOURCE, came_round, true);
+    report_view(&shard, 1, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
 }
 
 #[compio::test]
