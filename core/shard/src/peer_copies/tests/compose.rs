@@ -693,6 +693,42 @@ fn given_a_version_that_waits_when_its_pass_is_cancelled_should_count_every_join
     }
 }
 
+/// The shadow committed the merge, and read a manifest that trims the merged
+/// segment before the copy held it.
+#[test]
+fn given_a_trim_of_a_merged_segment_that_is_not_committed_when_passing_should_keep_its_sources() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let sources = &segments[..2];
+    for trim_commits in [true, false] {
+        let (peer, merged) = peer_with_merge(&segments, sources);
+        let own = joining_bucket();
+        let first = copied(&own, &peer, &segments);
+        let committed = listing(vec![merged, segment(20, 29)]);
+        let trimmed = manifest(Some(19), &[(20, 29)]);
+
+        let waits = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&first, trimmed.clone(), 10 * HOUR + 1)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(waits.error, None);
+        assert_eq!(queued(&waits), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, &segments)));
+
+        let next = if trim_commits { trimmed } else { committed };
+        let after = Pass::after(&waits, next.clone(), 10 * HOUR + 2).run(&own, Some(&peer));
+
+        assert_eq!(after.error, None);
+        assert_eq!(after.composed_segments, usize::from(!trim_commits));
+        assert_eq!(queued(&after), keys_of(sources));
+        assert_eq!(
+            own.manifest().map(|manifest| manifest.segments),
+            Some(next.segments)
+        );
+    }
+}
+
 /// The node stops serving the peer once the `.index` is copied.
 #[test]
 fn given_a_peer_the_node_stops_serving_when_a_merged_segment_joins_should_join_and_list_it() {

@@ -659,7 +659,9 @@ bytes are checked again before the key of the merged `.log` gets them. When they
 keeps what it held, and the node copies the merged segment from the peer's bucket. The sources
 stay in the copy until the shadow partition committed the manifest that replaces them and the
 merged segment is stored, built or copied. One copy manifest version then lists it in their
-place. Their objects are deleted an hour later, as any trimmed segment's.
+place. When the peer trims the merged segment before that, the sources leave the copy once the
+shadow partition committed the trim. Their objects are deleted an hour later, as any trimmed
+segment's.
 
 A build that the store refuses, a source the copy lacks, or sources that do not add up make the
 node copy the merged segment from the peer's bucket, as any new segment, and count it in

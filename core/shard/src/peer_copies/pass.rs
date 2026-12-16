@@ -40,7 +40,8 @@
 //!    sweep of removed copies finds the copy by its manifest. A segment that
 //!    overlaps one the copy lists waits until that one is retired. A merged
 //!    segment is listed in one version in the place of the retired segments
-//!    that the peer merged into it, which stay listed until then.
+//!    that the peer merged into it, which stay listed until then, or until
+//!    the partition committed the trim of the merged one.
 //! 5. An object that waited out the grace, that no listed segment names and
 //!    whose segment is retired is deleted, once the current version is read
 //!    back as the one this pass holds. Another primary may still be passing,
@@ -1285,28 +1286,11 @@ impl CopyPass {
         })
     }
 
-    /// The wanted segment that the peer merged `segment` into, one that
-    /// `held` lists and the peer retired.
-    fn merged_into(
-        &self,
-        held: &PartitionManifest,
-        segment: &ManifestSegment,
-    ) -> Option<&ManifestSegment> {
-        // Keyed by the first offset alone, a merged segment and its first
-        // source share their keys.
-        if !held.segments_keyed_by_both_offsets || !self.wanted.segments_keyed_by_both_offsets {
-            return None;
-        }
-        let wanted = &self.wanted.segments;
-        let after = wanted.partition_point(|wanted| wanted.start_offset <= segment.start_offset);
-        wanted[..after].last().filter(|merged| {
-            merged.end_offset >= segment.end_offset && bounds(merged) != bounds(segment)
-        })
-    }
-
     /// Store a copy manifest without the retired segments, but for the ones
-    /// that the peer merged into a wanted one, which takes their place once
-    /// it is copied, and queue their objects.
+    /// that the peer merged into a wanted or a committed one, and queue their
+    /// objects. A wanted merged segment takes their place once it is copied.
+    /// A committed one that is wanted no more keeps them until the trim of it
+    /// commits, which it may never do.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
@@ -1326,7 +1310,11 @@ impl CopyPass {
         let dropped: Vec<ManifestSegment> = unlisted
             .into_iter()
             .filter(|segment| covers(committed, segment.end_offset))
-            .filter(|segment| self.merged_into(held, segment).is_none())
+            .filter(|segment| {
+                [&self.wanted, committed]
+                    .iter()
+                    .all(|peer| merged_into(peer, held, segment).is_none())
+            })
             .copied()
             .collect();
         if dropped.is_empty() {
@@ -1520,9 +1508,9 @@ impl CopyPass {
     /// of the segments of `held` that it overlaps: the peer merged them all
     /// into it, and retired them.
     fn replaces_retired(&self, held: &PartitionManifest, segment: &ManifestSegment) -> bool {
-        overlapping(&held.segments, segment)
-            .iter()
-            .all(|listed| self.retires(listed) && self.merged_into(held, listed) == Some(segment))
+        overlapping(&held.segments, segment).iter().all(|listed| {
+            self.retires(listed) && merged_into(&self.wanted, held, listed) == Some(segment)
+        })
     }
 
     /// Copy the segment of `attempt`, and join its `.log` from the copy
@@ -1583,7 +1571,7 @@ impl CopyPass {
         let to = self.copy_key(&self.wanted, segment, SegmentObject::Log);
         let gate = halt.gate(None);
         let compose = own.compose(
-            &joined,
+            joined,
             &to,
             segment.size,
             segment.crc32c,
@@ -2241,6 +2229,26 @@ impl MergedFrom {
         }
         Self::Sources(inside.to_vec())
     }
+}
+
+/// The segment of `peer` that the peer merged `segment` into, one that
+/// `held` lists and the peer retired.
+fn merged_into<'a>(
+    peer: &'a PartitionManifest,
+    held: &PartitionManifest,
+    segment: &ManifestSegment,
+) -> Option<&'a ManifestSegment> {
+    // Keyed by the first offset alone, a merged segment and its first source
+    // share their keys.
+    if !held.segments_keyed_by_both_offsets || !peer.segments_keyed_by_both_offsets {
+        return None;
+    }
+    let after = peer
+        .segments
+        .partition_point(|listed| listed.start_offset <= segment.start_offset);
+    peer.segments[..after].last().filter(|merged| {
+        merged.end_offset >= segment.end_offset && bounds(merged) != bounds(segment)
+    })
 }
 
 /// The segments of `listed`, in offset order, that share an offset with
