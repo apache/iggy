@@ -211,6 +211,58 @@ async fn given_a_short_final_read_when_joining_the_first_block_should_return_its
 }
 
 #[compio::test]
+async fn given_a_forgotten_block_when_retried_should_retire_only_the_original_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    if !direct_test_supported(dir.path()).await {
+        return;
+    }
+    let path = dir.path().join("segment.log");
+    let length = DISK_POLL_CHUNK_MAX + BLOCK;
+    fs::write(&path, object(length)).unwrap();
+    let cache = ReadCache::new(settings(CACHE_BYTES, 0));
+    let segment = LocalSegment::new(LocalSegmentId::next(), length, true);
+    let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
+    let owner = ReadOwner {
+        store: OWN_STORE,
+        prefix: source().key.prefix,
+    };
+    let object = segment.object();
+    let fetched = Fetched::Blocks(0..length / BLOCK);
+    let mut senders = Vec::new();
+    for key in fetched.keys(object, BLOCK) {
+        let (done, awaited) = oneshot::channel();
+        let _: Option<BlockFetch> = cache.fetching.borrow_mut().insert(key, awaited.shared());
+        senders.push(done);
+    }
+    let flight = Flight {
+        cache: Rc::clone(&cache),
+        kind: FetchKind::Demand,
+        reading: cache.reading(owner, &PartitionReadSettings::SHARD).unwrap(),
+        object,
+        fetched,
+    };
+    let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
+    let mut senders = senders.into_iter();
+    let mut pending = Box::pin(flight.fetch_local(LocalSource::Open(disk), &mut senders));
+    let key = object.block(0, BLOCK);
+    loop {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        if cache.cache.borrow().holds(&key) {
+            break;
+        }
+        settle().await;
+    }
+    file.forget(0, 1);
+    assert!(!cache.fetching.borrow().contains_key(&key));
+    let mut retry = Box::pin(file.read_range(0, 1));
+    assert!(futures::poll!(retry.as_mut()).is_pending());
+    drop(pending);
+    assert_eq!(cache.fetching.borrow().len(), 1);
+    assert!(cache.fetching.borrow().contains_key(&key));
+    assert_eq!(retry.await.unwrap().as_slice(), expected(0..1));
+}
+
+#[compio::test]
 async fn zero_cache_still_bounds_device_reads_and_keeps_no_blocks() {
     let dir = tempfile::tempdir().unwrap();
     if !direct_test_supported(dir.path()).await {
@@ -560,19 +612,23 @@ fn given_two_local_readers_when_the_partition_has_two_ahead_slots_should_share_t
             LocalSegment::new(LocalSegmentId::next(), 64 * PAGE, true).object(),
         )
     });
-    for block in 0..8 {
-        for (reader, object) in streams {
-            let range = block * PAGE..(block + 1) * PAGE;
-            let window = cache.look_up(
-                object,
-                block..=block,
-                &range,
-                Some(block),
-                reader,
-                |_, _| {},
-            );
-            if block >= 2 {
-                assert_eq!(window, if reader.owner == owner { 1 } else { 2 });
+    for (start, repeats) in [(0, 1), (8, 2)] {
+        for first in (start..start + 8).step_by(repeats) {
+            for (reader, object) in streams {
+                for block in first..first + repeats as u64 {
+                    let range = block * PAGE..(block + 1) * PAGE;
+                    let window = cache.look_up(
+                        object,
+                        block..=block,
+                        &range,
+                        Some(block),
+                        reader,
+                        |_, _| {},
+                    );
+                    if block >= 2 {
+                        assert_eq!(window, if reader.owner == owner { 1 } else { 2 });
+                    }
+                }
             }
         }
     }

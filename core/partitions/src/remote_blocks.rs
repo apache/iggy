@@ -584,7 +584,7 @@ impl ReadCache {
         mut found: impl FnMut(u64, Option<Bytes>),
     ) -> u64 {
         let mut readers = self.readers.borrow_mut();
-        let (follows, partition_streams) =
+        let (follows, partition_round) =
             readers.follow(reading.owner, object.stable(), range, poll_offset);
         let first = *blocks.start();
         // The reader's last read counted these. Counted again, every block
@@ -654,14 +654,14 @@ impl ReadCache {
                 follows.and_then(|last_read| last_read.window).unwrap_or(0),
                 reading.ahead_blocks,
             );
-            if object.is_local() && readers.local_streams > 1 {
-                let per_reader = |bytes: usize, streams| {
-                    (bytes / AHEAD_SHARE) as u64 / self.block_bytes / streams
+            if object.is_local() && readers.local.peak.max(partition_round.peak) > 1 {
+                let per_reader = |bytes: usize, streams: u64| {
+                    (bytes / AHEAD_SHARE) as u64 / self.block_bytes / streams.max(1)
                 };
-                let shard = per_reader(cache.budget(), readers.local_streams);
+                let shard = per_reader(cache.budget(), readers.local.peak);
                 let partition = cache
                     .limit(&reading.owner)
-                    .map_or(shard, |bytes| per_reader(bytes, partition_streams));
+                    .map_or(shard, |bytes| per_reader(bytes, partition_round.peak));
                 wanted.min(shard).min(partition)
             } else {
                 wanted
@@ -669,6 +669,7 @@ impl ReadCache {
         });
         readers.record(Expectation {
             owner: reading.owner,
+            partition_round,
             object: object.stable(),
             read: range.clone(),
             poll_offset,
@@ -1442,6 +1443,7 @@ impl ReadCache {
             };
             self.readers.borrow_mut().record(Expectation {
                 owner: reading.owner,
+                partition_round: ReaderRound::default(),
                 object: following.stable(),
                 read: 0..0,
                 poll_offset,
@@ -2054,6 +2056,7 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 struct Expectation {
     owner: ReadOwner,
+    partition_round: ReaderRound,
     object: ObjectId,
     read: Range<u64>,
     /// The offset that the poll which read was to read next, when it knew
@@ -2092,8 +2095,25 @@ impl Expectation {
 #[derive(Default)]
 struct Readers {
     expected: VecDeque<Expectation>,
-    local_streams: u64,
-    local_reads_left: u64,
+    local: ReaderRound,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReaderRound {
+    peak: u64,
+    left: u64,
+}
+
+impl ReaderRound {
+    // Hold the peak for one round so a change of order cannot expand
+    // every window at once. Idle readers then age out.
+    const fn observe(&mut self, readers: u64) {
+        if readers >= self.peak || self.left == 0 {
+            self.peak = readers;
+            self.left = readers;
+        }
+        self.left -= 1;
+    }
 }
 
 impl Readers {
@@ -2105,12 +2125,21 @@ impl Readers {
         object: ObjectId,
         read: &Range<u64>,
         poll_offset: Option<u64>,
-    ) -> (Option<Expectation>, u64) {
+    ) -> (Option<Expectation>, ReaderRound) {
         // Count only local streams that advanced since this reader's last
         // read. A marker for the next segment is still the same reader.
         let mut readers = 1;
         let mut partition_streams = 1;
-        let Some(at) = self.expected.iter().rposition(|expectation| {
+        let mut partition = ReaderRound::default();
+        let at = self.expected.iter().rposition(|expectation| {
+            if object.is_local()
+                && partition.peak == 0
+                && expectation.owner == owner
+                && expectation.object.is_local()
+                && !expectation.read.is_empty()
+            {
+                partition = expectation.partition_round;
+            }
             if expectation.continued_by(object, read, poll_offset) {
                 return true;
             }
@@ -2123,19 +2152,12 @@ impl Readers {
                 partition_streams += u64::from(expectation.owner == owner);
             }
             false
-        }) else {
-            return (None, 1);
-        };
-        if object.is_local() {
-            // Hold the peak for one round so a change of order cannot
-            // expand every window at once. Idle readers then age out.
-            if readers >= self.local_streams || self.local_reads_left == 0 {
-                self.local_streams = readers;
-                self.local_reads_left = readers;
-            }
-            self.local_reads_left -= 1;
+        });
+        if object.is_local() && at.is_some() {
+            self.local.observe(readers);
+            partition.observe(partition_streams);
         }
-        (self.expected.remove(at), partition_streams)
+        (at.and_then(|index| self.expected.remove(index)), partition)
     }
 
     fn record(&mut self, expectation: Expectation) {

@@ -245,7 +245,7 @@ impl LocalFile {
 
 impl Flight {
     pub(super) async fn fetch_local(
-        self,
+        mut self,
         source: LocalSource,
         senders: &mut impl Iterator<Item = BlockSender>,
     ) -> Result<(), DiskFault> {
@@ -294,6 +294,16 @@ impl Flight {
             };
             let missing_range = self.object.bytes_of(&missing, block_bytes);
             let blocks = read_blocks(&file, missing_range, block_bytes).await?;
+            if self.kind == FetchKind::Demand {
+                let mut fetching = self.cache.fetching.borrow_mut();
+                for index in missing.clone() {
+                    let _: Option<super::BlockFetch> =
+                        fetching.remove(&self.object.block(index, block_bytes));
+                }
+                // A failed checksum can start a replacement read before this
+                // flight ends. Drop must only retire the unfinished suffix.
+                self.fetched = super::Fetched::Blocks(remaining.clone());
+            }
             self.cache.keep(
                 self.kind,
                 &self.reading,
