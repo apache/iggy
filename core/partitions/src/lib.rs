@@ -86,7 +86,7 @@ mod remote_blocks;
 pub(crate) use remote_blocks::PartitionLeft;
 pub use remote_blocks::{
     FRESH_CACHE_BYTES, LIMIT_BLOCKS_MIN, OWN_STORE, PartitionReadSettings, READ_AHEAD_START_BLOCKS,
-    ReadCache, ReadCacheSettings, ReadGate, RemoteReadMetrics, StoreSlot,
+    READ_AHEAD_WAIT_MAX, ReadCache, ReadCacheSettings, ReadGate, RemoteReadMetrics, StoreSlot,
 };
 mod remote_segments;
 pub use remote_segments::{ExecutorObjects, RemoteObjects, RemoteRange, RemoteSegments};

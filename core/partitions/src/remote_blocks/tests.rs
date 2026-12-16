@@ -1199,6 +1199,130 @@ async fn given_readahead_that_fails_when_a_read_waits_for_it_should_fetch_its_bl
     );
 }
 
+/// The store may take far longer than a poll can wait before it fails a GET,
+/// and every poll of its blocks would wait for it.
+#[compio::test]
+async fn given_readahead_that_stalls_when_reads_need_its_blocks_should_fetch_them_after_a_bounded_wait()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let _never = ahead.close();
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK - 1..3 * BLOCK;
+    let mut waiting = Box::pin(read_of(&remote, &source, range.clone()));
+    settle().await;
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let first = compio::time::timeout(2 * READ_AHEAD_WAIT_MAX, waiting).await;
+    assert_eq!(first.expect("a bounded wait"), Ok(expected(range)));
+
+    let next_range = 3 * BLOCK - 1..4 * BLOCK;
+    let next = compio::time::timeout(
+        READ_AHEAD_WAIT_MAX / 2,
+        read_of(&remote, &source, next_range.clone()),
+    )
+    .await;
+    assert_eq!(next.expect("no second wait"), Ok(expected(next_range)));
+    assert_eq!(
+        store.asked()[2..],
+        [(2 * BLOCK, 3 * BLOCK), (3 * BLOCK, 4 * BLOCK)]
+    );
+}
+
+/// Readahead whose GET of block 2 fails once `fails` opens, and whose GET of
+/// block 3 answers once `answers` does. No other GET ends.
+struct FailsOneBlock {
+    object: Bytes,
+    fails: Shared<oneshot::Receiver<()>>,
+    answers: Shared<oneshot::Receiver<()>>,
+}
+
+impl RemoteObjects for FailsOneBlock {
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        async move {
+            match range.start / BLOCK {
+                2 => {
+                    let _ = self.fails.clone().await;
+                    Err(ObjectStoreError::Transport("refused".to_owned()))
+                }
+                3 => {
+                    let _ = self.answers.clone().await;
+                    let bounds =
+                        usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
+                    Ok(ObjectRange {
+                        bytes: self.object.slice(bounds),
+                        etag: String::new(),
+                        size: self.object.len() as u64,
+                    })
+                }
+                _ => future::pending().await,
+            }
+        }
+        .boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_failed_readahead_when_another_read_cached_its_block_meanwhile_should_not_fetch_it_again()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let (fail, fails) = oneshot::channel();
+    let (answer, answers) = oneshot::channel();
+    let remote = remote_with(
+        &store,
+        Rc::new(FailsOneBlock {
+            object: object(LONG),
+            fails: fails.shared(),
+            answers: answers.shared(),
+        }),
+        ReadCacheSettings {
+            read_ahead_fetch_bytes: BLOCK,
+            ..settings(CACHE_BYTES, READ_AHEAD)
+        },
+    );
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    let both = 2 * BLOCK..4 * BLOCK;
+    let mut slow = Box::pin(read_of(&remote, &source, both.clone()));
+    assert!(futures::poll!(slow.as_mut()).is_pending());
+    fail.send(()).unwrap();
+    settle().await;
+    let fast = 2 * BLOCK..2 * BLOCK + 10;
+    assert_eq!(
+        read_of(&remote, &source, fast.clone()).await,
+        Ok(expected(fast))
+    );
+    assert!(futures::poll!(slow.as_mut()).is_pending());
+    answer.send(()).unwrap();
+
+    assert_eq!(slow.await, Ok(expected(both)));
+    assert_eq!(
+        store.asked(),
+        [(0, BLOCK), (BLOCK, 2 * BLOCK), (2 * BLOCK, 3 * BLOCK)]
+    );
+}
+
 /// A block that a read waited for is read, so its next read is a return
 /// and not the first read of readahead.
 #[compio::test]
