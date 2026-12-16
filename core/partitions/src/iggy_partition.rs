@@ -461,9 +461,8 @@ where
     truncated_since_scan: Cell<bool>,
     offset_reservations_scan_state: Option<(u64, u64, u64, Option<u64>)>,
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
-    /// Shared by the partitions of a shard. Set when a fence publishes, so the
-    /// pump wakes the reconciler that reports it to metadata.
-    fence_published: Rc<Cell<bool>>,
+    /// Shared by the partitions of a shard.
+    commit_signals: Rc<crate::types::CommitSignals>,
     consumer_offset_dirs_dirty: [Cell<bool>; ConsumerKind::COUNT],
     /// Latest operation of each kind in the current commit walk. Even a covered
     /// store depends on an earlier unsynced directory entry of its kind.

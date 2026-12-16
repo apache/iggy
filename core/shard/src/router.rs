@@ -752,7 +752,10 @@ where
         // revocation wakes the reconciler each tick. A published
         // fence wakes it once, and retries of an unpublished one
         // stay on its periodic pass.
-        let fence_published = self.plane.partitions().take_fence_published();
+        let partitions = self.plane.partitions();
+        self.metrics
+            .record_retirement_debts_paid(partitions.take_retirement_debts_paid());
+        let fence_published = partitions.take_fence_published();
         let streams = self.plane.metadata().mux_stm.streams();
         if fence_published || streams.has_pending_revocations() {
             let _: bool = self.dispatch_metadata_commit_tick();

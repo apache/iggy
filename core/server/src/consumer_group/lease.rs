@@ -162,9 +162,6 @@ pub(super) struct RetirementDebts {
     pub(super) unpaid: BTreeMap<IggyNamespace, (u64, u64)>,
     /// Debts confirmed paid, so a rescan does not visit them again.
     pub(super) paid: BTreeMap<IggyNamespace, (u64, u64)>,
-    /// The debt of the last payment this node submitted for a namespace, until
-    /// a sweep finds that debt settled.
-    pub(super) submitted: BTreeMap<IggyNamespace, (u64, u64)>,
     pub(super) cursor: Option<IggyNamespace>,
 }
 
