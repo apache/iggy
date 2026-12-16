@@ -450,16 +450,19 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
+        admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let request =
             TierJobRequest::new(TierJobClass::Upload, token.clone()).with_bytes(body.len());
         let key = key.to_owned();
+        let admits = Rc::clone(admits);
         let options = PutOptions {
             crc32c,
             ..PutOptions::default()
         };
         let job = self.executor.submit(request, move |store| async move {
+            admits()?;
             ObjectStore::put(&*store, &key, body, &options)
                 .await
                 .map(drop)

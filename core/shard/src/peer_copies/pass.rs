@@ -64,18 +64,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::channel::oneshot;
-use futures::future::{self, FutureExt, LocalBoxFuture};
+use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use iggy_object_store::{
     CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ManifestWriter,
     ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
-    TierScopeToken, copies_unsupported,
+    TierScope, TierScopeToken, copies_unsupported,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -105,12 +106,14 @@ pub trait PeerCopyStore {
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
 
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
-    /// when that is given.
+    /// when that is given, if `admits` still says so when the put starts,
+    /// which can be long after it queued.
     fn put<'a>(
         &'a self,
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
+        admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>>;
 
@@ -846,8 +849,9 @@ impl CopyPass {
     /// first and those that failed before last. Each is listed once its
     /// objects are stored, in one version with the copies that ended while
     /// the version before was stored. A segment whose copy fails leaves the
-    /// others to go on. Once a version cannot be stored, no copy starts
-    /// another object, and the pass waits for the copies in flight.
+    /// others to go on. Once a version cannot be stored, no copy sends
+    /// another request, and the pass waits for the requests in flight, which
+    /// count as store writes of the node until they end.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
@@ -893,14 +897,14 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
-        let halted = Cell::new(false);
-        let halted = &halted;
+        let halt = Halt::default();
+        let halt = &halt;
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
             .map(|segment| async move {
                 let mut copied = CopiedSegment::default();
                 let result = self
-                    .copy_segment(own, peer, segment, &mut copied, halted, token)
+                    .copy_segment(own, peer, segment, &mut copied, halt, token)
                     .await;
                 (segment, copied, result)
             })
@@ -938,7 +942,7 @@ impl CopyPass {
                 && let Err(error) = self.list_copied(own, &stored, outcome, token).await
             {
                 stopped = Some(error);
-                halted.set(true);
+                halt.set();
             }
             if stopped.is_some() {
                 // A write that failed may have stored the version, or another
@@ -985,20 +989,19 @@ impl CopyPass {
     }
 
     /// Copy the `.index` and then the `.log` of `segment`, counting what it
-    /// did in `copied`, and copy no further object once `halted` is set.
+    /// did in `copied`, until `halt` is set.
     async fn copy_segment(
         &self,
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         segment: &ManifestSegment,
         copied: &mut CopiedSegment,
-        halted: &Cell<bool>,
+        halt: &Halt,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
-        let index_size = peer
-            .objects()
-            .head(&index_key)
+        let index_size = halt
+            .or_wait(peer.objects().head(&index_key))
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
             .size;
@@ -1010,8 +1013,8 @@ impl CopyPass {
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
         for (segment_object, size, crc32c) in objects {
-            if halted.get() {
-                return Err("the pass stopped".to_owned());
+            if halt.is_set() {
+                return Err(halted().to_string());
             }
             let from = self.peer_key(segment, segment_object);
             let to = self.copy_key(&self.wanted, segment, segment_object);
@@ -1023,7 +1026,7 @@ impl CopyPass {
             };
             // A copy that fails may have stored its object.
             copied.sent = true;
-            self.copy_object(own, peer, &copied_key, &mut claim, copied, token)
+            self.copy_object(own, peer, &copied_key, &mut claim, copied, halt, token)
                 .await?;
             copied.bytes += size;
         }
@@ -1034,6 +1037,10 @@ impl CopyPass {
     /// streamed through this node otherwise. `claim` holds the right to
     /// probe that an earlier object of the segment took, and keeps it until
     /// a copy with a CRC32C settles the probe.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a struct of them would live for this one call"
+    )]
     async fn copy_object<'s>(
         &'s self,
         own: &dyn PeerCopyStore,
@@ -1041,15 +1048,19 @@ impl CopyPass {
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
         copied: &mut CopiedSegment,
+        halt: &Halt,
         token: &TierScopeToken,
     ) -> Result<(), String> {
+        let failed = |error| format!("copying {} failed: {error}", object.from);
         let fallback = match &self.server_side {
             ServerSideCopy::Skip(fallback) => *fallback,
             ServerSideCopy::Try(side) => {
                 let answer = if claim.is_some() {
                     ProbeAnswer::Copy(None)
                 } else {
-                    side.probe.ask(self.now).await
+                    halt.or_wait(side.probe.ask(self.now).map(Ok))
+                        .await
+                        .map_err(failed)?
                 };
                 match answer {
                     ProbeAnswer::Stream(fallback) => fallback,
@@ -1057,7 +1068,7 @@ impl CopyPass {
                         if claimed.is_some() {
                             *claim = claimed;
                         }
-                        match self.copy_inside(own, side, object, token).await? {
+                        match self.copy_inside(own, side, object, halt, token).await? {
                             None => {
                                 if object.crc32c.is_some() {
                                     side.probe.copies();
@@ -1083,14 +1094,13 @@ impl CopyPass {
                 }
             }
         };
-        let reads = peer
-            .hold(token)
-            .await
-            .map_err(|error| format!("copying {} failed: {error}", object.from))?;
+        // Inside the wait, so a halted pass asks for no slot.
+        let held = async { peer.hold(token).await };
+        let reads = halt.or_wait(held).await.map_err(failed)?;
         let body = streamed(reads, object.from.to_owned(), object.size);
-        own.put(object.to, body, object.crc32c, token)
-            .await
-            .map_err(|error| format!("copying {} failed: {error}", object.from))?;
+        let gate = halt.gate(None);
+        let put = own.put(object.to, body, object.crc32c, &gate.admits, token);
+        halt.or_start(&gate, put).await.map_err(failed)?;
         copied.streamed.push(fallback);
         Ok(())
     }
@@ -1102,19 +1112,19 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         side: &ServerSide,
         object: &CopiedKey<'_>,
+        halt: &Halt,
         token: &TierScopeToken,
     ) -> Result<Option<CopyFallback>, String> {
-        let copied = match own
-            .copy(
-                &side.source,
-                object.from,
-                object.to,
-                object.size,
-                &side.admits,
-                token,
-            )
-            .await
-        {
+        let gate = halt.gate(Some(&side.admits));
+        let copy = own.copy(
+            &side.source,
+            object.from,
+            object.to,
+            object.size,
+            &gate.admits,
+            token,
+        );
+        let copied = match halt.or_start(&gate, copy).await {
             Ok(copied) => copied,
             Err(error) => {
                 return CopyFallback::of(&error).map(Some).ok_or_else(|| {
@@ -1374,6 +1384,78 @@ impl CopyPass {
             })
             .collect()
     }
+}
+
+/// Stops the copies of a pass once it is set or dropped: none of them sends
+/// another request, and the ones that wait for a slot give up.
+#[derive(Default)]
+struct Halt(TierScope);
+
+/// What a job of a copy asks before each request, so one that still queues
+/// when its pass halts sends none.
+struct JobGate {
+    admits: PeerAdmits,
+    started: Rc<Cell<bool>>,
+}
+
+impl Halt {
+    fn set(&self) {
+        self.0.cancel();
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// A gate that also asks `admits`.
+    fn gate(&self, admits: Option<&PeerAdmits>) -> JobGate {
+        let halt = self.0.token();
+        let admits = admits.map(Rc::clone);
+        let started = Rc::new(Cell::new(false));
+        let starts = Rc::clone(&started);
+        JobGate {
+            admits: Rc::new(move || {
+                if halt.is_cancelled() {
+                    return Err(halted());
+                }
+                admits.as_ref().map_or(Ok(()), |admits| admits())?;
+                starts.set(true);
+                Ok(())
+            }),
+            started,
+        }
+    }
+
+    /// The output of `wait`, which writes nothing, unless the pass halts
+    /// first.
+    async fn or_wait<T>(
+        &self,
+        wait: impl Future<Output = Result<T, ObjectStoreError>>,
+    ) -> Result<T, ObjectStoreError> {
+        self.0
+            .token()
+            .run_until_cancelled(wait)
+            .await
+            .unwrap_or_else(|_| Err(halted()))
+    }
+
+    /// The output of `job`, which asks `gate`, unless the pass halts before
+    /// the job starts.
+    async fn or_start<T>(
+        &self,
+        gate: &JobGate,
+        job: LocalBoxFuture<'_, Result<T, ObjectStoreError>>,
+    ) -> Result<T, ObjectStoreError> {
+        match future::select(self.0.token().cancelled(), job).await {
+            Either::Left(((), job)) if gate.started.get() => job.await,
+            Either::Left(_) => Err(halted()),
+            Either::Right((output, _)) => output,
+        }
+    }
+}
+
+fn halted() -> ObjectStoreError {
+    ObjectStoreError::Unavailable("the pass stopped".to_owned())
 }
 
 /// What the copy of one segment did, for the outcome of its pass.

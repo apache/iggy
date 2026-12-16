@@ -1,0 +1,195 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Copies whose pass halts, or waits for a version, while they run.
+
+use super::*;
+
+/// Poll `future` until it ends, at most as often as a pass whose waits all
+/// end soon needs.
+fn poll_to_end<T>(mut future: LocalBoxFuture<'_, T>) -> Option<T> {
+    (0..64).find_map(|_| future.as_mut().now_or_never())
+}
+
+/// The first segment is stored and its version fails while the copy of the
+/// last one is in flight, which the store then refuses.
+#[test]
+fn given_a_copy_refused_after_a_version_failed_when_copying_should_stream_nothing() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    let late = key(&copy_root(), 10, 19, SegmentObject::Index);
+    *own.slow_copy.borrow_mut() = Some(late.clone());
+    *own.denied_copy.borrow_mut() = Some(late.clone());
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert!(own.copies.borrow().contains(&late), "the refusal came");
+    assert_eq!(objects(own.puts.borrow().iter()), Vec::<&str>::new());
+    assert_eq!(outcome.streamed, BTreeMap::new());
+    assert_eq!(outcome.failed, []);
+}
+
+/// The peer's objects, whose read slots come after the waits of other tasks.
+struct LateSlot {
+    peer: Rc<MemoryStore>,
+    holds: Cell<usize>,
+}
+
+impl PeerReads for LateSlot {
+    fn objects(&self) -> &dyn RemoteObjects {
+        &*self.peer
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        self.holds.set(self.holds.get() + 1);
+        async move {
+            for _ in 0..4 {
+                yield_once().await;
+            }
+            Ok(Rc::clone(&self.peer) as Rc<dyn RemoteObjects>)
+        }
+        .boxed_local()
+    }
+}
+
+/// The first segment is copied inside the store, and its version fails while
+/// the second one waits for a read slot to stream.
+#[test]
+fn given_a_read_slot_granted_after_a_version_failed_when_copying_should_put_nothing() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    *own.denied_copy.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+    let reads = Rc::new(LateSlot {
+        peer: Rc::clone(&peer),
+        holds: Cell::new(0),
+    });
+    let pass = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = poll_to_end(
+        pass.run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &token)
+            .boxed_local(),
+    )
+    .expect("the pass ends");
+
+    assert_eq!(reads.holds.get(), 1, "the second segment asked for a slot");
+    assert_eq!(objects(own.puts.borrow().iter()), Vec::<&str>::new());
+    assert_eq!(outcome.failed, []);
+}
+
+#[test]
+fn given_jobs_that_queue_when_a_version_fails_should_end_the_pass_without_them() {
+    for queued in [SegmentObject::Index, SegmentObject::Log] {
+        for server_side in [true, false] {
+            let peer = peer_with(&[(0, 9), (10, 19)]);
+            let probe = answered_probe(&peer);
+            let own = server_side_bucket(&peer);
+            let queued = key(&copy_root(), 10, 19, queued);
+            *own.queued.borrow_mut() = Some(queued.clone());
+            *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+            let pass = Pass {
+                server_side: if server_side {
+                    server_side_with(&probe, admitted())
+                } else {
+                    ServerSideCopy::Skip(CopyFallback::Unsupported)
+                },
+                ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+            }
+            .copy_pass();
+            let scope = TierScope::new();
+            let token = scope.token();
+
+            let outcome = poll_to_end(
+                pass.run(&own, Some(unheld(Rc::clone(&peer))), &token)
+                    .boxed_local(),
+            )
+            .expect("the pass waited for a job that still queues");
+
+            assert_eq!(outcome.failed, []);
+            assert!(
+                outcome.pending.iter().any(|pending| pending.key == queued),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+/// The only upload slot frees after the pass halted.
+#[compio::test]
+async fn given_a_put_that_queued_when_its_gate_closes_before_it_starts_should_store_nothing() {
+    let one = ClassLimits {
+        jobs: 1,
+        bytes: None,
+    };
+    let config = TierServiceConfig {
+        upload: one,
+        ..TierServiceConfig::default()
+    };
+    let service = TierService::new(MemoryStore::new(), Rc::new(IggyMessageBus::new(0)), &config);
+    let scope = TierScope::new();
+    let token = scope.token();
+    let (open, gate) = oneshot::channel::<()>();
+    let upload = service.submit(
+        TierJobRequest::new(TierJobClass::Upload, token.clone()),
+        move |_store| async move {
+            let _: Option<()> = gate.await.ok();
+        },
+    );
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let halted = Rc::new(Cell::new(false));
+    let admits: PeerAdmits = {
+        let halted = Rc::clone(&halted);
+        Rc::new(move || {
+            if halted.get() {
+                Err(ObjectStoreError::Unavailable("halted".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    let put = own.put(
+        "object",
+        PutBody::from_bytes("bytes"),
+        None,
+        &admits,
+        &token,
+    );
+
+    halted.set(true);
+    open.send(()).unwrap();
+    upload.await.unwrap();
+
+    assert!(matches!(put.await, Err(ObjectStoreError::Unavailable(_))));
+    assert_eq!(own.get("object", &token).await.unwrap(), None);
+}

@@ -21,6 +21,8 @@
     reason = "test code discards the results that it does not assert on and reuses names for each step"
 )]
 
+mod halts;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -152,9 +154,9 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
-/// says. With
-/// `copy_yields` set, each such copy lets other tasks run before it starts,
-/// and the copy to `slow_copy` lets them run several times.
+/// says. With `copy_yields` set, each such copy lets other tasks run before
+/// it answers, and the copy to `slow_copy` lets them run several times. The
+/// copy and the put to `queued` wait for their slot for good.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -167,6 +169,7 @@ struct Bucket {
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
+    queued: RefCell<Option<String>>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -242,9 +245,12 @@ impl PeerCopyStore for Bucket {
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
+        admits: &'a PeerAdmits,
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            self.slot(key).await;
+            admits()?;
             if self
                 .refuse
                 .borrow()
@@ -350,6 +356,13 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
+    /// The slot of the job that writes `key`.
+    async fn slot(&self, key: &str) {
+        if self.queued.borrow().as_deref() == Some(key) {
+            future::pending::<()>().await;
+        }
+    }
+
     async fn copy_inside(
         &self,
         source: &CopySource,
@@ -357,16 +370,17 @@ impl Bucket {
         to: &str,
         admits: &PeerAdmits,
     ) -> Result<CopiedObject, ObjectStoreError> {
+        self.slot(to).await;
         let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
             4
         } else {
             usize::from(self.copy_yields.get())
         };
+        assert_eq!(*source, peer_source());
+        admits()?;
         for _ in 0..yields {
             yield_once().await;
         }
-        assert_eq!(*source, peer_source());
-        admits()?;
         self.copies.borrow_mut().push(to.to_owned());
         if let Some(error) = self.copy_error.get() {
             return Err(error());
