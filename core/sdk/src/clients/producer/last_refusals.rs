@@ -1,0 +1,177 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The last writes of a stopping background producer whose worker knows no partition for them.
+
+use super::send_targets::explicit_partition;
+use super::{ChunkAttempts, ProducerCore};
+use crate::clients::producer_sharding::Destination;
+use crate::links::OPERATION_TIMEOUT;
+use iggy_common::{
+    Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind, SendMessagesResponse,
+    binary_operation_deadline, with_binary_deadline,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use tokio::time::Instant;
+
+/// What refused a batch after the write retries ended. The batches that wait behind it fail
+/// without a request, because each refusal took up to a whole operation deadline.
+#[derive(Default)]
+pub(super) struct LastRefusals(Mutex<HashMap<Refused, Refusal>>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct Refused {
+    stream: Identifier,
+    topic: Identifier,
+    /// The partition that refused a write, `None` when no partition of the topic is known.
+    partition_id: Option<u32>,
+}
+
+struct Refusal {
+    /// The batches that come to their write before this are still sent.
+    from: Instant,
+    /// Lives as long as a batch of the topic waits. The refusal ends with it.
+    topic_order: Option<Weak<Destination>>,
+}
+
+impl ProducerCore {
+    /// Sends a background batch that comes to its write without a partition. Once the write
+    /// retries ended, the batch fails at once when its own partition refused an earlier one, and
+    /// the batches of the other partitions are still written. The batches that the server places
+    /// are sent for one more operation deadline after the first refusal.
+    pub(super) async fn send_unrouted(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Arc<Partitioning>,
+        chunk: &mut ChunkAttempts,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        if !self.retries_ended() {
+            return self
+                .send_until_settled(stream, topic, partitioning, chunk, messages)
+                .await;
+        }
+        with_binary_deadline(binary_operation_deadline(), async {
+            let selected = self.last_partition(stream, topic, partitioning).await?;
+            chunk.selected = selected;
+            let sent = self
+                .send_until_settled(stream, topic, partitioning, chunk, messages)
+                .await;
+            if matches!(sent, Err(IggyError::TransientNotAccepted)) {
+                let mut from = Instant::now();
+                if selected.is_none() {
+                    // The server can pick another partition for the next batch.
+                    from += OPERATION_TIMEOUT;
+                }
+                self.note_refusal(stream, topic, selected, from);
+            }
+            sent
+        })
+        .await
+    }
+
+    /// The partition of a batch after the retries ended, `None` when the server picks it.
+    async fn last_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Partitioning,
+    ) -> Result<Option<u32>, IggyError> {
+        let selected = if partitioning.kind == PartitioningKind::PartitionId {
+            explicit_partition(partitioning)
+        } else if self.last_refusals.cover(stream, topic, None) {
+            return Err(IggyError::TransientNotAccepted);
+        } else {
+            match self
+                .select_partition(stream, topic, partitioning, false)
+                .await
+            {
+                Ok(partition_id) => Some(partition_id),
+                Err(IggyError::FeatureUnavailable) => None,
+                Err(error) => {
+                    if error == IggyError::TransientNotAccepted {
+                        self.note_refusal(stream, topic, None, Instant::now());
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        if selected.is_some() && self.last_refusals.cover(stream, topic, selected) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        Ok(selected)
+    }
+
+    fn note_refusal(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partition_id: Option<u32>,
+        from: Instant,
+    ) {
+        let refusal = Refusal {
+            from,
+            topic_order: self
+                .topic_orders
+                .live_order(stream, topic)
+                .map(|order| Arc::downgrade(&order)),
+        };
+        self.last_refusals
+            .add(Refused::of(stream, topic, partition_id), refusal);
+    }
+}
+
+impl LastRefusals {
+    /// Keeps an earlier refusal that still holds.
+    fn add(&self, refused: Refused, refusal: Refusal) {
+        let mut refusals = self.refusals();
+        if refusals.get(&refused).is_none_or(Refusal::ended) {
+            let _: Option<Refusal> = refusals.insert(refused, refusal);
+        }
+    }
+
+    /// Whether a batch for this target fails without a request by now.
+    fn cover(&self, stream: &Identifier, topic: &Identifier, partition_id: Option<u32>) -> bool {
+        self.refusals()
+            .get(&Refused::of(stream, topic, partition_id))
+            .is_some_and(|refusal| !refusal.ended() && refusal.from <= Instant::now())
+    }
+
+    fn refusals(&self) -> MutexGuard<'_, HashMap<Refused, Refusal>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Refusal {
+    fn ended(&self) -> bool {
+        self.topic_order
+            .as_ref()
+            .is_some_and(|order| order.strong_count() == 0)
+    }
+}
+
+impl Refused {
+    fn of(stream: &Identifier, topic: &Identifier, partition_id: Option<u32>) -> Self {
+        Self {
+            stream: stream.clone(),
+            topic: topic.clone(),
+            partition_id,
+        }
+    }
+}

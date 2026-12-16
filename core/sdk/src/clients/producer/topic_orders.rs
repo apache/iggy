@@ -20,14 +20,11 @@
 use super::{ProducerCore, write_retry_pause};
 use crate::client_wrappers::client_wrapper::TopicIdentity;
 use crate::clients::producer_sharding::Destination;
-use futures::stream::{self, StreamExt};
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::time::{sleep, timeout_at};
-
-const IDENTITY_LOOKUPS_IN_FLIGHT: usize = 16;
 
 /// How many names [`LiveTopics`] holds before it drops the ones without a batch.
 const PRUNE_FROM: usize = 64;
@@ -80,19 +77,27 @@ impl ProducerCore {
             let mut identities = Identities::new();
             let mut retry = 0_u32;
             loop {
-                let failure = self.identify(ask, &mut identities).await.err();
-                if let Some(error) = &failure
-                    && (*error == IggyError::Unauthenticated
-                        || timeout_at(deadline, sleep(write_retry_pause(retry)))
-                            .await
-                            .is_err())
-                {
-                    return Err(error.clone());
-                }
+                // A lookup over HTTP can outlast the deadline.
+                let failure = timeout_at(deadline, self.identify(ask, &mut identities))
+                    .await
+                    .unwrap_or(Err(IggyError::TransientNotAccepted))
+                    .err();
+                let gives_up = match &failure {
+                    None => false,
+                    Some(IggyError::Unauthenticated) => true,
+                    Some(_) => timeout_at(deadline, sleep(write_retry_pause(retry)))
+                        .await
+                        .is_err(),
+                };
                 ask = match self.topic_orders.claim(&name, &identities) {
                     Claim::Order(order) => return Ok(order),
                     Claim::Ask(names) => names,
                 };
+                if let Some(error) = failure
+                    && gives_up
+                {
+                    return Err(error);
+                }
                 retry = retry.saturating_add(1);
             }
         })
@@ -105,16 +110,11 @@ impl ProducerCore {
         names: Vec<Destination>,
         identities: &mut Identities,
     ) -> Result<(), IggyError> {
-        let mut lookups = stream::iter(names)
-            .map(|name| async move {
-                let identity = crate::clients::with_client!(self, client => {
-                    client.topic_identity(&name.stream, &name.topic).await
-                });
-                (name, identity)
-            })
-            .buffer_unordered(IDENTITY_LOOKUPS_IN_FLIGHT);
+        let answers = crate::clients::with_client!(self, client => {
+            Ok::<_, IggyError>(client.topic_identities(names).await)
+        })?;
         let mut failure = None;
-        while let Some((name, identity)) = lookups.next().await {
+        for (name, identity) in answers {
             match identity {
                 Ok(identity) => {
                     let _: Option<Option<TopicIdentity>> = identities.insert(name, identity);
@@ -127,6 +127,18 @@ impl ProducerCore {
 }
 
 impl TopicOrders {
+    /// The order of the batches that wait under this name, `None` when none does.
+    pub(super) fn live_order(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+    ) -> Option<Arc<Destination>> {
+        self.live().order(&Destination {
+            stream: Arc::new(stream.clone()),
+            topic: Arc::new(topic.clone()),
+        })
+    }
+
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
     fn claim(&self, name: &Destination, identities: &Identities) -> Claim {
         let mut live = self.live();

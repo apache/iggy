@@ -218,7 +218,17 @@ impl ProducerCore {
         partitioning: &Partitioning,
         fresh: bool,
     ) -> Result<SendTarget, IggyError> {
-        let partitions_count = self.partitions_count(stream, topic, fresh).await?;
+        let routed = if fresh {
+            None
+        } else {
+            crate::clients::with_client!(self, client => {
+                Ok::<_, IggyError>(client.routed_partition_count(stream, topic).await)
+            })?
+        };
+        let partitions_count = match routed {
+            Some(count) => count,
+            None => self.look_up_partitions_count(stream, topic, fresh).await?,
+        };
         let partition_id = crate::clients::with_client!(self, client => {
             client
                 .select_counted_partition(stream, topic, partitioning, partitions_count)
@@ -237,8 +247,8 @@ impl ProducerCore {
         })
     }
 
-    /// The partition count of the topic, which lookups that overlap share.
-    async fn partitions_count(
+    /// Asks for the partition count of the topic, in one lookup for all that overlap.
+    async fn look_up_partitions_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
@@ -306,7 +316,7 @@ fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup
 }
 
 /// The partition that an explicit `partitioning` names.
-fn explicit_partition(partitioning: &Partitioning) -> Option<u32> {
+pub(super) fn explicit_partition(partitioning: &Partitioning) -> Option<u32> {
     partitioning
         .value
         .get(..4)

@@ -16,7 +16,8 @@
 // under the License.
 
 use crate::clients::client::IggyClient;
-use crate::driver::CallFailure;
+use crate::clients::producer_sharding::Destination;
+use crate::driver::{CallFailure, OperationDriver};
 use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::quic::quic_client::QuicClient;
@@ -25,6 +26,7 @@ use crate::tcp::tcp_client::TcpClient;
 use crate::websocket::websocket_client::WebSocketClient;
 use async_dropper::AsyncDrop;
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
 use iggy_binary_protocol::responses::messages::PollMessagesResponseHeader;
@@ -59,6 +61,7 @@ use iggy_common::{
     TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
     UserUpdateOptions,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::timeout;
@@ -97,6 +100,9 @@ pub enum ClientWrapper {
     WebSocket(WebSocketClient),
 }
 
+/// How many identity lookups of one call run at once.
+const IDENTITY_LOOKUPS_IN_FLIGHT: usize = 16;
+
 /// What tells one topic of the cluster from another, however a request names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TopicIdentity {
@@ -107,6 +113,9 @@ pub(crate) enum TopicIdentity {
         topic: u32,
     },
 }
+
+/// A name of a topic, and what a lookup found under it.
+pub(crate) type NamedIdentity = (Destination, Result<Option<TopicIdentity>, IggyError>);
 
 impl ClientWrapper {
     pub(crate) async fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
@@ -240,49 +249,42 @@ impl ClientWrapper {
         }
     }
 
-    /// The identity of a topic, `None` when there is no such topic.
-    pub(crate) async fn topic_identity(
+    /// The partition count of the topic that its cached routes tell, without a request. HTTP
+    /// caches no routes.
+    pub(crate) async fn routed_partition_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
-    ) -> Result<Option<TopicIdentity>, IggyError> {
-        let deadline = binary_operation_deadline();
-        let incarnation = match self {
+    ) -> Option<u32> {
+        match self {
             Self::Iggy(client) => {
-                return Box::pin(client.client.read().await.topic_identity(stream, topic)).await;
+                Box::pin(
+                    client
+                        .client
+                        .read()
+                        .await
+                        .routed_partition_count(stream, topic),
+                )
+                .await
             }
-            Self::Http(client) => {
-                let (Some(stream_details), Some(topic_details)) = (
-                    client.get_stream(stream).await?,
-                    client.get_topic(stream, topic).await?,
-                ) else {
-                    return Ok(None);
-                };
-                return Ok(Some(TopicIdentity::Numbers {
-                    stream: stream_details.id,
-                    topic: topic_details.id,
-                }));
+            Self::Http(_) => None,
+            Self::Tcp(client) => client.routed_partition_count(stream, topic),
+            Self::Quic(client) => client.routed_partition_count(stream, topic),
+            Self::WebSocket(client) => client.routed_partition_count(stream, topic),
+        }
+    }
+
+    /// The identity of the topic of each name, `None` when there is no such topic.
+    pub(crate) async fn topic_identities(&self, names: Vec<Destination>) -> Vec<NamedIdentity> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.topic_identities(names)).await
             }
-            Self::Tcp(client) => {
-                client
-                    .driver
-                    .topic_incarnation(stream, topic, deadline)
-                    .await
-            }
-            Self::Quic(client) => {
-                client
-                    .driver
-                    .topic_incarnation(stream, topic, deadline)
-                    .await
-            }
-            Self::WebSocket(client) => {
-                client
-                    .driver
-                    .topic_incarnation(stream, topic, deadline)
-                    .await
-            }
-        }?;
-        Ok(incarnation.map(TopicIdentity::Incarnation))
+            Self::Http(client) => topic_numbers(client, names).await,
+            Self::Tcp(client) => topic_incarnations(&client.driver, names).await,
+            Self::Quic(client) => topic_incarnations(&client.driver, names).await,
+            Self::WebSocket(client) => topic_incarnations(&client.driver, names).await,
+        }
     }
 
     /// The partition of `count` that a send with a balanced or keyed `partitioning` goes to.
@@ -584,6 +586,96 @@ impl AsyncDrop for ClientWrapper {
     async fn async_drop(&mut self) {
         // A drop has no caller to report a failed logout to.
         let _: Option<()> = UserClient::logout_user(self).await.ok();
+    }
+}
+
+async fn topic_incarnations(
+    driver: &OperationDriver,
+    names: Vec<Destination>,
+) -> Vec<NamedIdentity> {
+    let deadline = binary_operation_deadline();
+    stream::iter(names)
+        .map(|name| async move {
+            let incarnation = driver
+                .topic_incarnation(&name.stream, &name.topic, deadline)
+                .await;
+            (
+                name,
+                incarnation.map(|known| known.map(TopicIdentity::Incarnation)),
+            )
+        })
+        .buffer_unordered(IDENTITY_LOOKUPS_IN_FLIGHT)
+        .collect()
+        .await
+}
+
+/// Reads each stream once, whose details list all its topics.
+async fn topic_numbers(client: &HttpClient, destinations: Vec<Destination>) -> Vec<NamedIdentity> {
+    let mut by_stream: HashMap<Arc<Identifier>, Vec<Destination>> = HashMap::new();
+    for destination in destinations {
+        by_stream
+            .entry(Arc::clone(&destination.stream))
+            .or_default()
+            .push(destination);
+    }
+    stream::iter(by_stream)
+        .map(|(stream, names)| async move {
+            match client.get_stream(&stream).await {
+                Ok(details) => {
+                    let topics = details.map(StreamTopics::from);
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let identity =
+                                topics.as_ref().and_then(|topics| topics.find(&name.topic));
+                            (name, Ok(identity))
+                        })
+                        .collect()
+                }
+                Err(error) => names
+                    .into_iter()
+                    .map(|name| (name, Err(error.clone())))
+                    .collect::<Vec<_>>(),
+            }
+        })
+        .buffer_unordered(IDENTITY_LOOKUPS_IN_FLIGHT)
+        .concat()
+        .await
+}
+
+/// The topics of one stream.
+struct StreamTopics {
+    stream: u32,
+    ids: HashSet<u32>,
+    by_name: HashMap<String, u32>,
+}
+
+impl From<StreamDetails> for StreamTopics {
+    fn from(details: StreamDetails) -> Self {
+        Self {
+            stream: details.id,
+            ids: details.topics.iter().map(|topic| topic.id).collect(),
+            by_name: details
+                .topics
+                .into_iter()
+                .map(|topic| (topic.name, topic.id))
+                .collect(),
+        }
+    }
+}
+
+impl StreamTopics {
+    /// The topic that a request path with `topic` in it means. A number there is always an id.
+    fn find(&self, topic: &Identifier) -> Option<TopicIdentity> {
+        let segment = topic.as_cow_str();
+        let id = segment.parse().map_or_else(
+            |_| self.by_name.get(segment.as_ref()),
+            |id| self.ids.get(&id),
+        )?;
+        Some(TopicIdentity::Numbers {
+            stream: self.stream,
+            topic: *id,
+        })
     }
 }
 
