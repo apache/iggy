@@ -31,6 +31,7 @@ use consensus::MetadataHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use std::cell::{Cell, RefCell};
+use std::mem;
 use std::time::Duration;
 
 /// When an `OverloadDetector` enters and leaves the overloaded state,
@@ -94,6 +95,10 @@ pub(crate) struct OverloadDetector {
     window_start: Option<u64>,
     /// How late each tick of the open window ran, in microseconds.
     lateness_micros: Vec<u32>,
+    /// The time on password checks in the open window, and the part of it
+    /// since the last tick.
+    password_checks: Duration,
+    password_checks_since_tick: Duration,
     overloaded: bool,
     /// The start of the first window of the run that may change the verdict:
     /// late windows while the shard is healthy, calm ones while it is
@@ -120,19 +125,30 @@ impl OverloadDetector {
             self.overloaded = false;
             return None;
         }
+        let password_checks = mem::take(&mut self.password_checks_since_tick);
         let Some(start) = self.window_start else {
             self.window_start = Some(now_micros);
             return None;
         };
+        self.password_checks += password_checks;
+        let lateness = lateness.saturating_sub(password_checks);
         self.lateness_micros
             .push(u32::try_from(lateness.as_micros()).unwrap_or(u32::MAX));
         let elapsed = Duration::from_micros(now_micros.saturating_sub(start));
         if elapsed < thresholds.window {
             return None;
         }
-        let window = self.close_window(elapsed);
+        let password_checks = mem::take(&mut self.password_checks);
+        let window = self.close_window(elapsed.saturating_sub(password_checks));
         self.window_start = Some(now_micros);
         self.judge(thresholds, window, start, now_micros)
+    }
+
+    /// Leave `spent` on a password check out of the window. Clients that sign
+    /// in stay on the node when it hands off its partitions, so that work is
+    /// no reason for a handoff.
+    const fn exclude_password_check(&mut self, spent: Duration) {
+        self.password_checks_since_tick = self.password_checks_since_tick.saturating_add(spent);
     }
 
     /// Drop the open window, for a time in which the pump does work that no
@@ -141,6 +157,8 @@ impl OverloadDetector {
     pub(crate) fn pause(&mut self) {
         self.window_start = None;
         self.lateness_micros.clear();
+        self.password_checks = Duration::ZERO;
+        self.password_checks_since_tick = Duration::ZERO;
         self.run_since = None;
     }
 
@@ -149,7 +167,7 @@ impl OverloadDetector {
         let tick_micros = CONSENSUS_TICK_INTERVAL.as_micros();
         let ticks_run_percent = (ticks as u128 * tick_micros * 100)
             .checked_div(elapsed.as_micros())
-            .unwrap_or(100);
+            .map_or(100, |percent| percent.min(100));
         let p99_rank = (ticks * 99).div_ceil(100).saturating_sub(1);
         let tick_lateness_p99 = if ticks == 0 {
             elapsed
@@ -213,6 +231,15 @@ where
     /// Set the thresholds of the overload detector of this shard.
     pub fn set_overload_thresholds(&self, thresholds: OverloadThresholds) {
         self.pump_overload.thresholds.set(thresholds);
+    }
+
+    /// Tell the overload detector that this shard spent `spent` on the password
+    /// check of a client that signs in.
+    pub fn note_password_check(&self, spent: Duration) {
+        self.pump_overload
+            .detector
+            .borrow_mut()
+            .exclude_password_check(spent);
     }
 
     /// Whether a shard of this node judged its pump overloaded. The node then

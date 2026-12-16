@@ -81,6 +81,8 @@ The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVER
 
 `entry_interval` keeps a burst of work from moving primaries: a healthy node is through with it before every window of the interval was late. The longer the interval, the longer a node that is really too slow leads its partitions.
 
+The time that a shard spends on the password checks of clients that sign in does not count. Many clients that sign in at once, for example after another node failed, keep the shards busy with these checks, and a handoff of partitions would not take that work off the node.
+
 A node whose network is slow while its CPU keeps up runs its ticks on time, so this detection does not see it.
 
 A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:

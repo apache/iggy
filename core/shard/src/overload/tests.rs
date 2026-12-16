@@ -46,11 +46,33 @@ impl Pump {
         let end = self.now_micros + seconds * SECOND_MICROS;
         let mut transitions = Vec::new();
         while self.now_micros < end {
-            self.now_micros += period_micros;
-            transitions.extend(self.detector.record_tick(
-                &self.thresholds,
-                self.now_micros,
-                lateness,
+            transitions.extend(self.run_tick(period_micros, lateness));
+        }
+        transitions
+    }
+
+    fn run_tick(&mut self, period_micros: u64, lateness: Duration) -> Option<OverloadTransition> {
+        self.now_micros += period_micros;
+        self.detector
+            .record_tick(&self.thresholds, self.now_micros, lateness)
+    }
+
+    /// Run for `seconds` with a password check of `check_micros` before every
+    /// tick, which then runs another `starved_micros` late.
+    fn run_with_password_checks(
+        &mut self,
+        seconds: u64,
+        check_micros: u64,
+        starved_micros: u64,
+    ) -> Vec<OverloadTransition> {
+        let end = self.now_micros + seconds * SECOND_MICROS;
+        let mut transitions = Vec::new();
+        while self.now_micros < end {
+            self.detector
+                .exclude_password_check(Duration::from_micros(check_micros));
+            transitions.extend(self.run_tick(
+                TICK_MICROS + check_micros + starved_micros,
+                Duration::from_micros(check_micros + starved_micros),
             ));
         }
         transitions
@@ -148,6 +170,30 @@ fn given_a_burst_that_leaves_one_window_of_the_entry_interval_on_time_when_it_en
             "{burst} s at {lateness} ms lateness, {healthy_before} s into a window"
         );
     }
+}
+
+/// Clients that sign in keep the pump busy for as long as there are some left,
+/// so no interval outlasts every such burst.
+#[test]
+fn given_a_pump_late_only_by_password_checks_when_they_go_on_for_minutes_should_not_overload() {
+    const CHECK_MICROS: u64 = 300_000;
+    let mut pump = Pump::new();
+    assert_eq!(pump.healthy(5), []);
+
+    let transitions = pump.run_with_password_checks(180, CHECK_MICROS, 0);
+
+    assert_eq!(transitions, []);
+}
+
+#[test]
+fn given_a_starved_pump_that_also_checks_passwords_when_the_rest_runs_late_should_overload() {
+    const CHECK_MICROS: u64 = 100_000;
+    let mut pump = Pump::new();
+    assert_eq!(pump.healthy(5), []);
+
+    let transitions = pump.run_with_password_checks(45, CHECK_MICROS, 300_000);
+
+    assert_eq!(entered(&transitions), 1, "{transitions:?}");
 }
 
 #[test]

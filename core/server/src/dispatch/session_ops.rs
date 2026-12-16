@@ -117,7 +117,8 @@ where
     {
         return Err(LoginRegisterError::InvalidCredentials);
     }
-    shard.plane.metadata().mux_stm.users().read(|users| {
+    let started_at = shard.bus.monotonic_micros();
+    let verified = shard.plane.metadata().mux_stm.users().read(|users| {
         if users.items.is_empty() {
             return Err(LoginRegisterError::Transient(
                 MetadataSubmitError::NotCaughtUp,
@@ -150,7 +151,11 @@ where
             user.id,
             CredentialProof::account(user.created_at.as_micros(), user.access_revision),
         ))
-    })
+    });
+    shard.note_password_check(Duration::from_micros(
+        shard.bus.monotonic_micros().saturating_sub(started_at),
+    ));
+    verified
 }
 
 pub fn verify_pat_credentials<B, MJ, S, SB>(

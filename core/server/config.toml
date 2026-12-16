@@ -743,7 +743,8 @@ secret = ""
 
 # When this node counts as too slow to lead partitions. Each shard measures how
 # late the consensus ticks of its message pump run, for example when a CPU quota
-# or a noisy neighbour starves the process. While any shard is overloaded, the
+# or a noisy neighbour starves the process. Time spent on the password checks of
+# clients that sign in does not count. While any shard is overloaded, the
 # node hands off the partition primaries it leads to healthy in-sync replicas,
 # refuses new ones and keeps replicating as a backup. It takes primaries again
 # only after it recovered. The metadata primary does not move, and the HTTP
