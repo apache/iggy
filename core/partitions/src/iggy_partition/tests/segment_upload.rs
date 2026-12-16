@@ -932,6 +932,41 @@ async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once
     );
 }
 
+#[compio::test]
+async fn given_direct_io_and_a_pace_when_uploading_should_pace_each_read_and_cache_no_page() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    partition.set_disk_io(DiskIo::Direct);
+    let (mut next, scope, _attempt) = partition.begin_segment_upload().unwrap();
+    lengthen(&mut next);
+    let file = compio::fs::File::open(&next.log_path).await.unwrap();
+    file.sync_all().await.unwrap();
+    DiskIo::Direct.drop_cached(&file).await.unwrap();
+    let pace = Rc::new(RecordingPace::default());
+    let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
+        .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
+
+    let outcome = uploader.upload(next.clone(), scope).await;
+
+    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    let asked = pace.asked.take();
+    assert!(asked.len() > 1, "the log takes several reads");
+    assert_eq!(asked.iter().sum::<u64>(), next.record.size);
+    let log = DataFile::open(&next.log_path, DiskIo::Direct)
+        .await
+        .unwrap();
+    assert_eq!(log.cached_pages().unwrap(), 0);
+    assert_eq!(
+        object(uploader.executor().store(), &key(0, SegmentObject::Log)).await,
+        log.read_vec(0, usize::try_from(next.record.size).unwrap())
+            .await
+            .unwrap()
+    );
+}
+
 /// The first pieces are on their way when the last one turns out damaged.
 #[compio::test]
 async fn given_damage_in_the_last_piece_of_a_log_when_uploading_should_leave_no_object() {
