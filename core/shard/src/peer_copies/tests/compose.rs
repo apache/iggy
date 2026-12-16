@@ -338,6 +338,65 @@ fn given_a_peer_that_is_not_read_when_passing_after_a_merge_should_keep_the_sour
     assert_eq!(own.manifest(), Some(wanted));
 }
 
+/// The retention of the shadow partition of a retired origin commits
+/// manifests too, and the merged segment stays in them.
+#[test]
+fn given_an_origin_that_retired_before_a_merged_segment_was_copied_when_passing_should_drop_the_sources_and_delete_them_after_the_grace()
+ {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let (peer, merged) = peer_with_merge(&segments, &segments[..2]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &segments);
+    let wanted = listing(vec![merged, segment(20, 29)]);
+    let left_at = 10 * HOUR + 1;
+
+    let dropped = Pass {
+        origin_retired: true,
+        ..Pass::after(&first, wanted.clone(), left_at)
+    }
+    .run(&own, None);
+
+    assert_eq!(dropped.error, None);
+    assert_eq!(own.manifest(), Some(manifest(None, &[(20, 29)])));
+    assert_eq!(dropped.deleted, 0, "polls planned before may read them");
+    assert_eq!(queued(&dropped), keys_of(&segments[..2]));
+
+    let deleted = Pass {
+        origin_retired: true,
+        ..Pass::after(&dropped, wanted, left_at + HOUR)
+    }
+    .run(&own, None);
+
+    assert_eq!(deleted.error, None);
+    let mut keys = objects(own.deletes.borrow().iter())
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, keys_of(&segments[..2]));
+    assert_eq!(queued(&deleted), Vec::<&str>::new());
+}
+
+#[test]
+fn given_an_origin_that_retired_before_the_merge_committed_when_passing_should_keep_the_sources_that_the_shadow_serves()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let sources = manifest(None, &[(0, 9), (10, 19)]);
+
+    let outcome = Pass {
+        origin_retired: true,
+        committed: Some(sources.clone()),
+        ..Pass::after(&first, listing(vec![merged]), 10 * HOUR + 1)
+    }
+    .run(&own, None);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.manifest(), Some(sources));
+    assert_eq!(queued(&outcome), Vec::<&str>::new());
+}
+
 /// The peer's objects, with the keys whose sizes were asked.
 struct AskedSizes {
     peer: Rc<MemoryStore>,

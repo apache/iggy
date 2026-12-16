@@ -40,7 +40,8 @@
 //!    sweep of removed copies finds the copy by its manifest. A segment that
 //!    overlaps one the copy lists waits until that one is retired. A merged
 //!    segment is listed in one version in the place of the retired segments
-//!    that the peer merged into it, which stay listed until then.
+//!    that the peer merged into it, which stay listed until then, unless the
+//!    origin retired, after which no pass copies the merged one.
 //! 5. An object that waited out the grace, that no listed segment names and
 //!    whose segment is retired is deleted, once the current version is read
 //!    back as the one this pass holds. Another primary may still be passing,
@@ -552,6 +553,9 @@ pub struct CopyPass {
     /// The peer manifest the shadow partition committed, which alone
     /// retires segments.
     pub committed: Option<PartitionManifest>,
+    /// Whether the peer's origin retired, which nothing undoes. False
+    /// for a peer that the node only cannot read now.
+    pub origin_retired: bool,
     /// The copy manifest as the last pass stored or read it, `None` before
     /// the first pass on this primary and after another writer stored a
     /// version.
@@ -1160,7 +1164,8 @@ impl CopyPass {
 
     /// Store a copy manifest without the retired segments, but for the ones
     /// that the peer merged into a wanted one, which takes their place once
-    /// it is copied, and queue their objects.
+    /// it is copied, and queue their objects. No pass copies from an origin
+    /// that retired, so then those go too.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
@@ -1180,7 +1185,7 @@ impl CopyPass {
         let dropped: Vec<ManifestSegment> = unlisted
             .into_iter()
             .filter(|segment| covers(committed, segment.end_offset))
-            .filter(|segment| self.merged_into(held, segment).is_none())
+            .filter(|segment| self.origin_retired || self.merged_into(held, segment).is_none())
             .copied()
             .collect();
         if dropped.is_empty() {

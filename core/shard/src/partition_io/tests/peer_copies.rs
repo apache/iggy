@@ -27,9 +27,9 @@ use crate::tier_service::test_store::TestStore;
 use crate::tier_service::{TierService, TierServiceConfig};
 use bytes::Bytes;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectStore,
-    PartitionManifest, PutBody, PutOptions, ReadOnlyStore, RecordingStore, SEGMENT_HASH_LEN,
-    SegmentKey, SegmentObject, StoreIdentity, TierJobClass,
+    KeyLayout, LongTermKey, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix,
+    ObjectStore, PartitionManifest, PutBody, PutOptions, ReadOnlyStore, RecordingStore,
+    SEGMENT_HASH_LEN, SegmentKey, SegmentObject, StoreIdentity, TierJobClass,
 };
 
 const ORIGIN: &str = "dc-a";
@@ -130,6 +130,11 @@ async fn put_segments(store: &MemoryStore, layout: &KeyLayout, listed: &Partitio
 /// in `own`. The peer lists two segments, and the read of the `.log` of the
 /// second never answers.
 async fn copier<S: ObjectStore + 'static>(own: S) -> IoTestShard {
+    copier_of(own, manifest(2)).await
+}
+
+/// [`copier`] of a peer that lists what `published` does.
+async fn copier_of<S: ObjectStore + 'static>(own: S, published: PartitionManifest) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     {
@@ -148,7 +153,6 @@ async fn copier<S: ObjectStore + 'static>(own: S) -> IoTestShard {
     .claim(&store.inner, &peer_root())
     .await
     .unwrap();
-    let published = manifest(2);
     put_segments(&store.inner, &peer_root(), &published).await;
     put(
         &store.inner,
@@ -307,5 +311,75 @@ async fn given_a_node_that_stops_when_a_copy_is_due_should_start_no_pass() {
         }
 
         assert_eq!(calls.all().is_empty(), stops);
+    }
+}
+
+/// The copy holds both sources of the only segment that the peer lists, and
+/// the peer is not read when the pass starts.
+#[compio::test]
+async fn given_a_merged_segment_that_is_not_copied_when_the_origin_retires_should_drop_its_sources_and_keep_them_in_an_outage()
+ {
+    for retired in [true, false] {
+        let own = MemoryStore::new();
+        let sources = PartitionManifest {
+            segments_keyed_by_both_offsets: true,
+            ..manifest(2)
+        };
+        for segment in &sources.segments {
+            for object in SegmentObject::ALL {
+                let key = copy_root().long_term_key(&LongTermKey {
+                    prefix: PEER_PREFIX,
+                    start_offset: segment.start_offset,
+                    end_offset: segment.end_offset,
+                    object,
+                });
+                put(&own, &key, log_bytes(segment.start_offset)).await;
+            }
+        }
+        put(
+            &own,
+            &copy_root().manifest_version_key(&PEER_PREFIX, 1),
+            sources.encode(),
+        )
+        .await;
+        let merged = ManifestSegment {
+            end_offset: 19,
+            ..sources.segments[0]
+        };
+        let owner = copier_of(
+            own,
+            PartitionManifest {
+                segments: vec![merged],
+                ..sources
+            },
+        )
+        .await;
+
+        pumped(&owner, async {
+            let targets = follow_the_peer(&owner).await;
+            let peers = owner.peer_stores();
+            peers.get(ORIGIN).unwrap().shared_status().set(PeerStatus {
+                retired,
+                ..PeerStatus::default()
+            });
+            owner.send_peer_copy_pass(0, IggyTimestamp::now(), targets);
+            until(&owner, |owner| {
+                let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+                partition
+                    .peer_copy()
+                    .is_some_and(|copy| !retired || !copy.holds(0, 9))
+            })
+            .await;
+            for _ in 0..10 {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        let copy = partition.peer_copy().unwrap();
+        for (start, end) in [(0, 9), (10, 19)] {
+            assert_eq!(copy.holds(start, end), !retired, "retired: {retired}");
+        }
     }
 }
