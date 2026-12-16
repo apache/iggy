@@ -298,7 +298,7 @@ pub struct PrimaryRebalance {
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
     /// stops answering probes as ready. A later move of a partition replaces
-    /// its watch.
+    /// its watch, with no verdict, once its view change shows.
     moves: BTreeMap<IggyNamespace, MovedPrimary>,
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
@@ -1460,8 +1460,7 @@ where
 
     /// Once a probe interval, end the watch of each moved primary that its
     /// target held for `MOVE_WATCH_INTERVAL` or lost, and back off from a
-    /// target that lost it or stopped answering probes as ready. A later move
-    /// of the same partition ends its watch with no verdict.
+    /// target that lost it or stopped answering probes as ready.
     fn watch_moved_primaries(&self, state: &mut PrimaryRebalance, now: Instant) {
         let metadata = self.plane.metadata();
         if now >= state.next_watch {
@@ -1470,14 +1469,10 @@ where
             let PrimaryRebalance {
                 moves,
                 backoffs,
-                pending,
                 eligible,
                 ..
             } = &mut *state;
-            moves.retain(|namespace, moved| {
-                if pending.contains_key(namespace) {
-                    return false;
-                }
+            moves.retain(|_, moved| {
                 let target = moved.plan.target;
                 let (Some(current), Some(backoff)) = (
                     metadata.partition_placement_view(

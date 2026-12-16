@@ -726,6 +726,84 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
     );
 }
 
+/// A planned move proves nothing about the target of the earlier one until it
+/// changes the view. One that ends without that leaves the watch in place.
+#[compio::test]
+async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_still_judge_its_target()
+ {
+    let target_view = PARTITION_VIEW + 1;
+    for phase in [MovePhase::Capture, MovePhase::Probe, MovePhase::Transfer] {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        let metadata = shard.plane.metadata();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = metadata.mux_stm.streams();
+        streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+        let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+        let observe = |view| {
+            metadata.observe_partition_views(&[PartitionPlacementView {
+                namespace,
+                created_revision,
+                configuration_epoch: 0,
+                view,
+            }]);
+        };
+        observe(PARTITION_VIEW);
+        let moved_at = shard.bus.monotonic_now();
+        let first = {
+            let mut state = shard.primary_rebalance.borrow_mut();
+            let pending = state.pending.values_mut().next().unwrap();
+            pending.plan.created_revision = created_revision;
+            pending.since = moved_at;
+            pending.plan
+        };
+        observe(target_view);
+        tick_with_ready_peers(&shard, moved_at).await;
+        let planned_at = moved_at + PROBE_INTERVAL;
+        let _: Option<PendingMove> = shard.primary_rebalance.borrow_mut().pending.insert(
+            namespace,
+            PendingMove {
+                plan: PartitionPrimaryTransfer {
+                    view: target_view,
+                    target: SOURCE,
+                    ..first
+                },
+                probe: probe_header(metadata.consensus.as_ref().unwrap(), NONCE + 1),
+                phase,
+                since: planned_at,
+            },
+        );
+        tick_with_ready_peers(&shard, planned_at).await;
+
+        let timeout = if phase == MovePhase::Transfer {
+            TRANSFER_TIMEOUT
+        } else {
+            PROBE_TIMEOUT
+        };
+        let timed_out_at = planned_at + timeout + PROBE_INTERVAL;
+        shard.primary_rebalance.borrow_mut().next_move = timed_out_at + MOVE_WATCH_INTERVAL;
+        tick_with_ready_peers(&shard, timed_out_at).await;
+        {
+            let state = shard.primary_rebalance.borrow();
+            assert!(state.pending.is_empty());
+            assert_eq!(
+                state.moves.get(&namespace).map(|moved| moved.plan.target),
+                Some(TARGET)
+            );
+        }
+        observe(target_view + 1);
+        tick_with_ready_peers(&shard, timed_out_at + PROBE_INTERVAL).await;
+
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.moves.is_empty());
+        assert_eq!(
+            state.backoffs[usize::from(TARGET)].wait,
+            MOVE_HOLD_INTERVAL,
+            "the target lost the primary of the earlier move"
+        );
+    }
+}
+
 #[compio::test]
 async fn given_an_unsent_grant_when_the_coordinator_ticks_should_plan_again_before_the_transfer_timeout()
  {
