@@ -58,7 +58,7 @@ use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -530,7 +530,7 @@ struct PendingMove {
     since: Instant,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MovePhase {
     Capture,
     Probe,
@@ -689,11 +689,14 @@ impl PrimaryRebalance {
             .retain(|_, pending| pending.phase == MovePhase::Transfer);
     }
 
-    /// Drop the planned moves to `node` that are not granted yet, once it
+    /// Drop the planned moves to `nodes` that are not granted yet, once these
     /// failed a move or lost a primary. A granted move cannot be called back.
-    fn cancel_moves_to(&mut self, node: u8) {
+    fn cancel_moves_to(&mut self, nodes: &BTreeSet<u8>) {
+        if nodes.is_empty() {
+            return;
+        }
         self.pending.retain(|_, pending| {
-            pending.plan.target != node || pending.phase == MovePhase::Transfer
+            pending.phase == MovePhase::Transfer || !nodes.contains(&pending.plan.target)
         });
     }
 
@@ -1480,7 +1483,7 @@ where
         let metadata = self.plane.metadata();
         if now >= state.next_watch {
             state.next_watch = now + PROBE_INTERVAL;
-            let mut failed = Vec::new();
+            let mut failed = BTreeSet::new();
             let PrimaryRebalance {
                 moves,
                 backoffs,
@@ -1503,7 +1506,7 @@ where
                     || !eligible.get(usize::from(target)).copied().unwrap_or(false)
                 {
                     backoff.record_failure(now);
-                    failed.push(target);
+                    let _: bool = failed.insert(target);
                     return false;
                 }
                 if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
@@ -1514,9 +1517,7 @@ where
                 }
                 true
             });
-            for target in failed {
-                state.cancel_moves_to(target);
-            }
+            state.cancel_moves_to(&failed);
         }
     }
 

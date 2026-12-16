@@ -181,10 +181,10 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
             .get(&plan.namespace)
             .map(|pending| pending.phase)
     };
-    assert!(phase(ready.0) == Some(MovePhase::Probe));
+    assert_eq!(phase(ready.0), Some(MovePhase::Probe));
     assert!(phase(refused.0).is_none());
-    assert!(phase(stale.0) == Some(MovePhase::Capture));
-    assert!(phase(untouched.0) == Some(MovePhase::Capture));
+    assert_eq!(phase(stale.0), Some(MovePhase::Capture));
+    assert_eq!(phase(untouched.0), Some(MovePhase::Capture));
     let sent = shard.bus.sent.borrow();
     assert_eq!(sent.len(), 1, "only the ready move probes its target");
     assert_eq!(

@@ -774,6 +774,53 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
     );
 }
 
+#[test]
+fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_granted_and_the_others()
+ {
+    let (shard, _inbox) = owner();
+    arm(&shard, MovePhase::Capture);
+    let mut state = shard.primary_rebalance.borrow_mut();
+    let (_, template) = state.pending.pop_first().unwrap();
+    for partition in 0..2 * REPLICAS {
+        let namespace = IggyNamespace::new(1, 1, usize::from(partition));
+        let phase = if partition < REPLICAS {
+            MovePhase::Probe
+        } else {
+            MovePhase::Transfer
+        };
+        state.pending.insert(
+            namespace,
+            PendingMove {
+                plan: PartitionPrimaryTransfer {
+                    namespace,
+                    target: partition % REPLICAS,
+                    ..template.plan
+                },
+                probe: template.probe,
+                phase,
+                since: template.since,
+            },
+        );
+    }
+
+    state.cancel_moves_to(&BTreeSet::from([0, 1]));
+
+    let kept: Vec<_> = state
+        .pending
+        .values()
+        .map(|pending| (pending.plan.target, pending.phase))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (2, MovePhase::Probe),
+            (0, MovePhase::Transfer),
+            (1, MovePhase::Transfer),
+            (2, MovePhase::Transfer),
+        ]
+    );
+}
+
 /// A move the coordinator makes again is its own decision, not a failure of
 /// the target of the earlier move.
 #[compio::test]
