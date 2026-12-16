@@ -693,6 +693,41 @@ fn given_a_version_that_waits_when_its_pass_is_cancelled_should_count_every_join
     }
 }
 
+/// The copy lacks (20, 29), so every segment that the proposed merge takes
+/// the place of is retired before that merge commits.
+#[test]
+fn given_a_larger_merge_that_is_not_committed_when_passing_should_keep_the_sources_until_it_is() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let held = &segments[..2];
+    let (peer, larger) = peer_with_merge(&segments, &segments);
+    let (_, smaller) = peer_with_merge(&[], held);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, held);
+    let wanted = listing(vec![larger]);
+    let committed = listing(vec![smaller, segment(20, 29)]);
+
+    let mut last = first;
+    for now in 1..=2 {
+        last = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&last, wanted.clone(), 10 * HOUR + now)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(last.error, None);
+        assert_eq!(last.copied_segments, 0);
+        assert_eq!(queued(&last), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, held)));
+    }
+
+    let after = Pass::after(&last, wanted.clone(), 10 * HOUR + 3).run(&own, Some(&peer));
+
+    assert_eq!(after.error, None);
+    assert_eq!(after.copied_segments, 1);
+    assert_eq!(queued(&after), keys_of(held));
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
 /// The shadow committed the merge, and read a manifest that trims the merged
 /// segment before the copy held it.
 #[test]
