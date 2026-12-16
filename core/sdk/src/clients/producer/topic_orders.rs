@@ -127,6 +127,18 @@ impl ProducerCore {
 }
 
 impl TopicOrders {
+    /// The order of the batches that wait under this name, `None` when none does.
+    pub(super) fn live_order(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+    ) -> Option<Arc<Destination>> {
+        self.live().order(&Destination {
+            stream: Arc::new(stream.clone()),
+            topic: Arc::new(topic.clone()),
+        })
+    }
+
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
     fn claim(&self, name: &Destination, identities: &Identities) -> Claim {
         let mut live = self.live();

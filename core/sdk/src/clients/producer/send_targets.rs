@@ -306,7 +306,7 @@ fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup
 }
 
 /// The partition that an explicit `partitioning` names.
-fn explicit_partition(partitioning: &Partitioning) -> Option<u32> {
+pub(super) fn explicit_partition(partitioning: &Partitioning) -> Option<u32> {
     partitioning
         .value
         .get(..4)

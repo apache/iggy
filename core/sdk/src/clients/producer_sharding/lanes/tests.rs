@@ -57,6 +57,8 @@ struct GatedBackend {
     recount: AtomicU32,
     /// The partitions whose writes fail, and the cause.
     failing: HashMap<u32, IggyError>,
+    /// The payload of the batch that fails without a partition, and the cause.
+    failing_alone: Option<(&'static str, IggyError)>,
     cursor: AtomicU32,
     keyed_count: AtomicU32,
     asks: AtomicU32,
@@ -74,6 +76,7 @@ impl GatedBackend {
             existing: AtomicU32::new(partitions),
             recount: AtomicU32::new(partitions),
             failing: HashMap::new(),
+            failing_alone: None,
             cursor: AtomicU32::new(0),
             keyed_count: AtomicU32::new(partitions),
             asks: AtomicU32::new(0),
@@ -118,6 +121,12 @@ impl ProducerCoreBackend for GatedBackend {
     ) -> Result<SendMessagesResponse, IggyError> {
         self.record("start", "alone", &msgs);
         sleep(Duration::from_millis(20)).await;
+        if let Some((payload, cause)) = &self.failing_alone
+            && msgs[0].payload == payload.as_bytes()
+        {
+            self.record("failed", "alone", &msgs);
+            return Err(error_with_messages(send_failed(cause.clone()), msgs));
+        }
         self.record("end", "alone", &msgs);
         Ok(no_confirmations())
     }
@@ -813,6 +822,40 @@ async fn given_batches_behind_a_refusing_partition_when_the_worker_stops_should_
         )
     };
     assert_eq!(failures(&failed), ["a", "b", "c"].map(refused));
+}
+
+#[tokio::test]
+async fn given_a_refused_batch_without_a_known_partition_when_the_worker_stops_should_still_write_the_next_ones()
+ {
+    for cause in [
+        IggyError::TransientNotAccepted,
+        IggyError::OperationUncertain(7),
+    ] {
+        let mut backend = GatedBackend::new(2, &[]);
+        backend.failing_alone = Some(("a", cause.clone()));
+        let backend = Arc::new(backend);
+        let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+
+        for payload in ["a", "b", "c"] {
+            send(&shard, payload, Some(Partitioning::balanced())).await;
+        }
+        wait_for(&backend, "start alone a").await;
+        stop_tx.send(()).unwrap();
+        timeout(WAIT_MAX, shard.handle).await.unwrap().unwrap();
+
+        assert_eq!(
+            backend.events(),
+            [
+                "start alone a",
+                "failed alone a",
+                "start alone b",
+                "end alone b",
+                "start alone c",
+                "end alone c"
+            ]
+        );
+        assert_eq!(failures(&failed), [(Bytes::from_static(b"a"), cause)]);
+    }
 }
 
 #[tokio::test]

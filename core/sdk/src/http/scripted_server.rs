@@ -44,9 +44,9 @@ const REQUEST_ORIGIN: &str = "http://localhost";
 
 /// One request the client sent.
 #[derive(Debug)]
-pub(super) struct Recorded {
+pub struct Recorded {
     /// For example `POST /streams/1/topics/1/messages HTTP/1.1`.
-    pub(super) line: String,
+    pub line: String,
     pub(super) body: Vec<u8>,
     /// Time since the server started, on the clock of the test runtime.
     pub(super) at: Duration,
@@ -71,7 +71,7 @@ impl Recorded {
     }
 }
 
-pub(super) struct Reply {
+pub struct Reply {
     /// `None` closes the connection without an answer.
     status: Option<u16>,
     body: String,
@@ -118,7 +118,7 @@ impl Reply {
     }
 
     /// The error body the server renders for `error`.
-    pub(super) fn error(status: u16, error: &IggyError) -> Self {
+    pub fn error(status: u16, error: &IggyError) -> Self {
         Self {
             status: Some(status),
             body: serde_json::json!({
@@ -182,7 +182,7 @@ impl Reply {
     }
 }
 
-pub(super) struct ScriptedServer {
+pub struct ScriptedServer {
     api_url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     arrived: Arc<Notify>,
@@ -190,7 +190,7 @@ pub(super) struct ScriptedServer {
 }
 
 impl ScriptedServer {
-    pub(super) async fn start(replies: Vec<Reply>) -> Self {
+    pub async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -250,7 +250,7 @@ impl ScriptedServer {
     }
 
     /// A client logged in with a token, so every path passes the authentication check.
-    pub(super) fn client(&self) -> HttpClient {
+    pub fn client(&self) -> HttpClient {
         HttpClient::create(Arc::new(HttpClientConfig {
             api_url: self.api_url.clone(),
             jwt: Some("token".to_owned()),
@@ -260,7 +260,7 @@ impl ScriptedServer {
     }
 
     /// Takes the requests recorded so far.
-    pub(super) fn requests(&self) -> Vec<Recorded> {
+    pub fn requests(&self) -> Vec<Recorded> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }
