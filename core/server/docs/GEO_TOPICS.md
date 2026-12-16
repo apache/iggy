@@ -668,6 +668,11 @@ again later. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_tot
 merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only the bytes
 read from the peer's bucket.
 
+A build that a crash, or a copy pass that stops early, cuts short can leave its multipart upload
+on `s3`, or its temporary object on `gcs`. The sweep of `[tiered_storage] abandoned_upload_grace`
+removes it, so leave that sweep on with `keep_copy`, also with `part_size = "0"`. On `s3` it
+needs the two multipart rights under "Credentials" in [Prerequisites](#prerequisites).
+
 ##### How fast the copy keeps up
 
 The copies run as jobs of a class of their own. A shard has a tier service for this cluster's
