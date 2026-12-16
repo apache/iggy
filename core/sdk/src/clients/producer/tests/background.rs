@@ -240,49 +240,67 @@ async fn given_ended_write_retries_when_a_picked_partition_is_gone_should_fail_t
 
 /// Two names of one topic have one producer each, so nothing but the worker keeps their order.
 #[tokio::test(start_paused = true)]
-async fn given_a_topic_named_by_name_and_by_number_when_the_first_write_is_refused_should_write_in_send_order()
+async fn given_a_topic_named_in_two_ways_when_the_first_write_is_refused_should_write_in_send_order()
  {
-    let (cluster, plain) = connected_producer().await;
-    let producer = background_producer(plain.core.client.clone());
-    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-    cluster.script(
-        &endpoint(0),
-        SEND_MESSAGES_CODE,
-        refusals
-            .take(REFUSALS)
-            .chain([confirmation(0), confirmation(1)]),
-    );
-    let named = |name: &str| Arc::new(Identifier::named(name).unwrap());
-    let numbered = || Arc::new(Identifier::numeric(1).unwrap());
+    let named = |name: &str| Identifier::named(name).unwrap();
+    let read_by_serde = |name: &str| -> Identifier {
+        serde_json::from_str(&serde_json::to_string(&named(name)).unwrap()).unwrap()
+    };
+    let numbered = || Identifier::numeric(1).unwrap();
+    for (stream, topic) in [
+        (numbered(), numbered()),
+        (read_by_serde("stream"), read_by_serde("topic")),
+    ] {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals
+                .take(REFUSALS)
+                .chain([confirmation(0), confirmation(1)]),
+        );
+        let second = format!("{stream:?}");
 
-    producer
-        .send_to(
-            named("stream"),
-            named("topic"),
-            vec![message(b"first")],
-            None,
-        )
+        producer
+            .send_to(
+                Arc::new(named("stream")),
+                Arc::new(named("topic")),
+                vec![message(b"first")],
+                None,
+            )
+            .await
+            .unwrap();
+        producer
+            .send_to(
+                Arc::new(stream),
+                Arc::new(topic),
+                vec![message(b"second")],
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(100 * OPERATION_TIMEOUT, async {
+            while cluster.count(SEND_MESSAGES_CODE) < REFUSALS + 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
         .await
-        .unwrap();
-    producer
-        .send_to(numbered(), numbered(), vec![message(b"second")], None)
-        .await
-        .unwrap();
-    tokio::time::timeout(100 * OPERATION_TIMEOUT, async {
-        while cluster.count(SEND_MESSAGES_CODE) < REFUSALS + 2 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("both are written");
-    producer.shutdown().await;
+        .expect("both are written");
+        producer.shutdown().await;
 
-    let sends = cluster.received(SEND_MESSAGES_CODE);
-    let carries =
-        |payload: &[u8], body: &[u8]| body.windows(payload.len()).any(|window| window == payload);
-    let (last, earlier) = sends.split_last().unwrap();
-    assert!(earlier.iter().all(|sent| carries(b"first", &sent.body)));
-    assert!(carries(b"second", &last.body));
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        let carries = |payload: &[u8], body: &[u8]| {
+            body.windows(payload.len()).any(|window| window == payload)
+        };
+        let (last, earlier) = sends.split_last().unwrap();
+        assert!(
+            earlier.iter().all(|sent| carries(b"first", &sent.body)),
+            "{second}"
+        );
+        assert!(carries(b"second", &last.body), "{second}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
