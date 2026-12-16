@@ -280,6 +280,31 @@ pub struct ServerSide {
     pub admits: PeerAdmits,
 }
 
+impl ServerSide {
+    /// What `self` admits, unless the probe holds a refusal when the copy
+    /// sends its first request, which goes to `refused` then. A copy that the
+    /// store took before goes on.
+    fn admits_unless_refused(
+        &self,
+        clock: &PassClock,
+        refused: &Rc<Cell<Option<CopyFallback>>>,
+    ) -> PeerAdmits {
+        let (side, clock, refused) = (self.clone(), clock.clone(), Rc::clone(refused));
+        let sent = Cell::new(false);
+        Rc::new(move || {
+            if !sent.get()
+                && let Some(fallback) = side.probe.refusal(clock.now())
+            {
+                refused.set(Some(fallback));
+                return Err(copies_unsupported());
+            }
+            (side.admits)()?;
+            sent.set(true);
+            Ok(())
+        })
+    }
+}
+
 impl std::fmt::Debug for ServerSide {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -351,16 +376,18 @@ impl CopyProbe {
         }
     }
 
-    /// Record at `now` that the store refused a copy, until `retry` passed.
-    /// Returns whether the refusal is new, not one in force already.
+    /// Record at `now` that the store refused a copy, until `retry` passed,
+    /// unless a refusal is in force already. Returns whether it was recorded.
     pub fn refuse(&self, fallback: CopyFallback, now: u64, retry: Duration) -> bool {
-        let new = self.refusal(now).is_none();
+        if self.refusal(now).is_some() {
+            return false;
+        }
         self.state.set(ProbeState::Refused {
             until: now.saturating_add(micros(retry)),
             fallback,
         });
         self.wake_all();
-        new
+        true
     }
 
     /// Wait until the store is known to copy, to refuse, or until no other
@@ -1399,7 +1426,7 @@ impl CopyPass {
                         if claimed.is_some() {
                             *claim = claimed;
                         }
-                        match self.copy_inside(own, side, object, halt, token).await? {
+                        match self.copy_inside(own, side, object, clock, scopes).await? {
                             None => {
                                 if object.crc32c.is_some() {
                                     side.probe.copies();
@@ -1441,16 +1468,21 @@ impl CopyPass {
     }
 
     /// Copy one object inside the store. `Ok(None)` once it is stored and
-    /// checked, and the fallback when the store refused the copy for good.
+    /// checked, and the fallback when the store refused the copy for good, or
+    /// refused another one for good while this one queued.
     async fn copy_inside(
         &self,
         own: &dyn PeerCopyStore,
         side: &ServerSide,
         object: &CopiedKey<'_>,
-        halt: &Halt,
-        token: &TierScopeToken,
+        clock: &PassClock,
+        scopes: &PassScopes,
     ) -> Result<Option<CopyFallback>, String> {
-        let gate = halt.gate(Some(&side.admits));
+        let halt = &scopes.halt;
+        let token = &scopes.token();
+        let refused = Rc::new(Cell::new(None));
+        let admits = side.admits_unless_refused(clock, &refused);
+        let gate = halt.gate(Some(&admits));
         let copy = own.copy(
             &side.source,
             object.from,
@@ -1462,6 +1494,9 @@ impl CopyPass {
         let copied = match halt.or_start(&gate, copy).await {
             Ok(copied) => copied,
             Err(error) => {
+                if refused.get().is_some() {
+                    return Ok(refused.get());
+                }
                 return CopyFallback::of(&error).map(Some).ok_or_else(|| {
                     format!("copying {} inside the store failed: {error}", object.from)
                 });

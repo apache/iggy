@@ -161,7 +161,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// it answers, and the copy to `slow_copy` lets them run several times, and
 /// with `copies_queue` set each waits a while before it starts. The
 /// copy and the put to `queued` wait for their slot for good, and the copy
-/// to `endless` starts and never ends. Each read fails while `unreadable` is
+/// to `endless` starts and never ends. With `refused_midway` set, another
+/// copy is refused between two requests of the first one. Each read fails while `unreadable` is
 /// set, and gets no answer while `hung` is. A listing of the segments of the
 /// copy reads them and answers only once `slow_listing` is sent.
 #[derive(Default)]
@@ -178,6 +179,7 @@ struct Bucket {
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     copies_queue: Cell<bool>,
+    refused_midway: RefCell<Option<Rc<CopyProbe>>>,
     slow_copy: RefCell<Option<String>>,
     endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
@@ -427,6 +429,10 @@ impl Bucket {
         admits()?;
         if self.endless.borrow().as_deref() == Some(to) {
             return future::pending().await;
+        }
+        if let Some(probe) = self.refused_midway.take() {
+            assert!(probe.refuse(CopyFallback::Denied, 10 * HOUR, SERVER_SIDE_COPY_RETRY));
+            admits()?;
         }
         for _ in 0..yields {
             yield_once().await;
