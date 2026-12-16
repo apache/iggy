@@ -743,8 +743,8 @@ secret = ""
 
 # When this node counts as too slow to lead partitions. Each shard measures how
 # late the consensus ticks of its message pump run, for example when a CPU quota
-# or a noisy neighbour starves the process. Time spent on the password checks of
-# clients that sign in does not count. While any shard is overloaded, the
+# or a noisy neighbour starves the process. The CPU time of the password checks
+# of clients that sign in does not count. While any shard is overloaded, the
 # node hands off the partition primaries it leads to healthy in-sync replicas,
 # refuses new ones and keeps replicating as a backup. It takes primaries again
 # only after it recovered. The metadata primary does not move, and the HTTP
@@ -765,9 +765,9 @@ ticks_run_percent_min = 70
 tick_lateness_p99_max = "250ms"
 
 # A shard is overloaded once every window of this span was late (duration, at
-# least window). A burst of work that a healthy node gets through sooner then
-# moves no primary. The longer the span, the longer a node that is really too
-# slow leads its partitions.
+# least window, rounded up to whole windows). A burst of work that a healthy
+# node gets through sooner then moves no primary. The longer the span, the
+# longer a node that is really too slow leads its partitions.
 entry_interval = "30s"
 
 # An overloaded shard recovers once every window of this span ran enough ticks

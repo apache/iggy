@@ -67,6 +67,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::{BoundSession, StreamsFrontend};
+use nix::time::{ClockId, clock_gettime};
 use secrecy::ExposeSecret;
 use server_common::Message;
 use server_common::crypto;
@@ -117,7 +118,7 @@ where
     {
         return Err(LoginRegisterError::InvalidCredentials);
     }
-    let started_at = shard.bus.monotonic_micros();
+    let cpu_before = thread_cpu_time();
     let verified = shard.plane.metadata().mux_stm.users().read(|users| {
         if users.items.is_empty() {
             return Err(LoginRegisterError::Transient(
@@ -152,10 +153,13 @@ where
             CredentialProof::account(user.created_at.as_micros(), user.access_revision),
         ))
     });
-    shard.note_password_check(Duration::from_micros(
-        shard.bus.monotonic_micros().saturating_sub(started_at),
-    ));
+    shard.note_password_check(thread_cpu_time().saturating_sub(cpu_before));
     verified
+}
+
+/// The CPU time of this thread so far. Zero where the clock is missing.
+fn thread_cpu_time() -> Duration {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map_or(Duration::ZERO, Duration::from)
 }
 
 pub fn verify_pat_credentials<B, MJ, S, SB>(
@@ -1559,6 +1563,20 @@ mod tests {
     use std::future::Future;
     use std::mem::size_of;
     use std::sync::Arc;
+
+    #[test]
+    fn given_a_thread_that_waits_and_works_when_reading_its_cpu_time_should_count_only_the_work() {
+        const WAIT: Duration = Duration::from_millis(50);
+        let start = thread_cpu_time();
+        std::thread::sleep(WAIT);
+        let waited = thread_cpu_time();
+        let hash = crypto::hash_password("password");
+        let worked = thread_cpu_time();
+
+        assert!(crypto::verify_password("password", &hash));
+        assert!(waited - start < WAIT / 2, "{:?}", waited - start);
+        assert!(worked > waited);
+    }
 
     #[test]
     fn given_uninitialized_root_when_verifying_credentials_should_return_a_retryable_failure() {

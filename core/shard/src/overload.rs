@@ -46,7 +46,7 @@ pub struct OverloadThresholds {
     /// above this.
     pub tick_lateness_p99_max: Duration,
     /// How long every window has to be late before the shard is overloaded, so
-    /// that a burst of work moves no primary.
+    /// that a burst of work moves no primary. Rounded up to whole windows.
     pub entry_interval: Duration,
     /// How long every window has to stay calm before the shard recovers.
     pub recovery_interval: Duration,
@@ -95,7 +95,7 @@ pub(crate) struct OverloadDetector {
     window_start: Option<u64>,
     /// How late each tick of the open window ran, in microseconds.
     lateness_micros: Vec<u32>,
-    /// The time on password checks in the open window, and the part of it
+    /// The CPU time of password checks in the open window, and the part of it
     /// since the last tick.
     password_checks: Duration,
     password_checks_since_tick: Duration,
@@ -144,11 +144,11 @@ impl OverloadDetector {
         self.judge(thresholds, window, start, now_micros)
     }
 
-    /// Leave `spent` on a password check out of the window. Clients that sign
-    /// in stay on the node when it hands off its partitions, so that work is
-    /// no reason for a handoff.
-    const fn exclude_password_check(&mut self, spent: Duration) {
-        self.password_checks_since_tick = self.password_checks_since_tick.saturating_add(spent);
+    /// Leave the CPU time of a password check out of the window: a handoff of
+    /// partitions does not take the clients that sign in off the node. The time
+    /// that a check waits for the CPU still counts, because that is starvation.
+    const fn exclude_password_check(&mut self, cpu_time: Duration) {
+        self.password_checks_since_tick = self.password_checks_since_tick.saturating_add(cpu_time);
     }
 
     /// Drop the open window, for a time in which the pump does work that no
@@ -233,13 +233,13 @@ where
         self.pump_overload.thresholds.set(thresholds);
     }
 
-    /// Tell the overload detector that this shard spent `spent` on the password
-    /// check of a client that signs in.
-    pub fn note_password_check(&self, spent: Duration) {
+    /// Tell the overload detector how much CPU time this shard spent on the
+    /// password check of a client that signs in.
+    pub fn note_password_check(&self, cpu_time: Duration) {
         self.pump_overload
             .detector
             .borrow_mut()
-            .exclude_password_check(spent);
+            .exclude_password_check(cpu_time);
     }
 
     /// Whether a shard of this node judged its pump overloaded. The node then

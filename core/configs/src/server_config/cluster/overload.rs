@@ -92,7 +92,8 @@ pub struct ClusterOverloadConfig {
     #[config_env(leaf)]
     pub tick_lateness_p99_max: IggyDuration,
     /// A shard is overloaded once every window of this span was late, so a
-    /// burst of work that ends sooner moves no primary. At least `window`.
+    /// burst of work that ends sooner moves no primary. At least `window`, and
+    /// rounded up to whole windows.
     #[serde(default = "default_entry_interval")]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]
@@ -179,6 +180,7 @@ mod tests {
             "zero lateness",
             "recovery lateness above lateness",
             "entry shorter than window",
+            "zero entry",
             "recovery shorter than window",
         ] {
             let mut config = ClusterOverloadConfig::default();
@@ -190,11 +192,23 @@ mod tests {
                     config.recovery_tick_lateness_p99_max = millis(300);
                 }
                 "entry shorter than window" => config.entry_interval = millis(9_000),
+                "zero entry" => config.entry_interval = millis(0),
                 "recovery shorter than window" => config.recovery_interval = millis(9_000),
                 _ => unreachable!("{broken}"),
             }
             assert!(config.validate().is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    fn given_an_entry_interval_that_is_no_multiple_of_the_window_when_validating_should_accept_it()
+    {
+        let config = ClusterOverloadConfig {
+            entry_interval: millis(25_000),
+            ..ClusterOverloadConfig::default()
+        };
+
+        config.validate().expect("the detector rounds it up");
     }
 
     #[test]

@@ -57,8 +57,8 @@ impl Pump {
             .record_tick(&self.thresholds, self.now_micros, lateness)
     }
 
-    /// Run for `seconds` with a password check of `check_micros` before every
-    /// tick, which then runs another `starved_micros` late.
+    /// Run for `seconds` with a password check before every tick, which takes
+    /// `check_micros` of CPU time and waits another `starved_micros` for it.
     fn run_with_password_checks(
         &mut self,
         seconds: u64,
@@ -185,15 +185,22 @@ fn given_a_pump_late_only_by_password_checks_when_they_go_on_for_minutes_should_
     assert_eq!(transitions, []);
 }
 
+/// A starved node waits for the CPU inside its password checks too, so clients
+/// that sign in without a pause must not hide it.
 #[test]
-fn given_a_starved_pump_that_also_checks_passwords_when_the_rest_runs_late_should_overload() {
-    const CHECK_MICROS: u64 = 100_000;
+fn given_a_starved_pump_that_only_checks_passwords_when_the_checks_wait_for_the_cpu_should_overload()
+ {
+    const CHECK_MICROS: u64 = 11_000;
     let mut pump = Pump::new();
     assert_eq!(pump.healthy(5), []);
 
-    let transitions = pump.run_with_password_checks(45, CHECK_MICROS, 300_000);
+    let transitions = pump.run_with_password_checks(45, CHECK_MICROS, 4 * CHECK_MICROS);
 
     assert_eq!(entered(&transitions), 1, "{transitions:?}");
+    let Some(OverloadTransition::Entered(window)) = transitions.first() else {
+        panic!("{transitions:?}");
+    };
+    assert!(window.ticks_run_percent < 25, "{window:?}");
 }
 
 #[test]
@@ -214,6 +221,18 @@ fn given_an_entry_interval_of_one_window_when_a_window_is_late_should_overload()
     pump.thresholds.entry_interval = pump.thresholds.window;
 
     let transitions = pump.run(11, 2 * TICK_MICROS, Duration::ZERO);
+
+    assert_eq!(entered(&transitions), 1, "{transitions:?}");
+}
+
+#[test]
+fn given_an_entry_interval_between_two_multiples_of_the_window_when_windows_are_late_should_wait_for_the_higher_one()
+ {
+    let mut pump = Pump::new();
+    pump.thresholds.entry_interval = pump.thresholds.window * 5 / 2;
+
+    assert_eq!(pump.run(29, 2 * TICK_MICROS, Duration::ZERO), []);
+    let transitions = pump.run(2, 2 * TICK_MICROS, Duration::ZERO);
 
     assert_eq!(entered(&transitions), 1, "{transitions:?}");
 }
