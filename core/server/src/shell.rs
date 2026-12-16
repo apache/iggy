@@ -211,6 +211,7 @@ pub(crate) const fn overload_thresholds(config: &ServerConfig) -> OverloadThresh
         window: overload.window.get_duration(),
         ticks_run_percent_min: overload.ticks_run_percent_min,
         tick_lateness_p99_max: overload.tick_lateness_p99_max.get_duration(),
+        entry_interval: overload.entry_interval.get_duration(),
         recovery_interval: overload.recovery_interval.get_duration(),
         recovery_tick_lateness_p99_max: overload.recovery_tick_lateness_p99_max.get_duration(),
     }

@@ -154,6 +154,15 @@ impl ClientWrapper {
         }
     }
 
+    /// Whether the requests of the client go over HTTP.
+    pub(crate) async fn is_http(&self) -> bool {
+        match self {
+            Self::Iggy(client) => Box::pin(client.client.read().await.is_http()).await,
+            Self::Http(_) => true,
+            Self::Tcp(_) | Self::Quic(_) | Self::WebSocket(_) => false,
+        }
+    }
+
     pub(crate) async fn send_messages_with_partitioning(
         &self,
         stream: &Identifier,

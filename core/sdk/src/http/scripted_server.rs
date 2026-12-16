@@ -133,7 +133,7 @@ impl Reply {
         }
     }
 
-    pub(super) fn topic(contexts: &[(u32, PartitionContext)]) -> Self {
+    pub fn topic(contexts: &[(u32, PartitionContext)]) -> Self {
         Self {
             status: Some(200),
             body: topic_details_json(contexts),
@@ -262,7 +262,7 @@ impl ScriptedServer {
 
     /// Waits until the server read a request, or returns at once if it read one since the last
     /// wait.
-    pub(super) async fn request_arrived(&self) {
+    pub async fn request_arrived(&self) {
         self.arrived.notified().await;
     }
 

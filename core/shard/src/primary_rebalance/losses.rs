@@ -19,8 +19,8 @@
 //! for, such as a heartbeat quorum loss.
 //!
 //! The node could not hold them, whether its links or its CPU failed it. The
-//! coordinator moves no primary to it for `MOVE_WATCH_INTERVAL`, then one at a
-//! time as to a target that lost a moved primary. The node itself takes a
+//! coordinator moves no primary to it for `MOVE_WATCH_INTERVAL`, then starts
+//! with one, as for a target that lost a moved primary. The node itself takes a
 //! primary for `MOVE_WATCH_INTERVAL` after the loss only where it kept up while
 //! traffic flowed. A steady but idle partition proves nothing about a node that
 //! just failed under load.
@@ -28,8 +28,8 @@
 //! The coordinator knows the transfers it granted, but cannot tell a handoff
 //! that the node asked for, when it sheds load or leaves, from a loss by the
 //! view change alone. Such a node answers its next probe as not ready. Once
-//! it answers ready again it gets one move at a time, so a node that shed its
-//! load does not take it all back in one round. A node that was down or cut
+//! it answers ready again it gets one move first and more as it holds them, so
+//! a node that shed its load does not take it all back in one round. A node that was down or cut
 //! off at the loss answered no recent probe, and returns as before, and so
 //! does one that goes silent before it answers ready again.
 //!
@@ -202,10 +202,10 @@ where
 
     /// Judge each node that lost a primary by its first answer to a probe
     /// sent after the loss. One that answers ready lost a primary it meant to
-    /// keep: move no primary to it for `MOVE_WATCH_INTERVAL`, then one at a
-    /// time. One that answers not ready handed its primaries off on purpose,
-    /// because it is overloaded or leaves, and gets one move at a time once it
-    /// answers ready again. One that does not answer in time was down or cut
+    /// keep: move no primary to it for `MOVE_WATCH_INTERVAL`, then one first.
+    /// One that answers not ready handed its primaries off on purpose, because
+    /// it is overloaded or leaves, and gets one move first once it answers
+    /// ready again. One that does not answer in time was down or cut
     /// off, and returns like a node that restarted.
     pub(super) fn judge_lost_primaries(
         &self,
@@ -275,8 +275,8 @@ where
     }
 }
 
-/// A node that handed its primaries off on purpose gets one move at a time
-/// once it may lead again. One that went silent meanwhile returns like a node
+/// A node that handed its primaries off on purpose gets one move first once it
+/// may lead again. One that went silent meanwhile returns like a node
 /// that restarted.
 fn pace_shed_nodes(
     state: &mut PrimaryRebalance,
@@ -303,8 +303,8 @@ fn pace_shed_nodes(
                 target: "shard",
                 node,
                 hold_secs = MOVE_HOLD_INTERVAL.as_secs(),
-                "moving partition primaries back one at a time to a node that handed them off \
-                 on purpose"
+                "moving partition primaries back to a node that handed them off on purpose: \
+                 one first, then more as it holds them"
             );
         }
     }
