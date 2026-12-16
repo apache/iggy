@@ -681,11 +681,7 @@ impl Simulator {
                 .expect("mesh yields exactly one reply inbox per shard");
             // Shard 0 owns metadata consensus, so only it carries the
             // superblock. Peers persist nothing.
-            let shard_superblock = if shard_idx == 0 {
-                Some(Rc::clone(&replica.superblock))
-            } else {
-                None
-            };
+            let shard_superblock = (shard_idx == 0).then(|| Rc::clone(&replica.superblock));
             let shard_journal = (shard_idx == 0).then(|| Rc::clone(&replica.metadata_journal));
             let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
                 replica_id: id,
