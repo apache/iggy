@@ -57,7 +57,7 @@ runs:
   steps:
     - name: Free runner disk space
       if: inputs.free-disk-space == 'true'
-      uses: ./.github/actions/utils/free-disk-space
+      uses: ./.github/actions/utils/free-disk-space # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
     - name: Install system dependencies (Linux)
       if: runner.os == 'Linux' && inputs.install-system-dependencies == 'true'
@@ -76,7 +76,7 @@ runs:
       shell: bash
 
     - name: Setup Rust toolchain
-      run: |
+      run: | # zizmor: ignore[github-env] -- Cargo paths come from runner-owned HOME or per-job RUNNER_TEMP.
         # Self-hosted runners on one host share HOME. The toolchain cleanup
         # below and the rust-cache prune would remove files that the jobs
         # next to this one still use, so each job gets its own homes.
@@ -130,7 +130,7 @@ runs:
     - name: Setup Rust cache
       id: rust-cache
       if: inputs.read-cache == 'true' && runner.environment == 'github-hosted'
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         shared-key: ${{ inputs.shared-key }}
         cache-workspace-crates: "false"
@@ -138,9 +138,11 @@ runs:
 
     - name: Cache status
       if: inputs.read-cache == 'true' && runner.environment == 'github-hosted'
+      env:
+        STEPS_RUST_CACHE_OUTPUTS_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
       run: |
         CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-        if [ "${{ steps.rust-cache.outputs.cache-hit }}" == "true" ]; then
+        if [ "${STEPS_RUST_CACHE_OUTPUTS_CACHE_HIT}" == "true" ]; then
           status="full hit"
         elif [ -d "target" ]; then
           status="partial hit"
@@ -161,24 +163,26 @@ runs:
 
     - name: Install cargo-nextest
       if: inputs.install-nextest == 'true'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: cargo-nextest@0.9.149
 
     - name: Install cargo-llvm-cov
       if: inputs.coverage == 'true'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: cargo-llvm-cov@0.9.1
 
     - name: Enable coverage for subsequent builds and tests
       if: inputs.coverage == 'true'
-      run: |
+      env:
+        INPUTS_READ_CACHE: ${{ inputs.read-cache }}
+      run: | # zizmor: ignore[github-env] -- Values come from the pinned cargo-llvm-cov tool and use random multiline delimiters.
         set -euo pipefail
         rustup component add llvm-tools-preview
         coverage_env=$(cargo llvm-cov show-env --sh)
         eval "$coverage_env"
-        if [[ "${{ inputs.read-cache }}" == true ]]; then
+        if [[ "${INPUTS_READ_CACHE}" == true ]]; then
           cargo llvm-cov clean --workspace
         fi
         while IFS= read -r line; do

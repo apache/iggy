@@ -44,9 +44,10 @@ jobs:
     timeout-minutes: 5
     if: ${{ !github.event.repository.fork }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup yq
         run: |
@@ -184,7 +185,7 @@ jobs:
           steps.check.outputs.crates_to_publish != '' ||
           steps.check.outputs.docker_components != '' ||
           steps.check.outputs.sdks_to_publish != ''
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           COMMIT: ${{ github.sha }}
           PUBLISH_CRATES: ${{ steps.check.outputs.crates_to_publish }}

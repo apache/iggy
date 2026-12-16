@@ -34,7 +34,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check Rust versions are synchronized
         run: ./scripts/ci/sync-rustc-version.sh --check
@@ -44,7 +46,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check Python SDK versions are synchronized
         run: ./scripts/ci/python-sdk-version-sync.sh --check
@@ -54,7 +58,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check Python interpreter versions are synchronized
         run: ./scripts/ci/sync-python-interpreter-version.sh --check
@@ -64,7 +70,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -77,7 +85,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup yq
         run: |
@@ -102,7 +112,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup yq
         run: |
@@ -136,14 +148,16 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read HawkEye version
         id: hawkeye-version
         run: echo "version=$(cat .github/config/hawkeye.version)" >> "$GITHUB_OUTPUT"
 
       - name: Install HawkEye
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: hawkeye@${{ steps.hawkeye-version.outputs.version }}
 
@@ -156,8 +170,10 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/utils/validate-third-party-licenses
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/utils/validate-third-party-licenses
       # CI test images build with LICENSE_STAGE=license-skip, so this is the
       # one CI build of the stage that generates LICENSE-binary.
       - name: Build the Dockerfile license-gen stage
@@ -168,7 +184,9 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ubuntu-slim ships Node LTS but no tool cache, so setup-node
       # would download Node on every run.
@@ -177,17 +195,11 @@ jobs:
           node --version
           npm --version
 
-      # The ASF Infra runner has no sudo, so the global npm prefix moves
-      # out of the read-only system directory.
       - name: Install markdownlint-cli
-        env:
-          NPM_CONFIG_PREFIX: ${{ runner.temp }}/npm
-        run: |
-          npm install -g markdownlint-cli
-          echo "${NPM_CONFIG_PREFIX}/bin" >> "$GITHUB_PATH"
+        run: npm ci --prefix .github/tools/markdownlint
 
       - name: Run markdownlint
-        run: ./scripts/ci/markdownlint.sh --check
+        run: PATH="$GITHUB_WORKSPACE/.github/tools/markdownlint/node_modules/.bin:$PATH" ./scripts/ci/markdownlint.sh --check
 
       - name: Check agent skills
         run: ./scripts/ci/skills.sh
@@ -198,7 +210,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install shellcheck
         run: |
@@ -216,9 +230,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # Need full history to get diff
+          persist-credentials: false
 
       - name: Check for trailing whitespace in changed files
         run: ./scripts/ci/trailing-whitespace.sh --check --ci
@@ -229,9 +244,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # Need full history to get diff
+          persist-credentials: false
 
       - name: Check for trailing newline in changed text files
         run: ./scripts/ci/trailing-newline.sh --check --ci
@@ -242,7 +258,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check file length
         run: ./scripts/ci/file-length.sh --check
@@ -253,9 +271,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # Need full history to get diff
+          persist-credentials: false
 
       - name: Install taplo
         run: |
@@ -291,9 +310,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check for binary artifacts
         run: ./scripts/ci/binary-artifacts.sh --check --ci
@@ -306,11 +326,12 @@ jobs:
       FORCE_COLOR: 1
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check typos
-        uses: crate-ci/typos@v1.53.0
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
   summary:
     name: Common checks summary

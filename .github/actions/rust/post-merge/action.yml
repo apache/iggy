@@ -35,7 +35,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Rust
-      uses: ./.github/actions/utils/setup-rust
+      uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
     - name: Validate package
       env:
@@ -142,7 +142,7 @@ runs:
     - name: Check if crate is already on crates.io
       id: already_published
       continue-on-error: true
-      uses: ./.github/actions/utils/wait-for-crate
+      uses: ./.github/actions/utils/wait-for-crate # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
       with:
         package: ${{ inputs.package }}
         version: ${{ inputs.version }}
@@ -245,7 +245,7 @@ runs:
     # "already uploaded" false-negative class.
     - name: Verify crate landed on crates.io (CAS)
       if: steps.already_published.outcome == 'failure'
-      uses: ./.github/actions/utils/wait-for-crate
+      uses: ./.github/actions/utils/wait-for-crate # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
       with:
         package: ${{ inputs.package }}
         version: ${{ inputs.version }}

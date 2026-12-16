@@ -47,7 +47,7 @@ name: PR Triage Collect
 # re-fetch everything else from the API.
 
 on:
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- Read-only event collector; uploads data and executes no comment text.
     types: [created]
   pull_request_review:
     types: [submitted]
@@ -68,7 +68,7 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Upload event payload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: triage-event
           path: ${{ github.event_path }}

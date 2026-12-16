@@ -86,7 +86,7 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event.action != 'assigned'
         with:
           sparse-checkout: |
@@ -108,7 +108,7 @@ jobs:
 
       - name: Assign author who volunteered to contribute
         if: github.event.action != 'assigned'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // The "Contribution" checkbox in both issue forms renders as a
@@ -138,7 +138,7 @@ jobs:
 
       - name: Self-tag good first issue
         if: github.event.action != 'assigned'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // The "Good first issue" checkbox in both issue forms renders as a
@@ -162,7 +162,7 @@ jobs:
             });
 
       - name: Note a second good first issue
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // New contributors take one good first issue, so that the others

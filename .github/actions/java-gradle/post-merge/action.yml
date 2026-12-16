@@ -31,7 +31,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Java
-      uses: ./.github/actions/utils/setup-java
+      uses: ./.github/actions/utils/setup-java # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
     - name: Build for publishing
       shell: bash
@@ -59,28 +59,30 @@ runs:
         NEXUS_PW: ${{ env.NEXUS_PW }}
         ORG_GRADLE_PROJECT_signingKey: ${{ env.JAVA_GPG_SIGNING_KEY }}
         ORG_GRADLE_PROJECT_signingPassword: ${{ env.JAVA_GPG_PASSWORD }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
+        if [ "${INPUTS_DRY_RUN}" = "true" ]; then
           echo "🔍 Dry run - would publish to Maven Nexus:"
           echo ""
 
           # Extract version from build.gradle.kts
           gradle_version=$(./gradlew -p java-sdk properties -q | grep "version:" | cut -d: -f2 | tr -d ' ')
           echo "Version from gradle: $gradle_version"
-          echo "Input version: ${{ inputs.version }}"
+          echo "Input version: ${INPUTS_VERSION}"
 
           # Verify versions match
-          if [ "$gradle_version" != "${{ inputs.version }}" ]; then
-            echo "⚠️ Warning: Gradle version ($gradle_version) doesn't match input version (${{ inputs.version }})"
+          if [ "$gradle_version" != "${INPUTS_VERSION}" ]; then
+            echo "⚠️ Warning: Gradle version ($gradle_version) doesn't match input version (${INPUTS_VERSION})"
           fi
 
           echo ""
           echo "Would publish artifacts:"
           echo "  Group ID: org.apache.iggy"
           echo "  Artifact ID: iggy"
-          echo "  Version: ${{ inputs.version }}"
+          echo "  Version: ${INPUTS_VERSION}"
           echo ""
-          echo "Maven coordinates: org.apache.iggy:iggy:${{ inputs.version }}"
+          echo "Maven coordinates: org.apache.iggy:iggy:${INPUTS_VERSION}"
 
           # Show what would be published
           echo ""
@@ -95,7 +97,7 @@ runs:
           fi
 
           echo "📦 Publishing to Maven Nexus..."
-          echo "Version: ${{ inputs.version }}"
+          echo "Version: ${INPUTS_VERSION}"
           echo ""
 
           # Run the publish task
@@ -105,16 +107,16 @@ runs:
           if [ $PUBLISH_EXIT_CODE -eq 0 ]; then
             echo ""
             echo "✅ Successfully published to Maven Nexus"
-            echo "Maven coordinates: org.apache.iggy:iggy:${{ inputs.version }}"
+            echo "Maven coordinates: org.apache.iggy:iggy:${INPUTS_VERSION}"
             echo ""
             echo "Users can now add to their build.gradle:"
-            echo "  implementation 'org.apache.iggy:iggy:${{ inputs.version }}'"
+            echo "  implementation 'org.apache.iggy:iggy:${INPUTS_VERSION}'"
             echo ""
             echo "Or to their pom.xml:"
             echo "  <dependency>"
             echo "    <groupId>org.apache.iggy</groupId>"
             echo "    <artifactId>iggy</artifactId>"
-            echo "    <version>${{ inputs.version }}</version>"
+            echo "    <version>${INPUTS_VERSION}</version>"
             echo "  </dependency>"
           else
             echo "❌ Publishing failed with exit code $PUBLISH_EXIT_CODE"

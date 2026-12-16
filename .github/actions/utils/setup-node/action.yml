@@ -34,22 +34,26 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false
 
-    - name: Pin npm to 11 to match Dependabot lockfile format
-      run: npm install -g npm@11
+    - name: Install pinned npm 12
+      run: | # zizmor: ignore[github-env] -- Only the locked npm tool under the runner-owned workspace enters PATH.
+        npm ci --prefix .github/tools/npm
+        echo "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin" >> "$GITHUB_PATH"
       shell: bash
 
     - name: Install dependencies
       if: inputs.install-dependencies == 'true'
+      env:
+        INPUTS_WORKSPACE: ${{ inputs.workspace }}
       run: |
         echo "📦 Installing Node.js dependencies..."
-        if [ "${{ inputs.workspace }}" != "." ]; then
-          echo "Changing to workspace directory: ${{ inputs.workspace }}"
-          cd "${{ inputs.workspace }}"
+        if [ "${INPUTS_WORKSPACE}" != "." ]; then
+          echo "Changing to workspace directory: ${INPUTS_WORKSPACE}"
+          cd "${INPUTS_WORKSPACE}"
           pwd # Print working directory to verify
         fi
 

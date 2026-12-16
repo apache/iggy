@@ -69,7 +69,7 @@ name: PR Skill Review Run
 #   read-only token, so the answer comes from the poster workflow.
 
 on:
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- Checks collaborator write permission before running the restricted agent without a GitHub token.
     types: [created]
 
 # contents: read is everything this workflow needs, and it is all it gets: no
@@ -90,8 +90,8 @@ jobs:
     if: |
       github.event.issue.pull_request != null
       && contains(github.event.comment.body, '/skill')
-    # One place for the pins. The install step reads them, and the control
-    # file carries them so the posted review names what produced it.
+    # Keep the CLI version in sync with .github/review-bot/package.json.
+    # The control file records the toolchain that produced the review.
     env:
       CLAUDE_CODE_VERSION: 2.1.310
       DEEPSEEK_MODEL: deepseek-flash[1m]
@@ -223,14 +223,14 @@ jobs:
       # is fetched on top of it below.
       - name: Check out the base branch
         if: steps.parse.outputs.status == 'ok'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node
         if: steps.parse.outputs.status == 'ok'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           package-manager-cache: false
 
@@ -238,13 +238,9 @@ jobs:
         if: steps.parse.outputs.status == 'ok'
         run: |
           set -euo pipefail
-          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
-          # The npm global bin is not always on PATH on hosted runners, and
-          # $GITHUB_PATH only takes effect from the next step.
-          NPM_BIN="$(npm config get prefix)/bin"
-          echo "$NPM_BIN" >> "$GITHUB_PATH"
-          export PATH="$NPM_BIN:$PATH"
-          claude --version
+          npm ci --prefix .github/review-bot
+          echo "$GITHUB_WORKSPACE/.github/review-bot/node_modules/.bin" >> "$GITHUB_PATH"
+          .github/review-bot/node_modules/.bin/claude --version
 
       - name: Check out the pull request
         if: steps.parse.outputs.status == 'ok'
@@ -536,7 +532,7 @@ jobs:
       # the skill wrote there.
       - name: Upload the run output
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review-out
           path: ${{ runner.temp }}/review-out
