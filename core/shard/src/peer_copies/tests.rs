@@ -49,7 +49,7 @@ use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlo
 
 use super::pass::ProbeAnswer;
 use super::*;
-use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
+use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS, TierService, TierServiceConfig};
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 7,
@@ -1299,6 +1299,48 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_p
             manifest: wanted
         })
     );
+    slot.release().await;
+}
+
+#[compio::test]
+async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
+{
+    let service = TierService::new(
+        MemoryStore::new(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let others = TierScope::new();
+    for _ in 0..PEER_COPY_CONTROLS.jobs {
+        service
+            .submit(
+                TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
+                |_store| future::pending::<()>(),
+            )
+            .detach();
+    }
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+
+    assert!(matches!(read, Ok(Ok(None))), "{read:?}");
+}
+
+#[compio::test]
+async fn given_the_only_copy_slot_held_by_another_partition_when_storing_a_version_should_store_it_at_once()
+ {
+    let slot = HeldCopySlot::over(MemoryStore::new());
+    let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let version = PutBody::from_bytes(manifest(None, &[(0, 9)]).encode());
+
+    let stored =
+        compio::time::timeout(Duration::from_secs(10), own.create("key", version, &token)).await;
+
+    assert!(matches!(stored, Ok(Ok(()))), "{stored:?}");
     slot.release().await;
 }
 

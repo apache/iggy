@@ -36,9 +36,9 @@
 //! uploads. The copies of geo peers' segments are a class apart as well: a
 //! copy inside the store holds no byte of the node and takes as long as the
 //! store does, so a burst of them neither waits behind the uploads nor holds
-//! them or housekeeping back. The small requests that decide what of them a
-//! partition serves have slots apart from the copies, see
-//! [`PEER_COPY_CONTROLS`].
+//! them or housekeeping back. The small reads that decide what of them a
+//! partition serves, and the small writes of their manifests, have slots
+//! apart from the copies and from each other, see [`PEER_COPY_CONTROLS`].
 //!
 //! Jobs reach the store through [`TierStore`], which retries the calls that
 //! are safe to repeat, puts whose body is held in memory included, fails a
@@ -73,8 +73,9 @@ pub use store::{
 
 const MIB: u64 = 1024 * 1024;
 
-/// The caps of [`TierJobClass::PeerCopyControl`]. Its requests are small, so
-/// a few slots serve every partition of the shard.
+/// The caps of [`TierJobClass::PeerCopyControl`] and of
+/// [`TierJobClass::PeerCopyVersion`], each on its own. Their requests are
+/// small, so a few slots serve every partition of the shard.
 pub const PEER_COPY_CONTROLS: ClassLimits = ClassLimits {
     jobs: 8,
     bytes: None,
@@ -127,7 +128,7 @@ impl TierServiceConfig {
             TierJobClass::Delete => self.delete,
             TierJobClass::Housekeeping => self.housekeeping,
             TierJobClass::PeerCopy => self.peer_copy,
-            TierJobClass::PeerCopyControl => PEER_COPY_CONTROLS,
+            TierJobClass::PeerCopyControl | TierJobClass::PeerCopyVersion => PEER_COPY_CONTROLS,
         }
     }
 }
@@ -367,7 +368,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 8]>,
+    classes: RefCell<[ClassState; 9]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -462,7 +463,7 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 8], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; 9], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
@@ -470,7 +471,8 @@ fn may_start(classes: &[ClassState; 8], class: TierJobClass) -> bool {
         | TierJobClass::FreshUpload
         | TierJobClass::Delete
         | TierJobClass::PeerCopy
-        | TierJobClass::PeerCopyControl => true,
+        | TierJobClass::PeerCopyControl
+        | TierJobClass::PeerCopyVersion => true,
         TierJobClass::SpeculativeFetch => !waits(TierJobClass::DemandFetch),
         TierJobClass::Housekeeping => {
             !waits(TierJobClass::DemandFetch)
@@ -491,5 +493,6 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::Housekeeping => 5,
         TierJobClass::PeerCopy => 6,
         TierJobClass::PeerCopyControl => 7,
+        TierJobClass::PeerCopyVersion => 8,
     }
 }

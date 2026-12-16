@@ -402,10 +402,11 @@ struct StartedCopy {
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
 ///
-/// Copies and manifest writes run in [`TierJobClass::PeerCopy`], the reads
-/// that a pass needs before a partition serves the copy in
-/// [`TierJobClass::PeerCopyControl`], and the streamed puts, whose bytes pass
-/// through the node, in [`TierJobClass::Upload`].
+/// Copies run in [`TierJobClass::PeerCopy`], the small reads that decide what
+/// a partition serves in [`TierJobClass::PeerCopyControl`], the manifest
+/// versions and the removal markers in [`TierJobClass::PeerCopyVersion`], and
+/// the streamed puts, whose bytes pass through the node, in
+/// [`TierJobClass::Upload`].
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -452,8 +453,8 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         body: PutBody,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
-        let request =
-            TierJobRequest::new(TierJobClass::PeerCopy, token.clone()).with_bytes(body.len());
+        let request = TierJobRequest::new(TierJobClass::PeerCopyVersion, token.clone())
+            .with_bytes(body.len());
         let key = key.to_owned();
         let options = PutOptions {
             mode: PutMode::IfAbsent,

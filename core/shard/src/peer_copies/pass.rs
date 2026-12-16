@@ -95,7 +95,9 @@ pub const COPY_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 /// segments, and how it reads them back.
 ///
 /// [`Self::get`] and [`Self::list`] decide whether a partition may serve its
-/// copy, so they never wait for a [`Self::copy`] or a [`Self::put`].
+/// copy, so they never wait for a [`Self::copy`], a [`Self::put`] or a
+/// [`Self::create`]. A [`Self::create`] lets it serve what was copied, so it
+/// never waits for the copies either.
 pub trait PeerCopyStore {
     /// The layout of this cluster's root.
     fn layout(&self) -> &KeyLayout;
