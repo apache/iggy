@@ -183,7 +183,8 @@ pub trait PeerReads {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>>;
 
-    /// Reads that hold one read slot of the peer until they drop, for the
+    /// Reads that hold one read slot of the peer until they drop or the
+    /// scope of `token` is cancelled, which fails the reads left, for the
     /// object that one put streams through this node. That put fails when
     /// its body stops coming, so these reads never queue behind another
     /// read, and no more objects stream at once than the peer has slots.
@@ -1098,8 +1099,9 @@ impl CopyPass {
     /// objects are stored, in one version with the copies that ended while
     /// the version before was stored. A segment whose copy fails leaves the
     /// others to go on. Once a version cannot be stored, no copy sends
-    /// another request, and the pass waits for the requests in flight, which
-    /// count as store writes of the node until they end.
+    /// another request or reads more of the peer, and the pass waits for the
+    /// writes in flight, which count as store writes of the node until they
+    /// end.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
@@ -1351,8 +1353,9 @@ impl CopyPass {
                 }
             }
         };
-        // Inside the wait, so a halted pass asks for no slot.
-        let held = async { peer.hold(token).await };
+        // Inside the wait, so a halted pass asks for no slot. Under the halt,
+        // so the put of a halted pass ends at its next read.
+        let held = async { peer.hold(&halt.token()).await };
         let reads = halt.or_wait(held).await.map_err(failed)?;
         // Weak, so a put that never starts does not keep the read slot.
         let body = streamed(Rc::downgrade(&reads), object.from.to_owned(), object.size);
@@ -1638,7 +1641,8 @@ impl CopyPass {
 }
 
 /// Stops the copies of a pass once it is set: none of them sends another
-/// request, and the ones that wait for a slot give up.
+/// request, the ones that wait for a slot give up, and the reads of the peer
+/// end, also those of a put that runs.
 #[derive(Default)]
 struct Halt(TierScope);
 

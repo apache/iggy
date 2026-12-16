@@ -17,7 +17,11 @@
 
 //! Copies whose pass halts, or waits for a version, while they run.
 
+use iggy_object_store::ReadOnlyStore;
+
 use super::*;
+use crate::peers::{PeerRead, PeerStatus, PeerStore, SharedPeerStatus};
+use crate::tier_service::test_store::TestStore;
 
 /// Poll `future` until it ends, at most as often as a pass whose waits all
 /// end soon needs.
@@ -400,4 +404,108 @@ fn given_a_size_that_queues_when_the_shard_ends_its_pass_should_cancel_it_at_onc
     drop(running);
 
     assert!(queued.is_cancelled(), "the queued read would still be sent");
+}
+
+/// Another primary stored the version that lists the first segment, while
+/// the upload of the second one waits for a range that the peer never
+/// answers.
+#[compio::test]
+async fn given_an_upload_that_streams_when_its_pass_halts_should_stop_its_reads_and_free_both_slots()
+ {
+    let hung = key(&peer_root(), 10, 19, SegmentObject::Index);
+    let provider = TestStore::default();
+    for (start, end) in [(0, 9), (10, 19)] {
+        for (object, bytes) in [
+            (SegmentObject::Log, log_bytes(start, end)),
+            (SegmentObject::Index, index_bytes(start)),
+        ] {
+            provider
+                .inner
+                .put(
+                    &key(&peer_root(), start, end, object),
+                    PutBody::from_bytes(bytes),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    *provider.hung_key.borrow_mut() = Some(hung);
+    let status = SharedPeerStatus::default();
+    status.set(PeerStatus::default().after(PeerRead::Found(7)));
+    let config = TierServiceConfig::default();
+    let peer = PeerStore::new(
+        "dc-a".to_owned(),
+        peer_root(),
+        ReadOnlyStore::new(provider),
+        Rc::new(IggyMessageBus::new(0)),
+        &config,
+        status,
+    );
+    let source = peer.service().unwrap();
+    let store = MemoryStore::new();
+    store
+        .put(
+            &copy_root().manifest_version_key(&PREFIX, 2),
+            PutBody::from_bytes(manifest(None, &[]).encode()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let service = TierService::new(store, Rc::new(IggyMessageBus::new(0)), &config);
+    let others = TierScope::new();
+    let version_slots: Vec<_> = (0..PEER_COPY_CONTROLS.jobs)
+        .map(|_| {
+            let (open, gate) = oneshot::channel::<()>();
+            service
+                .submit(
+                    TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
+                    move |_store| async move {
+                        let _: Option<()> = gate.await.ok();
+                    },
+                )
+                .detach();
+            open
+        })
+        .collect();
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let pass = Pass {
+        held: Some(HeldCopy {
+            version: 1,
+            manifest: manifest(None, &[]),
+        }),
+        removal_checked_at: Some(10 * HOUR),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .copy_pass();
+    let scopes = PassScopes::default();
+    let mut run = pass
+        .run(&own, Some(peer.copy_objects()), &scopes)
+        .boxed_local();
+    poll_until(&mut run, || {
+        service.load(TierJobClass::PeerCopyVersion).queued == 1
+            && service.load(TierJobClass::Upload).running == 1
+            && source.load(TierJobClass::PeerCopy).running == 1
+    })
+    .await;
+
+    drop(version_slots);
+    let outcome = compio::time::timeout(config.calls.request_timeout / 3, run)
+        .await
+        .expect("the upload went on after the halt");
+
+    assert_eq!(outcome.held, None);
+    assert_eq!(outcome.failed, []);
+    let late = key(&copy_root(), 10, 19, SegmentObject::Index);
+    assert!(!service.store().provider().keys().contains(&late));
+    assert!(outcome.pending.iter().any(|pending| pending.key == late));
+    compio::time::timeout(Duration::from_secs(10), async {
+        while service.load(TierJobClass::Upload) != ClassLoad::default()
+            || source.load(TierJobClass::PeerCopy) != ClassLoad::default()
+        {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both slots free");
 }
