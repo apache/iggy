@@ -328,3 +328,32 @@ async fn refused_large_read_keeps_smaller_reads_behind_it_waiting() {
     assert!(state.waiters[&2].running);
     assert!(state.read_queue.is_empty());
 }
+
+/// A batch from the store and its copy are in memory at once.
+#[compio::test]
+async fn given_less_than_the_whole_reservation_when_limiting_a_read_should_leave_room_for_both_copies()
+ {
+    const MAX_BYTES: u32 = 4 << 20;
+    let owner = owner(&["first"]).await;
+    let mut request = request(&owner, 2, false, false);
+    request.options.max_bytes = MAX_BYTES;
+    pending(&submit(&owner, request).await);
+    let state = owner.deferred_polls.state.borrow();
+    let limits = |reserved| {
+        owner
+            .deferred_polls
+            .batch_limits(&state.waiters[&1], reserved)
+    };
+
+    for reserved in [3 << 20, 6 << 20, 11 << 20] {
+        let (held, first_batch) = limits(reserved);
+        assert_eq!(first_batch, Some(held), "{reserved}");
+        assert!(2 * held <= reserved, "{reserved}");
+        assert!(
+            held >= reserved / READ_BUDGET_PARTS,
+            "{reserved} covers what the count selects"
+        );
+    }
+    let whole = READ_BUDGET_PARTS * MAX_BYTES as usize;
+    assert_eq!(limits(whole), (walk_bytes(whole), None));
+}

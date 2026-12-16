@@ -1051,10 +1051,21 @@ impl DeferredPolls {
             .min(self.config.borrow().max_read_bytes)
     }
 
-    /// The widest first batch that a read of `waiter` may hold on `reserved`
-    /// bytes, `None` when that is all that its `max_bytes` can reserve.
-    fn first_batch_limit(&self, waiter: &Waiter, reserved: usize) -> Option<usize> {
-        (reserved < self.read_bytes(waiter.request.options.max_bytes)).then(|| walk_bytes(reserved))
+    /// The batches that a read of `waiter` may hold on `reserved` bytes, and
+    /// the same limit for its first batch, `None` when that is all that its
+    /// `max_bytes` can reserve.
+    ///
+    /// A read that puts a batch back together holds it twice, as the store
+    /// sent it and in the copy. Less than the whole reservation has no other
+    /// room for that, and a read that needs more starts again with the whole.
+    fn batch_limits(&self, waiter: &Waiter, reserved: usize) -> (usize, Option<usize>) {
+        let walk = walk_bytes(reserved);
+        if reserved < self.read_bytes(waiter.request.options.max_bytes) {
+            let walk = walk.min(reserved / 2);
+            (walk, Some(walk))
+        } else {
+            (walk, None)
+        }
     }
 
     fn has_read_room(&self, bytes: usize) -> bool {
@@ -1687,7 +1698,6 @@ where
             return;
         };
         let read_bytes = refused_bytes.unwrap_or_else(|| self.read_reservation(&waiter));
-        let plan = self.bound_read(plan, &waiter, read_bytes);
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
             if refused_at.is_none() {
                 let _: u64 = self.metrics.deferred_polls.read_waits.inc();
@@ -1696,7 +1706,7 @@ where
                 .queue_read(id, waiter, place, read_bytes);
             return;
         };
-        let max_bytes = walk_bytes(reservation.bytes);
+        let (plan, max_bytes) = self.bound_read(plan, &waiter, reservation.bytes);
         let completion =
             match self
                 .poll_completions
@@ -1718,17 +1728,21 @@ where
         });
     }
 
-    /// `plan` with the deadlines of `waiter`, and the limit that a read on
-    /// `read_bytes` has for its first batch.
-    fn bound_read(&self, plan: PollPlan, waiter: &Waiter, read_bytes: usize) -> PollPlan {
+    /// `plan`, whose read starts now on `reserved` bytes, with the deadlines
+    /// and the limit for the first batch that `waiter` gives it, and the bytes
+    /// of batches that it may hold.
+    fn bound_read(&self, plan: PollPlan, waiter: &Waiter, reserved: usize) -> (PollPlan, usize) {
         let now = self.bus.monotonic_now();
         let request_left = waiter
             .request
             .request_deadline
             .saturating_sub(self.bus.monotonic_micros());
-        plan.with_deadline(now + crate::COLD_POLL_BUDGET)
+        let (max_bytes, first_batch_limit) = self.deferred_polls.batch_limits(waiter, reserved);
+        let plan = plan
+            .with_deadline(now + crate::COLD_POLL_BUDGET)
             .with_request_deadline(now + Duration::from_micros(request_left))
-            .with_first_batch_limit(self.deferred_polls.first_batch_limit(waiter, read_bytes))
+            .with_first_batch_limit(first_batch_limit);
+        (plan, max_bytes)
     }
 
     /// The budget that a disk read of `waiter` reserves. A poll that any
