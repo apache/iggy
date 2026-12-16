@@ -57,7 +57,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectRange, ObjectStore,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStore,
     ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
@@ -267,6 +267,18 @@ where
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.get_range(key, range)
+    }
+
+    /// No poll asks for it, so the node sends it only while it runs jobs on
+    /// the peer.
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        if let Some(unread) = unread(&self.origin, &self.status, false) {
+            return async move { Err(unread) }.boxed_local();
+        }
+        self.reads.head(key)
     }
 }
 
@@ -1735,6 +1747,11 @@ mod tests {
         assert!(peer.service().is_none());
         assert!(peer.retired());
         let refused = peer.manifest_objects().get_range(&key, 0..5).await;
+        assert!(
+            matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
+            "{refused:?}"
+        );
+        let refused = peer.manifest_objects().head(&key).await;
         assert!(
             matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
             "{refused:?}"
