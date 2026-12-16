@@ -347,6 +347,13 @@ impl DurableFile for SampledFile {
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<4096>) -> io::Result<()> {
+        assert!(
+            bytes.backing_capacity() <= bytes.as_slice().len().max(REWRITE_EXTENT_BYTES),
+            "retained {} bytes for a {} byte write to {}",
+            bytes.backing_capacity(),
+            bytes.as_slice().len(),
+            self.path.display()
+        );
         self.file.write_aligned(offset, bytes).await?;
         self.record_step(FileStep::AlignedWrite);
         Ok(())
@@ -438,7 +445,7 @@ async fn given_an_installed_checkpoint_body_outside_its_segment_when_writing_it_
 
 #[compio::test]
 async fn given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged() {
-    const BODY_BYTES: usize = 4096;
+    const BODY_BYTES: usize = REWRITE_EXTENT_BYTES;
     if !in_own_process(
         "partition_journal::tests::given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged",
     ) {

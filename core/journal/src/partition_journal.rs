@@ -2173,8 +2173,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         state: &mut JournalState,
         entries: &mut BTreeMap<u64, StoredPrepare>,
     ) -> io::Result<Owned<4096>> {
-        // Migrating an inline body to a reference can shrink a record.
-        let mut encoded = Owned::zeroed(source.len());
+        let mut encoded = Owned::with_capacity(0);
         let mut written = 0;
         for &(op, mut entry) in records {
             let (record, rest) = source.split_at_mut(entry.length);
@@ -2204,6 +2203,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             {
                 entry.length = record_length(REFERENCED_PREPARE_BYTES)?;
                 entry.segment_first_timestamp = state.tail_first_timestamp(reference);
+            }
+            if written == 0 {
+                // An oversized extent holds just one inline record. Migration
+                // can shrink it to a single block before we allocate the output.
+                encoded = Owned::zeroed(entry.length + source.len());
             }
             encode_record_into(
                 payload,
