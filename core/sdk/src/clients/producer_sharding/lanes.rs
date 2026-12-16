@@ -92,7 +92,7 @@ pub(super) struct Written {
 enum WriteEnd {
     /// The write is done, and its failure is reported.
     Done,
-    /// The write failed, its failure is reported, and the next write of the same start most
+    /// The write failed, its failure is reported, and the next write to the same partition most
     /// likely fails with the error here, after up to a whole operation deadline.
     Refused(IggyError),
     /// The partition of the batches is gone, so nothing of them was written.
@@ -246,8 +246,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             (_, WriteEnd::Done) => lanes.finish(start),
             (_, WriteEnd::Refused(error)) => {
                 // One deadline each would add up to a shutdown that takes as many as batches wait.
-                if retries_ended {
-                    lanes.refuse(start, error);
+                // The next batch without a known partition can go to another one.
+                if retries_ended && let Start::Partition(partition_id) = start {
+                    lanes.refuse(partition_id, error);
                 }
                 lanes.finish(start);
             }

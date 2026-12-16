@@ -227,6 +227,15 @@ impl FakeCluster {
             .extend(answers);
     }
 
+    /// Drops the answers that [`Self::script`] queued and no request took.
+    pub(crate) fn unscript(&self, endpoint: &str, code: u32) {
+        let _: Option<VecDeque<Answer>> = self
+            .script
+            .lock()
+            .unwrap()
+            .remove(&(endpoint.to_owned(), code));
+    }
+
     /// Installs the owner of every group partition: its history, generation and installation op.
     pub(crate) fn install_owner(&self, owner: PartitionContext) {
         *self.owner.lock().unwrap() = Some(owner);

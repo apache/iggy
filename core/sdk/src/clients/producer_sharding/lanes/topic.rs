@@ -37,12 +37,12 @@ pub(super) struct TopicLanes {
     keyed_counts_seen: u64,
     alone: Alone,
     ready: Vec<Start>,
-    /// What the later batches of a start fail with, because it takes no write any more.
-    refusals: HashMap<Start, IggyError>,
+    /// What the later batches of a partition fail with, because it takes no write any more.
+    refusals: HashMap<u32, IggyError>,
 }
 
 /// A write that can start once the worker has a slot for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
     Partition(u32),
     /// A batch of [`SendTarget::Unknown`], which runs with no other write of its topic.
@@ -186,15 +186,18 @@ impl TopicLanes {
         Some(batches)
     }
 
-    /// Keeps the batches that can go to another partition away from `start`, and gives the
+    /// Keeps the batches that can go to another partition away from `partition_id`, and gives the
     /// others `error` as their [`refusal`](Self::refusal).
-    pub(super) fn refuse(&mut self, start: Start, error: IggyError) {
-        let _: Option<IggyError> = self.refusals.insert(start, error);
+    pub(super) fn refuse(&mut self, partition_id: u32, error: IggyError) {
+        let _: Option<IggyError> = self.refusals.insert(partition_id, error);
     }
 
     /// The error that the batches of `start` fail with instead of a write.
     pub(super) fn refusal(&self, start: Start) -> Option<&IggyError> {
-        self.refusals.get(&start)
+        match start {
+            Start::Partition(partition_id) => self.refusals.get(&partition_id),
+            Start::Alone => None,
+        }
     }
 
     /// Frees what the write of `start` held.
@@ -302,7 +305,6 @@ impl TopicLanes {
 
     fn place(&mut self, numbered: Numbered, target: SendTarget) {
         let mut keyed_count = None;
-        let mut takes_any_partition = false;
         let partition_id = match target {
             SendTarget::Unknown => {
                 self.alone = Alone::Ready(Box::new(numbered));
@@ -336,29 +338,23 @@ impl TopicLanes {
                         });
                     return;
                 };
-                takes_any_partition = true;
                 partition_id
             }
         };
-        let lane = self.lanes.entry(partition_id).or_default();
-        // An available lane can hold keyed batches that wait for an older count.
-        let index = if takes_any_partition {
-            0
-        } else {
-            lane.waiting.len()
-        };
-        lane.waiting.insert(
-            index,
-            Waiting {
+        self.lanes
+            .entry(partition_id)
+            .or_default()
+            .waiting
+            .push_back(Waiting {
                 numbered,
                 target,
                 keyed_count,
-            },
-        );
+            });
         self.wake(partition_id);
     }
 
-    /// The first of `partitions_count` partitions from `first` on that can take a batch now.
+    /// The first of `partitions_count` partitions from `first` on that can take a batch now. One
+    /// with a lane holds older batches.
     fn available(&self, first: u32, partitions_count: u32) -> Option<u32> {
         // A partition that becomes available goes to the batches that wait for one, so none is
         // left while some of them wait.
@@ -369,22 +365,20 @@ impl TopicLanes {
         (first..partitions_count)
             .chain(0..first)
             .find(|partition_id| {
-                self.takes_balanced(*partition_id, partitions_count)
-                    && self
-                        .lanes
-                        .get(partition_id)
-                        .is_none_or(|lane| matches!(lane.state, LaneState::Idle))
+                !self.lanes.contains_key(partition_id)
+                    && self.takes_balanced(*partition_id, partitions_count)
             })
     }
 
     /// Whether `partition_id` can take the balanced batches that saw `partitions_count`
     /// partitions. One with a refusal takes them only when all of those partitions have one.
     fn takes_balanced(&self, partition_id: u32, partitions_count: u32) -> bool {
-        let refuses = |id| self.refusals.contains_key(&Start::Partition(id));
+        let refuses = |id| self.refusals.contains_key(&id);
         !refuses(partition_id) || (0..partitions_count).all(refuses)
     }
 
-    /// Makes an idle lane ready if a batch can start in it, and drops it once it is empty.
+    /// Makes an idle lane ready if its oldest batch can start, which can be a balanced one that
+    /// waits for any partition, and drops it once it is empty.
     fn wake(&mut self, partition_id: u32) {
         let current_count = self.keyed_counts.front().map(|count| count.id);
         let next_balanced = self.next_balanced(partition_id);
@@ -397,18 +391,19 @@ impl TopicLanes {
         let first = lane
             .waiting
             .front()
-            .filter(|waiting| waiting.keyed_count.is_none() || waiting.keyed_count == current_count)
-            .map(|waiting| waiting.numbered.seq);
+            .map(|waiting| (waiting.numbered.seq, waiting.keyed_count));
         if let Some((seq, partitions_count)) = next_balanced
-            && first.is_none_or(|first| seq < first)
+            && first.is_none_or(|(first, _)| seq < first)
         {
             if let Some(balanced) = pop_balanced(&mut self.balanced, partitions_count) {
                 lane.waiting.push_front(balanced);
             }
-        } else if first.is_none() {
-            if lane.waiting.is_empty() {
-                let _: Option<Lane> = self.lanes.remove(&partition_id);
+        } else if let Some((_, keyed_count)) = first {
+            if keyed_count.is_some() && keyed_count != current_count {
+                return;
             }
+        } else {
+            let _: Option<Lane> = self.lanes.remove(&partition_id);
             return;
         }
         lane.state = LaneState::Ready;

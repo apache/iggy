@@ -1541,7 +1541,7 @@ where
             };
             let journal_recovered = partition.transfer_rearm.is_some()
                 && !partition.requires_state_transfer()
-                && partition.held_through() >= partition.consensus().commit_max();
+                && partition.holds_known_commits();
             match partition.transfer_rearm.as_mut() {
                 Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
                     pending.after_ticks -= 1;

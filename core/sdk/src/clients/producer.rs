@@ -36,6 +36,7 @@ use iggy_common::{
     SendMessagesConfirmationResponse, SendMessagesResponse, StreamDetails, TopicDetails,
     with_binary_lineage,
 };
+use last_refusals::LastRefusals;
 use send_targets::CountLookups;
 pub(crate) use send_targets::error_with_messages;
 pub use send_targets::{PartitionBatch, PartitionSendError};
@@ -53,6 +54,7 @@ use tracing::{error, info, trace};
 #[cfg(test)]
 use mockall::automock;
 
+mod last_refusals;
 mod send_targets;
 mod topic_orders;
 
@@ -154,8 +156,9 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
 
     /// Whether the retries of background writes ended. A worker then writes none of the batches
     /// that wait behind a refused or uncertain write in its partition and reports them, so they
-    /// do not take one operation deadline each. The default says no, and a worker that stops does
-    /// the same without asking.
+    /// do not take one operation deadline each. It still sends each batch of
+    /// [`SendTarget::Unknown`], which can go to another partition. The default says no, and a
+    /// worker that stops does the same without asking.
     fn write_retries_ended(&self) -> bool {
         false
     }
@@ -240,6 +243,7 @@ pub struct ProducerCore {
     last_sent_at: Arc<AtomicU64>,
     uncertain_operations: Mutex<HashSet<u64>>,
     write_retries_ended: watch::Sender<bool>,
+    last_refusals: LastRefusals,
     count_lookups: CountLookups,
     topic_orders: TopicOrders,
     direct_config: Option<DirectConfig>,
@@ -500,7 +504,9 @@ impl ProducerCore {
                 // sequence until a replay proves the commit. Only a replaced
                 // session drops the operation, and then the chunk goes out
                 // again with the same producer section.
-                Err(IggyError::OperationUncertain(op)) if !self.retries_ended() => {
+                Err(IggyError::OperationUncertain(op))
+                    if self.direct_config.is_none() && !self.retries_ended() =>
+                {
                     if self.resolve_uncertain(op).await.is_ok() {
                         chunk.written(count);
                         return Ok(no_confirmations());
@@ -860,10 +866,14 @@ impl ProducerCore {
                     selected,
                     transforms: transforms.unwrap_or_default(),
                 };
-                match self
-                    .send_until_settled(stream, topic, &part, &mut attempts, &mut msgs)
-                    .await
-                {
+                let result = if selected.is_some() {
+                    self.send_until_settled(stream, topic, &part, &mut attempts, &mut msgs)
+                        .await
+                } else {
+                    self.send_unrouted(stream, topic, &part, &mut attempts, &mut msgs)
+                        .await
+                };
+                match result {
                     Ok(response) => {
                         self.last_sent_at
                             .store(IggyTimestamp::now().into(), ORDERING);
@@ -1440,6 +1450,7 @@ impl IggyProducer {
             last_sent_at: Arc::new(AtomicU64::new(0)),
             uncertain_operations: Mutex::default(),
             write_retries_ended: watch::Sender::new(false),
+            last_refusals: LastRefusals::default(),
             count_lookups: CountLookups::default(),
             topic_orders: TopicOrders::default(),
             direct_config: match mode {
@@ -1690,6 +1701,7 @@ mod tests {
     use crate::clients::producer_builder::IggyProducerBuilder;
     use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
     use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
+    use crate::clients::producer_idempotence::RESENDS;
     use crate::clients::producer_sharding::ShardMessage;
     use crate::driver::with_deadline;
     use crate::http::http_client::HttpClient;
@@ -2337,6 +2349,53 @@ mod tests {
             "{sent:?}"
         );
         assert_eq!(rest, [producer(id, 0, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_chunk_that_no_resend_answers_when_sending_idempotently_should_return_the_unknown_outcome()
+     {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            std::iter::repeat_with(|| Answer::Silence).take(1000),
+        );
+
+        let sent = tokio::time::timeout(
+            (u32::try_from(RESENDS).unwrap() + 2) * OPERATION_TIMEOUT,
+            producer_under_test.send(vec![message(b"1")]),
+        )
+        .await
+        .expect("a direct send ends with its last resend");
+
+        let Err(IggyError::ProducerSendFailed {
+            cause, uncertain, ..
+        }) = sent
+        else {
+            panic!("no answer proves the commit: {sent:?}");
+        };
+        let IggyError::OperationUncertain(op) = *cause else {
+            panic!("{cause:?}");
+        };
+        assert_eq!(uncertain, 1);
+        assert!(
+            producer_under_test
+                .core
+                .client
+                .read()
+                .await
+                .retains_operation(op)
+                .await,
+            "the caller can still resolve the last resend"
+        );
+        let sent = sent_producers(&cluster);
+        let id = sent[0].producer_id();
+        assert!(
+            sent.iter().all(|sent| *sent == producer(id, 0, 0)),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
