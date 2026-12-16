@@ -233,16 +233,6 @@ pub struct UploadLimits {
     pub bytes: u64,
 }
 
-/// A partition that found no free slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Waiting {
-    namespace: IggyNamespace,
-    /// The incarnation that asked.
-    created_revision: u64,
-    /// The size of the segment it asked for.
-    bytes: u64,
-}
-
 /// The wait of one partition after its uploads failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadBackoff {
@@ -285,8 +275,11 @@ pub struct UploadPacing {
     limits: UploadLimits,
     running: usize,
     running_bytes: u64,
-    /// In the order they asked.
-    waiting: VecDeque<Waiting>,
+    /// The partitions that found no free slot, each with the creation revision
+    /// that asked, in the order they get one.
+    waiting: VecDeque<(IggyNamespace, u64)>,
+    /// The size of the segment that each of `waiting` asked for.
+    waiting_bytes: HashMap<(IggyNamespace, u64), u64>,
     /// Keyed with the partition's creation revision: slab ids are reused, and
     /// a new partition does not inherit the wait of the one it replaced.
     backoffs: HashMap<IggyNamespace, (u64, UploadBackoff)>,
@@ -304,6 +297,7 @@ impl UploadPacing {
             running: 0,
             running_bytes: 0,
             waiting: VecDeque::new(),
+            waiting_bytes: HashMap::new(),
             backoffs: HashMap::new(),
             lagging: HashSet::new(),
         }
@@ -369,32 +363,47 @@ impl UploadPacing {
         bytes: u64,
         now: Instant,
     ) -> bool {
-        let waits = self
+        // Smaller segments must not keep the bytes taken that the first one
+        // waits for.
+        let first_waits = self.waiting.front().is_some_and(|first| {
+            *first != (namespace, created_revision) && !self.fits(self.waiting_bytes[first])
+        });
+        self.take_slot(namespace, created_revision, bytes, !first_waits, now)
+    }
+
+    /// [`Self::admit`] for the partition that [`Self::next_waiting`] just
+    /// returned, whose turn it is whatever the next one waits for.
+    pub fn admit_in_turn(
+        &mut self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        bytes: u64,
+        now: Instant,
+    ) -> bool {
+        self.take_slot(namespace, created_revision, bytes, true, now)
+    }
+
+    fn take_slot(
+        &mut self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        bytes: u64,
+        has_turn: bool,
+        now: Instant,
+    ) -> bool {
+        let backs_off = self
             .backoffs
             .get(&namespace)
             .is_some_and(|(revision, backoff)| {
                 *revision == created_revision && !backoff.allows(now)
             });
-        if waits {
+        if backs_off {
             return false;
         }
-        let asks = |waiting: &Waiting| {
-            (waiting.namespace, waiting.created_revision) == (namespace, created_revision)
-        };
-        // Smaller segments must not keep the bytes taken that the first one
-        // waits for.
-        let first_waits = self
-            .waiting
-            .front()
-            .is_some_and(|first| !asks(first) && !self.fits(first.bytes));
-        if first_waits || !self.fits(bytes) {
-            match self.waiting.iter_mut().find(|waiting| asks(waiting)) {
-                Some(waiting) => waiting.bytes = bytes,
-                None => self.waiting.push_back(Waiting {
-                    namespace,
-                    created_revision,
-                    bytes,
-                }),
+        if !has_turn || !self.fits(bytes) {
+            let asks = (namespace, created_revision);
+            if self.waiting_bytes.insert(asks, bytes).is_none() {
+                self.waiting.push_back(asks);
             }
             return false;
         }
@@ -420,19 +429,22 @@ impl UploadPacing {
     /// until this is `None`: a partition that has nothing to upload any more
     /// leaves the slot to the next one.
     pub fn next_waiting(&mut self) -> Option<(IggyNamespace, u64)> {
-        let bytes = self.waiting.front()?.bytes;
-        if !self.fits(bytes) {
+        let first = *self.waiting.front()?;
+        if !self.fits(self.waiting_bytes[&first]) {
             return None;
         }
-        self.waiting
-            .pop_front()
-            .map(|waiting| (waiting.namespace, waiting.created_revision))
+        let _: Option<u64> = self.waiting_bytes.remove(&first);
+        self.waiting.pop_front()
     }
 
-    /// Forget who waits for a slot, because every partition is about to ask
-    /// again in a new order.
-    pub fn reorder(&mut self) {
-        self.waiting.clear();
+    /// Put the partitions that wait for a slot in the order of `order`, and
+    /// forget those that are not in it.
+    pub fn reorder(&mut self, order: impl Iterator<Item = (IggyNamespace, u64)>) {
+        self.waiting = order
+            .filter(|asks| self.waiting_bytes.contains_key(asks))
+            .collect();
+        let waiting: HashSet<_> = self.waiting.iter().collect();
+        self.waiting_bytes.retain(|asks, _| waiting.contains(asks));
     }
 
     pub fn upload_failed(
@@ -710,6 +722,48 @@ mod tests {
         assert_eq!(pacing.next_waiting(), Some((third, 7)));
         assert!(pacing.admit(third, 7, 4, start));
         assert!(pacing.admit(namespace(), 7, 6, start), "6 fit beside 4");
+    }
+
+    #[test]
+    fn given_a_larger_segment_that_waits_behind_when_a_turn_comes_should_leave_no_slot_idle() {
+        let start = Instant::now();
+        let mut pacing = UploadPacing::new(start);
+        let [third, fourth] = [2, 3].map(|partition| IggyNamespace::new(0, 0, partition));
+        pacing.set_limits(UploadLimits {
+            uploads: 3,
+            bytes: 8,
+        });
+        assert!(pacing.admit(namespace(), 7, 4, start));
+        assert!(pacing.admit(other(), 7, 4, start));
+        assert!(!pacing.admit(third, 7, 4, start));
+        assert!(!pacing.admit(fourth, 7, 8, start));
+
+        pacing.upload_ended(4);
+
+        assert_eq!(pacing.next_waiting(), Some((third, 7)));
+        assert!(pacing.admit_in_turn(third, 7, 4, start));
+        assert_eq!(pacing.next_waiting(), None, "8 do not fit beside 4");
+        pacing.upload_ended(4);
+        pacing.upload_ended(4);
+        assert_eq!(pacing.next_waiting(), Some((fourth, 7)));
+    }
+
+    #[test]
+    fn given_partitions_that_wait_when_they_are_reordered_should_keep_each_that_is_in_the_order() {
+        let start = Instant::now();
+        let mut pacing = UploadPacing::new(start);
+        let [third, fourth] = [2, 3].map(|partition| IggyNamespace::new(0, 0, partition));
+        assert!(pacing.admit(namespace(), 7, 1, start));
+        for waiting in [other(), third, fourth] {
+            assert!(!pacing.admit(waiting, 7, 1, start));
+        }
+
+        pacing.reorder([(third, 7), (namespace(), 7), (other(), 7), (fourth, 8)].into_iter());
+
+        pacing.upload_ended(1);
+        assert_eq!(pacing.next_waiting(), Some((third, 7)));
+        assert_eq!(pacing.next_waiting(), Some((other(), 7)));
+        assert_eq!(pacing.next_waiting(), None, "the last one was replaced");
     }
 
     /// The store client counts the wait for a piece as no progress, so it has

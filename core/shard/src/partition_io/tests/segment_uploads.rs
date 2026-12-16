@@ -589,6 +589,49 @@ async fn given_partitions_that_wait_for_a_slot_when_an_upload_ends_should_start_
     assert!(owner.inbox.try_recv().is_err(), "no pass was staged");
 }
 
+/// The pass that would ask again never gets into the inbox, so the place in
+/// the queue is all that the sealed segment has.
+#[compio::test]
+async fn given_a_full_inbox_when_timed_passes_are_refused_should_keep_the_partitions_that_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(sealed_owner(directory.path())).await;
+    let uploader = RecordingUploader::new(Store::Hangs);
+    owner.set_segment_uploader(Some(uploader.clone()));
+    let now = Instant::now();
+    owner.upload_segments_at(namespace(), true, now).await;
+    until(&owner, |_| uploader.started() == [0]).await;
+    let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+    let revision = partition.created_revision();
+    assert!(
+        !owner
+            .upload_pacing
+            .borrow_mut()
+            .admit(namespace(), revision, 1, now)
+    );
+    while owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+        .is_ok()
+    {}
+
+    for _ in 0..2 {
+        owner.request_upload_passes(&[(namespace(), revision, 0)], IggyTimestamp::now());
+    }
+    owner
+        .segment_upload_finished_at(
+            FinishedSegmentUpload {
+                namespace: namespace(),
+                created_revision: revision,
+                attempt: partition.segment_upload_attempt().unwrap(),
+                record: partition.sealed_segment_record(0).unwrap(),
+                outcome: Err(TierJobCancelled),
+            },
+            now,
+        )
+        .await;
+
+    until(&owner, |_| uploader.started() == [0, 0]).await;
+}
+
 #[compio::test]
 async fn given_reads_past_the_burst_when_an_upload_asks_the_pace_should_wait_for_their_bytes() {
     let bus = Rc::new(IggyMessageBus::new(0));

@@ -107,13 +107,14 @@ where
     /// first: the shard's upload slots go to the passes that run first, and
     /// those partitions hold disk they are configured to give back. Among
     /// equals the one furthest behind goes first. In a fixed order the first
-    /// partitions would take every slot for as long as a backlog lasts.
+    /// partitions would take every slot for as long as a backlog lasts. The
+    /// partitions that wait for a slot are put in the same order, and keep
+    /// their place in the queue when the inbox refuses their pass.
     pub fn request_upload_passes(&self, passes: &[(IggyNamespace, u64, u64)], now: IggyTimestamp) {
         let partitions = self.plane.partitions();
         let namespaces: Vec<_> = passes.iter().map(|(namespace, ..)| *namespace).collect();
         let mut pacing = self.upload_pacing.borrow_mut();
         pacing.retain(&namespaces, self.bus.monotonic_now());
-        pacing.reorder();
         let mut oldest = Duration::ZERO;
         let mut ordered = Vec::with_capacity(passes.len());
         for &pass in passes {
@@ -142,8 +143,13 @@ where
             }
             ordered.push((partition.eviction_awaits_upload(now), lag, pass));
         }
-        drop(pacing);
         ordered.sort_by_key(|&(eviction_waits, lag, _)| Reverse((eviction_waits, lag)));
+        pacing.reorder(
+            ordered
+                .iter()
+                .map(|&(_, _, (namespace, created_revision, _))| (namespace, created_revision)),
+        );
+        drop(pacing);
         for (_, _, (namespace, created_revision, committed_up_to)) in ordered {
             self.stage_upload_segments(namespace, created_revision, true, Some(committed_up_to));
         }
@@ -299,7 +305,7 @@ where
         self.upload_pacing
             .borrow_mut()
             .note_demand(namespace, partition.upload_demand(), now);
-        self.start_upload(namespace, partition.created_revision(), now);
+        self.start_upload(namespace, partition.created_revision(), false, now);
     }
 
     /// Start the uploads of the partitions that wait for a slot, as far as
@@ -310,13 +316,20 @@ where
             let Some((namespace, created_revision)) = next else {
                 return;
             };
-            self.start_upload(namespace, created_revision, now);
+            self.start_upload(namespace, created_revision, true, now);
         }
     }
 
     /// Start the next upload of `namespace`, when its partition is the
     /// incarnation `created_revision` and the shard's pacing admits it.
-    fn start_upload(&self, namespace: IggyNamespace, created_revision: u64, now: Instant) {
+    /// `in_turn` says that the partition waited and its turn came.
+    fn start_upload(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        in_turn: bool,
+        now: Instant,
+    ) {
         let Some(uploader) = self.segment_uploader.borrow().clone() else {
             return;
         };
@@ -333,9 +346,12 @@ where
             return;
         };
         let admit = |bytes| {
-            self.upload_pacing
-                .borrow_mut()
-                .admit(namespace, created_revision, bytes, now)
+            let mut pacing = self.upload_pacing.borrow_mut();
+            if in_turn {
+                pacing.admit_in_turn(namespace, created_revision, bytes, now)
+            } else {
+                pacing.admit(namespace, created_revision, bytes, now)
+            }
         };
         let Some((upload, scope, attempt)) = partition.begin_segment_upload_if(admit) else {
             return;
