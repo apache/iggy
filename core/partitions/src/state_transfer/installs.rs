@@ -41,6 +41,26 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+impl PendingInstall {
+    fn sidecar_target_count(&self) -> usize {
+        self.staged.len().max(1) + self.chain.as_ref().map_or(0, |chain| chain.remote.len())
+    }
+
+    fn sidecar_targets(&self) -> Vec<u64> {
+        // Validation orders both runs and puts the remote prefix before the local run.
+        let mut starts = Vec::with_capacity(self.sidecar_target_count());
+        if let Some(chain) = &self.chain {
+            starts.extend(chain.remote.iter().map(|segment| segment.start_offset));
+        }
+        if self.staged.is_empty() {
+            starts.push(self.offsets_wire.next_offset);
+        } else {
+            starts.extend(self.staged.iter().map(|segment| segment.start_offset));
+        }
+        starts
+    }
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -87,6 +107,12 @@ where
         if self.is_shutting_down() {
             return Err(PartitionInstallError::ShuttingDown);
         }
+        if self.inline_install_io_pending() || self.inline_retention_io_pending() {
+            return Err(PartitionInstallError::SwapIo {
+                path: self.partition_dir.clone().unwrap_or_default(),
+                source: std::io::Error::other("an isolated file job is still in flight"),
+            });
+        }
         let pending = self.prepare_state_transfer_install(
             commit_op,
             staged,
@@ -129,12 +155,18 @@ where
             | InstallPhase::DiscardOffsets(_)
             | InstallPhase::CommitOffsets(_) => base.checked_mul(OFFSET_PERSIST_CONCURRENCY),
             InstallPhase::Sweep => pending.staged.iter().try_fold(
-                base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?.checked_add(
-                    pending
-                        .chain
-                        .as_ref()
-                        .map_or(0, |transferred| transferred.chain.encoded_len()),
-                )?,
+                base.checked_add(SEGMENT_SWEEP_STACK_BYTES)?
+                    .checked_add(
+                        pending
+                            .sidecar_target_count()
+                            .checked_mul(size_of::<u64>())?,
+                    )?
+                    .checked_add(
+                        pending
+                            .chain
+                            .as_ref()
+                            .map_or(0, |transferred| transferred.chain.encoded_len()),
+                    )?,
                 |charge, segment| {
                     charge
                         .checked_add(segment.log_staging.capacity())?
@@ -190,6 +222,16 @@ where
     }
 
     pub(crate) async fn drive_install_io(&mut self) -> crate::PartitionIoStep {
+        // Leave the transition on the owner while the isolated superblock
+        // write is awaited, including the retry's inherited disposition.
+        let frontier_verdict = self.install_frontier_verdict().await;
+        self.drive_install_phase(frontier_verdict)
+    }
+
+    fn drive_install_phase(
+        &mut self,
+        frontier_verdict: crate::PartitionIoVerdict,
+    ) -> crate::PartitionIoStep {
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
             self.transition.take()
         else {
@@ -201,9 +243,11 @@ where
                 install.phase = InstallPhase::Drain;
             }
             InstallPhase::Drain => step = self.drive_install_drain(&mut install),
-            InstallPhase::Frontier => step = self.drive_install_frontier(&mut install).await,
+            InstallPhase::Frontier => {
+                step = self.drive_install_frontier(&mut install, frontier_verdict);
+            }
             InstallPhase::RemoveSegments
-                if self.log.segments().is_empty() && self.install_retention_paths().is_none() =>
+                if self.log.segments().is_empty() && !self.has_install_removals() =>
             {
                 install.phase = InstallPhase::Sweep;
             }
@@ -246,7 +290,7 @@ where
             }
             InstallPhase::WalCertify => self.certify_install_wal(&mut install),
             InstallPhase::FinalFrontier => {
-                step = self.drive_install_final_frontier(&mut install).await;
+                step = self.drive_install_final_frontier(&mut install, frontier_verdict);
             }
             InstallPhase::ClearMissing
                 if install.failure.is_some() || !self.materialization_missing =>
@@ -294,7 +338,9 @@ where
                 // Checkpoint syncs may be skipped when the frontier is unchanged.
                 // The backup still needs proof from each original writer.
                 install.synced_files = self.barrier_install_files_locked();
-                install.disposition = InstallDisposition::Backup;
+                if matches!(install.disposition, InstallDisposition::Prepared) {
+                    install.disposition = InstallDisposition::Backup;
+                }
             }
             self.start_persistence();
             let drain = install
@@ -319,18 +365,33 @@ where
         crate::PartitionIoStep::Progress
     }
 
-    async fn drive_install_frontier(
+    async fn install_frontier_verdict(&self) -> crate::PartitionIoVerdict {
+        let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
+            self.transition.as_ref()
+        else {
+            return crate::PartitionIoVerdict::Pending;
+        };
+        let frontier = if matches!(install.phase, InstallPhase::Frontier) {
+            if self.materialization_missing {
+                self.consensus().begin_storage_recovery();
+            }
+            install.offsets_wire.next_offset
+        } else if matches!(install.phase, InstallPhase::FinalFrontier) {
+            self.offset_frontier()
+        } else {
+            return crate::PartitionIoVerdict::Pending;
+        };
+        self.transition_superblock(crate::iggy_partition::SuperblockIntent::Install(frontier))
+            .await
+    }
+
+    fn drive_install_frontier(
         &mut self,
         install: &mut PendingInstall,
+        verdict: crate::PartitionIoVerdict,
     ) -> crate::PartitionIoStep {
-        if self.materialization_missing {
-            self.consensus().begin_storage_recovery();
-        }
         let frontier = install.offsets_wire.next_offset;
-        match self
-            .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(frontier))
-            .await
-        {
+        match verdict {
             crate::PartitionIoVerdict::Pending => return crate::PartitionIoStep::Pending,
             crate::PartitionIoVerdict::Failed => self.fail_install(
                 install,
@@ -445,16 +506,12 @@ where
         }
     }
 
-    async fn drive_install_final_frontier(
+    fn drive_install_final_frontier(
         &self,
         install: &mut PendingInstall,
+        verdict: crate::PartitionIoVerdict,
     ) -> crate::PartitionIoStep {
-        match self
-            .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(
-                self.offset_frontier(),
-            ))
-            .await
-        {
+        match verdict {
             crate::PartitionIoVerdict::Pending => return crate::PartitionIoStep::Pending,
             verdict @ (crate::PartitionIoVerdict::Ready | crate::PartitionIoVerdict::Failed) => {
                 if verdict == crate::PartitionIoVerdict::Failed {
@@ -526,10 +583,10 @@ where
         };
     }
 
-    pub(crate) fn capture_install_io(
+    pub(crate) fn capture_install_io<Store>(
         &mut self,
         config: &PartitionsConfig,
-    ) -> Result<crate::PartitionIoJob<SB>, iggy_common::IggyError> {
+    ) -> Result<crate::PartitionIoJob<Store>, iggy_common::IggyError> {
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
             self.transition.as_ref()
         else {
@@ -552,7 +609,7 @@ where
                 InstallFilePhase::Backup,
             ),
             InstallPhase::RemoveSegments => self.remove_segment_job()?,
-            InstallPhase::Sweep => self.sweep_job(pending),
+            InstallPhase::Sweep => Self::sweep_job(pending),
             InstallPhase::RenameIndexes(cursor) => Self::rename_index_job(pending, *cursor),
             InstallPhase::IndexDirectory => (
                 file_job(crate::io::TransferFileJob::IndexDirectory(
@@ -609,10 +666,10 @@ where
         Ok(job)
     }
 
-    fn capture_retry_checkpoint(
+    fn capture_retry_checkpoint<Store>(
         &mut self,
         commit_op: u64,
-    ) -> Result<crate::PartitionIoJob<SB>, iggy_common::IggyError> {
+    ) -> Result<crate::PartitionIoJob<Store>, iggy_common::IggyError> {
         let path = self
             .retry_checkpoint_path(commit_op)
             .map_err(|_| iggy_common::IggyError::CannotWriteToFile)?;
@@ -628,10 +685,10 @@ where
         })
     }
 
-    fn offset_writes_job(
+    fn offset_writes_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let end = (cursor + OFFSET_PERSIST_CONCURRENCY).min(install.planned_offsets.len());
         let writes = install.planned_offsets[cursor..end].to_vec();
         if matches!(install.phase, InstallPhase::StageOffsets(_)) {
@@ -647,36 +704,22 @@ where
         }
     }
 
-    fn remove_segment_job(
+    fn remove_segment_job<Store>(
         &mut self,
-    ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
-        let (paths, phase) = if let Some(paths) = self.install_retention_paths() {
-            (paths.clone(), InstallFilePhase::RemoveRetiredSegment)
-        } else {
-            let (segment, storage) = self
-                .log
-                .retire_front()
-                .ok_or(iggy_common::IggyError::CannotDeleteFile)?;
-            let (messages, index) = storage.segment_and_index_paths();
-            (
-                [
-                    messages,
-                    index,
-                    self.anchor_cleanup_path(segment.start_offset),
-                ],
-                InstallFilePhase::RemoveSegment,
-            )
-        };
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
+        let log = self.capture_install_log_removal()?;
         Ok((
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
-                paths,
+                log,
             },
-            phase,
+            InstallFilePhase::RemoveSegment,
         ))
     }
 
-    fn sweep_job(&self, install: &PendingInstall) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    fn sweep_job<Store>(
+        install: &PendingInstall,
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Sweep {
                 directory: install.partition_dir.clone(),
@@ -685,7 +728,8 @@ where
                     .iter()
                     .flat_map(|meta| [meta.log_staging.clone(), meta.index_staging.clone()])
                     .collect(),
-                bodies: self.persistence.is_some(),
+                untracked_logs: install.sweep_untracked_logs,
+                sidecar_targets: install.sidecar_targets(),
                 chain: install
                     .chain
                     .as_ref()
@@ -695,10 +739,10 @@ where
         )
     }
 
-    fn rename_index_job(
+    fn rename_index_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let meta = &install.staged[cursor];
         let (_, to) = final_paths(&install.partition_dir, meta.start_offset);
         (
@@ -711,10 +755,10 @@ where
         )
     }
 
-    fn rename_log_job(
+    fn rename_log_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let meta = &install.staged[cursor];
         let (to, _) = final_paths(&install.partition_dir, meta.start_offset);
         (
@@ -727,12 +771,12 @@ where
         )
     }
 
-    fn open_segment_job(
+    fn open_segment_job<Store>(
         &self,
         config: &PartitionsConfig,
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let job = if install.staged.is_empty() {
             crate::PartitionIoJob::EmptySegment(
                 self.prepare_empty_segment(config, install.offsets_wire.next_offset),
@@ -751,11 +795,11 @@ where
         (job, InstallFilePhase::OpenSegment(cursor))
     }
 
-    fn old_offsets_job(
+    fn old_offsets_job<Store>(
         &self,
         install: &PendingInstall,
         consumer_kind: ConsumerKind,
-    ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         // Replacements atomically overwrite their old files, so only keys
         // absent from the plan are unlinked.
         let mut retained: Vec<u32> = install
@@ -771,10 +815,10 @@ where
         ))
     }
 
-    fn emptied_marker_job(
+    fn emptied_marker_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         Ok((
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::EmptiedMarker {
                 path: self
@@ -786,10 +830,10 @@ where
         ))
     }
 
-    fn commit_offsets_job(
+    fn commit_offsets_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let end = (cursor + OFFSET_PERSIST_CONCURRENCY).min(install.planned_offsets.len());
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::CommitOffsets(
@@ -805,10 +849,10 @@ where
     /// The parent syncs after every kind: a kind directory created since
     /// its last sync is not durable until `offsets/` is, and once the WAL
     /// restarts at this install nothing replays the files inside it.
-    fn offset_directories_job(
+    fn offset_directories_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         let paths = ConsumerKind::ALL.map(|kind| {
             install.offset_dirs_changed[kind.index()]
                 .then(|| self.consumer_offsets_dir(kind).map(str::to_owned))
@@ -832,10 +876,10 @@ where
         ))
     }
 
-    fn reclaim_retry_job(
+    fn reclaim_retry_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         Ok((
             crate::PartitionIoJob::ReclaimRetryCheckpoints {
                 current: self
@@ -847,11 +891,11 @@ where
         ))
     }
 
-    fn converge_job(
+    fn converge_job<Store>(
         &self,
         config: &PartitionsConfig,
         install: &PendingInstall,
-    ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Converge {
                 directory: install.partition_dir.clone(),
@@ -896,12 +940,9 @@ where
                 )),
             ) => outcome.map(|()| self.finished_install_phase(&mut install, &phase)),
             (
-                InstallPhase::Submitted(
-                    phase @ (InstallFilePhase::RemoveRetiredSegment
-                    | InstallFilePhase::RemoveSegment),
-                ),
+                InstallPhase::Submitted(InstallFilePhase::RemoveSegment),
                 crate::PartitionIoResult::SegmentRemoved(outcome),
-            ) => self.accept_install_unlink(&install, &phase, outcome),
+            ) => self.accept_install_unlink(&install, outcome),
             (
                 InstallPhase::Submitted(InstallFilePhase::IndexDirectory),
                 crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Directory(
@@ -971,16 +1012,13 @@ where
     fn accept_install_unlink(
         &mut self,
         install: &PendingInstall,
-        phase: &InstallFilePhase,
         outcome: Result<(), iggy_common::IggyError>,
     ) -> Result<InstallPhase, PartitionInstallError> {
         outcome.map_err(|source| PartitionInstallError::SegmentOpen {
             path: install.partition_dir.clone(),
             source,
         })?;
-        if matches!(phase, InstallFilePhase::RemoveRetiredSegment) {
-            self.accept_install_retention_unlink();
-        }
+        self.accept_install_log_unlink();
         Ok(InstallPhase::RemoveSegments)
     }
 
@@ -1019,8 +1057,7 @@ where
                 self.refresh_recovered_log_complete();
                 InstallPhase::Done
             }
-            InstallFilePhase::RemoveRetiredSegment
-            | InstallFilePhase::RemoveSegment
+            InstallFilePhase::RemoveSegment
             | InstallFilePhase::IndexDirectory
             | InstallFilePhase::OpenSegment(_)
             | InstallFilePhase::EmptyDirectory
@@ -1161,7 +1198,7 @@ where
         stranded: Option<(ConsumerKind, u32)>,
         released: Vec<(ConsumerKind, u32)>,
     ) -> InstallPhase {
-        self.clear_converged_state(install);
+        self.clear_converged_state(install, segment.is_err());
         for (kind, id) in released {
             self.consumer_offset_capacity_for(kind).clear_stranded(id);
         }
@@ -1171,9 +1208,14 @@ where
         match segment {
             Ok(segment) => {
                 self.accept_empty_segment(segment);
+                self.stats.increment_segments_count(1);
                 InstallPhase::FinalFrontier
             }
             Err(source) => {
+                // No active segment was planted. Keep admission closed until
+                // a later install materializes a usable history.
+                self.materialization_missing = true;
+                self.consensus().begin_storage_recovery();
                 install.failure = Some(PartitionInstallError::ConvergeFailed {
                     source,
                     frontier: install.offsets_wire.next_offset,
@@ -1431,10 +1473,16 @@ where
         }
     }
 
-    fn clear_converged_state(&mut self, install: &mut PendingInstall) {
+    fn clear_converged_state(&mut self, install: &mut PendingInstall, retry_unlinks: bool) {
         self.invalidate_poll_history();
         self.log.invalidate_sealed_read_state();
-        while self.log.retire_front().is_some() {}
+        if retry_unlinks {
+            // Convergence can fail before reaching the remaining live files.
+            while self.queue_live_install_removal() {}
+        } else {
+            while self.log.retire_front().is_some() {}
+            self.clear_install_removals();
+        }
         self.clear_install_journal(install);
         self.recover_install_tail(install, self.consensus().commit_min());
         // The journal wipe took the bodies of the pipeline's prepares, and its
@@ -1454,7 +1502,6 @@ where
             .then_some(install.offsets_wire.next_offset);
         self.stats.zero_out_all();
         self.forget_evicted_copies();
-        self.stats.increment_segments_count(1);
         self.stats.set_current_offset(end);
         self.set_repair(None);
         let _: Option<Rc<PartitionStateTransferOffer>> =
@@ -1574,6 +1621,8 @@ where
             planned_offsets,
             next_offset,
             phase: InstallPhase::StageOffsets(0),
+            inline_job: None,
+            sweep_untracked_logs: self.persistence.is_some() || self.materialization_missing,
             drain: None,
             synced_files: BTreeSet::new(),
             directory_handle: None,
@@ -1802,6 +1851,8 @@ where
     }
 
     /// Execute the install phases for an isolated, unmounted partition.
+    /// A retry first settles outstanding file work. Restage artifacts whose
+    /// temporary files may have been consumed by the cancelled install.
     ///
     /// # Errors
     /// Returns validation, drain, swap or convergence failures without publishing an invalid history.
@@ -1829,14 +1880,30 @@ where
         offsets_bytes: &[u8],
         chain_bytes: Option<&[u8]>,
     ) -> Result<PartitionInstallOutcome, PartitionInstallError> {
+        // A retry must accept the completion in the original transition
+        // before replacing it or reusing any of its final names.
+        self.settle_inline_install_io().await;
+        // Failed cleanup also needs acceptance: the remaining paths transfer
+        // to install at the frontier, and a failed trim fences until repair.
+        let _settled_retention = self.settle_inline_retention_io().await;
         let peer = self.consensus().primary_index(self.consensus().view());
-        let pending = self.prepare_state_transfer_install(
+        let mut pending = self.prepare_state_transfer_install(
             commit_op,
             staged,
             offsets_bytes,
             chain_bytes,
             peer,
         )?;
+        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
+            &self.transition
+        {
+            pending.disposition = previous.disposition;
+            pending.cleared_journal_head = previous.cleared_journal_head;
+            // A rename may have landed before the cancelled install opened
+            // that segment. A retry must remove even those untracked names.
+            pending.sweep_untracked_logs |=
+                matches!(previous.disposition, InstallDisposition::Mutating);
+        }
         self.cancel_primary_transfer();
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             Box::new(pending),
@@ -1844,10 +1911,22 @@ where
         loop {
             match self.drive_install_io().await {
                 crate::PartitionIoStep::Progress => {}
-                crate::PartitionIoStep::Ready(_) => match self.capture_install_io(config) {
-                    Ok(job) => self.accept_install_io(job.execute().await),
-                    Err(error) => self.fail_install_capture(error),
-                },
+                crate::PartitionIoStep::Ready(_) => {
+                    match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
+                    {
+                        Ok(job) => {
+                            let Some(crate::iggy_partition::PendingPartitionTransition::Install(
+                                install,
+                            )) = self.transition.as_mut()
+                            else {
+                                unreachable!("capturing a file job requires an install");
+                            };
+                            install.inline_job = Some(Box::pin(job.execute()));
+                            self.settle_inline_install_io().await;
+                        }
+                        Err(error) => self.fail_install_capture(error),
+                    }
+                }
                 crate::PartitionIoStep::Pending => {
                     if let Some(persistence) = &self.persistence {
                         if let Err(source) = persistence
@@ -1887,6 +1966,29 @@ where
                     unreachable!("install driver returns only install steps")
                 }
             }
+        }
+    }
+
+    pub(crate) fn inline_install_io_pending(&self) -> bool {
+        matches!(
+            &self.transition,
+            Some(crate::iggy_partition::PendingPartitionTransition::Install(install))
+                if install.inline_job.is_some()
+        )
+    }
+
+    pub(super) async fn settle_inline_install_io(&mut self) {
+        let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
+            self.transition.as_mut()
+        else {
+            return;
+        };
+        if let Some(job) = install.inline_job.as_mut() {
+            // Dropping the caller does not drop the submitted future. On
+            // blocking backends, its syscall can still run after cancellation.
+            let result = job.await;
+            install.inline_job = None;
+            self.accept_install_io(result);
         }
     }
 }

@@ -133,7 +133,7 @@ async fn attach_retention_files(partition: &mut IggyPartition<IggyMessageBus>, d
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_a_blocked_unlink_when_retention_retries_should_account_only_after_cleanup() {
+async fn given_a_blocked_index_when_retention_retries_should_not_account_twice() {
     let directory = tempfile::tempdir().unwrap();
     let log_path = directory.path().join("00000000000000000000.log");
     let index_path = directory.path().join("00000000000000000000.index");
@@ -147,32 +147,36 @@ async fn given_a_blocked_unlink_when_retention_retries_should_account_only_after
     let blocked = partition.remove_sealed_segments_up_to(through).await;
     assert_eq!(
         partition.log.segments()[0].start_offset,
-        MESSAGES_PER_SEGMENT
+        2 * MESSAGES_PER_SEGMENT
     );
     assert!(!log_path.exists());
     assert!(index_path.is_dir());
-    assert_eq!((blocked.segments, blocked.messages), (0, 0));
+    assert_eq!(
+        (blocked.segments, blocked.messages),
+        (2, 2 * MESSAGES_PER_SEGMENT)
+    );
     assert!(blocked.invalidates_transfer, "retirement precedes cleanup");
     assert_eq!(
         partition.stats.segments_count_inconsistent(),
-        initial_segments
+        initial_segments - 2
     );
-    assert_eq!(
-        partition.stats.messages_count_inconsistent(),
-        2 * MESSAGES_PER_SEGMENT
-    );
-    assert_eq!(
-        partition.stats.size_bytes_inconsistent(),
-        2 * BYTES_PER_SEGMENT
-    );
+    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
+    assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
 
     std::fs::remove_dir(&index_path).unwrap();
     std::fs::write(&index_path, []).unwrap();
-    let retried = partition.remove_sealed_segments_up_to(through).await;
     assert_eq!(
-        (retried.segments, retried.messages),
-        (2, 2 * MESSAGES_PER_SEGMENT)
+        partition.remove_sealed_segments_up_to(through).await,
+        SegmentRemoval::default()
     );
+    assert!(index_path.exists(), "the sidecar retry is not due yet");
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let clock = partition.consensus.tick_clock();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    let retried = partition.remove_sealed_segments_up_to(through).await;
+    assert_eq!(retried, SegmentRemoval::default());
     assert_eq!(
         partition.stats.segments_count_inconsistent(),
         initial_segments - 2
@@ -193,27 +197,35 @@ async fn given_missing_segment_files_when_the_directory_sync_fails_should_retry_
     let directory = root.path().join("partition");
     let moved = root.path().join("moved");
     std::fs::create_dir(&directory).unwrap();
-    let mut partition = partition_with_sealed_run(1);
+    let mut partition = partition_with_sealed_run(2);
     attach_retention_files(&mut partition, &directory).await;
     std::fs::remove_file(directory.join("00000000000000000000.log")).unwrap();
     std::fs::remove_file(directory.join("00000000000000000000.index")).unwrap();
     std::fs::rename(&directory, &moved).unwrap();
 
-    let through = MESSAGES_PER_SEGMENT - 1;
+    let through = 2 * MESSAGES_PER_SEGMENT - 1;
     let blocked = partition.remove_sealed_segments_up_to(through).await;
     assert_eq!((blocked.segments, blocked.messages), (0, 0));
     assert!(blocked.invalidates_transfer);
-    assert_eq!(partition.stats.size_bytes_inconsistent(), BYTES_PER_SEGMENT);
+    assert_eq!(
+        partition.log.segments()[0].start_offset,
+        MESSAGES_PER_SEGMENT,
+        "later segments must wait for the log directory barrier"
+    );
+    assert_eq!(
+        partition.stats.size_bytes_inconsistent(),
+        2 * BYTES_PER_SEGMENT
+    );
 
     std::fs::rename(&moved, &directory).unwrap();
     let retried = partition.remove_sealed_segments_up_to(through).await;
     assert_eq!(
         (retried.segments, retried.messages),
-        (1, MESSAGES_PER_SEGMENT)
+        (2, 2 * MESSAGES_PER_SEGMENT)
     );
     assert!(
-        !retried.invalidates_transfer,
-        "cleanup leaves the live log unchanged"
+        retried.invalidates_transfer,
+        "the later segment retires now"
     );
     assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
 }
@@ -278,9 +290,7 @@ async fn given_durable_trim_without_acceptance_when_retention_retries_should_ove
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
     let first_end = partition.log.segments()[0].end_offset;
     partition.io_notifier.borrow_mut().take();
-    let crate::PartitionIoJob::Retention(job) = partition.capture_segment_removal().unwrap() else {
-        panic!("retention job");
-    };
+    let job = partition.capture_segment_removal().unwrap();
     job.trim.as_ref().unwrap().execute().await.unwrap();
     drop(job);
     let before = chain_records(&directory).await;
@@ -413,9 +423,9 @@ async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse
     );
 
     let blocked = partition.remove_sealed_segments_up_to(0).await;
-    assert_eq!((blocked.segments, blocked.messages), (0, 0));
+    assert_eq!((blocked.segments, blocked.messages), (1, 1));
     assert!(blocked.invalidates_transfer);
-    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
     for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
         assert_eq!(
             partition.store_offset_range_error(kind, 0),
@@ -428,7 +438,15 @@ async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse
     );
 
     std::fs::remove_dir(&index).unwrap();
-    assert_eq!(partition.remove_sealed_segments_up_to(0).await.messages, 1);
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let clock = partition.consensus.tick_clock();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    assert_eq!(
+        partition.remove_sealed_segments_up_to(0).await,
+        SegmentRemoval::default()
+    );
     assert_eq!(partition.stats.messages_count_inconsistent(), 0);
     assert_eq!(
         partition.store_offset_range_error(ConsumerKind::Consumer, 0),

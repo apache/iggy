@@ -1283,7 +1283,7 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
         };
         assert_eq!(
             plan.continuation,
-            crate::PartitionIoContinuation::RetentionCleanup
+            crate::PartitionIoContinuation::RetentionSidecars
         );
         execute_partition_io_plan(&mut partition, &config, plan).await;
         assert!(partition.retention_retry_deadline().is_none());

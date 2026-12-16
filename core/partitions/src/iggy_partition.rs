@@ -907,7 +907,10 @@ struct PendingPartitionMaintenance {
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
     removing: Option<PendingSegmentRemoval>,
-    install_removals: VecDeque<Arc<[Option<String>; 3]>>,
+    /// Outstanding sidecar cleanup, in retry order.
+    removing_sidecars: VecDeque<PendingSidecarCleanup>,
+    sidecars_next: bool,
+    install_removals: VecDeque<Arc<str>>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
 }
@@ -920,6 +923,22 @@ struct PendingSegmentRemoval {
     retry_at: u64,
 }
 
+struct PendingSidecarCleanup {
+    paths: Arc<[Option<String>; 3]>,
+    retry_at: u64,
+}
+
+struct InlineRetentionIo {
+    job: futures::future::LocalBoxFuture<'static, crate::io::RetentionIoResult>,
+    kind: InlineRetentionKind,
+}
+
+#[derive(Clone, Copy)]
+enum InlineRetentionKind {
+    Log { invalidates_transfer: bool },
+    Sidecars,
+}
+
 impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
@@ -930,6 +949,8 @@ impl PendingPartitionMaintenance {
         checkpoint: None,
         retention: None,
         removing: None,
+        removing_sidecars: VecDeque::new(),
+        sidecars_next: false,
         install_removals: VecDeque::new(),
         eviction: None,
         tiering: None,
@@ -938,6 +959,7 @@ impl PendingPartitionMaintenance {
     fn is_idle(&self) -> bool {
         self.retention.is_none()
             && self.removing.is_none()
+            && self.removing_sidecars.is_empty()
             && self.install_removals.is_empty()
             && self.is_idle_except_retention()
     }
@@ -954,6 +976,8 @@ impl PendingPartitionMaintenance {
             checkpoint,
             retention: _,
             removing: _,
+            removing_sidecars: _,
+            sidecars_next: _,
             install_removals: _,
             eviction,
             tiering,
@@ -973,14 +997,29 @@ impl PendingPartitionMaintenance {
 /// an unboxed state sees [`PendingPartitionMaintenance::IDLE`], and the first
 /// write boxes it. [`Self::release_if_idle`] frees it again.
 #[derive(Default)]
-struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
+struct LazyMaintenance(Option<Box<ActivePartitionMaintenance>>);
+
+struct ActivePartitionMaintenance {
+    pending: PendingPartitionMaintenance,
+    // The local future is deliberately absent from the shared idle value.
+    inline_retention: Option<InlineRetentionIo>,
+}
 
 impl LazyMaintenance {
+    fn active(&mut self) -> &mut ActivePartitionMaintenance {
+        self.0.get_or_insert_with(|| {
+            Box::new(ActivePartitionMaintenance {
+                pending: PendingPartitionMaintenance::IDLE,
+                inline_retention: None,
+            })
+        })
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0
             .as_deref()
-            .is_some_and(PendingPartitionMaintenance::is_idle)
+            .is_some_and(|active| active.inline_retention.is_none() && active.pending.is_idle())
         {
             self.0 = None;
         }
@@ -992,14 +1031,13 @@ impl Deref for LazyMaintenance {
 
     fn deref(&self) -> &PendingPartitionMaintenance {
         static IDLE: PendingPartitionMaintenance = PendingPartitionMaintenance::IDLE;
-        self.0.as_deref().unwrap_or(&IDLE)
+        self.0.as_deref().map_or(&IDLE, |active| &active.pending)
     }
 }
 
 impl DerefMut for LazyMaintenance {
     fn deref_mut(&mut self) -> &mut PendingPartitionMaintenance {
-        self.0
-            .get_or_insert_with(|| Box::new(PendingPartitionMaintenance::IDLE))
+        &mut self.active().pending
     }
 }
 
@@ -1641,6 +1679,10 @@ fn accumulate_committed_info(
 /// retention, which reclaims a handful of segments per interval, never reaches
 /// it -- only a backlog does, and that one drains over several passes.
 const SEGMENT_REMOVAL_BUDGET_PER_PASS: usize = 16;
+
+/// Per partition. Overflow stays on disk for boot or the next destructive
+/// install; it never holds the retirement of a later log.
+const RETENTION_SIDECAR_RETRIES_MAX: usize = 16;
 
 /// Consecutive denials that end one promotion drain. Denials free no slot, so
 /// without this bound a single commit turn could answer every queued request,

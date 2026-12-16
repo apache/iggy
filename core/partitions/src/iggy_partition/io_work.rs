@@ -401,6 +401,11 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
+        // An isolated caller must resume its owned job before handing work
+        // to the lane. The lane never submits a second copy of that job.
+        if self.inline_install_io_pending() || self.inline_retention_io_pending() {
+            return Ok(crate::PartitionIoStep::Pending);
+        }
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
             && !self.primary_transfer_is_current(request)
         {
@@ -751,8 +756,8 @@ where
                 return Ok(crate::PartitionIoStep::Pending);
             }
         }
-        if self.retention_lane_ready() {
-            return self.io_plan(self.retention_io_continuation());
+        if let Some(continuation) = self.ready_retention_continuation() {
+            return self.io_plan(continuation);
         }
         if let Some(through) = self.maintenance.eviction
             && self.eviction_is_ready(through)
@@ -866,7 +871,9 @@ where
         plan: crate::PartitionIoPlan,
         config: &PartitionsConfig,
     ) -> Result<Option<crate::CapturedPartitionIo<SB>>, IggyError> {
-        if self.io_active.get().is_some()
+        if self.inline_install_io_pending()
+            || self.inline_retention_io_pending()
+            || self.io_active.get().is_some()
             || self.io_active.is_deleting()
             || (self.io_active.is_retiring()
                 && !matches!(
@@ -906,11 +913,9 @@ where
                 })
             }
             crate::PartitionIoContinuation::Retention
-            | crate::PartitionIoContinuation::RetentionCleanup => {
-                if plan.continuation != self.retention_io_continuation() {
-                    return Ok(None);
-                }
-                self.capture_segment_removal()
+            | crate::PartitionIoContinuation::RetentionCleanup
+            | crate::PartitionIoContinuation::RetentionSidecars => {
+                self.capture_retention_io(plan.continuation)
             }
             crate::PartitionIoContinuation::Eviction => self.capture_segment_eviction(),
             crate::PartitionIoContinuation::Tiering => self
@@ -1017,7 +1022,16 @@ where
             }
             crate::PartitionIoContinuation::Retention
             | crate::PartitionIoContinuation::RetentionCleanup => {
+                let crate::PartitionIoResult::Retention(result) = result else {
+                    return Err(IggyError::CannotDeleteFile);
+                };
                 self.accept_segment_removal(result).map(|_| ())
+            }
+            crate::PartitionIoContinuation::RetentionSidecars => {
+                let crate::PartitionIoResult::Retention(result) = result else {
+                    return Err(IggyError::CannotDeleteFile);
+                };
+                self.accept_retention_sidecars(result)
             }
             crate::PartitionIoContinuation::Eviction => {
                 self.accept_segment_eviction(result).map(|_| ())
@@ -1080,6 +1094,7 @@ where
             }
             crate::PartitionIoContinuation::Retention
             | crate::PartitionIoContinuation::RetentionCleanup => self.maintenance.retention = None,
+            crate::PartitionIoContinuation::RetentionSidecars => {}
             crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit

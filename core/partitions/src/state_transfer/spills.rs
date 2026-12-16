@@ -88,11 +88,13 @@ where
     }
 
     pub(crate) async fn spill_transfer_segment(
-        &self,
+        &mut self,
         entry: &consensus::StateArtifact,
         bytes: Vec<u8>,
         prefix: Option<SeededPrefix>,
     ) -> Result<StagedSegmentMeta, SpillError> {
+        // A cancelled install can still consume or sweep these staging names.
+        self.settle_inline_install_io().await;
         let spilled = self
             .plan_segment_spill(entry, bytes, prefix)?
             .run(&Cell::new(false))
@@ -358,6 +360,12 @@ where
         stopped: fn() -> T,
         work: impl FnOnce(Rc<Cell<bool>>) -> F + 'static,
     ) -> LocalWork<T> {
+        if self.inline_install_io_pending() {
+            let local = LocalWork::default();
+            *local.result.borrow_mut() = Some(stopped());
+            self.notify_io();
+            return local;
+        }
         let (ended, receiver) = futures::channel::oneshot::channel::<()>();
         let previous = self.staging_work_ended.replace(receiver);
         let slot = self.transfer().map(|session| session.slot.clone());

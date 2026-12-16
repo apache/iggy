@@ -95,11 +95,14 @@ pub struct RetentionIoJob {
 }
 
 /// The trim and the cleanup have separate durability boundaries.
+#[derive(Clone, Copy)]
 pub enum RetentionIoResult {
     /// The trim could not be made durable. No unlink was attempted.
     TrimFailed,
-    /// The trim, if any, is durable, but an unlink or directory sync failed.
-    CleanupPending,
+    /// The trim is settled, but the log unlink or its directory sync failed.
+    LogPending,
+    /// The log, if any, is durably gone; an index or anchor still needs cleanup.
+    SidecarsPending,
     /// The trim, unlinks and directory syncs are complete.
     Cleaned,
 }
@@ -121,12 +124,12 @@ pub enum PartitionIoJob<SB = PingPongSuperblock> {
     SegmentDirectory(String),
     /// Sync the index file of this writer.
     IndexSync(Rc<IggyIndexWriter>),
-    /// Strictly unlink the files of a segment replaced by an install.
+    /// Strictly unlink the log of a segment replaced by an install.
     RemoveSegment {
         /// The partition the segment belongs to, for the log lines.
         namespace: IggyNamespace,
-        /// The segment's files, `None` for one it does not have.
-        paths: [Option<String>; 3],
+        /// No path for a segment without a local log.
+        log: Option<Arc<str>>,
     },
     /// Append a trim if needed, then unlink and sync a retired segment's files.
     Retention(Box<RetentionIoJob>),
@@ -257,8 +260,10 @@ pub enum PartitionIoContinuation {
     Checkpoint,
     /// Retire a segment, or finish accepting its trim before other history writes.
     Retention,
-    /// Unlink and sync files of an already retired segment with no trim left to accept.
+    /// Retry a retired segment whose log unlink is not yet durable.
     RetentionCleanup,
+    /// Retry sidecar cleanup after the log is durably gone.
+    RetentionSidecars,
     /// The eviction of a sealed segment.
     Eviction,
     /// A step of turning tiering on, or of keeping the chain complete.
@@ -652,7 +657,9 @@ pub enum TransferFileJob {
     Sweep {
         directory: String,
         keep: Vec<std::path::PathBuf>,
-        bodies: bool,
+        untracked_logs: bool,
+        /// Sorted starts of the segments whose exact sidecar names must be clear.
+        sidecar_targets: Vec<u64>,
         /// The transferred chain's bytes, which replace the chain; `None`
         /// removes it.
         chain: Option<Vec<u8>>,
@@ -938,8 +945,12 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 let outcome = writer.fsync().await;
                 PartitionIoResult::IndexSync { writer, outcome }
             }
-            Self::RemoveSegment { namespace, paths } => {
-                PartitionIoResult::SegmentRemoved(unlink_segment_files(namespace, &paths).await)
+            Self::RemoveSegment { namespace, log } => {
+                let outcome = match log {
+                    Some(path) => unlink_segment_file(namespace, &path).await,
+                    None => Ok(()),
+                };
+                PartitionIoResult::SegmentRemoved(outcome)
             }
             Self::Retention(job) => PartitionIoResult::Retention(Box::pin(job.execute()).await),
             Self::EvictSegment(job) => {
@@ -1068,40 +1079,136 @@ pub fn file_phase_charge<'path, SB: SuperblockStore>(
 }
 
 async fn remove_if_present(path: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(unlink) = test_file_op::take(path) {
+        return match unlink.run(std::fs::remove_file::<String>).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            outcome => outcome,
+        };
+    }
     match compio::fs::remove_file(path).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         outcome => outcome,
     }
 }
 
+async fn unlink_segment_file(namespace: IggyNamespace, path: &str) -> Result<(), IggyError> {
+    remove_if_present(path).await.map_err(|error| {
+        warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
+        IggyError::CannotDeleteFile
+    })
+}
+
+#[cfg(test)]
+pub mod test_file_op {
+    use futures::channel::oneshot;
+    use std::cell::RefCell;
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static NEXT: RefCell<Option<HeldFileOp>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct HeldFileOp {
+        path: String,
+        skip: usize,
+        started: oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+        finished: oneshot::Sender<()>,
+    }
+
+    pub fn hold(
+        path: String,
+        skip: usize,
+    ) -> (
+        oneshot::Receiver<()>,
+        mpsc::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (start, started) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let (finish, finished) = oneshot::channel();
+        NEXT.with_borrow_mut(|next| {
+            assert!(next.is_none());
+            *next = Some(HeldFileOp {
+                path,
+                skip,
+                started: start,
+                release: wait,
+                finished: finish,
+            });
+        });
+        (started, release, finished)
+    }
+
+    pub(super) fn take(path: &str) -> Option<HeldFileOp> {
+        NEXT.with_borrow_mut(|next| {
+            if let Some(unlink) = next.as_mut()
+                && unlink.path == path
+            {
+                if unlink.skip == 0 {
+                    return next.take();
+                }
+                unlink.skip -= 1;
+            }
+            None
+        })
+    }
+
+    impl HeldFileOp {
+        pub(super) async fn run(
+            self,
+            operation: impl FnOnce(String) -> io::Result<()> + Send + 'static,
+        ) -> io::Result<()> {
+            // Model a submitted blocking syscall: dropping its waiter cannot
+            // stop an already running worker. The syscall still hits disk.
+            compio::runtime::spawn_blocking(move || {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(30)).unwrap();
+                let outcome = operation(self.path);
+                self.finished.send(()).unwrap();
+                outcome
+            })
+            .await
+            .unwrap()
+        }
+    }
+}
+
 async fn unlink_segment_files(
     namespace: IggyNamespace,
-    paths: &[Option<String>; 3],
+    paths: &[Option<String>],
 ) -> Result<(), IggyError> {
     let mut outcome = Ok(());
     for path in paths.iter().flatten() {
-        if let Err(error) = remove_if_present(path).await {
-            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
-            outcome = Err(IggyError::CannotDeleteFile);
+        if let Err(error) = unlink_segment_file(namespace, path).await {
+            outcome = Err(error);
         }
     }
     outcome
 }
 
 impl RetentionIoJob {
-    async fn execute(self) -> RetentionIoResult {
+    pub(crate) async fn execute(self) -> RetentionIoResult {
         if let Some(trim) = self.trim
             && let Err(error) = trim.execute().await
         {
             warn!(namespace_raw = self.namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
             return RetentionIoResult::TrimFailed;
         }
-        if unlink_segment_files(self.namespace, &self.paths)
-            .await
-            .is_err()
+        let [log, sidecars @ ..] = self.paths.as_ref();
+        if let Some(log) = log
+            && unlink_segment_file(self.namespace, log).await.is_err()
         {
-            return RetentionIoResult::CleanupPending;
+            return RetentionIoResult::LogPending;
         }
+        let mut outcome = if unlink_segment_files(self.namespace, sidecars).await.is_ok() {
+            RetentionIoResult::Cleaned
+        } else {
+            RetentionIoResult::SidecarsPending
+        };
         let directories = self.paths.each_ref().map(|path| {
             path.as_deref().map(|path| {
                 Path::new(path)
@@ -1112,16 +1219,20 @@ impl RetentionIoJob {
         });
         // Even NotFound needs the barrier: a prior attempt may have unlinked
         // the file and failed to make that directory change durable.
+        // Sync the log directory even if a sidecar unlink failed.
         for (index, directory) in directories.iter().enumerate() {
             if let Some(directory) = directory
                 && !directories[..index].contains(&Some(*directory))
                 && let Err(error) = DiskStorage.sync_directory(directory).await
             {
                 warn!(namespace_raw = self.namespace.inner(), path = %directory.display(), %error, "failed to sync directory after retention unlinks");
-                return RetentionIoResult::CleanupPending;
+                if index == 0 {
+                    return RetentionIoResult::LogPending;
+                }
+                outcome = RetentionIoResult::SidecarsPending;
             }
         }
-        RetentionIoResult::Cleaned
+        outcome
     }
 }
 
@@ -1247,9 +1358,10 @@ impl TransferFileJob {
             Self::Sweep {
                 directory,
                 keep,
-                bodies,
+                untracked_logs,
+                sidecar_targets,
                 chain,
-            } => Self::sweep(directory, keep, bodies, chain).await,
+            } => Self::sweep(directory, keep, untracked_logs, sidecar_targets, chain).await,
             Self::Rename {
                 from,
                 to,
@@ -1348,14 +1460,18 @@ impl TransferFileJob {
     async fn sweep(
         directory: String,
         keep: Vec<std::path::PathBuf>,
-        bodies: bool,
+        untracked_logs: bool,
+        sidecar_targets: Vec<u64>,
         chain: Option<Vec<u8>>,
     ) -> TransferFileResult {
         crate::state_transfer::sweep_staging_except(&directory, keep.into_iter().collect()).await;
         let outcome = async {
-            if bodies {
-                crate::state_transfer::remove_public_segment_files(&directory).await?;
-            }
+            crate::state_transfer::remove_public_segment_files(
+                &directory,
+                untracked_logs,
+                sidecar_targets,
+            )
+            .await?;
             // The chain describes the segments the install replaces.
             match chain {
                 Some(bytes) => {
@@ -1382,7 +1498,14 @@ impl TransferFileJob {
         directory: Option<File>,
     ) -> TransferFileResult {
         let outcome = async {
-            compio::fs::rename(from, &to).await?;
+            #[cfg(test)]
+            let renamed = match test_file_op::take(&to) {
+                Some(rename) => rename.run(move |path| std::fs::rename(from, path)).await,
+                None => compio::fs::rename(from, &to).await,
+            };
+            #[cfg(not(test))]
+            let renamed = compio::fs::rename(from, &to).await;
+            renamed?;
             if let Some(directory) = directory {
                 directory.sync_all().await?;
             }
@@ -1584,22 +1707,25 @@ impl TransferFileJob {
         for entry in std::fs::read_dir(directory).map_err(|_| IggyError::CannotReadPartitions)? {
             let entry = entry.map_err(|_| IggyError::CannotReadPartitions)?;
             let path = entry.path();
-            if path.to_str().is_some_and(|path| {
-                [
-                    ".log",
-                    ".index",
-                    crate::state_transfer::STAGING_SUFFIX,
-                    crate::segment_anchor::ANCHOR_SUFFIX,
-                    crate::segment_chain::CHAIN_FILE,
-                ]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))
-            }) {
-                match compio::fs::remove_file(path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(IggyError::CannotDeleteFile),
+            let sidecar = crate::state_transfer::is_segment_sidecar(&path);
+            if let Some(name) = path.to_str().filter(|path| {
+                sidecar
+                    || [
+                        ".log",
+                        crate::state_transfer::STAGING_SUFFIX,
+                        crate::segment_chain::CHAIN_FILE,
+                    ]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix))
+            }) && let Err(error) = remove_if_present(name).await
+            {
+                if !sidecar
+                    || crate::state_transfer::canonical_segment_stem(&path)
+                        == Some(segment.start_offset)
+                {
+                    return Err(IggyError::CannotDeleteFile);
                 }
+                warn!(path = name, %error, "cannot sweep an orphan segment sidecar during convergence");
             }
         }
         crate::state_transfer::fsync_dir(directory)
