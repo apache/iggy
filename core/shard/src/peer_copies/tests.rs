@@ -1440,6 +1440,34 @@ async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_mark
 }
 
 #[compio::test]
+async fn given_listings_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait() {
+    let service = TierService::new(
+        MemoryStore::new(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let others = TierScope::new();
+    for _ in 0..PEER_COPY_CONTROLS.jobs {
+        service
+            .submit(
+                TierJobRequest::new(TierJobClass::PeerCopyListing, others.token()),
+                |_store| future::pending::<()>(),
+            )
+            .detach();
+    }
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let mut listing = own.list("copy/", &token);
+    assert!(listing.as_mut().now_or_never().is_none());
+    assert_eq!(service.load(TierJobClass::PeerCopyListing).queued, 1);
+
+    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+
+    assert!(matches!(read, Ok(Ok(None))), "{read:?}");
+}
+
+#[compio::test]
 async fn given_the_only_copy_slot_held_by_another_partition_when_storing_a_version_should_store_it_at_once()
  {
     let slot = HeldCopySlot::over(MemoryStore::new());

@@ -435,10 +435,10 @@ struct StartedCopy {
 /// [`PeerCopyStore`] over the tier service of this node's own store.
 ///
 /// Copies run in [`TierJobClass::PeerCopy`], the small reads that decide what
-/// a partition serves in [`TierJobClass::PeerCopyControl`], the manifest
-/// versions and the removal markers in [`TierJobClass::PeerCopyVersion`], and
-/// the streamed puts, whose bytes pass through the node, in
-/// [`TierJobClass::Upload`].
+/// a partition serves in [`TierJobClass::PeerCopyControl`], the listings in
+/// [`TierJobClass::PeerCopyListing`], the manifest versions and the removal
+/// markers in [`TierJobClass::PeerCopyVersion`], and the streamed puts, whose
+/// bytes pass through the node, in [`TierJobClass::Upload`].
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -542,7 +542,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             let mut keys = Vec::new();
             let mut next: Option<String> = None;
             loop {
-                let job_request = TierJobRequest::new(TierJobClass::PeerCopyControl, token.clone());
+                let job_request = TierJobRequest::new(TierJobClass::PeerCopyListing, token.clone());
                 let page_prefix = prefix.to_owned();
                 let continuation = next.clone();
                 let page = self

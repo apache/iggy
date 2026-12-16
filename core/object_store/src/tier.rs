@@ -62,20 +62,25 @@ pub enum TierJobClass {
     /// inside the store holds no byte of the node, so it has slots of its own
     /// and never waits behind an [`Self::Upload`].
     PeerCopy,
-    /// The small reads of those copies: of their removal markers, manifests
-    /// and listings, which decide what a shadow partition may serve, and of
-    /// the sizes of the peer's objects. They never wait behind a
-    /// [`Self::PeerCopy`] or a [`Self::PeerCopyVersion`].
+    /// The small reads of those copies: of their removal markers and
+    /// manifests, which decide what a shadow partition may serve, and of the
+    /// sizes of the peer's objects. They never wait behind a
+    /// [`Self::PeerCopy`], a [`Self::PeerCopyVersion`] or a
+    /// [`Self::PeerCopyListing`].
     PeerCopyControl,
     /// The small writes of those copies: the versions of their manifests,
     /// which let a shadow partition serve what a [`Self::PeerCopy`] stored,
     /// and their removal markers.
     PeerCopyVersion,
+    /// The pages of the listings of those copies. A partition stops reading
+    /// its copy when its removal marker could not be read for a while, so
+    /// the listings of other partitions must not hold that read back.
+    PeerCopyListing,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
@@ -85,6 +90,7 @@ impl TierJobClass {
         Self::PeerCopy,
         Self::PeerCopyControl,
         Self::PeerCopyVersion,
+        Self::PeerCopyListing,
     ];
 }
 
