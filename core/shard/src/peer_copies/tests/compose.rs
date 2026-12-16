@@ -632,6 +632,70 @@ fn three_merges() -> (Rc<MemoryStore>, Bucket, CopyPassOutcome, PartitionManifes
     (peer, own, first, listing(merged))
 }
 
+/// The `.log` of the second merged segment still waits for its slot as the
+/// pass ends.
+#[test]
+fn given_a_join_that_queues_when_its_pass_is_cancelled_should_count_the_others() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 20, 39, SegmentObject::Log));
+        let others = wanted.segments[0].size + wanted.segments[2].size;
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        let expected = if joins {
+            (2, others, vec![])
+        } else {
+            (0, 0, vec![ComposeFallback::Unsupported; 2])
+        };
+        assert_eq!(
+            (
+                outcome.composed_segments,
+                outcome.composed_bytes,
+                outcome.compose_fallbacks
+            ),
+            expected
+        );
+    }
+}
+
+/// The node stops serving the peer once the `.index` is copied.
+#[test]
+fn given_a_peer_the_node_stops_serving_when_a_merged_segment_joins_should_join_and_list_it() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    let served = Cell::new(true);
+    let serves_once: PeerAdmits = Rc::new(move || {
+        if served.replace(false) {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("retired".to_owned()))
+        }
+    });
+    let wanted = listing(vec![merged]);
+
+    let outcome = Pass {
+        server_side: server_side_with(&Rc::default(), serves_once),
+        ..Pass::after(&first, wanted.clone(), 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        (outcome.composed_segments, outcome.server_side_objects),
+        (1, 1)
+    );
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
 /// A restarted node knows nothing of the store, and no `.log` is copied to
 /// show it.
 #[test]
