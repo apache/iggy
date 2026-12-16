@@ -213,9 +213,15 @@ var client = Iggy.tcpClientBuilder()
 
 Beyond streams, topics, and messages, the client exposes consumer groups, partitions, users, and personal access tokens through `client.consumerGroups()`, `client.partitions()`, `client.users()`, and `client.personalAccessTokens()`. The SDK's custom exception types inherit from `IggyException`. Failed futures can wrap them in `CompletionException` when joined.
 
+## Readers and consumers
+
+The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`. `IggyConsumer` hands over one message at a time from a reader.
+
+`lastStoredOffset(partitionId)` returns the offset that the reader last stored for a partition, or empty if it stored none. The value is tracked locally, so the call sends no request. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
+
 ## Deferred reads and recovery
 
-`PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies. The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`. Readers and `IggyConsumer` report the offset they last stored per partition with `lastStoredOffset`.
+`PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies.
 
 TCP retains uncertain mutation identities. Keep the client and use `resolveOperation` or `abandonOperation` when an exception reports a retained operation. An uncertain committing poll blocks progress for its partition until abandonment. HTTP supports standalone consumers and deferred reads, but not consumer group membership.
 
