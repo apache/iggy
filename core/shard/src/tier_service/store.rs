@@ -54,6 +54,9 @@ const MIB: u64 = 1024 * 1024;
 /// itself, for the timeout of a server-side copy.
 const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
 
+/// How often a call that waits to retry asks whether it is still admitted.
+const ADMISSION_INTERVAL: Duration = Duration::from_millis(50);
+
 /// How the store of a tier service treats the calls of its jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreCallPolicy {
@@ -306,17 +309,19 @@ where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, ObjectStoreError>>,
     {
-        self.retried_unbounded_while(operation, target, &Cell::new(false), call)
+        self.retried_unbounded_while(operation, target, &Cell::new(false), None, call)
             .await
     }
 
     /// [`Self::retried_unbounded`] that stops once `stopped` is set, so a
-    /// call that refuses itself is not sent again.
+    /// call that refuses itself is not sent again. An error of `admits` ends
+    /// the wait for the next attempt, and the call with it.
     async fn retried_unbounded_while<T, F, Fut>(
         &self,
         operation: &'static str,
         target: &str,
         stopped: &Cell<bool>,
+        admits: Option<&dyn Fn() -> Result<(), ObjectStoreError>>,
         mut call: F,
     ) -> Result<T, ObjectStoreError>
     where
@@ -340,13 +345,34 @@ where
                         %error,
                         "tier store call failed, retrying"
                     );
-                    self.bus.sleep(delay).await;
+                    self.wait_to_retry(delay, admits).await?;
                     delay = delay.saturating_mul(2).min(self.policy.max_retry_delay);
                     attempt += 1;
                 }
                 result => return result,
             }
         }
+    }
+
+    /// Wait `delay`, or until `admits` refuses. A refusal wakes nobody, so
+    /// the wait asks every [`ADMISSION_INTERVAL`].
+    async fn wait_to_retry(
+        &self,
+        delay: Duration,
+        admits: Option<&dyn Fn() -> Result<(), ObjectStoreError>>,
+    ) -> Result<(), ObjectStoreError> {
+        let Some(admits) = admits else {
+            self.bus.sleep(delay).await;
+            return Ok(());
+        };
+        let mut left = delay;
+        while !left.is_zero() {
+            admits()?;
+            let step = left.min(ADMISSION_INTERVAL);
+            self.bus.sleep(step).await;
+            left -= step;
+        }
+        Ok(())
     }
 
     /// One attempt at `call`, which fails as a transport error when it gets
@@ -850,7 +876,7 @@ where
         // The provider asks before each request it sends, so a copy of
         // several requests stops between them too.
         let admitted = || admits().inspect_err(|_| refused.set(true));
-        self.retried_unbounded_while("COPY", to, &refused, || async {
+        self.retried_unbounded_while("COPY", to, &refused, Some(admits), || async {
             self.bounded_by(
                 "COPY",
                 timeout,
@@ -879,7 +905,7 @@ where
         let compose = self.plan_compose(sources, to, len, crc32c)?;
         let stopped = Cell::new(false);
         let admitted = || admits().inspect_err(|_| stopped.set(true));
-        self.retried_unbounded_while("COMPOSE", to, &stopped, || async {
+        self.retried_unbounded_while("COMPOSE", to, &stopped, Some(admits), || async {
             let composed = self.compose_attempt(&compose, &admitted).await;
             if let Err(ObjectStoreError::ChecksumMismatch { .. }) = composed {
                 stopped.set(true);

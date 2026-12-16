@@ -524,6 +524,41 @@ fn given_a_gate_that_closes_between_attempts_when_composing_should_not_begin_ano
     assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
 }
 
+/// The compose holds its job and the store writes of the node while it
+/// waits.
+#[test]
+fn given_a_gate_that_closes_while_a_retry_waits_when_composing_should_end_the_wait() {
+    let bus = VirtualBus::default();
+    let policy = StoreCallPolicy {
+        retry_delay: Duration::from_secs(5),
+        ..parts_policy()
+    };
+    let store = TierStore::new(parts_provider(&bus), bus.clone(), policy, parts_writer());
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(lost)));
+    let halts_at = Duration::from_millis(120);
+    let admits = || {
+        if bus.now() >= halts_at {
+            return Err(ObjectStoreError::Unavailable("the pass halted".to_owned()));
+        }
+        Ok(())
+    };
+
+    let len = joined.len() as u64;
+    let refused = bus.run(store.compose(&sources, TO, len, crc32c::crc32c(&joined), &admits));
+
+    assert!(
+        matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason == "the pass halted"),
+        "{refused:?}"
+    );
+    assert!(bus.now() < halts_at * 2, "{:?}", bus.now());
+    assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
 /// The job of a cancelled scope drops its compose, so no request follows.
 #[test]
 fn given_a_compose_dropped_midway_should_free_its_slots_and_leave_what_the_sweep_removes() {
