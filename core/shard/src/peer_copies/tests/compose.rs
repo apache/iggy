@@ -18,8 +18,15 @@
 //! The merged segments of the peer whose `.log` the copy joins from its own
 //! copies of their sources.
 
+use std::ops::Range;
+
+use iggy_object_store::{
+    DeleteOutcome, ListPage, ListRequest, ObjectMeta, PartsUpload, PutOutcome, StoredPart,
+};
+
 use super::halts::poll_to_end;
 use super::*;
+use crate::tier_service::{PartsPolicy, StoreCallPolicy, StoreWriter};
 
 const MERGED_INDEX: &[u8] = &[0xee; 48];
 
@@ -730,4 +737,189 @@ fn given_a_join_that_waits_when_its_segment_is_listed_should_start_the_grace_of_
         let pending = outcome.pending.iter().find(|pending| pending.key == source);
         assert_eq!(pending.map(|pending| pending.since), Some(left_at));
     }
+}
+
+/// A store that joins one source per part. Once armed, it refuses the next
+/// version of a copy manifest while the first part copy is in flight, and
+/// that part copy ends only after the pass heard of it.
+#[derive(Default)]
+struct JoinsInParts {
+    objects: MemoryStore,
+    armed: Cell<bool>,
+    version_refused: Cell<bool>,
+    part_copies: Cell<usize>,
+    completions: Cell<usize>,
+    aborts: Cell<usize>,
+    deletes: Cell<usize>,
+}
+
+impl ObjectStore for JoinsInParts {
+    async fn put(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        if self.armed.get() && copy_root().parse_manifest_version_key(key).is_some() {
+            while self.part_copies.get() == 0 {
+                yield_once().await;
+            }
+            self.version_refused.set(true);
+            return Err(ObjectStoreError::Auth("403 AccessDenied".to_owned()));
+        }
+        self.objects.put(key, body, options).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        ObjectStore::get_range(&self.objects, key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+        ObjectStore::head(&self.objects, key).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        self.deletes.set(self.deletes.get() + 1);
+        self.objects.delete(keys).await
+    }
+
+    async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+        self.objects.list(request).await
+    }
+
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        Ok(sources.chunks(1).collect())
+    }
+
+    fn begin_parts(
+        &self,
+        key: &str,
+        _options: &PutOptions,
+        _layout: &KeyLayout,
+    ) -> impl Future<Output = Result<PartsUpload, ObjectStoreError>> {
+        future::ready(Ok(PartsUpload {
+            key: key.to_owned(),
+            id: "upload".to_owned(),
+        }))
+    }
+
+    async fn copy_part(
+        &self,
+        _upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        self.part_copies.set(self.part_copies.get() + 1);
+        while !self.version_refused.get() {
+            yield_once().await;
+        }
+        // The refusal passes the tasks of the tier service and the pass.
+        for _ in 0..64 {
+            yield_once().await;
+        }
+        Ok(StoredPart {
+            number,
+            tag: "etag".to_owned(),
+            crc32c: sources[0].crc32c,
+        })
+    }
+
+    fn complete_parts(
+        &self,
+        _upload: &PartsUpload,
+        _parts: &[StoredPart],
+        _options: &PutOptions,
+        _len: u64,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        self.completions.set(self.completions.get() + 1);
+        future::ready(Ok(()))
+    }
+
+    fn abort_parts(
+        &self,
+        _upload: &PartsUpload,
+        _parts: u32,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        self.aborts.set(self.aborts.get() + 1);
+        future::ready(Ok(()))
+    }
+}
+
+#[compio::test]
+async fn given_a_join_between_two_part_copies_when_its_pass_halts_should_abort_it_and_copy_nothing_from_the_peer()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
+    let config = TierServiceConfig {
+        calls: StoreCallPolicy {
+            parts: PartsPolicy {
+                in_flight: 1,
+                ..PartsPolicy::default()
+            },
+            ..StoreCallPolicy::default()
+        },
+        ..TierServiceConfig::default()
+    };
+    let service = TierService::with_writer(
+        JoinsInParts::default(),
+        Rc::new(IggyMessageBus::new(0)),
+        &config,
+        StoreWriter {
+            layout: Some(own_root()),
+            ..StoreWriter::default()
+        },
+    );
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let reads = unheld(peer);
+    let sources = manifest(None, &[(0, 9), (10, 19)]);
+    let first = Pass::of(sources.clone())
+        .copy_pass()
+        .run(&own, Some(Rc::clone(&reads)), &token)
+        .await;
+    assert_eq!(first.copied_segments, 2);
+    let store = service.store().provider();
+    store.armed.set(true);
+    let pass = Pass::after(
+        &first,
+        listing(vec![merged, segment(30, 39)]),
+        10 * HOUR + 1,
+    )
+    .copy_pass();
+
+    let outcome =
+        compio::time::timeout(Duration::from_secs(10), pass.run(&own, Some(reads), &token))
+            .await
+            .expect("the pass waited for a join that it stopped");
+
+    assert!(store.version_refused.get());
+    assert_eq!(
+        (
+            store.part_copies.get(),
+            store.completions.get(),
+            store.aborts.get()
+        ),
+        (1, 0, 1)
+    );
+    assert_eq!(outcome.composed_segments, 0);
+    assert_eq!(outcome.compose_fallbacks, []);
+    assert_eq!(outcome.failed, [], "the stop cut the join short");
+    assert_eq!(store.deletes.get(), 0);
+    let log = key(&copy_root(), 0, 19, SegmentObject::Log);
+    assert!(matches!(
+        ObjectStore::head(&store.objects, &log).await,
+        Err(ObjectStoreError::NotFound { .. })
+    ));
+    let pending = queued(&outcome);
+    for key in keys_of(&[(0, 19), (30, 39)]) {
+        assert!(pending.contains(&key.as_str()), "{key}");
+    }
+    assert_eq!(outcome.held.map(|held| held.manifest), Some(sources));
 }
