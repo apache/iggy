@@ -90,8 +90,7 @@ jobs:
     if: |
       github.event.issue.pull_request != null
       && contains(github.event.comment.body, '/skill')
-    # Keep the CLI version in sync with .github/review-bot/package.json.
-    # The control file records the toolchain that produced the review.
+    # The install step records the installed CLI version in the control file.
     env:
       CLAUDE_CODE_VERSION: 2.1.310
       DEEPSEEK_MODEL: deepseek-flash[1m]
@@ -239,6 +238,10 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix .github/review-bot
+          CLAUDE_CODE_VERSION="$(node -p "require('./.github/review-bot/node_modules/@anthropic-ai/claude-code/package.json').version")"
+          jq --arg version "$CLAUDE_CODE_VERSION" '.toolchain.claude_code = $version' \
+            "$OUT_DIR/request.json" > "$OUT_DIR/request.json.new"
+          mv "$OUT_DIR/request.json.new" "$OUT_DIR/request.json"
           echo "$GITHUB_WORKSPACE/.github/review-bot/node_modules/.bin" >> "$GITHUB_PATH"
           .github/review-bot/node_modules/.bin/claude --version
 
