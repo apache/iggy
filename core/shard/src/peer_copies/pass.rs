@@ -1078,6 +1078,10 @@ impl CopyPass {
         // Before the pass changes the copy, so a key that leaves it then
         // waits out the grace from that moment.
         outcome.unqueue(|key| self.names(held, key));
+        // Another primary may have listed the others since they were queued.
+        for pending in &mut outcome.pending {
+            pending.since = self.now;
+        }
         let named = self.keys_of(&held.manifest);
         for key in listed.iter().filter(|key| !named.contains(*key)) {
             outcome.queue(key.clone(), self.now);
