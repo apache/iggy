@@ -1518,6 +1518,27 @@ async fn given_ended_write_retries_when_a_server_never_answers_should_report_unk
     assert_eq!(started.elapsed(), 2 * OPERATION_TIMEOUT);
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_an_unanswered_batch_that_a_server_places_when_a_later_one_starts_late_should_end_it_with_the_same_deadline()
+ {
+    let server = ScriptedServer::start((0..2).map(|_| Reply::stall()).collect()).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    producer.core.end_write_retries();
+    let started = Instant::now();
+    let first = write_unrouted(&producer).await;
+    assert_eq!(cause_of(first), IggyError::TransientNotCommitted);
+    let late = OPERATION_TIMEOUT
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    tokio::time::sleep(late).await;
+
+    let cut = write_unrouted(&producer).await;
+
+    assert_eq!(cause_of(cut), IggyError::TransientNotCommitted);
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(started.elapsed(), 2 * OPERATION_TIMEOUT);
+}
+
 #[tokio::test]
 async fn given_an_unanswered_http_write_when_the_producer_shuts_down_should_end_within_one_deadline_after_it()
  {
