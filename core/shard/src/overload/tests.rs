@@ -59,6 +59,14 @@ impl Pump {
     fn healthy(&mut self, seconds: u64) -> Vec<OverloadTransition> {
         self.run(seconds, TICK_MICROS, Duration::from_micros(200))
     }
+
+    /// A pump that a short healthy run and a long starvation overloaded.
+    fn overloaded() -> Self {
+        let mut pump = Self::new();
+        assert_eq!(pump.healthy(1), []);
+        assert_eq!(entered(&pump.run(40, 2 * TICK_MICROS, Duration::ZERO)), 1);
+        pump
+    }
 }
 
 fn entered(transitions: &[OverloadTransition]) -> usize {
@@ -95,11 +103,12 @@ fn given_ticks_late_by_tens_of_milliseconds_when_windows_close_should_not_overlo
 }
 
 #[test]
-fn given_fewer_ticks_than_the_minimum_when_a_window_closes_should_overload() {
+fn given_fewer_ticks_than_the_minimum_when_every_window_of_the_entry_interval_is_late_should_overload()
+ {
     let mut pump = Pump::new();
     assert_eq!(pump.healthy(5), []);
 
-    let transitions = pump.run(25, 2 * TICK_MICROS, Duration::from_millis(1));
+    let transitions = pump.run(45, 2 * TICK_MICROS, Duration::from_millis(1));
 
     assert_eq!(entered(&transitions), 1, "{transitions:?}");
     let Some(OverloadTransition::Entered(window)) = transitions.first() else {
@@ -110,18 +119,61 @@ fn given_fewer_ticks_than_the_minimum_when_a_window_closes_should_overload() {
 }
 
 #[test]
-fn given_a_late_tail_above_the_maximum_when_a_window_closes_should_overload() {
+fn given_a_late_tail_above_the_maximum_when_every_window_of_the_entry_interval_is_late_should_overload()
+ {
     let mut pump = Pump::new();
     assert_eq!(pump.healthy(5), []);
 
-    let transitions = pump.run(15, TICK_MICROS, Duration::from_millis(300));
+    let transitions = pump.run(35, TICK_MICROS, Duration::from_millis(300));
 
     assert_eq!(entered(&transitions), 1, "{transitions:?}");
     assert!(pump.detector.overloaded());
 }
 
+/// A burst of work ends by itself, so it must not count as an overload wherever
+/// it falls between the windows.
 #[test]
-fn given_a_pump_that_stalls_longer_than_a_window_when_it_ticks_again_should_overload() {
+fn given_a_burst_that_leaves_one_window_of_the_entry_interval_on_time_when_it_ends_should_not_overload()
+ {
+    for (burst, healthy_before, lateness) in [(9, 0, 300), (9, 5, 300), (20, 0, 10), (20, 5, 10)] {
+        let mut pump = Pump::new();
+        assert_eq!(pump.healthy(1 + healthy_before), []);
+
+        let mut transitions = pump.run(burst, 2 * TICK_MICROS, Duration::from_millis(lateness));
+        transitions.extend(pump.healthy(60));
+
+        assert_eq!(
+            transitions,
+            [],
+            "{burst} s at {lateness} ms lateness, {healthy_before} s into a window"
+        );
+    }
+}
+
+#[test]
+fn given_late_windows_when_one_between_them_is_on_time_should_start_the_run_again() {
+    let mut pump = Pump::new();
+    assert_eq!(pump.run(21, 2 * TICK_MICROS, Duration::ZERO), []);
+    assert_eq!(pump.healthy(10), []);
+
+    assert_eq!(pump.run(21, 2 * TICK_MICROS, Duration::ZERO), []);
+    let transitions = pump.run(20, 2 * TICK_MICROS, Duration::ZERO);
+
+    assert_eq!(entered(&transitions), 1, "{transitions:?}");
+}
+
+#[test]
+fn given_an_entry_interval_of_one_window_when_a_window_is_late_should_overload() {
+    let mut pump = Pump::new();
+    pump.thresholds.entry_interval = pump.thresholds.window;
+
+    let transitions = pump.run(11, 2 * TICK_MICROS, Duration::ZERO);
+
+    assert_eq!(entered(&transitions), 1, "{transitions:?}");
+}
+
+#[test]
+fn given_a_pump_that_stalls_for_the_entry_interval_when_it_ticks_again_should_overload() {
     let mut pump = Pump::new();
     assert_eq!(pump.healthy(5), []);
 
@@ -132,9 +184,7 @@ fn given_a_pump_that_stalls_longer_than_a_window_when_it_ticks_again_should_over
 
 #[test]
 fn given_an_overloaded_pump_when_calm_for_less_than_the_recovery_interval_should_stay_overloaded() {
-    let mut pump = Pump::new();
-    assert_eq!(pump.healthy(1), []);
-    assert_eq!(entered(&pump.run(20, 2 * TICK_MICROS, Duration::ZERO)), 1);
+    let mut pump = Pump::overloaded();
 
     let transitions = pump.healthy(55);
 
@@ -144,9 +194,7 @@ fn given_an_overloaded_pump_when_calm_for_less_than_the_recovery_interval_should
 
 #[test]
 fn given_an_overloaded_pump_when_calm_for_the_recovery_interval_should_recover() {
-    let mut pump = Pump::new();
-    assert_eq!(pump.healthy(1), []);
-    assert_eq!(entered(&pump.run(20, 2 * TICK_MICROS, Duration::ZERO)), 1);
+    let mut pump = Pump::overloaded();
 
     let transitions = pump.healthy(80);
 
@@ -156,9 +204,7 @@ fn given_an_overloaded_pump_when_calm_for_the_recovery_interval_should_recover()
 
 #[test]
 fn given_a_recovering_pump_when_one_window_is_late_should_restart_the_calm_run() {
-    let mut pump = Pump::new();
-    assert_eq!(pump.healthy(1), []);
-    assert_eq!(entered(&pump.run(20, 2 * TICK_MICROS, Duration::ZERO)), 1);
+    let mut pump = Pump::overloaded();
     assert_eq!(pump.healthy(40), []);
 
     // Late enough to block recovery, too early to enter an overload.
@@ -179,6 +225,17 @@ fn given_a_zero_window_when_ticks_run_late_should_never_overload() {
 
     assert_eq!(transitions, []);
     assert!(!pump.detector.overloaded());
+}
+
+#[test]
+fn given_late_windows_before_a_pause_when_ticks_resume_late_should_start_the_run_again() {
+    let mut pump = Pump::new();
+    assert_eq!(pump.run(25, 2 * TICK_MICROS, Duration::ZERO), []);
+
+    pump.detector.pause();
+    let transitions = pump.run(25, 2 * TICK_MICROS, Duration::ZERO);
+
+    assert_eq!(transitions, []);
 }
 
 #[test]

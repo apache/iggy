@@ -71,11 +71,13 @@ fn ticks(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis() / CONSENSUS_TICK_INTERVAL.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The ticks from the start of a throttle until replica 2 leads nothing: two
-/// windows of the detector, since the first one can start before the
-/// throttle, then a pass at a quarter of the tick rate with its own wait.
+/// The ticks from the start of a throttle until replica 2 leads nothing: the
+/// window that was open at the throttle and the late ones that start an
+/// overload, then a pass at a quarter of the tick rate with its own wait.
 fn handoff_ticks() -> u64 {
-    2 * ticks(OverloadThresholds::DEFAULT.window) + THROTTLE_EVERY * ticks(SHED_PASS_INTERVAL)
+    let thresholds = OverloadThresholds::DEFAULT;
+    ticks(thresholds.window + thresholds.entry_interval)
+        + THROTTLE_EVERY * ticks(SHED_PASS_INTERVAL)
 }
 
 struct Run {
@@ -293,6 +295,31 @@ fn given_a_replica_whose_pumps_run_one_tick_in_four_when_it_leads_groups_should_
     assert!(replies > 0, "the healthy replicas stopped committing");
     for healthy in (0..run.sim.replica_count).filter(|&replica| replica != SLOW) {
         assert!(!run.overloaded(healthy), "replica {healthy}");
+    }
+}
+
+/// The reconnect storm of a failed node slows the others down all at once. A
+/// handoff would then leave its groups no better place.
+#[test]
+fn given_every_replica_throttled_for_less_than_the_entry_interval_should_move_no_group() {
+    let mut run = Run::new();
+    let led = run.led();
+    let thresholds = OverloadThresholds::DEFAULT;
+    for replica in 0..REPLICAS {
+        run.sim
+            .throttle_replica(replica, THROTTLE_RUN, THROTTLE_EVERY);
+    }
+    run.ticks(ticks(thresholds.entry_interval - thresholds.window));
+    for replica in 0..REPLICAS {
+        run.sim.unthrottle_replica(replica);
+    }
+
+    for tick in 0..ticks(thresholds.entry_interval + thresholds.window) {
+        run.tick();
+        assert_eq!(run.led(), led, "at tick {tick}");
+        for replica in 0..REPLICAS {
+            assert!(!run.overloaded(replica), "replica {replica} at tick {tick}");
+        }
     }
 }
 

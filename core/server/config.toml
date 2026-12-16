@@ -752,16 +752,22 @@ secret = ""
 # Older server binaries reject a TOML config containing this section. Remove
 # it before a rollback to one.
 [cluster.overload]
-# The span each verdict covers (duration). "0" turns the detection off.
+# The span of one window (duration). "0" turns the detection off.
 window = "10s"
 
-# A shard is overloaded when fewer than this percentage of the consensus ticks
-# the window holds ran in it (integer, 1 to 100).
+# A window is late when fewer than this percentage of the consensus ticks it
+# holds ran in it (integer, 1 to 100).
 ticks_run_percent_min = 70
 
-# A shard is also overloaded when the 99th percentile of how late its consensus
-# ticks ran in one window exceeds this (duration, nonzero).
+# A window is also late when the 99th percentile of how late its consensus ticks
+# ran exceeds this (duration, nonzero).
 tick_lateness_p99_max = "250ms"
+
+# A shard is overloaded once every window of this span was late (duration, at
+# least window). A burst of work that a healthy node gets through sooner then
+# moves no primary. The longer the span, the longer a node that is really too
+# slow leads its partitions.
+entry_interval = "30s"
 
 # An overloaded shard recovers once every window of this span ran enough ticks
 # and the 99th percentile of their lateness stayed at most

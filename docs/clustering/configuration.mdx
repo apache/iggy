@@ -57,7 +57,7 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 ## Overloaded nodes
 
-A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run. While any shard of a node is overloaded:
+A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run, and judges them once per `window`. A shard is overloaded when every window of `entry_interval` was late. While any shard of a node is overloaded:
 
 - The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since. Each handoff refuses new requests for its partition until it ends. It waits half a second at most for accepted writes that are not committed yet, and the next primary commits the rest. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer.
 - It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
@@ -70,13 +70,16 @@ These settings live under `[cluster.overload]`.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `window` | `10s` | The span each verdict covers. `0` turns the detection off |
-| `ticks_run_percent_min` | `70` | A shard is overloaded when fewer than this percentage of the ticks the window holds ran. From 1 to 100 |
-| `tick_lateness_p99_max` | `250ms` | A shard is also overloaded when the 99th percentile of how late its ticks ran in one window exceeds this. Nonzero |
+| `window` | `10s` | The span of one window. `0` turns the detection off |
+| `ticks_run_percent_min` | `70` | A window is late when fewer than this percentage of the ticks it holds ran. From 1 to 100 |
+| `tick_lateness_p99_max` | `250ms` | A window is also late when the 99th percentile of how late its ticks ran exceeds this. Nonzero |
+| `entry_interval` | `30s` | A shard is overloaded once every window of this span was late. At least `window` |
 | `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window` |
 | `recovery_tick_lateness_p99_max` | `10ms` | The lateness bound of a recovering shard. At most `tick_lateness_p99_max` |
 
-The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.
+The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.
+
+`entry_interval` keeps a burst of work from moving primaries: a healthy node is through with it before every window of the interval was late. The longer the interval, the longer a node that is really too slow leads its partitions.
 
 A node whose network is slow while its CPU keeps up runs its ticks on time, so this detection does not see it.
 

@@ -703,6 +703,10 @@ mod tests {
             Duration::from_millis(250)
         );
         assert_eq!(
+            overload.entry_interval.get_duration(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
             overload.recovery_interval.get_duration(),
             Duration::from_secs(60)
         );
@@ -719,6 +723,7 @@ mod tests {
             ("IGGY_CLUSTER_OVERLOAD_WINDOW", "0"),
             ("IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN", "50"),
             ("IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX", "400 ms"),
+            ("IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL", "45 s"),
             ("IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL", "2 m"),
             (
                 "IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX",
@@ -733,6 +738,10 @@ mod tests {
         assert_eq!(
             overload.tick_lateness_p99_max.get_duration(),
             Duration::from_millis(400)
+        );
+        assert_eq!(
+            overload.entry_interval.get_duration(),
+            Duration::from_secs(45)
         );
         assert_eq!(
             overload.recovery_interval.get_duration(),

@@ -39,11 +39,14 @@ use std::time::Duration;
 pub struct OverloadThresholds {
     /// The span of each verdict. Zero turns the detection off.
     pub window: Duration,
-    /// Overloaded when fewer of the ticks a window holds ran.
+    /// A window is late when fewer of the ticks it holds ran.
     pub ticks_run_percent_min: u8,
-    /// Overloaded when the 99th percentile of tick lateness in a window is
+    /// A window is also late when the 99th percentile of its tick lateness is
     /// above this.
     pub tick_lateness_p99_max: Duration,
+    /// How long every window has to be late before the shard is overloaded, so
+    /// that a burst of work moves no primary.
+    pub entry_interval: Duration,
     /// How long every window has to stay calm before the shard recovers.
     pub recovery_interval: Duration,
     /// The lateness bound of a calm window.
@@ -56,6 +59,7 @@ impl OverloadThresholds {
         window: Duration::from_secs(10),
         ticks_run_percent_min: 70,
         tick_lateness_p99_max: Duration::from_millis(250),
+        entry_interval: Duration::from_secs(30),
         recovery_interval: Duration::from_secs(60),
         recovery_tick_lateness_p99_max: Duration::from_millis(10),
     };
@@ -91,9 +95,10 @@ pub(crate) struct OverloadDetector {
     /// How late each tick of the open window ran, in microseconds.
     lateness_micros: Vec<u32>,
     overloaded: bool,
-    /// The start of the first window of the calm run that may end the
-    /// overload.
-    calm_since: Option<u64>,
+    /// The start of the first window of the run that may change the verdict:
+    /// late windows while the shard is healthy, calm ones while it is
+    /// overloaded.
+    run_since: Option<u64>,
 }
 
 impl OverloadDetector {
@@ -136,7 +141,7 @@ impl OverloadDetector {
     pub(crate) fn pause(&mut self) {
         self.window_start = None;
         self.lateness_micros.clear();
-        self.calm_since = None;
+        self.run_since = None;
     }
 
     fn close_window(&mut self, elapsed: Duration) -> TickWindow {
@@ -167,27 +172,29 @@ impl OverloadDetector {
         now_micros: u64,
     ) -> Option<OverloadTransition> {
         let enough_ticks = window.ticks_run_percent >= u64::from(thresholds.ticks_run_percent_min);
-        if !self.overloaded {
-            if enough_ticks && window.tick_lateness_p99 <= thresholds.tick_lateness_p99_max {
-                return None;
-            }
-            self.overloaded = true;
-            self.calm_since = None;
-            return Some(OverloadTransition::Entered(window));
-        }
-        if !enough_ticks || window.tick_lateness_p99 > thresholds.recovery_tick_lateness_p99_max {
-            self.calm_since = None;
+        let (against_verdict, interval) = if self.overloaded {
+            let calm = enough_ticks
+                && window.tick_lateness_p99 <= thresholds.recovery_tick_lateness_p99_max;
+            (calm, thresholds.recovery_interval)
+        } else {
+            let late = !enough_ticks || window.tick_lateness_p99 > thresholds.tick_lateness_p99_max;
+            (late, thresholds.entry_interval)
+        };
+        if !against_verdict {
+            self.run_since = None;
             return None;
         }
-        let calm_since = *self.calm_since.get_or_insert(start);
-        if Duration::from_micros(now_micros.saturating_sub(calm_since))
-            < thresholds.recovery_interval
-        {
+        let run_since = *self.run_since.get_or_insert(start);
+        if Duration::from_micros(now_micros.saturating_sub(run_since)) < interval {
             return None;
         }
-        self.overloaded = false;
-        self.calm_since = None;
-        Some(OverloadTransition::Recovered(window))
+        self.run_since = None;
+        self.overloaded = !self.overloaded;
+        Some(if self.overloaded {
+            OverloadTransition::Entered(window)
+        } else {
+            OverloadTransition::Recovered(window)
+        })
     }
 }
 
