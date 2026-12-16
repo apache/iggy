@@ -49,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -199,6 +200,35 @@ class MessagesHttpClientSendContextTest {
                     .isInstanceOfSatisfying(
                             IggyServerException.class,
                             error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** The name of an error proves nothing without the status and the numeric id the server sends it with. */
+    @ParameterizedTest
+    @CsvSource({
+        "504, 57, free_space_reserve_reached",
+        "504, 4109, free_space_reserve_reached",
+        "507, 57, free_space_reserve_reached",
+        "507, \"4109\", free_space_reserve_reached",
+        "504, 87, history_unavailable",
+        "507, 87, history_unavailable",
+        "400, 57, history_unavailable"
+    })
+    void shouldReportAnUnknownOutcomeWhenTheStatusOrTheIdDoesNotMatchTheRefusal(int status, String id, String code)
+            throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            String body = "{\"id\": " + id + ", \"code\": \"" + code + "\"}";
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, status, body));
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasMessageContaining("HTTP " + status + " with error " + code.toUpperCase(Locale.ROOT))
+                    .hasMessageContaining(id.startsWith("\"") ? "no numeric id" : "id " + id);
             assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
         }
     }

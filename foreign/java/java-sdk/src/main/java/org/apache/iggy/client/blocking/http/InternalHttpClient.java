@@ -433,7 +433,8 @@ final class InternalHttpClient implements Closeable {
             return new IggyMalformedResponseException(missingError(status));
         }
         return IggyServerException.fromHttpResponse(
-                textOrNull(error, "id"),
+                // The server sends a numeric id.
+                error.path("id").isIntegralNumber() ? textOrNull(error, "id") : null,
                 textOrNull(error, "code"),
                 textOrNull(error, "reason"),
                 textOrNull(error, "field"));
@@ -661,8 +662,9 @@ final class InternalHttpClient implements Closeable {
     }
 
     /**
-     * Sends a request once, with the resends of the retry strategy. Any 507 answer to a write other than the
-     * server's refusal reports an unknown outcome, because a proxy can send it after the server stored the write.
+     * Sends a request once, with the resends of the retry strategy. A write answered with a 507, or with an error
+     * that a send is repeated after, reports an unknown outcome unless the answer is the server's refusal, because a
+     * proxy can send it after the server stored the write.
      */
     private <T> T executeOnce(
             ClassicHttpRequest request, HttpClientContext context, HttpClientResponseHandler<T> responseHandler) {
@@ -672,7 +674,7 @@ final class InternalHttpClient implements Closeable {
                 return responseHandler.handleResponse(response);
             });
         } catch (IggyServerException refusal) {
-            throw verifyStorageRefusal(request, context, settle(request, context, refusal));
+            throw verifyRefusal(request, context, settle(request, context, refusal));
         } catch (IggyMalformedResponseException unreadable) {
             throw mayCommit(request) && insufficientStorage(context) ? unknownOutcome(unreadable) : unreadable;
         } catch (IOException e) {
@@ -684,13 +686,29 @@ final class InternalHttpClient implements Closeable {
         }
     }
 
-    private static IggyServerException verifyStorageRefusal(
+    /** Only the status and the id that the server sends an error with prove that the answer is its refusal. */
+    private static IggyServerException verifyRefusal(
             ClassicHttpRequest request, HttpContext context, IggyServerException refusal) {
-        boolean unverified = mayCommit(request)
-                && insufficientStorage(context)
-                && refusal.getErrorCode() != IggyErrorCode.FREE_SPACE_RESERVE_REACHED
-                && refusal.getErrorCode() != IggyErrorCode.TRANSIENT_NOT_COMMITTED;
-        return unverified ? unknownOutcome(refusal) : refusal;
+        boolean verified = switch (refusal.getErrorCode()) {
+            case FREE_SPACE_RESERVE_REACHED -> insufficientStorage(context) && hasMatchingId(refusal);
+            case HISTORY_UNAVAILABLE -> hasStatus(context, HttpStatus.SC_BAD_REQUEST) && hasMatchingId(refusal);
+            case TRANSIENT_NOT_COMMITTED -> true;
+            default -> !insufficientStorage(context);
+        };
+        if (verified || !mayCommit(request)) {
+            return refusal;
+        }
+        String id = refusal.getErrorId().map(errorId -> "id " + errorId).orElse("no numeric id");
+        return unknownOutcome(
+                "HTTP " + context.getAttribute(RESPONSE_STATUS) + " with error " + refusal.getErrorCode() + " and " + id
+                        + " is not a refusal of the server",
+                refusal);
+    }
+
+    private static boolean hasMatchingId(IggyServerException refusal) {
+        return refusal.getErrorId()
+                .filter(Integer.toString(refusal.getRawErrorCode())::equals)
+                .isPresent();
     }
 
     /** Waits {@code pauseMillis}, unless the wait would end past the deadline or the thread is interrupted. */
@@ -708,11 +726,20 @@ final class InternalHttpClient implements Closeable {
     }
 
     private static boolean insufficientStorage(HttpContext context) {
-        return Integer.valueOf(HttpStatus.SC_INSUFFICIENT_STORAGE).equals(context.getAttribute(RESPONSE_STATUS));
+        return hasStatus(context, HttpStatus.SC_INSUFFICIENT_STORAGE);
+    }
+
+    private static boolean hasStatus(HttpContext context, int status) {
+        return Integer.valueOf(status).equals(context.getAttribute(RESPONSE_STATUS));
     }
 
     private static IggyServerException unknownOutcome(IggyException cause) {
-        var unknownOutcome = new IggyServerException(IggyErrorCode.TRANSIENT_NOT_COMMITTED.getCode());
+        return unknownOutcome("", cause);
+    }
+
+    private static IggyServerException unknownOutcome(String reason, IggyException cause) {
+        var code = IggyErrorCode.TRANSIENT_NOT_COMMITTED;
+        var unknownOutcome = new IggyServerException(code, code.getCode(), reason, Optional.empty(), Optional.empty());
         unknownOutcome.initCause(cause);
         return unknownOutcome;
     }
