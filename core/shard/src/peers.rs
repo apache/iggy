@@ -269,6 +269,19 @@ where
         self.reads.get_range(key, range)
     }
 
+    /// `wanted` is asked when the job starts, see [`ExecutorObjects`].
+    fn get_range_if<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+        wanted: Box<dyn FnOnce() -> bool>,
+    ) -> LocalBoxFuture<'a, Result<Option<ObjectRange>, ObjectStoreError>> {
+        if let Some(unread) = unread(&self.origin, &self.status, self.polls) {
+            return async move { Err(unread) }.boxed_local();
+        }
+        self.reads.get_range_if(key, range, wanted)
+    }
+
     /// No poll asks for it, so the node sends it only while it runs jobs on
     /// the peer.
     fn head<'a>(
@@ -935,7 +948,7 @@ mod tests {
         reason = "tests check the resulting state at each step"
     )]
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     use futures::FutureExt;
@@ -1716,6 +1729,53 @@ mod tests {
             matches!(second, Ok(Ok(_))),
             "the read held the slot after its stream stopped"
         );
+    }
+
+    /// The readahead of a poll queues behind another one, and the poll takes
+    /// the blocks meanwhile.
+    #[compio::test]
+    async fn given_a_queued_readahead_that_no_poll_wants_when_its_slot_frees_should_send_no_read() {
+        let provider = RecordingStore::new(claimed(PEER));
+        let calls = provider.calls();
+        let config = TierServiceConfig {
+            speculative_fetch: ClassLimits {
+                jobs: 1,
+                bytes: None,
+            },
+            ..TierServiceConfig::default()
+        };
+        let peer = PeerStore::new(
+            "dc-b".to_owned(),
+            KeyLayout::new("iggy").unwrap(),
+            ReadOnlyStore::new(provider),
+            Rc::new(IggyMessageBus::new(0)),
+            &config,
+            SharedPeerStatus::default(),
+        );
+        peer.status
+            .set(PeerStatus::default().after(PeerRead::Found(PEER)));
+        let service = peer.service().unwrap();
+        let scope = TierScope::new();
+        let (open, gate) = oneshot::channel::<()>();
+        let before = service.submit(
+            TierJobRequest::new(TierJobClass::SpeculativeFetch, scope.token()),
+            move |_store| async move {
+                let _: Option<()> = gate.await.ok();
+            },
+        );
+        let wanted = Rc::new(Cell::new(true));
+        let reads = peer.objects(TierJobClass::SpeculativeFetch);
+        let key = peer.layout().identity_key();
+        let still_wanted = Rc::clone(&wanted);
+        let mut read = reads.get_range_if(&key, 0..5, Box::new(move || still_wanted.get()));
+        assert!(read.as_mut().now_or_never().is_none(), "the slot is taken");
+
+        wanted.set(false);
+        open.send(()).unwrap();
+        before.await.unwrap();
+
+        assert_eq!(read.await.unwrap(), None);
+        assert_eq!(calls.all(), Vec::new());
     }
 
     /// Once its origin retired, a peer takes the reads of polls alone: no
