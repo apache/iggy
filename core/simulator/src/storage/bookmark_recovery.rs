@@ -214,9 +214,8 @@ impl BookmarkStorageHarness {
                 )
                 .unwrap();
             assert!(!plan.needs_off_pump_io());
-            let completion = partitions
-                .complete_poll(&self.namespace, plan.execute().await)
-                .unwrap();
+            let polled = Box::pin(plan.execute()).await;
+            let completion = partitions.complete_poll(&self.namespace, polled).unwrap();
             assert!(completion.replication.is_none());
             let actual_offsets: Vec<_> = completion
                 .fragments
