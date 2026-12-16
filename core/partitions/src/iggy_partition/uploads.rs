@@ -256,7 +256,7 @@ where
     /// its sends: the rate at which its newest sealed segment filled, doubled
     /// while more than one segment waits.
     ///
-    /// A fill shorter than [`SHORTEST_FILL_MICROS`] says too little, so the
+    /// A fill shorter than `SHORTEST_FILL_MICROS` says too little, so the
     /// segments sealed before it count until they cover that time. Once no
     /// segment waits and the next one takes longer to seal than that fill, its
     /// longer time counts, so the rate falls for as long as nothing seals.
