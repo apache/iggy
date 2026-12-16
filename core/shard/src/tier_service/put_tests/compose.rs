@@ -286,6 +286,42 @@ fn given_a_failed_part_copy_beside_one_that_never_answers_when_composing_should_
     assert_eq!(requests(store.provider()), [1, 2, 0, 1, 0]);
 }
 
+/// A request timeout that an operator set higher than the deadline of the
+/// uploads in parts must not keep one alive when the sweep takes it.
+#[test]
+fn given_a_deadline_below_the_request_timeout_when_composing_should_abort_each_upload_by_then() {
+    const DEADLINE: Duration = Duration::from_mins(30);
+    let bus = VirtualBus::default();
+    let policy = StoreCallPolicy {
+        request_timeout: Duration::from_hours(2),
+        parts: PartsPolicy {
+            deadline: Some(DEADLINE),
+            ..parts_policy().parts
+        },
+        ..parts_policy()
+    };
+    let provider = parts_provider(&bus);
+    let store = TierStore::new(provider, bus.clone(), policy, parts_writer());
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .extend([Script::of(Outcome::Hang); 4]);
+    store.provider().begin_delay.set(Duration::from_mins(1));
+
+    let failed = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(failed, Err(ObjectStoreError::Transport(_))),
+        "{failed:?}"
+    );
+    let [begun, _, _, aborts, _] = requests(store.provider());
+    assert_eq!([begun, aborts], [4, 4]);
+    let backoff = Duration::from_millis(100 + 200 + 400);
+    assert_eq!(bus.now(), DEADLINE * 4 + backoff, "the begin counts too");
+}
+
 #[test]
 fn given_one_copy_job_and_one_part_slot_when_composing_should_send_one_part_copy_at_a_time() {
     let bus = VirtualBus::default();

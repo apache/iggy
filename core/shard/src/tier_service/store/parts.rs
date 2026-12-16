@@ -63,8 +63,9 @@ pub struct PartsPolicy {
     /// provider's limits can make a part longer.
     pub part_len: u64,
     /// The most parts in flight at once on one store, over all its uploads
-    /// in parts, those of the composes included. An upload with no part in flight sends one even when every
-    /// slot is taken, so no upload waits for the others to end.
+    /// in parts, those of the composes included. An upload with no part in
+    /// flight sends one even when every slot is taken, so no upload waits for
+    /// the others to end.
     pub in_flight: usize,
     /// The longest an upload in parts runs from the request that begins it,
     /// as the sweep of abandoned uploads counts its age. Past it, the put

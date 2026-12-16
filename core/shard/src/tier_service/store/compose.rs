@@ -72,16 +72,28 @@ where
     }
 
     /// One upload in parts of `compose`, from its begin to its object,
-    /// aborted when it ends without it or runs out of time.
+    /// aborted when it ends without it or runs out of time. It stays within
+    /// [`PartsPolicy::deadline`], which the sweep of abandoned uploads
+    /// counts on.
+    ///
+    /// [`PartsPolicy::deadline`]: super::PartsPolicy::deadline
     pub(super) async fn compose_attempt(
         &self,
         compose: &Compose<'_>,
     ) -> Result<(), ObjectStoreError> {
-        let timeout = self.copy_timeout(compose.len);
+        let timeout = self
+            .policy
+            .parts
+            .deadline
+            .unwrap_or(Duration::MAX)
+            .min(self.copy_timeout(compose.len));
+        // Counted from before the store answers with the upload, so the
+        // sweep never counts more.
         let begun_at = self.bus.monotonic_micros();
         let upload = self
-            .bounded(
+            .bounded_by(
                 "BEGIN",
+                timeout.min(self.policy.request_timeout),
                 self.provider
                     .begin_parts(compose.to, &compose.options, compose.layout),
             )
