@@ -18,7 +18,9 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
+use crate::clients::producer_sharding::ShardMessage;
 use crate::http::scripted_server::{Reply, ScriptedServer};
+use futures::future::join_all;
 use iggy_common::{SendMessagesResponse, calculate_32};
 use std::collections::HashSet;
 
@@ -1425,6 +1427,48 @@ async fn shut_down_refused(
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_senders_that_wait_for_buffer_room_when_the_retries_end_should_wait_for_one_refusal()
+{
+    const SENDERS: usize = 4;
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+            .take(REFUSALS * 100),
+    );
+    let one_batch = ShardMessage {
+        stream: plain.core.stream_id.clone(),
+        topic: plain.core.topic_id.clone(),
+        messages: vec![message(b"new")],
+        partitioning: None,
+    };
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .max_buffer_size(one_batch.get_size_bytes())
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    let sends = join_all((0..SENDERS).map(|_| producer.send(vec![message(b"new")])));
+    let started = Instant::now();
+
+    let (sent, ()) = tokio::join!(sends, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        producer.end_write_retries();
+    });
+    producer.shutdown().await;
+
+    assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+    assert_eq!(failed.drain().count(), SENDERS);
+    let elapsed = started.elapsed();
+    assert!(elapsed < 2 * OPERATION_TIMEOUT, "{elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_encryptor_when_a_shutdown_ends_unsent_batches_should_hand_all_of_them_back_encrypted_once()
  {
     let key = EncryptorKind::Aes256Gcm(Aes256GcmEncryptor::new(&[1; 32]).unwrap());
@@ -1530,7 +1574,7 @@ async fn given_idempotent_writes_of_many_workers_when_their_partition_refuses_at
     producer.end_write_retries();
 
     let writes = (0..WORKERS).map(|_| write(&producer, b"payload"));
-    let results = futures::future::join_all(writes).await;
+    let results = join_all(writes).await;
 
     for result in results {
         assert_eq!(cause_of(result), IggyError::TransientNotAccepted);
