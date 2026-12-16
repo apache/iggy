@@ -2656,10 +2656,11 @@ fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probation: bool,
 ) -> bool {
+    // `holds_known_commits` can walk the journal, so it runs last.
     partition_log_ready(partition)
         && partition.repair().is_none()
-        && partition.holds_known_commits()
         && partition_kept_up(partition, probation)
+        && partition.holds_known_commits()
 }
 
 /// Whether this replica of `partition` kept up with its commit point for
