@@ -27,7 +27,7 @@ use crate::clients::producer::{
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
 use crate::clients::producer_sharding::{
-    QUEUE_CAPACITY, Shard, ShardMessage, ShardMessageWithPermit,
+    Destination, QUEUE_CAPACITY, Shard, ShardMessage, ShardMessageWithPermit,
 };
 use bytes::Bytes;
 use iggy_common::{
@@ -800,6 +800,53 @@ async fn given_batches_that_wait_for_a_slot_when_it_frees_should_merge_them() {
     assert_eq!(
         backend.events(),
         ["start p0 a", "end p0 a", "start p1 bc", "end p1 bc"]
+    );
+}
+
+#[tokio::test]
+async fn given_two_names_of_one_topic_when_the_first_batch_is_unanswered_should_hold_the_second_back()
+ {
+    let backend = Arc::new(GatedBackend::new(2, &[0]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+    let numbered = batch(
+        Identifier::numeric(1).unwrap(),
+        "a",
+        Some(Partitioning::partition_id(0)),
+    );
+    let named = batch(
+        Identifier::named("topic").unwrap(),
+        "b",
+        Some(Partitioning::partition_id(0)),
+    );
+    let topic = Arc::new(Destination {
+        stream: Arc::clone(&numbered.stream),
+        topic: Arc::clone(&numbered.topic),
+    });
+
+    for batch in [numbered, named] {
+        shard
+            .send(ShardMessageWithPermit::in_order_of(
+                Arc::clone(&topic),
+                batch,
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+    wait_for(&backend, "start p0 a").await;
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(backend.events(), ["start p0 a"]);
+    backend.release(0);
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        [
+            "start p0 a",
+            "end p0 a",
+            "start ttopicp0 b",
+            "end ttopicp0 b"
+        ]
     );
 }
 

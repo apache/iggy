@@ -43,6 +43,10 @@ const QUEUE_CAPACITY: usize = 256;
 /// This allows customizing message routing based on message content, stream/topic identifiers,
 /// or round-robin load balancing.
 ///
+/// A topic can be named by number and by name. While batches of it wait under one of these,
+/// [`pick_shard`](Self::pick_shard) gets the identifiers of those batches for the later ones too,
+/// so a strategy that maps a topic to one shard keeps its order.
+///
 /// [`pick_shard`](Self::pick_shard) must return an index smaller than `num_shards`. The dispatcher
 /// normalizes a configured shard count of zero to one, so `num_shards` passed here is never zero.
 /// Returning an out-of-range index makes dispatch panic when it indexes the shard list.
@@ -154,7 +158,8 @@ pub(crate) struct Destination {
 pub struct ShardMessageWithPermit {
     /// Routed send and destination metadata.
     pub inner: ShardMessage,
-    /// The topic whose batches this one keeps its order with.
+    /// The topic whose batches this one keeps its order with. Batches that name one topic by
+    /// number and by name share it.
     topic_order: Arc<Destination>,
     /// What an earlier write did to the messages, `None` before the first.
     transforms: Option<SendTransforms>,
@@ -172,12 +177,24 @@ impl ShardMessageWithPermit {
     /// Wraps `msg` with its previously acquired byte-budget permit.
     ///
     /// `bytes_permit` is `None` when the dispatcher's byte budget is unbounded.
+    ///
+    /// The batch keeps its order with the batches that name the stream and the topic as `msg`
+    /// does.
     #[must_use]
     pub fn new(msg: ShardMessage, bytes_permit: Option<OwnedSemaphorePermit>) -> Self {
         let topic_order = Arc::new(Destination {
             stream: Arc::clone(&msg.stream),
             topic: Arc::clone(&msg.topic),
         });
+        Self::in_order_of(topic_order, msg, bytes_permit)
+    }
+
+    /// [`Self::new`] for a batch that keeps its order with the batches of `topic_order`.
+    pub(crate) fn in_order_of(
+        topic_order: Arc<Destination>,
+        msg: ShardMessage,
+        bytes_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         let size_bytes = msg.get_size_bytes().as_bytes_u64();
         Self {
             inner: msg,

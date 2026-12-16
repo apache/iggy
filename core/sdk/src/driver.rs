@@ -196,6 +196,27 @@ impl OperationDriver {
         )
     }
 
+    /// The incarnation of the first partition of a topic, which no other topic has, or `None`
+    /// without such a topic. Every name of the topic leads to the same one.
+    pub(crate) async fn topic_incarnation(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        deadline: Instant,
+    ) -> Result<Option<u64>, IggyError> {
+        let key = PartitionKey {
+            stream_id: stream_id.clone(),
+            topic_id: topic_id.clone(),
+            partition_id: 0,
+        };
+        let lineage = self.session.operation_lineage().lineage();
+        match self.route(&key, lineage, deadline).await {
+            Ok(route) => Ok(Some(route.incarnation)),
+            Err(error) if is_namespace_miss(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn begin_sign_in(&self) -> Result<ExplicitSignIn<'_>, IggyError> {
         let (lineage, owed) = self.session.begin_sign_in()?;
         if owed {

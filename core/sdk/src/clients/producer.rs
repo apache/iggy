@@ -47,12 +47,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, timeout_at};
+use topic_orders::TopicOrders;
 use tracing::{error, info, trace};
 
 #[cfg(test)]
 use mockall::automock;
 
 mod send_targets;
+mod topic_orders;
 
 /// The write path of a producer. The worker [`Shard`]s of a [`ProducerDispatcher`] send each
 /// batch through it, and [`ProducerCore`] implements it.
@@ -230,6 +232,7 @@ pub struct ProducerCore {
     uncertain_operations: Mutex<HashSet<u64>>,
     write_retries_ended: watch::Sender<bool>,
     count_lookups: CountLookups,
+    topic_orders: TopicOrders,
     direct_config: Option<DirectConfig>,
     idempotence: Option<Idempotence>,
 }
@@ -1410,6 +1413,7 @@ impl IggyProducer {
             uncertain_operations: Mutex::default(),
             write_retries_ended: watch::Sender::new(false),
             count_lookups: CountLookups::default(),
+            topic_orders: TopicOrders::default(),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
                 SendMode::Background(_) => None,
@@ -1570,10 +1574,16 @@ impl IggyProducer {
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
     ///
+    /// A `background` producer keeps the order of the sends of one topic also when some of them
+    /// name the stream or the topic by number and others by name. A send that names it in another
+    /// way than the sends still waiting asks the server whether they mean the same topic. When it
+    /// gets no answer, it waits until those sends are written.
+    ///
     /// # Errors
     ///
     /// The errors of [`Self::send`]. A target that does not exist fails the write like any other
-    /// refusal of the server.
+    /// refusal of the server. A `background` producer returns the error of the question above when
+    /// it has no answer within one operation deadline, and the messages are then not queued.
     ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(
@@ -1591,10 +1601,12 @@ impl IggyProducer {
         let lineage = self.core.client.read().await.operation_lineage().await;
         with_binary_lineage(lineage, async {
             match &self.dispatcher {
-                Some(disp) => disp
-                    .dispatch(messages, stream, topic, partitioning)
-                    .await
-                    .map(|()| no_confirmations()),
+                Some(disp) => {
+                    let topic_order = self.core.topic_order(&stream, &topic).await?;
+                    disp.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
+                        .await
+                        .map(|()| no_confirmations())
+                }
                 None => {
                     self.core
                         .send_internal(&stream, &topic, messages, partitioning)
@@ -1660,8 +1672,8 @@ mod tests {
     use bytes::Bytes;
     use iggy_binary_protocol::batch::BatchHeader;
     use iggy_binary_protocol::codes::{
-        CREATE_STREAM_CODE, GET_STREAM_CODE, GET_TOPIC_CODE, LOGIN_REGISTER_CODE,
-        SEND_MESSAGES_CODE,
+        CREATE_STREAM_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
+        LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
     };
     use iggy_binary_protocol::requests::messages::SendMessagesHeader;
     use iggy_binary_protocol::responses::messages::{

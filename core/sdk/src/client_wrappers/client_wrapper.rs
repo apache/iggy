@@ -36,9 +36,9 @@ use iggy_common::{
     AssignmentVersion, BinaryClient, BinaryOperationLineage, BinarySendPartitioning,
     BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
     IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
-    PollingStrategy, SendMessagesResponse, SystemClient, fetch_binary_messages, group_cache_key,
-    select_counted_partition, select_send_partition, send_binary_messages, send_partition_count,
-    sync_group_assignment,
+    PollingStrategy, SendMessagesResponse, SystemClient, binary_operation_deadline,
+    fetch_binary_messages, group_cache_key, select_counted_partition, select_send_partition,
+    send_binary_messages, send_partition_count, sync_group_assignment,
 };
 
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
@@ -95,6 +95,17 @@ pub enum ClientWrapper {
     Quic(QuicClient),
     /// The client of the binary protocol over WebSocket.
     WebSocket(WebSocketClient),
+}
+
+/// What tells one topic of the cluster from another, however a request names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopicIdentity {
+    /// The incarnation of its first partition.
+    Incarnation(u64),
+    Numbers {
+        stream: u32,
+        topic: u32,
+    },
 }
 
 impl ClientWrapper {
@@ -227,6 +238,51 @@ impl ClientWrapper {
             Self::Quic(client) => send_partition_count(client, stream, topic, fresh).await,
             Self::WebSocket(client) => send_partition_count(client, stream, topic, fresh).await,
         }
+    }
+
+    /// The identity of a topic, `None` when there is no such topic.
+    pub(crate) async fn topic_identity(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+    ) -> Result<Option<TopicIdentity>, IggyError> {
+        let deadline = binary_operation_deadline();
+        let incarnation = match self {
+            Self::Iggy(client) => {
+                return Box::pin(client.client.read().await.topic_identity(stream, topic)).await;
+            }
+            Self::Http(client) => {
+                let (Some(stream_details), Some(topic_details)) = (
+                    client.get_stream(stream).await?,
+                    client.get_topic(stream, topic).await?,
+                ) else {
+                    return Ok(None);
+                };
+                return Ok(Some(TopicIdentity::Numbers {
+                    stream: stream_details.id,
+                    topic: topic_details.id,
+                }));
+            }
+            Self::Tcp(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+            Self::Quic(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+            Self::WebSocket(client) => {
+                client
+                    .driver
+                    .topic_incarnation(stream, topic, deadline)
+                    .await
+            }
+        }?;
+        Ok(incarnation.map(TopicIdentity::Incarnation))
     }
 
     /// The partition of `count` that a send with a balanced or keyed `partitioning` goes to.
