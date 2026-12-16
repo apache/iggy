@@ -105,6 +105,10 @@ fn composes(request: &Recorded) -> Answer {
     (204, Vec::new(), Vec::new())
 }
 
+fn completes(request: &Recorded) -> bool {
+    request.method == "POST" && request.target.contains("uploadId=")
+}
+
 fn part_number(request: &Recorded) -> u32 {
     request
         .target
@@ -281,11 +285,52 @@ fn given_an_upload_that_is_gone_when_copying_a_part_should_be_transient() {
 }
 
 #[test]
+fn given_a_completion_that_the_store_does_not_implement_when_composing_should_be_unsupported() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |request| {
+            if completes(request) {
+                return (501, Vec::new(), Vec::new());
+            }
+            composes(request)
+        },
+        |request| {
+            if completes(request) {
+                return error_answer(200, "NotImplemented");
+            }
+            composes(request)
+        },
+    ];
+    for answer in answers {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let error = run(join(&store, &sources(&[5 * MIB, MIB]))).unwrap_err();
+
+        assert!(
+            matches!(error, ObjectStoreError::Unsupported(_)),
+            "{error:?}"
+        );
+        assert_eq!(fake.requests().len(), 4, "every part was copied");
+    }
+}
+
+#[test]
 fn given_a_part_copy_that_fails_inside_a_200_when_composing_should_take_the_embedded_error() {
-    let (error, _) = refused_copy(|request| match request.method.as_str() {
+    let (throttled, _) = refused_copy(|request| match request.method.as_str() {
         "PUT" => error_answer(200, "SlowDown"),
         _ => composes(request),
     });
+    let (refused, _) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => error_answer(200, "EntityTooLarge"),
+        _ => composes(request),
+    });
 
-    assert!(matches!(error, ObjectStoreError::Throttled(_)), "{error:?}");
+    assert!(
+        matches!(throttled, ObjectStoreError::Throttled(_)),
+        "{throttled:?}"
+    );
+    assert!(
+        matches!(refused, ObjectStoreError::InvalidRequest(_)),
+        "{refused:?}"
+    );
 }

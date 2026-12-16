@@ -72,10 +72,11 @@ where
     }
 
     /// One upload in parts of `compose`, from its begin to its object,
-    /// aborted when it ends without it or runs out of time. It stays within
-    /// [`PartsPolicy::deadline`], which the sweep of abandoned uploads
-    /// counts on. `admits` decides before each request, except for those that
-    /// remove what the upload kept.
+    /// aborted when it ends without it or runs out of time. Each request has
+    /// a timeout of its own, since the part copies may wait for each other's
+    /// slots, and all of them stay within [`PartsPolicy::deadline`], which
+    /// the sweep of abandoned uploads counts on. `admits` decides before each
+    /// request, except for those that remove what the upload kept.
     ///
     /// [`PartsPolicy::deadline`]: super::PartsPolicy::deadline
     pub(super) async fn compose_attempt(
@@ -84,33 +85,30 @@ where
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
         admits()?;
-        let timeout = self
-            .policy
-            .parts
-            .deadline
-            .unwrap_or(Duration::MAX)
-            .min(self.copy_timeout(compose.len));
+        let deadline = self.policy.parts.deadline;
         // Counted from before the store answers with the upload, so the
         // sweep never counts more.
         let begun_at = self.bus.monotonic_micros();
         let upload = self
             .bounded_by(
                 "BEGIN",
-                timeout.min(self.policy.request_timeout),
+                deadline.map_or(self.policy.request_timeout, |deadline| {
+                    deadline.min(self.policy.request_timeout)
+                }),
                 self.provider
                     .begin_parts(compose.to, &compose.options, compose.layout),
             )
             .await?;
-        let since_begin = self.bus.monotonic_micros().saturating_sub(begun_at);
-        let left = timeout.saturating_sub(Duration::from_micros(since_begin));
         let failed = RefCell::new(None);
-        let ended = self
-            .bounded_by(
-                "COMPOSE",
-                left,
-                self.copies_and_completion(&upload, compose, &failed, admits),
-            )
-            .await;
+        let work = self.copies_and_completion(&upload, compose, &failed, admits);
+        let ended = match deadline {
+            None => work.await,
+            Some(deadline) => {
+                let since_begin = self.bus.monotonic_micros().saturating_sub(begun_at);
+                let left = deadline.saturating_sub(Duration::from_micros(since_begin));
+                self.bounded_by("COMPOSE", left, work).await
+            }
+        };
         // A part copy that failed decides, also when another one then ran
         // out of time.
         let composed = failed.take().map_or(ended, Err);
@@ -140,7 +138,15 @@ where
                     return Ok(None);
                 }
                 let copied = match admits() {
-                    Ok(()) => self.provider.copy_part(upload, number, sources).await,
+                    Ok(()) => {
+                        let len = sources.iter().map(|source| source.size).sum();
+                        self.bounded_by(
+                            "COPY PART",
+                            self.copy_timeout(len),
+                            self.provider.copy_part(upload, number, sources),
+                        )
+                        .await
+                    }
                     Err(refused) => Err(refused),
                 };
                 copied.map(Some).or_else(|error| {
@@ -154,20 +160,24 @@ where
         }
         let parts: Vec<StoredPart> = stored.into_iter().flatten().collect();
         admits()?;
-        self.provider
-            .complete_parts(upload, &parts, &compose.options, compose.len)
-            .await
-            .map_err(|error| {
-                // The completion reads no source, so it misses the upload or
-                // a part of it, and another upload can do.
-                if matches!(error, ObjectStoreError::NotFound { .. }) {
-                    ObjectStoreError::Unavailable(format!(
-                        "the store lost the upload of {:?}",
-                        compose.to
-                    ))
-                } else {
-                    error
-                }
-            })
+        self.bounded_by(
+            "COMPLETE",
+            self.copy_timeout(compose.len),
+            self.provider
+                .complete_parts(upload, &parts, &compose.options, compose.len),
+        )
+        .await
+        .map_err(|error| {
+            // The completion reads no source, so it misses the upload or
+            // a part of it, and another upload can do.
+            if matches!(error, ObjectStoreError::NotFound { .. }) {
+                ObjectStoreError::Unavailable(format!(
+                    "the store lost the upload of {:?}",
+                    compose.to
+                ))
+            } else {
+                error
+            }
+        })
     }
 }

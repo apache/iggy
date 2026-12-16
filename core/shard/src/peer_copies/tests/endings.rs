@@ -57,7 +57,7 @@ fn given_a_job_that_queues_when_its_pass_stops_early_should_cancel_it_at_once() 
         match ending {
             "marker found" => mark_removal(&pass.own),
             "no answer in time" => pass.own.hung.set(true),
-            _ => pass.scope.cancel(),
+            _ => pass.scopes.cancel(),
         }
         let queued = pass.own.queued_scopes.take();
         assert_eq!(queued.len(), 1, "{ending}");
@@ -85,10 +85,9 @@ fn given_a_first_pass_in_flight_when_the_node_loses_its_writes_should_keep_readi
     pass.server_side = server_side_with(&answered_probe(&peer), admitted());
     let progress = Rc::clone(&pass.progress);
     let started_at = pass.now;
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = Rc::<PassScopes>::default();
     assert!(
-        pass.run(&own, Some(unheld(peer)), &token)
+        pass.run(&own, Some(unheld(peer)), &scopes)
             .now_or_never()
             .is_none(),
         "a copy waits"
@@ -98,7 +97,7 @@ fn given_a_first_pass_in_flight_when_the_node_loses_its_writes_should_keep_readi
     let mut copy = CopiedPartition::of(&target());
     copy.running = Some(RunningPass {
         id: 1,
-        _scope: scope,
+        scopes,
         progress,
         first: true,
     });
@@ -116,4 +115,119 @@ fn given_a_first_pass_in_flight_when_the_node_loses_its_writes_should_keep_readi
     assert_eq!(copy.removal_checked_at, Some(started_at));
     assert!(!copy.forget_lapsed(started_at + 1));
     assert_eq!(copy.installed, Some(manifest(None, &[(0, 9)])));
+}
+
+/// The only delete slot frees after the node lost its writes and before the
+/// pass is polled again.
+#[compio::test]
+async fn given_a_delete_that_queues_when_the_node_loses_its_writes_should_never_start() {
+    let version_key = |version| copy_root().manifest_version_key(&PREFIX, version);
+    let listed = manifest(None, &[(0, 9)]);
+    let store = MemoryStore::new();
+    for version in [1, 2] {
+        store
+            .put(
+                &version_key(version),
+                PutBody::from_bytes(listed.encode()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let config = TierServiceConfig {
+        delete: ClassLimits {
+            jobs: 1,
+            bytes: None,
+        },
+        ..TierServiceConfig::default()
+    };
+    let service = TierService::new(store, Rc::new(IggyMessageBus::new(0)), &config);
+    let others = TierScope::new();
+    let (open, gate) = oneshot::channel::<()>();
+    let other_delete = service.submit(
+        TierJobRequest::new(TierJobClass::Delete, others.token()),
+        move |_store| async move {
+            let _: Option<()> = gate.await.ok();
+        },
+    );
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
+    let pass = Pass {
+        held: Some(HeldCopy {
+            version: 2,
+            manifest: listed.clone(),
+        }),
+        pending: vec![PendingDelete {
+            key: version_key(1),
+            since: 0,
+        }],
+        removal_checked_at: Some(10 * HOUR),
+        ..Pass::of(listed)
+    }
+    .copy_pass();
+    let scopes = Rc::<PassScopes>::default();
+    let mut copy = CopiedPartition::of(&target());
+    copy.running = Some(RunningPass {
+        id: 1,
+        scopes: Rc::clone(&scopes),
+        progress: Rc::clone(&pass.progress),
+        first: false,
+    });
+    let copies = PeerCopies::default();
+    copies.set_writes(true);
+    copies
+        .partitions
+        .borrow_mut()
+        .insert(target().namespace, copy);
+    let mut run = pass.run(&own, None, &scopes).boxed_local();
+    poll_until(&mut run, || service.load(TierJobClass::Delete).queued == 1).await;
+
+    copies.set_writes(false);
+    open.send(()).unwrap();
+    other_delete.await.unwrap();
+    compio::time::timeout(Duration::from_secs(10), async {
+        while service.load(TierJobClass::Delete) != ClassLoad::default() {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the delete slot frees");
+
+    assert_eq!(
+        service.store().provider().keys(),
+        [version_key(1), version_key(2)]
+    );
+    let outcome = run.await;
+    assert_eq!(outcome.deleted, 0);
+    assert_eq!(outcome.held, None);
+}
+
+#[test]
+fn given_versions_stored_before_the_shard_reads_one_when_telling_it_should_queue_one_frame() {
+    let told = Rc::new(Cell::new(0));
+    let takes = Rc::new(Cell::new(false));
+    let progress = PassProgress::new({
+        let (told, takes) = (Rc::clone(&told), Rc::clone(&takes));
+        move || {
+            told.set(told.get() + 1);
+            takes.get()
+        }
+    });
+    let store = |segments: &[(u64, u64)]| progress.note_stored(&manifest(None, segments));
+
+    store(&[]);
+    takes.set(true);
+    store(&[(0, 9)]);
+    assert_eq!(told.get(), 2, "the inbox refused the first frame");
+
+    store(&[(0, 9), (10, 19)]);
+    assert_eq!(told.get(), 2, "a frame waits");
+
+    progress.take_notice();
+    assert_eq!(
+        *progress.stored(),
+        Some(manifest(None, &[(0, 9), (10, 19)])),
+        "the one frame reads the newest version"
+    );
+    store(&[(0, 9), (10, 19), (20, 29)]);
+    assert_eq!(told.get(), 3, "the shard read before this version");
 }

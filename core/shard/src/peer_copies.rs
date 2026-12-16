@@ -70,7 +70,7 @@ use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ComposeSource, CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST,
     ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor,
-    TierJobClass, TierJobRequest, TierScope, TierScopeToken,
+    TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -83,7 +83,7 @@ use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
     ComposeFallback, CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PassProgress,
-    PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
+    PassScopes, PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
     ServerSideCopy,
 };
 
@@ -258,11 +258,17 @@ struct CopiedPartition {
 /// The pass in flight on a partition.
 struct RunningPass {
     id: u64,
-    /// Dropping it cancels the pass.
-    _scope: TierScope,
+    /// Cancelled as this drops.
+    scopes: Rc<PassScopes>,
     progress: Rc<PassProgress>,
     /// The partition read nothing from the copy when the pass started.
     first: bool,
+}
+
+impl Drop for RunningPass {
+    fn drop(&mut self) {
+        self.scopes.cancel();
+    }
 }
 
 impl PeerCopies {
@@ -420,7 +426,7 @@ struct StartedCopy {
     pass_id: u64,
     pass: CopyPass,
     objects: Option<Rc<dyn PeerReads>>,
-    token: TierScopeToken,
+    scopes: Rc<PassScopes>,
 }
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
@@ -926,7 +932,7 @@ where
         );
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
-        let scope = TierScope::new();
+        let scopes = Rc::<PassScopes>::default();
         let progress = Rc::new(self.pass_progress(namespace, copy.created_revision, pass_id));
         let started = StartedCopy {
             namespace,
@@ -953,12 +959,12 @@ where
                 .serves_jobs()
                 .then(|| self.peer_copy_objects(&copy.origin))
                 .flatten(),
-            token: scope.token(),
+            scopes: Rc::clone(&scopes),
         };
         copy.again = false;
         copy.running = Some(RunningPass {
             id: pass_id,
-            _scope: scope,
+            scopes,
             progress,
             first: copy.installed.is_none(),
         });
@@ -982,9 +988,9 @@ where
         PassProgress::new(move || {
             let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyStored(stored));
             // The next frame of the partition's copy reads the progress too.
-            let _: Option<()> = sender
+            sender
                 .as_ref()
-                .and_then(|sender| sender.try_send(frame).ok());
+                .is_some_and(|sender| sender.try_send(frame).is_ok())
         })
     }
 
@@ -1005,7 +1011,7 @@ where
             pass_id,
             pass,
             objects,
-            token,
+            scopes,
         } = started;
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;
@@ -1017,7 +1023,7 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let outcome = pass.run(&*store, objects, &token).await;
+            let outcome = pass.run(&*store, objects, &scopes).await;
             let finished_copy = Box::new(FinishedPeerCopy {
                 namespace,
                 created_revision,
@@ -1052,6 +1058,9 @@ where
         }) else {
             return;
         };
+        if let Some(running) = &copy.running {
+            running.progress.take_notice();
+        }
         let _: Option<StartedCopy> = self.next_peer_copy(stored.namespace, copy, now, false);
     }
 
@@ -1061,34 +1070,22 @@ where
     pub(crate) fn on_peer_copy_finished(&self, finished: FinishedPeerCopy) {
         let started = {
             let mut copies = self.peer_copies.partitions.borrow_mut();
-            let Some(copy) = copies.get_mut(&finished.namespace).filter(|copy| {
-                copy.created_revision == finished.created_revision
-                    && copy
-                        .running
-                        .as_ref()
-                        .is_some_and(|pass| pass.id == finished.pass)
-            }) else {
+            let Some(copy) = copies
+                .get_mut(&finished.namespace)
+                .filter(|copy| copy.created_revision == finished.created_revision)
+            else {
                 return;
             };
-            copy.end_pass();
-            let outcome = finished.outcome;
-            self.metrics.record_peer_copy(
-                &copy.origin,
-                outcome.copied_segments,
-                outcome.copied_bytes,
-                outcome.deleted,
-            );
-            self.record_server_side_copies(&copy.origin, &outcome);
-            if let Some(error) = &outcome.error {
-                self.metrics.record_peer_copy_failure(&copy.origin);
-                tracing::debug!(
-                    shard = self.id,
-                    namespace_raw = finished.namespace.inner(),
-                    origin = copy.origin,
-                    error,
-                    "a pass of the copy of a shadow partition stopped; the next pass goes on"
-                );
+            let in_flight = copy
+                .running
+                .as_ref()
+                .is_some_and(|pass| pass.id == finished.pass);
+            if in_flight {
+                copy.end_pass();
             }
+            let outcome = finished.outcome;
+            // Also from a pass that the shard ended before this frame came:
+            // the removal goes on without it.
             if outcome.removing && copy.removal_checked_at.is_some() {
                 tracing::info!(
                     shard = self.id,
@@ -1100,11 +1097,32 @@ where
             }
             if outcome.removing {
                 copy.installed = None;
+                copy.removal_checked_at = None;
                 let _: bool = self.plane.partitions().set_peer_copy(
                     &finished.namespace,
                     copy.created_revision,
                     None,
                     &[],
+                );
+            }
+            self.metrics.record_peer_copy(
+                &copy.origin,
+                outcome.copied_segments,
+                outcome.copied_bytes,
+                outcome.deleted,
+            );
+            self.record_server_side_copies(&copy.origin, &outcome);
+            if !in_flight {
+                return;
+            }
+            if let Some(error) = &outcome.error {
+                self.metrics.record_peer_copy_failure(&copy.origin);
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = finished.namespace.inner(),
+                    origin = copy.origin,
+                    error,
+                    "a pass of the copy of a shadow partition stopped; the next pass goes on"
                 );
             }
             copy.pending = outcome.pending;

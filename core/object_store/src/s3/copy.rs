@@ -24,7 +24,7 @@ use http::{Method, StatusCode};
 use url::Url;
 
 use super::sigv4::{self, EMPTY_PAYLOAD_SHA256};
-use super::{AwsPartition, S3Request, S3Store, Subject, read_failure, xml};
+use super::{AwsPartition, S3Request, S3Store, Subject, embedded_status, read_failure, xml};
 use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::transport;
@@ -142,11 +142,13 @@ impl S3Store {
         from: &str,
         to: &str,
     ) -> ObjectStoreError {
-        match (status.as_u16(), error.code.as_str()) {
-            (501, _) | (_, "NotImplemented") => ObjectStoreError::Unsupported(format!(
+        if super::not_implemented(status, error) {
+            return ObjectStoreError::Unsupported(format!(
                 "server-side copies: {}",
                 super::detail(status, error)
-            )),
+            ));
+        }
+        match (status.as_u16(), error.code.as_str()) {
             (404, "NoSuchBucket") => {
                 ObjectStoreError::BucketNotFound(format!("{source_bucket} or {}", self.bucket))
             }
@@ -155,18 +157,6 @@ impl S3Store {
             },
             _ => self.failure(status, date, error, &Subject::Object(to)),
         }
-    }
-}
-
-/// The status that the code of an error in a 200 answer stands for.
-pub(super) fn embedded_status(code: &str) -> StatusCode {
-    match code {
-        "AccessDenied" => StatusCode::FORBIDDEN,
-        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
-        "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
-        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
-        "InvalidRequest" | "InvalidArgument" => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
