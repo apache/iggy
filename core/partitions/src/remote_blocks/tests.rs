@@ -34,6 +34,7 @@ use iggy_object_store::{
 
 use crate::placed_read::REWRITE_YIELD_BYTES;
 use crate::read_runtime::CompioRuntime;
+use crate::remote_segments::ReadPolicy;
 use crate::{ExecutorObjects, RemoteSegments};
 
 const BLOCK_LEN: usize = 256 * 1024;
@@ -1289,6 +1290,45 @@ async fn given_one_readahead_fetch_of_several_blocks_when_a_read_needs_them_shou
     assert_eq!(store.asked(), [(0, BLOCK), (BLOCK, 2 * BLOCK)]);
 }
 
+/// A poll that spends its whole time on stalled readahead has none left for
+/// the GET that answers it.
+#[compio::test]
+async fn given_stalled_readahead_when_a_read_has_a_short_deadline_should_keep_half_of_its_time_for_its_own_fetch()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    const LEFT: Duration = Duration::from_millis(400);
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let _never = ahead.close();
+    let timers = Rc::new(KeepsTimers::default());
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD)
+        .with_runtime(Rc::clone(&timers) as _);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let mut policy = ReadPolicy::default();
+    // A later deadline of the same poll changes nothing.
+    for left in [LEFT, 10 * LEFT] {
+        policy.end_by(Instant::now() + left);
+    }
+    let read = remote
+        .read(&source, 2 * BLOCK, BLOCK_LEN, None, None, &policy.current())
+        .await
+        .unwrap();
+
+    assert_eq!(read.as_slice(), expected(2 * BLOCK..3 * BLOCK));
+    let waits = timers.0.borrow();
+    assert!(matches!(waits[..], [wait] if wait <= LEFT / 2), "{waits:?}");
+    assert_eq!(store.asked().last(), Some(&(2 * BLOCK, 3 * BLOCK)));
+}
+
 /// Readahead whose GET of block 2 fails once `fails` opens, and whose GET of
 /// block 3 answers once `answers` does. No other GET ends.
 struct FailsOneBlock {
@@ -2125,6 +2165,7 @@ const fn limited(blocks: usize) -> PartitionReadSettings {
         limit: Some(blocks * BLOCK_LEN),
         read_ahead: None,
         left: None,
+        deadline: None,
     }
 }
 
@@ -2201,6 +2242,7 @@ async fn given_a_limit_under_eight_blocks_when_reading_should_ask_the_store_for_
         limit: Some(0),
         read_ahead: None,
         left: None,
+        deadline: None,
     };
 
     let under = limited(usize::try_from(LIMIT_BLOCKS_MIN).unwrap() - 1);
@@ -2251,6 +2293,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(2 * BLOCK),
                 left: None,
+                deadline: None,
             },
             2,
         ),
@@ -2261,6 +2304,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(BLOCK),
                 left: None,
+                deadline: None,
             },
             0,
         ),
@@ -2271,6 +2315,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: None,
                 read_ahead: Some(16 * BLOCK),
                 left: None,
+                deadline: None,
             },
             4,
         ),
@@ -2281,6 +2326,7 @@ async fn given_partition_limits_and_readahead_when_reading_in_order_should_fetch
                 limit: Some(64 * BLOCK_LEN),
                 read_ahead: Some(16 * BLOCK),
                 left: None,
+                deadline: None,
             },
             4,
         ),
@@ -2328,6 +2374,7 @@ async fn given_a_partition_readahead_above_an_eighth_of_the_shard_cache_when_rea
             limit,
             read_ahead: Some(16 * BLOCK),
             left: None,
+            deadline: None,
         };
         for block in 0..12 {
             read_as(

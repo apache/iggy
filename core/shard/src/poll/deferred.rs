@@ -1684,8 +1684,14 @@ where
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
             return;
         };
+        let now = self.bus.monotonic_now();
+        let request_left = waiter
+            .request
+            .request_deadline
+            .saturating_sub(self.bus.monotonic_micros());
         let plan = plan
-            .with_deadline(self.bus.monotonic_now() + crate::COLD_POLL_BUDGET)
+            .with_deadline(now + crate::COLD_POLL_BUDGET)
+            .with_request_deadline(now + Duration::from_micros(request_left))
             .with_first_batch_limit(self.deferred_polls.first_batch_limit(&waiter, read_bytes));
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
             if refused_at.is_none() {

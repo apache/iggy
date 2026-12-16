@@ -280,6 +280,7 @@ async fn given_evicted_segments_polled_with_each_limit_when_polling_twice_should
         limit: Some(usize::try_from((LIMIT_BLOCKS_MIN - 1) * BLOCK_BYTES).unwrap()),
         read_ahead: None,
         left: None,
+        deadline: None,
     };
     let shard = PartitionReadSettings::SHARD;
 
@@ -349,6 +350,7 @@ async fn given_a_plan_built_before_a_smaller_limit_when_it_reads_after_should_re
         limit: Some(0),
         read_ahead: None,
         left: None,
+        deadline: None,
     };
     let older = plan_reading(&mut partition, PartitionReadSettings::SHARD);
     let newer = plan_reading(&mut partition, keeps_nothing);

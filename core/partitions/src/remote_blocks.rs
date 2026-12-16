@@ -67,8 +67,9 @@ use crate::rewrite_share::RewriteShare;
 pub const READ_AHEAD_START_BLOCKS: u64 = 2;
 
 /// How long after a GET of readahead started a read may still wait for it.
-/// Past it, the read fetches the blocks itself. Far below the deadline of a
-/// poll, so that the poll has the time for that GET.
+/// Past it, the read fetches the blocks itself. A read with a deadline stops
+/// at half the time left to it, if that is sooner, so that it has the time
+/// for that GET.
 pub const READ_AHEAD_WAIT_MAX: Duration = Duration::from_secs(1);
 
 /// Where the node's own store is among the stores a shard's cache keeps.
@@ -133,6 +134,9 @@ pub struct PartitionReadSettings {
     /// Whether the partition left the shard, `None` for reads that no
     /// partition makes. The polls and rewrites that outlive it carry it.
     pub(crate) left: Option<PartitionLeft>,
+    /// When the poll that reads stops waiting, `None` for reads without a
+    /// deadline.
+    pub(crate) deadline: Option<Instant>,
 }
 
 impl PartitionReadSettings {
@@ -141,6 +145,7 @@ impl PartitionReadSettings {
         limit: None,
         read_ahead: None,
         left: None,
+        deadline: None,
     };
 
     /// What a topic sets: `limit` and `read_ahead`, `None` to leave either
@@ -151,6 +156,7 @@ impl PartitionReadSettings {
             limit,
             read_ahead,
             left: None,
+            deadline: None,
         }
     }
 
@@ -377,6 +383,7 @@ impl ReadCache {
             owner,
             ahead_blocks,
             left: settings.left.clone(),
+            deadline: settings.deadline,
         })
     }
 
@@ -1187,8 +1194,8 @@ impl RemoteBlocks {
 
     /// Start the GETs of the `missing` blocks of `object`, each with its
     /// place in the read, or join the ones that fetch them already. With
-    /// `join_ahead` that includes readahead's, from when they start until
-    /// [`READ_AHEAD_WAIT_MAX`] later.
+    /// `join_ahead` that includes readahead's, from when they start, see
+    /// [`READ_AHEAD_WAIT_MAX`].
     fn fetch_missing(
         &self,
         reading: &Reading,
@@ -1202,7 +1209,6 @@ impl RemoteBlocks {
         {
             let fetching = self.cache.fetching.borrow();
             let fetching_ahead = self.cache.fetching_ahead.borrow();
-            let now = self.runtime.now();
             for (slot, index) in missing {
                 let key = CacheKey::Block { object, index };
                 if let Some(fetch) = fetching.get(&key) {
@@ -1210,7 +1216,10 @@ impl RemoteBlocks {
                 } else if let Some((ahead, until)) = fetching_ahead
                     .get(&key)
                     .filter(|_| join_ahead)
-                    .and_then(|ahead| Some((ahead, ahead.join(key, now)?)))
+                    .and_then(|ahead| {
+                        let until = ahead.join(key, self.runtime.now(), reading.deadline)?;
+                        Some((ahead, until))
+                    })
                 {
                     match waits.ahead.last_mut() {
                         Some(joined) if joined.fetch.first == ahead.fetch.first => {
@@ -1471,6 +1480,8 @@ pub struct Reading {
     ahead_blocks: u64,
     /// See [`PartitionReadSettings::left`].
     left: Option<PartitionLeft>,
+    /// See [`PartitionReadSettings::deadline`].
+    deadline: Option<Instant>,
 }
 
 impl Reading {
@@ -1653,10 +1664,14 @@ struct AheadFetch {
 }
 
 impl AheadFetch {
-    /// Join it for the block `key` and return when to stop waiting for it.
-    /// `None` while it is queued and once it ran for [`READ_AHEAD_WAIT_MAX`].
-    fn join(&self, key: CacheKey, now: Instant) -> Option<Instant> {
-        let until = self.state.started.get()? + READ_AHEAD_WAIT_MAX;
+    /// Join it for the block `key`, in a read that ends at `deadline`, and
+    /// return when to stop waiting for it. `None` while it is queued and once
+    /// it ran for [`READ_AHEAD_WAIT_MAX`].
+    fn join(&self, key: CacheKey, now: Instant, deadline: Option<Instant>) -> Option<Instant> {
+        let mut until = self.state.started.get()? + READ_AHEAD_WAIT_MAX;
+        if let Some(deadline) = deadline {
+            until = until.min(now + deadline.saturating_duration_since(now) / 2);
+        }
         if until <= now {
             return None;
         }

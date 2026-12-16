@@ -650,12 +650,25 @@ impl PollPlan {
     /// Stop waiting for the object store at `deadline`. The read then returns
     /// the messages it has, or asks for a retry when it has none.
     #[must_use]
-    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
         if let PollTier::Disk { disk, .. } = &mut self.tier {
             disk.deadline = Some(deadline);
         }
         if let PollTier::Placed { placed, .. } = &mut self.tier {
             placed.deadline = Some(deadline);
+        }
+        self.with_request_deadline(deadline)
+    }
+
+    /// Nobody waits for the read past `deadline`. The read keeps the time for
+    /// a GET of its own before it, and does not end there as it does at
+    /// [`Self::with_deadline`]: a short request is no failure of the store.
+    #[must_use]
+    pub fn with_request_deadline(mut self, deadline: Instant) -> Self {
+        match &mut self.tier {
+            PollTier::Disk { disk, .. } => disk.read_settings.end_by(deadline),
+            PollTier::Placed { placed, .. } => placed.read_settings.end_by(deadline),
+            PollTier::Empty | PollTier::Resident { .. } => {}
         }
         self
     }
