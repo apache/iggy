@@ -18,47 +18,125 @@
 //! Verify and reclaim local files left behind by a durable segment trim.
 
 use super::{
-    Chain, ChainRecord, FileScanner, PartitionRecoveryError, PartitionRecoveryRefusal,
+    ChainRecord, FileScanner, PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal,
     PlannedSegment, ScanScratch, SegmentLoad, file_len, fsync_dir, open_messages_file,
     walk_chain_from_anchor,
 };
-use crate::IggyIndex;
+use crate::{IggyIndex, segment::SegmentLocation};
 use compio::fs;
+use iggy_common::IggyByteSize;
+use std::collections::BTreeMap;
 use std::io;
 use tracing::warn;
 
+pub(super) fn verify_trimmed_records(
+    load: &SegmentLoad<'_>,
+    trim_point: u64,
+    live: &BTreeMap<u64, ChainRecord>,
+) -> Result<(), PartitionRecoveryError> {
+    if let Some(record) = live
+        .range(..=trim_point)
+        .filter_map(|(_, record)| record.segment())
+        .find(|record| load.includes_segment(record.start_offset))
+    {
+        return Err(load.identity.refusal(
+            PartitionRecoveryRefusal::ChainSegmentCrossesTrimPoint {
+                start_offset: record.start_offset,
+                end_offset: record.end_offset,
+                trim_point,
+            },
+        ));
+    }
+    Ok(())
+}
+
 // Use the local trim: metadata can trail the last truncation this replica enforced.
 pub(super) fn verify_trimmed_front(
-    load: &SegmentLoad<'_>,
-    chain: &Chain,
+    identity: PartitionIdentity<'_>,
     trim_point: u64,
-    first: Option<&PlannedSegment>,
-    found_residue: bool,
+    planned: &[PlannedSegment],
 ) -> Result<(), PartitionRecoveryError> {
-    if let Some(first) = first {
-        if first.segment.start_offset > trim_point.saturating_add(1) {
-            return Err(load
-                .identity
-                .refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
-                    first_start: first.segment.start_offset,
-                    trim_point,
-                }));
-        }
-    } else if found_residue
-        && let Some(start_offset) = chain
-            .records
-            .iter()
-            .filter_map(ChainRecord::segment)
-            .filter(|segment| load.includes_segment(segment.start_offset))
-            .filter(|segment| segment.end_offset > trim_point)
-            .map(|segment| segment.start_offset)
-            .min()
+    if let Some(first) = planned.first()
+        && first.segment.start_offset > trim_point.saturating_add(1)
     {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
+                first_start: first.segment.start_offset,
+                trim_point,
+            }),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn verify_live_plan(
+    load: &SegmentLoad<'_>,
+    trim_point: u64,
+    live: &BTreeMap<u64, ChainRecord>,
+    planned: &[PlannedSegment],
+) -> Result<(), PartitionRecoveryError> {
+    let mut plans = planned.iter().peekable();
+    for record in live
+        .values()
+        .filter_map(ChainRecord::segment)
+        .filter(|record| load.includes_segment(record.start_offset))
+    {
+        let start_offset = record.start_offset;
+        while plans
+            .next_if(|plan| plan.segment.start_offset < start_offset)
+            .is_some()
+        {}
+        let Some(plan) = plans.next_if(|plan| plan.segment.start_offset == start_offset) else {
+            return Err(missing_untrimmed(load, start_offset, trim_point));
+        };
+        // A later seal can cover bytes beyond the checkpoint in the cursor's segment.
+        if load
+            .checkpoint
+            .is_none_or(|checkpoint| checkpoint.start_offset != start_offset)
+        {
+            require_plan_end(load, plan, record.end_offset)?;
+        }
+    }
+    // Check the cursor separately: it can name checkpointed messages in an unsealed segment.
+    if let Some(checkpoint) = load.checkpoint
+        && checkpoint.length > 0
+        && checkpoint.next_offset > trim_point.saturating_add(1)
+    {
+        let start_offset = checkpoint.start_offset;
+        let plan = planned
+            .binary_search_by_key(&start_offset, |plan| plan.segment.start_offset)
+            .ok()
+            .map(|index| &planned[index])
+            .filter(|plan| plan.segment.location == SegmentLocation::Local)
+            .ok_or_else(|| missing_untrimmed(load, start_offset, trim_point))?;
+        require_plan_end(load, plan, checkpoint.next_offset - 1)?;
+    }
+    Ok(())
+}
+
+fn missing_untrimmed(
+    load: &SegmentLoad<'_>,
+    start_offset: u64,
+    trim_point: u64,
+) -> PartitionRecoveryError {
+    load.identity
+        .refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
+            start_offset,
+            trim_point,
+        })
+}
+
+fn require_plan_end(
+    load: &SegmentLoad<'_>,
+    plan: &PlannedSegment,
+    expected_end: u64,
+) -> Result<(), PartitionRecoveryError> {
+    if plan.segment.size == IggyByteSize::default() || plan.segment.end_offset < expected_end {
         return Err(load
             .identity
-            .refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
-                start_offset,
-                trim_point,
+            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooShort {
+                start_offset: plan.segment.start_offset,
+                expected_end,
             }));
     }
     Ok(())
@@ -68,33 +146,12 @@ pub(super) fn verify_trimmed_front(
 /// Prove the files are retired before planning the live prefix.
 pub(super) async fn verify_trimmed_prefix(
     load: &SegmentLoad<'_>,
-    chain: &Chain,
     trim_point: u64,
     start_offsets: &[u64],
     scratch: &mut ScanScratch,
 ) -> Result<usize, PartitionRecoveryError> {
     let first_live = start_offsets.partition_point(|start| *start <= trim_point);
-    let trimmed = &start_offsets[..first_live];
-    if trimmed.is_empty() {
-        return Ok(first_live);
-    }
-    if let Some(record) = chain
-        .records
-        .iter()
-        .filter_map(ChainRecord::segment)
-        .filter(|record| load.includes_segment(record.start_offset))
-        .find(|record| {
-            record.end_offset > trim_point && trimmed.binary_search(&record.start_offset).is_ok()
-        })
-    {
-        return Err(load.identity.refusal(
-            PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
-                start_offset: record.start_offset,
-                trim_point,
-            },
-        ));
-    }
-    for &start_offset in trimmed {
+    for &start_offset in &start_offsets[..first_live] {
         verify_trimmed_local_segment(load, start_offset, trim_point, scratch).await?;
     }
     Ok(first_live)

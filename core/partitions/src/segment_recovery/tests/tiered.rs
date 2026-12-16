@@ -194,8 +194,9 @@ async fn given_a_live_chain_record_for_a_trimmed_file_when_recovering_should_ref
 
         assert!(matches!(
             fixture.tiered_refusal().await,
-            PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
+            PartitionRecoveryRefusal::ChainSegmentCrossesTrimPoint {
                 start_offset: 0,
+                end_offset: 4,
                 trim_point: 2
             }
         ));
@@ -418,6 +419,183 @@ async fn given_missing_segments_inside_the_checkpoint_boundary_when_recovering_s
 }
 
 #[compio::test]
+async fn given_a_later_checkpointed_log_is_missing_when_recovering_should_preserve_trimmed_files() {
+    let fixture = fixture_at(&[0, 3, 6, 9]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(0)),
+            ChainRecord::Sealed(fixture.record(1)),
+            ChainRecord::Sealed(fixture.record(2)),
+            ChainRecord::Sealed(fixture.record(3)),
+            ChainRecord::TrimPoint(5),
+        ])
+        .await;
+    fixture.unlink_log(3);
+    fixture.unlink_log(9);
+    let checkpoint = SegmentPosition {
+        start_offset: 9,
+        length: fixture.logs[3].len() as u64,
+        next_offset: 12,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    let result = fixture
+        .recover_tiered_with_checkpoint(Some(checkpoint))
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PartitionRecoveryError::Refused {
+                reason: PartitionRecoveryRefusal::MissingUntrimmedSegment {
+                    start_offset: 9,
+                    trim_point: 5,
+                },
+                ..
+            })
+        ),
+        "recovery must refuse the missing later log (retired log still present: {})",
+        Path::new(&fixture.messages_path(0)).exists()
+    );
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    assert_eq!(fs::read(fixture.index_path(0)).unwrap(), index_entry(0, 0));
+}
+
+#[compio::test]
+async fn given_an_unsealed_checkpoint_log_is_missing_when_recovering_should_preserve_trimmed_files()
+{
+    let fixture = fixture_at(&[0, 6, 9]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(1)),
+            ChainRecord::TrimPoint(5),
+        ])
+        .await;
+    fixture.unlink_log(9);
+    let checkpoint = SegmentPosition {
+        start_offset: 9,
+        length: fixture.logs[2].len() as u64,
+        next_offset: 12,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    let result = fixture
+        .recover_tiered_with_checkpoint(Some(checkpoint))
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PartitionRecoveryError::Refused {
+                reason: PartitionRecoveryRefusal::MissingUntrimmedSegment {
+                    start_offset: 9,
+                    trim_point: 5,
+                },
+                ..
+            })
+        ),
+        "recovery must refuse the missing cursor log (retired log still present: {})",
+        Path::new(&fixture.messages_path(0)).exists()
+    );
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+}
+
+#[compio::test]
+async fn given_a_remote_record_crosses_the_trim_when_recovering_should_preserve_trimmed_files() {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(0)),
+            ChainRecord::Remote(fixture.record(1)),
+            ChainRecord::TrimPoint(3),
+        ])
+        .await;
+    fixture.unlink_log(3);
+    let checkpoint = SegmentPosition {
+        start_offset: 6,
+        length: fixture.logs[2].len() as u64,
+        next_offset: 9,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    let result = fixture
+        .recover_tiered_with_checkpoint(Some(checkpoint))
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PartitionRecoveryError::Refused {
+                reason: PartitionRecoveryRefusal::ChainSegmentCrossesTrimPoint {
+                    start_offset: 3,
+                    end_offset: 5,
+                    trim_point: 3,
+                },
+                ..
+            })
+        ),
+        "recovery must reject the remote overlap (retired log still present: {})",
+        Path::new(&fixture.messages_path(0)).exists()
+    );
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    assert_eq!(fs::read(fixture.index_path(0)).unwrap(), index_entry(0, 0));
+}
+
+#[compio::test]
+async fn given_a_short_live_log_after_trim_when_recovering_should_preserve_trimmed_files() {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(1)),
+            ChainRecord::Sealed(fixture.record(2)),
+            ChainRecord::TrimPoint(2),
+        ])
+        .await;
+    fs::write(fixture.messages_path(6), encoded_batch(6, 1)).unwrap();
+
+    assert!(matches!(
+        fixture.tiered_refusal().await,
+        PartitionRecoveryRefusal::UntrimmedSegmentTooShort {
+            start_offset: 6,
+            expected_end: 8,
+        }
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+}
+
+#[compio::test]
+async fn given_a_seal_beyond_the_cursor_when_recovering_should_accept_the_checkpointed_prefix() {
+    let prefix = encoded_batch(3, 1);
+    for (length, next_offset) in [(0, 3), (prefix.len() as u64, 4)] {
+        let mut fixture = fixture_at(&[0, 3]);
+        fixture.logs[1] = [prefix.as_slice(), &encoded_batch(4, 2)].concat();
+        fs::write(fixture.messages_path(3), &fixture.logs[1]).unwrap();
+        fixture
+            .write_chain(&[
+                ChainRecord::Sealed(fixture.record(1)),
+                ChainRecord::TrimPoint(2),
+            ])
+            .await;
+        let checkpoint = SegmentPosition {
+            start_offset: 3,
+            length,
+            next_offset,
+            first_timestamp: FIXTURE_TIMESTAMP,
+        };
+
+        let recovered = fixture
+            .recover_tiered_with_checkpoint(Some(checkpoint))
+            .await
+            .unwrap();
+
+        assert_eq!(layout(&recovered), [(3, 3, SegmentLocation::Local)]);
+        assert_eq!(recovered.segments[0].segment.size.as_bytes_u64(), length);
+        assert_eq!(fs::read(fixture.messages_path(3)).unwrap(), fixture.logs[1]);
+        assert!(!Path::new(&fixture.messages_path(0)).exists());
+    }
+}
+
+#[compio::test]
 async fn given_a_checkpoint_segment_record_overlapping_trim_when_recovering_should_refuse_without_unlinking()
  {
     let fixture = fixture_at(&[0]);
@@ -441,8 +619,9 @@ async fn given_a_checkpoint_segment_record_overlapping_trim_when_recovering_shou
         fixture
             .tiered_refusal_with_checkpoint(Some(checkpoint))
             .await,
-        PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
+        PartitionRecoveryRefusal::ChainSegmentCrossesTrimPoint {
             start_offset: 0,
+            end_offset: 4,
             trim_point: 2
         }
     ));

@@ -60,7 +60,10 @@ mod trimmed;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
 use index_anchor::{find_provable_index_anchor, index_is_consistent};
-use trimmed::{sweep_trimmed_local_segments, verify_trimmed_front, verify_trimmed_prefix};
+use trimmed::{
+    sweep_trimmed_local_segments, verify_live_plan, verify_trimmed_front, verify_trimmed_prefix,
+    verify_trimmed_records,
+};
 
 const LOG_EXTENSION: &str = "log";
 const INDEX_EXTENSION: &str = "index";
@@ -469,15 +472,31 @@ pub enum PartitionRecoveryRefusal {
         /// The durable trim point.
         trim_point: u64,
     },
-    /// Only retired local files remain, but the chain still names live data.
-    #[error(
-        "no live segment found for chain record at {start_offset} above trim point {trim_point}"
-    )]
+    /// A live chain record crosses the durable trim boundary.
+    #[error("chain segment {start_offset}..={end_offset} crosses trim point {trim_point}")]
+    ChainSegmentCrossesTrimPoint {
+        /// The segment's first offset.
+        start_offset: u64,
+        /// The segment's last offset.
+        end_offset: u64,
+        /// The durable trim point.
+        trim_point: u64,
+    },
+    /// The chain names a live segment missing from the recovery plan.
+    #[error("no live segment found at {start_offset} after trim point {trim_point}")]
     MissingUntrimmedSegment {
-        /// The first live segment named by the chain.
+        /// The missing segment's start offset.
         start_offset: u64,
         /// The durable trim point.
         trim_point: u64,
+    },
+    /// The recovered segment does not cover its recorded live range.
+    #[error("live segment {start_offset} does not cover its recorded data through {expected_end}")]
+    UntrimmedSegmentTooShort {
+        /// The segment's first offset.
+        start_offset: u64,
+        /// The last recorded offset recovery must cover.
+        expected_end: u64,
     },
     /// The chain file of a tiered partition is gone, and the offsets from
     /// `from` to `to` below the local front are accounted for neither on
@@ -1014,7 +1033,19 @@ async fn load_segments(
             recorded: chain.prefix,
         }));
     }
-    let remote = chain.as_ref().map_or_default(remote_segments);
+    let load = SegmentLoad {
+        config,
+        identity,
+        checkpoint,
+        either_shape,
+        durable_segments,
+        max_size: segment_size,
+    };
+    let live = chain.as_ref().map_or_default(Chain::live_segments);
+    if let (true, Some(trim_point)) = (tiered_logs, trim_point) {
+        verify_trimmed_records(&load, trim_point, &live)?;
+    }
+    let remote = remote_segments(&live);
     let keep_front_stems = tiered_logs && chain.is_none();
     // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
     // orphan `.index` files, never a `.log`, so the log stems it already
@@ -1027,20 +1058,11 @@ async fn load_segments(
     } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems).await?;
     start_offsets.sort_unstable();
 
-    let max_size = segment_size;
     let mut scratch = ScanScratch::default();
-    let load = SegmentLoad {
-        config,
-        identity,
-        checkpoint,
-        either_shape,
-        durable_segments,
-        max_size,
-    };
-
-    let first_live = match (tiered_logs, chain.as_ref(), trim_point) {
-        (true, Some(chain), Some(trim_point)) => {
-            verify_trimmed_prefix(&load, chain, trim_point, &start_offsets, &mut scratch).await?
+    let max_size = segment_size;
+    let first_live = match (tiered_logs, trim_point) {
+        (true, Some(trim_point)) => {
+            verify_trimmed_prefix(&load, trim_point, &start_offsets, &mut scratch).await?
         }
         _ => 0,
     };
@@ -1069,14 +1091,11 @@ async fn load_segments(
         last.segment.sealed = false;
     }
 
-    if let (Some(chain), Some(trim_point)) = (chain.as_ref(), trim_point) {
-        verify_trimmed_front(
-            &load,
-            chain,
-            trim_point,
-            planned.first(),
-            !trimmed.is_empty(),
-        )?;
+    if let Some(trim_point) = trim_point {
+        verify_trimmed_front(identity, trim_point, &planned)?;
+        if tiered_logs {
+            verify_live_plan(&load, trim_point, &live, &planned)?;
+        }
     }
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
@@ -1540,12 +1559,13 @@ async fn read_partition_chain(
     Ok(chain)
 }
 
-/// The segments whose latest live record is remote, by start offset.
-fn remote_segments(chain: &Chain) -> BTreeMap<u64, SegmentRecord> {
-    chain
-        .remote_segments()
-        .into_iter()
-        .map(|segment| (segment.start_offset, segment))
+/// The remote segments in the live chain, by start offset.
+fn remote_segments(live: &BTreeMap<u64, ChainRecord>) -> BTreeMap<u64, SegmentRecord> {
+    live.iter()
+        .filter_map(|(&start_offset, record)| match record {
+            ChainRecord::Remote(segment) => Some((start_offset, *segment)),
+            ChainRecord::Sealed(_) | ChainRecord::TrimPoint(_) | ChainRecord::Advanced(_) => None,
+        })
         .collect()
 }
 
