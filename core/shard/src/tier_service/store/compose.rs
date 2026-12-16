@@ -30,6 +30,9 @@ use server_common::yield_to_reactor;
 
 use super::TierStore;
 
+/// How long a store that does not implement composes is not asked again.
+pub(in crate::tier_service) const REFUSAL_RETRY: Duration = Duration::from_mins(15);
+
 /// The CRC32Cs of sources combined between two yields to the shard's other
 /// tasks.
 const CRC32CS_PER_STRIDE: usize = 64;
@@ -65,6 +68,9 @@ where
             validate_key(&source.key)?;
         }
         let parts = self.provider.compose_parts(sources)?;
+        if self.composes_refused() {
+            return Err(compose_unsupported());
+        }
         let size = sources
             .iter()
             .try_fold(0_u64, |size, source| size.checked_add(source.size));
@@ -80,6 +86,13 @@ where
                 ..PutOptions::default()
             },
             layout,
+        })
+    }
+
+    fn composes_refused(&self) -> bool {
+        self.composes_refused_at.get().is_some_and(|refused_at| {
+            let since = self.bus.monotonic_micros().saturating_sub(refused_at);
+            Duration::from_micros(since) < REFUSAL_RETRY
         })
     }
 
@@ -187,6 +200,11 @@ where
         )
         .await
         .map_err(|error| {
+            // No source is at fault here, unlike in a refused part copy.
+            if matches!(error, ObjectStoreError::Unsupported(_)) {
+                self.composes_refused_at
+                    .set(Some(self.bus.monotonic_micros()));
+            }
             // The completion reads no source, so it misses the upload or
             // a part of it, and another upload can do.
             if matches!(error, ObjectStoreError::NotFound { .. }) {

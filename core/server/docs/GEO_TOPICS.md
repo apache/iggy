@@ -665,7 +665,8 @@ segment's.
 
 A build that the store refuses, a source the copy lacks, or sources that do not add up make the
 node copy the merged segment from the peer's bucket, as any new segment, and count it in
-`geo_peer_compose_fallbacks_total` by reason: `unsupported`, `sources` or `check`. A build that
+`geo_peer_compose_fallbacks_total` by reason: `unsupported`, `sources` or `check`. After a store
+answered that it does not implement a build, the node asks it again only 15 minutes later. A build that
 fails for a moment, such as a throttled request, fails its segment for the pass, which tries it
 again later. A build reads only this cluster's bucket, so one that has the merged `.index` goes on
 when the peer retires. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_total`

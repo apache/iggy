@@ -18,7 +18,7 @@
 //! The store that the jobs of a tier service get: the provider, with the
 //! timeouts and retries that [`ObjectStore`] leaves to its caller.
 
-mod compose;
+pub(super) mod compose;
 mod parts;
 
 use std::cell::{Cell, RefCell};
@@ -234,6 +234,9 @@ pub struct TierStore<S, B> {
     parts_in_flight: Slots,
     /// Whether the store refused an upload in parts, so every put goes whole.
     parts_refused: Cell<bool>,
+    /// When the store last answered that it does not implement the completion
+    /// of a compose, in microseconds of the bus.
+    composes_refused_at: Cell<Option<u64>>,
 }
 
 impl<S, B> TierStore<S, B>
@@ -260,6 +263,7 @@ where
             second_attempts: Slots::default(),
             parts_in_flight: Slots::default(),
             parts_refused: Cell::new(false),
+            composes_refused_at: Cell::new(None),
         }
     }
 

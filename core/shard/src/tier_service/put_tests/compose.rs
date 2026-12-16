@@ -25,6 +25,7 @@ use super::parts::{
     parts_store_with, parts_writer,
 };
 use super::*;
+use crate::tier_service::store::compose::REFUSAL_RETRY;
 use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
 
 const TO: &str = "peers/dc-a/merged.log";
@@ -187,6 +188,49 @@ fn given_a_refusal_or_a_mismatch_when_composing_should_abort_the_upload_and_not_
         assert_eq!(refused.to_string(), error().to_string());
         assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
     }
+}
+
+/// Each compose would copy every part and abort before it falls back.
+#[test]
+fn given_a_store_that_does_not_complete_composes_when_composing_again_should_ask_it_only_later() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    let unsupported = || {
+        Script::of(Outcome::Refuse(|| {
+            ObjectStoreError::Unsupported("this request".to_owned())
+        }))
+    };
+    let provider = store.provider();
+    provider.part_scripts.borrow_mut().push_back(unsupported());
+    let about_a_source = bus.run(compose(&store, &sources, &joined));
+    assert!(
+        matches!(about_a_source, Err(ObjectStoreError::Unsupported(_))),
+        "{about_a_source:?}"
+    );
+    let asked = requests(provider);
+    provider
+        .complete_scripts
+        .borrow_mut()
+        .push_back(unsupported());
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    let sent = requests(store.provider());
+    assert!(
+        matches!(refused, Err(ObjectStoreError::Unsupported(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sent[0], asked[0] + 1, "the refusal of a source is not kept");
+    bus.run_for(REFUSAL_RETRY / 2);
+    let again = bus.run(compose(&store, &sources, &joined));
+    assert!(
+        matches!(again, Err(ObjectStoreError::Unsupported(_))),
+        "{again:?}"
+    );
+    assert_eq!(requests(store.provider()), sent);
+
+    bus.run_for(REFUSAL_RETRY / 2);
+    bus.run(compose(&store, &sources, &joined)).unwrap();
 }
 
 /// The part copies run side by side, and the source that does not match
