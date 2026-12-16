@@ -32,8 +32,8 @@ use iggy_object_store::{
     PutOptions, TierExecutor, TierJobClass, TierJobHandle, TierJobRequest, UNHELD_SHARE,
 };
 
-use crate::RemoteSegments;
 use crate::placed_read::REWRITE_YIELD_BYTES;
+use crate::{ExecutorObjects, RemoteSegments};
 
 const BLOCK_LEN: usize = 256 * 1024;
 const BLOCK: u64 = BLOCK_LEN as u64;
@@ -518,7 +518,7 @@ async fn read_random_ranges(block_bytes: u64) {
     settle().await;
     assert!(read_cache(&remote).fetching.borrow().is_empty());
     assert!(read_cache(&remote).fetching_ahead.borrow().is_empty());
-    assert_eq!(read_cache(&remote).ahead_fetches.get(), 0);
+    assert_eq!(read_cache(&remote).ahead_fetches(OWN_STORE), 0);
     assert!(remote.take_read_metrics().unwrap().blocks_fetched_ahead > 0);
 }
 
@@ -820,16 +820,18 @@ async fn given_a_byte_cap_on_readahead_fetches_when_reading_in_order_should_fetc
 /// Each read goes on from the last and doubles the window, while no
 /// readahead fetch ends.
 #[compio::test]
-async fn given_readahead_fetches_that_do_not_end_when_reading_in_order_should_keep_as_many_in_flight_as_the_setting()
+async fn given_readahead_fetches_that_never_start_when_reading_in_order_should_keep_as_many_in_flight_as_the_setting()
  {
     const LONG: u64 = 16 * BLOCK;
     for fetches in [1, 6] {
         let store = Store::holding(LONG);
-        let ahead = Store::holding(LONG);
-        let _open = ahead.close();
+        let ahead = Recording::holding(true).await;
         let remote = remote_with(
             &store,
-            ahead.clone(),
+            Rc::new(ExecutorObjects::with_class(
+                ahead.clone(),
+                TierJobClass::SpeculativeFetch,
+            )),
             ReadCacheSettings {
                 read_ahead_fetches: fetches,
                 read_ahead_fetch_bytes: BLOCK,
@@ -847,8 +849,8 @@ async fn given_readahead_fetches_that_do_not_end_when_reading_in_order_should_ke
             settle().await;
         }
 
-        assert_eq!(ahead.asked().len(), fetches);
-        assert_eq!(read_cache(&remote).ahead_fetches.get(), fetches);
+        assert_eq!(ahead.requests().len(), fetches);
+        assert_eq!(read_cache(&remote).ahead_fetches(OWN_STORE), fetches);
     }
 }
 
@@ -871,7 +873,7 @@ async fn given_readahead_queued_until_reads_fetched_its_blocks_when_it_starts_sh
         Ok(expected(BLOCK - 1..2 * BLOCK))
     );
     settle().await;
-    assert_eq!(read_cache(&remote).ahead_fetches.get(), 1);
+    assert_eq!(read_cache(&remote).ahead_fetches(OWN_STORE), 1);
     // Not where the last read ended, so it fetches the blocks itself.
     let range = 2 * BLOCK + 10..4 * BLOCK - 10;
     assert_eq!(read(&remote, range.clone()).await, Ok(expected(range)));
@@ -879,7 +881,7 @@ async fn given_readahead_queued_until_reads_fetched_its_blocks_when_it_starts_sh
     open.send(()).unwrap();
     settle().await;
 
-    assert_eq!(read_cache(&remote).ahead_fetches.get(), 0);
+    assert_eq!(read_cache(&remote).ahead_fetches(OWN_STORE), 0);
     let metrics = remote.take_read_metrics().unwrap();
     assert_eq!(metrics.ahead_bytes, 0);
     assert_eq!(metrics.blocks_fetched_ahead, 0);
@@ -1131,6 +1133,147 @@ async fn given_readahead_that_never_starts_when_a_read_needs_its_block_should_fe
         .filter(|(class, _)| *class == TierJobClass::DemandFetch)
         .count();
     assert_eq!(demand, 3);
+}
+
+/// A sequential reader catches up with the readahead in front of it: the
+/// read waits for the started GET of readahead rather than asking the store
+/// for the same blocks again.
+#[compio::test]
+async fn given_readahead_in_flight_when_a_read_needs_its_blocks_should_wait_for_it_and_not_ask_the_store_again()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let open = ahead.close();
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK - 1..3 * BLOCK;
+    let mut read = Box::pin(read_of(&remote, &source, range.clone()));
+    settle().await;
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    open.send(()).unwrap();
+
+    assert_eq!(read.await, Ok(expected(range)));
+    assert_eq!(store.asked(), [(0, BLOCK), (BLOCK, 2 * BLOCK)]);
+}
+
+#[compio::test]
+async fn given_readahead_that_fails_when_a_read_waits_for_it_should_fetch_its_blocks_again() {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let open = ahead.close();
+    // The GET that the read joins, and the one that the read starts.
+    ahead.failing.set(2);
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK - 1..3 * BLOCK;
+    let mut read = Box::pin(read_of(&remote, &source, range.clone()));
+    settle().await;
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert_eq!(store.asked(), [(0, BLOCK), (BLOCK, 2 * BLOCK)]);
+    open.send(()).unwrap();
+
+    assert_eq!(read.await, Ok(expected(range)));
+    assert_eq!(
+        store.asked(),
+        [(0, BLOCK), (BLOCK, 2 * BLOCK), (2 * BLOCK, 3 * BLOCK)]
+    );
+}
+
+/// A block that a read waited for is read, so its next read is a return
+/// and not the first read of readahead.
+#[compio::test]
+async fn given_readahead_that_a_read_waited_for_when_reading_on_should_count_only_the_other_blocks_as_readahead_hits()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let open = ahead.close();
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+    let mut waiting = Box::pin(read_of(&remote, &source, 2 * BLOCK..2 * BLOCK + 10));
+    settle().await;
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    open.send(()).unwrap();
+    assert_eq!(waiting.await, Ok(expected(2 * BLOCK..2 * BLOCK + 10)));
+    assert!(remote.take_read_metrics().is_some());
+
+    let range = 2 * BLOCK..4 * BLOCK;
+    assert_eq!(
+        read_of(&remote, &source, range.clone()).await,
+        Ok(expected(range))
+    );
+
+    assert_eq!(remote.take_read_metrics().unwrap().read_ahead_hits, 1);
+}
+
+/// Each store a shard reads has the readahead slots of its own tier
+/// service, so the readahead of one never takes them from another.
+#[compio::test]
+async fn given_readahead_of_one_store_at_its_cap_when_another_store_reads_in_order_should_fetch_ahead_for_it()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let cache = ReadCache::new(ReadCacheSettings {
+        read_ahead_fetches: 1,
+        ..settings(CACHE_BYTES, READ_AHEAD)
+    });
+    let own_ahead = Store::holding(LONG);
+    let _own_open = own_ahead.close();
+    let own = RemoteSegments::new(Store::holding(LONG) as _, layout())
+        .with_cache(own_ahead.clone(), &cache);
+    let peer_ahead = Store::holding(LONG);
+    let _peer_open = peer_ahead.close();
+    let peer = RemoteSegments::through_cache(
+        Store::holding(LONG) as _,
+        peer_ahead.clone(),
+        layout(),
+        &cache,
+        StoreSlot(1),
+        Rc::new(Gate(Cell::new(Some(7)))),
+    );
+    let source = source_of(0, LONG);
+
+    for remote in [&own, &peer] {
+        for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+            assert_eq!(
+                read_of(remote, &source, range.clone()).await,
+                Ok(expected(range))
+            );
+        }
+    }
+    settle().await;
+
+    assert_eq!(own_ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+    assert_eq!(peer_ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+    assert_eq!(cache.ahead_fetches(OWN_STORE), 1);
+    assert_eq!(cache.ahead_fetches(StoreSlot(1)), 1);
 }
 
 #[compio::test]

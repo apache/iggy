@@ -260,29 +260,24 @@ where
         key: &'a str,
         range: Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
-        let status = self.status.get();
-        let served = if self.polls {
-            status.serves_polls()
-        } else {
-            status.serves_jobs()
-        };
-        if !served {
-            // A poll of a retired peer waits for the check that accepts the
-            // claim on its root.
-            let unread = ObjectStoreError::Unavailable(if status.retired && !self.polls {
-                format!(
-                    "geo peer {} retired, so this node follows nothing of it",
-                    self.origin
-                )
-            } else {
-                format!(
-                    "this node reads nothing from geo peer {} until a check verifies its store",
-                    self.origin
-                )
-            });
+        if let Some(unread) = self.refusal() {
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.get_range(key, range)
+    }
+
+    /// `wanted` is asked when the job starts in the peer's tier service,
+    /// which can be long after it queued.
+    fn get_range_if<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+        wanted: Box<dyn FnOnce() -> bool>,
+    ) -> LocalBoxFuture<'a, Result<Option<ObjectRange>, ObjectStoreError>> {
+        if let Some(unread) = self.refusal() {
+            return async move { Err(unread) }.boxed_local();
+        }
+        self.reads.get_range_if(key, range, wanted)
     }
 
     fn head<'a>(
@@ -297,6 +292,36 @@ where
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.head(key)
+    }
+}
+
+impl<B> PeerObjects<B> {
+    /// Why the node sends the peer no read now, `None` while it does.
+    fn refusal(&self) -> Option<ObjectStoreError> {
+        let status = self.status.get();
+        let served = if self.polls {
+            status.serves_polls()
+        } else {
+            status.serves_jobs()
+        };
+        if served {
+            return None;
+        }
+        // A poll of a retired peer waits for the check that accepts the
+        // claim on its root.
+        Some(ObjectStoreError::Unavailable(
+            if status.retired && !self.polls {
+                format!(
+                    "geo peer {} retired, so this node follows nothing of it",
+                    self.origin
+                )
+            } else {
+                format!(
+                    "this node reads nothing from geo peer {} until a check verifies its store",
+                    self.origin
+                )
+            },
+        ))
     }
 }
 
@@ -806,7 +831,7 @@ mod tests {
         reason = "tests check the resulting state at each step"
     )]
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     use futures::FutureExt;
@@ -1412,6 +1437,69 @@ mod tests {
         );
         open.send(()).unwrap();
         sweep.await.unwrap();
+    }
+
+    /// Readahead of a peer's store asks whether it still wants its blocks
+    /// when its job starts, not when it queues behind the others.
+    #[compio::test]
+    async fn given_readahead_queued_in_a_peers_tier_service_when_it_starts_unwanted_should_send_no_request()
+     {
+        let key =
+            KeyLayout::new("iggy")
+                .unwrap()
+                .incarnation_prefix(&iggy_object_store::ObjectPrefix {
+                    stream_id: 1,
+                    topic_id: 1,
+                    partition_id: 0,
+                    created_revision: 4,
+                })
+                + "00000000000000000000.log";
+        let stored = claimed(PEER);
+        stored
+            .put(&key, PutBody::from_bytes("batch"), &PutOptions::default())
+            .await
+            .unwrap();
+        let provider = RecordingStore::new(stored);
+        let calls = provider.calls();
+        let peer = peer("dc-b", provider);
+        peer.status
+            .set(PeerStatus::default().after(PeerRead::Found(PEER)));
+        let service = peer.service().unwrap();
+        let scope = TierScope::new();
+        let (open, gate) = oneshot::channel::<()>();
+        let gate = gate.shared();
+        let running: Vec<_> = (0..TierServiceConfig::default().speculative_fetch.jobs)
+            .map(|_| {
+                let gate = gate.clone();
+                service.submit(
+                    TierJobRequest::new(TierJobClass::SpeculativeFetch, scope.token()),
+                    move |_store| async move {
+                        gate.await.unwrap();
+                    },
+                )
+            })
+            .collect();
+        let asked = Rc::new(Cell::new(false));
+        let wanted = {
+            let asked = Rc::clone(&asked);
+            Box::new(move || {
+                asked.set(true);
+                false
+            })
+        };
+        let objects = peer.objects(TierJobClass::SpeculativeFetch);
+        let mut read = objects.get_range_if(&key, 0..5, wanted);
+
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        assert!(!asked.get());
+        open.send(()).unwrap();
+        for job in running {
+            job.await.unwrap();
+        }
+
+        assert!(matches!(read.await, Ok(None)));
+        assert!(asked.get());
+        assert_eq!(calls.all(), Vec::new());
     }
 
     /// Once its origin retired, a peer takes the reads of polls alone: no

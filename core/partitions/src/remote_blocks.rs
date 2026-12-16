@@ -97,10 +97,11 @@ pub struct ReadCacheSettings {
     /// Bytes that readahead fetches in front of a sequential reader at most,
     /// in whole blocks. 0 turns readahead off.
     pub read_ahead: u64,
-    /// Readahead fetches that the shard has in flight at most, the slots of
-    /// its speculative fetches. The tier service starts the fetches of a
-    /// class in the order they came, and one queued behind many others can
-    /// start after its reader went past its blocks.
+    /// Readahead fetches that the shard has in flight at most from each
+    /// store, the slots of the speculative fetches of the store's tier
+    /// service. The tier service starts the fetches of a class in the order
+    /// they came, and one queued behind many others can start after its
+    /// reader went past its blocks.
     pub read_ahead_fetches: usize,
     /// Bytes of one readahead fetch at most, the byte cap of its speculative
     /// fetches, past which the tier service would start a fetch alone.
@@ -234,9 +235,12 @@ pub struct ReadCache {
     keeps_fetched: bool,
     /// The GETs that reads wait for, under each block or object they fetch.
     fetching: RefCell<BTreeMap<CacheKey, RunFetch>>,
-    /// The blocks that GETs of readahead fetch. No read waits for them.
-    fetching_ahead: RefCell<BTreeSet<CacheKey>>,
-    ahead_fetches: Cell<usize>,
+    /// The GETs of readahead, under each block they fetch. A read waits for
+    /// one only once it started, because a queued one asks the store nothing
+    /// when reads fetched its blocks meanwhile.
+    fetching_ahead: RefCell<BTreeMap<CacheKey, AheadFetch>>,
+    /// Readahead fetches in flight, for each store.
+    ahead_fetches: RefCell<BTreeMap<StoreSlot, usize>>,
     /// See [`ReadCacheSettings::read_ahead_fetches`].
     ahead_fetches_max: usize,
     block_bytes: u64,
@@ -271,7 +275,7 @@ impl ReadCache {
             keeps_fetched,
             fetching: RefCell::default(),
             fetching_ahead: RefCell::default(),
-            ahead_fetches: Cell::new(0),
+            ahead_fetches: RefCell::default(),
             ahead_fetches_max: settings.read_ahead_fetches,
             block_bytes,
             ahead_blocks_max: settings.read_ahead / block_bytes,
@@ -288,6 +292,15 @@ impl ReadCache {
     #[must_use]
     pub const fn keeps_fetched(&self) -> bool {
         self.keeps_fetched
+    }
+
+    /// Readahead fetches in flight from the store in `store`.
+    fn ahead_fetches(&self, store: StoreSlot) -> usize {
+        self.ahead_fetches
+            .borrow()
+            .get(&store)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// What the cache did since the last take, and the bytes it holds.
@@ -554,19 +567,16 @@ impl ReadCache {
     }
 
     /// Keep what a GET of `kind` for `reading` fetched of `object`, unless
-    /// its partition left the shard since.
+    /// its partition left the shard since. The blocks of readahead that
+    /// reads `joined` are kept as read.
     fn keep(
         &self,
         kind: FetchKind,
+        joined: &BTreeSet<CacheKey>,
         reading: &Reading,
-        object: ObjectId,
-        fetched: &Fetched,
+        (object, fetched): (ObjectId, &Fetched),
         blocks: &[Bytes],
     ) {
-        let admission = match kind {
-            FetchKind::Demand => Admission::Read,
-            FetchKind::Ahead => Admission::Ahead,
-        };
         if !reading.left_shard() {
             let owner = reading.owner;
             let mut cache = self.cache.borrow_mut();
@@ -576,6 +586,11 @@ impl ReadCache {
                 // that this GET was for is its first.
                 if kind == FetchKind::Ahead || matches!(cache.read(&key), Lookup::Miss) {
                     let _: bool = carried.remove(&key);
+                    let admission = if kind == FetchKind::Ahead && !joined.contains(&key) {
+                        Admission::Ahead
+                    } else {
+                        Admission::Read
+                    };
                     cache.insert_owned(key, bytes.clone(), bytes.len(), admission, owner);
                 }
             }
@@ -599,8 +614,8 @@ pub struct RemoteBlocks {
     store: StoreSlot,
     gate: Rc<dyn ReadGate>,
     demand: Rc<dyn RemoteObjects>,
-    /// Reads for readahead, which no read may wait for: their class starts
-    /// only while no demand fetch waits.
+    /// Reads for readahead. Their class starts only while no demand fetch
+    /// waits, so a read waits for one only once it started.
     ahead: Rc<dyn RemoteObjects>,
     /// The identity that the gate admitted last, `None` before it admitted
     /// one or once it refused.
@@ -1029,10 +1044,23 @@ impl RemoteBlocks {
             poll_offset,
             window,
         });
-        let waits = self.fetch_missing(&reading, object, key_of, first, &found);
+        let waits = self.fetch_missing(&reading, object, key_of, first, &found, true);
         self.read_ahead(&reading, (object, key_of), last, window, next, poll_offset);
-        for (slot, fetch) in waits {
-            found[slot] = Some(fetch.block(first + slot as u64).await?);
+        for (slot, kind, fetch) in waits {
+            match fetch.block(first + slot as u64).await {
+                Ok(bytes) => found[slot] = Some(bytes),
+                // Readahead that fails fails no read. It is fetched again
+                // below.
+                Err(_) if kind == FetchKind::Ahead => {}
+                Err(fault) => return Err(fault),
+            }
+        }
+        if found.iter().any(Option::is_none) && !reading.left_shard() {
+            for (slot, _, fetch) in
+                self.fetch_missing(&reading, object, key_of, first, &found, false)
+            {
+                found[slot] = Some(fetch.block(first + slot as u64).await?);
+            }
         }
         let found = found.into_iter().collect::<Option<Vec<_>>>();
         Ok((first, found.ok_or(DiskFault::Retryable)?))
@@ -1085,8 +1113,9 @@ impl RemoteBlocks {
     }
 
     /// Start the GETs of the missing blocks of `found`, which starts at block
-    /// `first`, or join the ones that fetch them already. Returns where each
-    /// missing block goes in `found` and the GET it comes with.
+    /// `first`, or join the ones that fetch them already, with `join_ahead`
+    /// readahead's too once they started. Returns where each missing block
+    /// goes in `found` and the GET it comes with.
     fn fetch_missing(
         &self,
         reading: &Reading,
@@ -1094,19 +1123,29 @@ impl RemoteBlocks {
         key_of: &dyn Fn() -> String,
         first: u64,
         found: &[Option<Bytes>],
-    ) -> Vec<(usize, RunFetch)> {
+        join_ahead: bool,
+    ) -> Vec<(usize, FetchKind, RunFetch)> {
         let mut waits = Vec::new();
         let mut unfetched: Vec<(usize, u64)> = Vec::new();
         {
             let fetching = self.cache.fetching.borrow();
+            let fetching_ahead = self.cache.fetching_ahead.borrow();
             let missing = (first..)
                 .zip(found)
                 .enumerate()
                 .filter(|(_, (_, bytes))| bytes.is_none());
             for (slot, (index, _)) in missing {
-                match fetching.get(&CacheKey::Block { object, index }) {
-                    Some(fetch) => waits.push((slot, fetch.clone())),
-                    None => unfetched.push((slot, index)),
+                let key = CacheKey::Block { object, index };
+                if let Some(fetch) = fetching.get(&key) {
+                    waits.push((slot, FetchKind::Demand, fetch.clone()));
+                } else if let Some(ahead) = fetching_ahead
+                    .get(&key)
+                    .filter(|ahead| join_ahead && ahead.state.started.get())
+                {
+                    let _: bool = ahead.state.joined.borrow_mut().insert(key);
+                    waits.push((slot, FetchKind::Ahead, ahead.fetch.clone()));
+                } else {
+                    unfetched.push((slot, index));
                 }
             }
         }
@@ -1116,7 +1155,10 @@ impl RemoteBlocks {
             };
             let fetched = Fetched::Blocks(*start..end + 1);
             let fetch = self.start_fetch(FetchKind::Demand, reading, object, key_of, fetched);
-            waits.extend(run.iter().map(|(slot, _)| (*slot, fetch.clone())));
+            waits.extend(
+                run.iter()
+                    .map(|(slot, _)| (*slot, FetchKind::Demand, fetch.clone())),
+            );
         }
         waits
     }
@@ -1167,8 +1209,8 @@ impl RemoteBlocks {
     }
 
     /// Fetch the ones of `blocks` of `object` that no cache or GET holds,
-    /// unless too many readahead fetches are in flight. No GET of readahead
-    /// is longer than its byte cap allows.
+    /// unless too many readahead fetches of its store are in flight. No GET
+    /// of readahead is longer than its byte cap allows.
     fn fetch_ahead(
         &self,
         reading: &Reading,
@@ -1177,7 +1219,7 @@ impl RemoteBlocks {
         blocks: RangeInclusive<u64>,
     ) {
         let read_cache = &self.cache;
-        if read_cache.ahead_fetches.get() >= read_cache.ahead_fetches_max
+        if read_cache.ahead_fetches(object.store) >= read_cache.ahead_fetches_max
             || read_cache.ahead_run_blocks_max == 0
         {
             return;
@@ -1194,7 +1236,7 @@ impl RemoteBlocks {
                     };
                     !cache.holds(&key)
                         && !fetching.contains_key(&key)
-                        && !fetching_ahead.contains(&key)
+                        && !fetching_ahead.contains_key(&key)
                 })
                 .collect()
         };
@@ -1205,7 +1247,7 @@ impl RemoteBlocks {
             let (Some(start), Some(end)) = (run.first(), run.last()) else {
                 continue;
             };
-            if read_cache.ahead_fetches.get() >= read_cache.ahead_fetches_max {
+            if read_cache.ahead_fetches(object.store) >= read_cache.ahead_fetches_max {
                 return;
             }
             let _: RunFetch = self.start_fetch(
@@ -1512,12 +1554,29 @@ impl RunFetch {
     }
 }
 
+/// A GET of readahead, which reads may join once it started.
+#[derive(Clone)]
+struct AheadFetch {
+    fetch: RunFetch,
+    state: Rc<AheadState>,
+}
+
+/// What became of a GET of readahead after it was queued.
+#[derive(Default)]
+struct AheadState {
+    /// Its job started and still wanted its blocks.
+    started: Cell<bool>,
+    /// The blocks that reads wait for, which it fetches as read, not as
+    /// readahead.
+    joined: RefCell<BTreeSet<CacheKey>>,
+}
+
 /// Who a GET is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchKind {
     /// Reads that wait for it.
     Demand,
-    /// Readahead, which no read waits for.
+    /// Readahead, which reads wait for only once it started.
     Ahead,
 }
 
@@ -1530,6 +1589,8 @@ struct Flight {
     reading: Reading,
     object: ObjectId,
     fetched: Fetched,
+    /// See [`AheadState`], unused for a demand GET.
+    ahead: Rc<AheadState>,
 }
 
 impl Flight {
@@ -1543,14 +1604,26 @@ impl Flight {
         fetch: &RunFetch,
     ) -> Self {
         let keys = fetched.keys(object);
+        let state = Rc::new(AheadState::default());
         match kind {
             FetchKind::Demand => cache
                 .fetching
                 .borrow_mut()
                 .extend(keys.map(|key| (key, fetch.clone()))),
             FetchKind::Ahead => {
-                cache.fetching_ahead.borrow_mut().extend(keys);
-                cache.ahead_fetches.set(cache.ahead_fetches.get() + 1);
+                let ahead = AheadFetch {
+                    fetch: fetch.clone(),
+                    state: Rc::clone(&state),
+                };
+                cache
+                    .fetching_ahead
+                    .borrow_mut()
+                    .extend(keys.map(|key| (key, ahead.clone())));
+                *cache
+                    .ahead_fetches
+                    .borrow_mut()
+                    .entry(object.store)
+                    .or_default() += 1;
             }
         }
         Self {
@@ -1560,6 +1633,7 @@ impl Flight {
             reading,
             object,
             fetched,
+            ahead: state,
         }
     }
 
@@ -1580,7 +1654,12 @@ impl Flight {
             FetchKind::Ahead => {
                 let cache = Rc::clone(&self.cache);
                 let keys = self.fetched.keys(self.object);
-                let wanted = Box::new(move || cache.wants_ahead(keys));
+                let state = Rc::clone(&self.ahead);
+                let wanted = Box::new(move || {
+                    let wanted = cache.wants_ahead(keys);
+                    state.started.set(wanted);
+                    wanted
+                });
                 match self.objects.get_range_if(key, range.clone(), wanted).await {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) | Err(_) => return Err(DiskFault::Retryable),
@@ -1599,9 +1678,9 @@ impl Flight {
         };
         self.cache.keep(
             self.kind,
+            &self.ahead.joined.borrow(),
             &self.reading,
-            self.object,
-            &self.fetched,
+            (self.object, &self.fetched),
             &blocks,
         );
         Ok(blocks)
@@ -1659,11 +1738,15 @@ impl Drop for Flight {
             FetchKind::Ahead => {
                 let mut fetching_ahead = self.cache.fetching_ahead.borrow_mut();
                 for key in keys {
-                    let _: bool = fetching_ahead.remove(&key);
+                    let _: Option<AheadFetch> = fetching_ahead.remove(&key);
                 }
-                self.cache
-                    .ahead_fetches
-                    .set(self.cache.ahead_fetches.get().saturating_sub(1));
+                let mut ahead_fetches = self.cache.ahead_fetches.borrow_mut();
+                if let Some(in_flight) = ahead_fetches.get_mut(&self.object.store) {
+                    *in_flight = in_flight.saturating_sub(1);
+                    if *in_flight == 0 {
+                        let _: Option<usize> = ahead_fetches.remove(&self.object.store);
+                    }
+                }
             }
         }
     }
