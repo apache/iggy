@@ -54,6 +54,7 @@ use crate::state_machine::{COMMANDS_RETAINED_BYTES_MAX, COMMANDS_RETAINED_MAX, S
 use crate::{Fragment, PollFragments, PollQueryResult};
 
 mod floor;
+mod held;
 mod window;
 use window::PollWindow;
 
@@ -2678,20 +2679,6 @@ where
             .map(|(held, _)| *held);
         let command = self.commands.borrow().ops(..op).next_back();
         data.max(command)
-    }
-
-    /// Lowest resident op at or above `op`.
-    pub fn held_from(&self, op: u64) -> Option<u64> {
-        let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
-        let data = op_to_storage_offset
-            .range(op..)
-            .next()
-            .map(|(held, _)| *held);
-        let command = self.commands.borrow().ops(op..).next();
-        match (data, command) {
-            (Some(data), Some(command)) => Some(data.min(command)),
-            (data, command) => data.or(command),
-        }
     }
 
     /// Highest op `h >= floor` such that every op in `floor + 1..=h` is resident.
