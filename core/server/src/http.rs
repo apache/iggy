@@ -417,37 +417,11 @@ fn router(
     let http_requests = metrics_endpoint
         .is_some()
         .then(|| state.metrics.request_counter());
-    let forwardable = forwardable_routes(state.clone());
-    let partitions = partition_routes(state.clone());
-    let local = Router::new()
-        .route(PING_PATH, get(ping))
-        .route(READY_PATH, get(ready))
-        .route("/users/login", post(login_user))
-        .route("/users/refresh-token", post(refresh_token))
-        .route(
-            "/personal-access-tokens/login",
-            post(login_with_personal_access_token),
-        )
-        .route("/stats", get(get_stats))
-        .route("/options/{scope}", get(describe_options))
-        .route("/snapshot", post(get_snapshot))
-        .route("/metadata/changes", get(get_metadata_changes))
-        .route("/cluster/metadata", get(get_cluster_metadata))
-        .route("/cluster/identity", get(get_cluster_identity))
-        .route(
-            forward::METADATA_FLOOR_PATH,
-            get(forward::answer_metadata_floor),
-        )
-        .route("/clients", get(get_clients))
-        .route("/clients/{client_id}", get(get_client));
-    let local = match metrics_endpoint {
-        Some(endpoint) => local.route(endpoint, get(handlers::get_metrics)),
-        None => local,
-    };
     let router = Router::new()
-        .merge(forwardable)
-        .merge(partitions)
-        .merge(local)
+        .merge(forwardable_routes(state.clone()))
+        .merge(partition_routes(state.clone()))
+        .merge(local_routes())
+        .merge(metrics_routes(metrics_endpoint))
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
@@ -484,6 +458,45 @@ fn router(
     // axum rebuilds per request. Identity on already-finalized routes, so
     // both the plain and the TLS serve paths share the finalized form.
     merge_web_ui(router, web_ui).with_state(())
+}
+
+/// The routes that never need a primary: health, the login and refresh flows,
+/// node-local reads and the metadata floor.
+fn local_routes() -> Router<HttpState> {
+    Router::new()
+        .route(PING_PATH, get(ping))
+        .route(READY_PATH, get(ready))
+        .route("/users/login", post(login_user))
+        .route("/users/refresh-token", post(refresh_token))
+        .route(
+            "/personal-access-tokens/login",
+            post(login_with_personal_access_token),
+        )
+        .route("/stats", get(get_stats))
+        .route("/options/{scope}", get(describe_options))
+        .route("/snapshot", post(get_snapshot))
+        .route("/metadata/changes", get(get_metadata_changes))
+        .route("/cluster/metadata", get(get_cluster_metadata))
+        .route("/cluster/identity", get(get_cluster_identity))
+        .route(
+            forward::METADATA_FLOOR_PATH,
+            get(forward::answer_metadata_floor),
+        )
+        .route("/clients", get(get_clients))
+        .route("/clients/{client_id}", get(get_client))
+}
+
+/// The scrape route at `metrics_endpoint`, or no route when metrics are off.
+/// It is a local route: a scrape describes the serving node.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
+)]
+fn metrics_routes(metrics_endpoint: Option<&str>) -> Router<HttpState> {
+    match metrics_endpoint {
+        Some(endpoint) => Router::new().route(endpoint, get(handlers::get_metrics)),
+        None => Router::new(),
+    }
 }
 
 /// Every request of a partition runs on the primary of its partition group,
