@@ -29,8 +29,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::time::Instant;
 
-/// What refused a batch after the write retries ended. The batches that wait behind it fail
-/// without a request, because each refusal took up to a whole operation deadline.
+/// What refused a batch or left it unanswered after the write retries ended. The batches that
+/// wait behind it fail without a request, because each such write took up to a whole operation
+/// deadline.
 #[derive(Default)]
 pub(super) struct LastRefusals(Mutex<HashMap<Refused, Refusal>>);
 
@@ -58,7 +59,7 @@ impl ProducerCore {
     /// Sends a background batch that comes to its write without a partition. Once the write
     /// retries ended, the batch fails at once when its own partition refused an earlier one, and
     /// the batches of the other partitions are still written. The batches that the server places
-    /// are sent for one more operation deadline after the first refusal.
+    /// are sent for one more operation deadline after the first refusal or missing answer.
     pub(super) async fn send_unrouted(
         &self,
         stream: &Identifier,
@@ -68,9 +69,19 @@ impl ProducerCore {
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         if !self.retries_ended() {
-            return self
+            let sent = self
                 .send_until_settled(stream, topic, partitioning, chunk, messages)
                 .await;
+            if took_a_deadline(&sent)
+                && self.retries_ended()
+                && let Ok(refusable) = self.refusable_topic(stream, topic).await
+            {
+                let selected = (partitioning.kind == PartitioningKind::PartitionId)
+                    .then(|| explicit_partition(partitioning))
+                    .flatten();
+                self.last_refusals.add(&refusable, selected);
+            }
+            return sent;
         }
         with_binary_deadline(binary_operation_deadline(), async {
             let refusable = self.refusable_topic(stream, topic).await?;
@@ -81,13 +92,8 @@ impl ProducerCore {
             let sent = self
                 .send_until_settled(stream, topic, partitioning, chunk, messages)
                 .await;
-            if matches!(sent, Err(IggyError::TransientNotAccepted)) {
-                let mut from = Instant::now();
-                if selected.is_none() {
-                    // The server can pick another partition for the next batch.
-                    from += OPERATION_TIMEOUT;
-                }
-                self.last_refusals.add(&refusable, selected, from);
+            if took_a_deadline(&sent) {
+                self.last_refusals.add(&refusable, selected);
             }
             sent
         })
@@ -102,12 +108,10 @@ impl ProducerCore {
         let name = self
             .requested_topic(&Arc::new(stream.clone()), &Arc::new(topic.clone()))
             .await?;
-        Ok(match self.topic_orders.live_order(&name) {
-            Some(order) => Topic {
-                name: Destination::clone(&order),
-                order: Some(Arc::downgrade(&order)),
-            },
-            None => Topic { name, order: None },
+        let order = self.topic_orders.live_order(&name);
+        Ok(Topic {
+            name: order.as_deref().cloned().unwrap_or(name),
+            order: order.as_ref().map(Arc::downgrade),
         })
     }
 
@@ -132,7 +136,7 @@ impl ProducerCore {
                 Err(IggyError::FeatureUnavailable) => None,
                 Err(error) => {
                     if error == IggyError::TransientNotAccepted {
-                        self.last_refusals.add(refusable, None, Instant::now());
+                        self.last_refusals.add_from(refusable, None, Instant::now());
                     }
                     return Err(error);
                 }
@@ -145,9 +149,28 @@ impl ProducerCore {
     }
 }
 
+/// Whether a write failed in a way that the next one to its partition can repeat, after up to a
+/// whole operation deadline.
+const fn took_a_deadline(sent: &Result<SendMessagesResponse, IggyError>) -> bool {
+    matches!(
+        sent,
+        Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted)
+    )
+}
+
 impl LastRefusals {
+    /// Notes a write to `partition_id`, `None` when the server picked the partition.
+    fn add(&self, topic: &Topic, partition_id: Option<u32>) {
+        let mut from = Instant::now();
+        if partition_id.is_none() {
+            // The server can pick another partition for the next batch.
+            from += OPERATION_TIMEOUT;
+        }
+        self.add_from(topic, partition_id, from);
+    }
+
     /// Keeps an earlier refusal that still holds.
-    fn add(&self, topic: &Topic, partition_id: Option<u32>, from: Instant) {
+    fn add_from(&self, topic: &Topic, partition_id: Option<u32>, from: Instant) {
         let refused = Refused::of(topic, partition_id);
         let refusal = Refusal {
             from,

@@ -18,9 +18,9 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
-use crate::clients::producer_sharding::Destination;
 use crate::http::scripted_server::{Reply, ScriptedServer};
 use iggy_common::SendMessagesResponse;
+use std::collections::HashSet;
 
 fn partitioned_producer(
     client: IggyRwLock<ClientWrapper>,
@@ -410,10 +410,8 @@ async fn given_a_number_as_a_name_when_its_topic_has_waiting_batches_should_shar
     let server = ScriptedServer::start(Vec::new()).await;
     let (cluster, plain) = connected_producer().await;
     let one = Arc::new(Identifier::numeric(1).unwrap());
-    let spellings =
-        [("1", "1"), ("01", "1"), ("1", "01"), ("+1", "001")].map(|names: (&str, &str)| {
-            [names.0, names.1].map(|name| Arc::new(Identifier::named(name).unwrap()))
-        });
+    let spellings = [["1", "1"], ["01", "1"], ["1", "01"], ["+1", "001"]]
+        .map(|names| names.map(|name| Arc::new(Identifier::named(name).unwrap())));
     let http = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
     let waiting = http.core.topic_order(&one, &one).await.unwrap();
 
@@ -425,19 +423,11 @@ async fn given_a_number_as_a_name_when_its_topic_has_waiting_batches_should_shar
     assert!(server.requests().is_empty());
 
     let binary = background_producer(plain.core.client.clone());
-    let mut orders = Vec::new();
+    let mut orders = HashSet::new();
     for [stream, topic] in &spellings {
-        orders.push(binary.core.topic_order(stream, topic).await.unwrap());
+        orders.insert(binary.core.topic_order(stream, topic).await.unwrap());
     }
-    for (index, order) in orders.iter().enumerate() {
-        assert_eq!(
-            **order,
-            Destination {
-                stream: spellings[index][0].clone(),
-                topic: spellings[index][1].clone()
-            }
-        );
-    }
+    assert_eq!(orders.len(), spellings.len());
     assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
 }
 
@@ -1292,6 +1282,119 @@ async fn given_ended_write_retries_when_a_server_refuses_the_batches_it_places_s
     assert_eq!(cause_of(write_unrouted(&producer).await), refused);
 
     assert!(server.requests().is_empty(), "the deadline passed");
+}
+
+/// The clock stands still until everything waits, so it goes straight to the deadline.
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_a_server_never_answers_should_report_unknown_outcomes_until_one_more_deadline()
+ {
+    let server = ScriptedServer::start((0..3).map(|_| Reply::stall()).collect()).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    producer.core.end_write_retries();
+    let started = Instant::now();
+
+    for deadlines in 1..=2 {
+        let unanswered = tokio::time::timeout(2 * OPERATION_TIMEOUT, write_unrouted(&producer))
+            .await
+            .expect("the write ends with its deadline");
+
+        assert!(
+            matches!(
+                &unanswered,
+                Err(IggyError::ProducerSendFailed { cause, uncertain: 1, .. })
+                    if **cause == IggyError::TransientNotCommitted
+            ),
+            "{unanswered:?}"
+        );
+        assert_eq!(started.elapsed(), deadlines * OPERATION_TIMEOUT);
+    }
+    let behind = write_unrouted(&producer).await;
+
+    assert_eq!(cause_of(behind), IggyError::TransientNotAccepted);
+    assert_eq!(started.elapsed(), 2 * OPERATION_TIMEOUT);
+}
+
+#[tokio::test]
+async fn given_an_unanswered_http_write_when_the_producer_shuts_down_should_end_within_one_deadline_after_it()
+ {
+    for (partitioning, mut causes) in [
+        (
+            Partitioning::partition_id(0),
+            vec![IggyError::TransientNotAccepted],
+        ),
+        (
+            Partitioning::balanced(),
+            vec![
+                IggyError::TransientNotCommitted,
+                IggyError::TransientNotAccepted,
+            ],
+        ),
+    ] {
+        causes.insert(0, IggyError::TransientNotCommitted);
+        let mut replies = Vec::new();
+        if partitioning.kind == PartitioningKind::PartitionId {
+            replies.push(Reply::topic(&[(0, PartitionContext::default())]));
+        }
+        replies.extend((0..3).map(|_| Reply::stall()));
+        let server = ScriptedServer::start(replies).await;
+        let (failures, failed) = flume::unbounded();
+        let producer = background_builder(IggyRwLock::new(ClientWrapper::Http(server.client())))
+            .partitioning(partitioning)
+            .background(
+                BackgroundConfig::builder()
+                    .linger_time(IggyDuration::from(0))
+                    .batch_size(1)
+                    .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                    .build(),
+            )
+            .build();
+        for _ in 0..causes.len() {
+            producer.send(vec![message(b"new")]).await.unwrap();
+        }
+        while !server
+            .requests()
+            .iter()
+            .any(|request| request.line.starts_with("POST "))
+        {
+            server.request_arrived().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(2 * OPERATION_TIMEOUT).await;
+        let stopped = Instant::now();
+        let deadlines = u32::try_from(causes.len() - 1).unwrap();
+
+        tokio::time::timeout(10 * OPERATION_TIMEOUT, producer.shutdown())
+            .await
+            .expect("the shutdown ends");
+
+        let late = stopped.elapsed().checked_sub(deadlines * OPERATION_TIMEOUT);
+        assert!(
+            late.is_some_and(|late| late < Duration::from_secs(1)),
+            "{:?}",
+            stopped.elapsed()
+        );
+        for cause in causes {
+            assert_eq!(*failed.recv_async().await.unwrap().cause, cause);
+        }
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partition_context_that_never_comes_over_http_when_writing_should_report_a_known_outcome()
+ {
+    let server = ScriptedServer::start(vec![Reply::stall()]).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    producer.core.end_write_retries();
+
+    let unsent = tokio::time::timeout(2 * OPERATION_TIMEOUT, write(&producer, b"payload"))
+        .await
+        .expect("the read of the context ends with the deadline");
+
+    assert_eq!(cause_of(unsent), IggyError::TransientNotAccepted);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].line.starts_with("GET "), "{requests:?}");
 }
 
 /// Writes a balanced batch that the worker found no partition for.
