@@ -158,7 +158,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
-/// it answers, and the copy to `slow_copy` lets them run several times. The
+/// it answers, and the copy to `slow_copy` lets them run several times, and
+/// with `copies_queue` set each waits a while before it starts. The
 /// copy and the put to `queued` wait for their slot for good, and the copy
 /// to `endless` starts and never ends. Each read fails while `unreadable` is
 /// set, and gets no answer while `hung` is. A listing of the segments of the
@@ -176,6 +177,7 @@ struct Bucket {
     miscopied: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
+    copies_queue: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
     endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
@@ -419,6 +421,9 @@ impl Bucket {
             usize::from(self.copy_yields.get())
         };
         assert_eq!(*source, peer_source());
+        if self.copies_queue.get() {
+            yield_once().await;
+        }
         admits()?;
         if self.endless.borrow().as_deref() == Some(to) {
             return future::pending().await;

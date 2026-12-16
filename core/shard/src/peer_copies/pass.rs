@@ -864,7 +864,7 @@ impl CopyPass {
             return;
         }
         if let Some(peer) = peer
-            && let Err(error) = self.copy_missing(own, &*peer, outcome, scopes).await
+            && let Err(error) = self.copy_missing(own, &*peer, outcome, clock, scopes).await
         {
             outcome.error = Some(error);
         }
@@ -1180,6 +1180,7 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         outcome: &mut CopyPassOutcome,
+        clock: &PassClock,
         scopes: &PassScopes,
     ) -> Result<(), String> {
         let token = &scopes.token();
@@ -1227,7 +1228,7 @@ impl CopyPass {
             .map(|segment| async move {
                 let mut sent = false;
                 let result = self
-                    .copy_segment(own, peer, segment, &mut sent, halt, token)
+                    .copy_segment(own, peer, segment, &mut sent, clock, scopes)
                     .await;
                 (segment, sent, result)
             })
@@ -1319,8 +1320,8 @@ impl CopyPass {
         }
     }
 
-    /// Copy the `.index` and then the `.log` of `segment`, until `halt` is
-    /// set. `sent` is set once a copy of one of them was sent, so both of its
+    /// Copy the `.index` and then the `.log` of `segment`, until the pass
+    /// halts. `sent` is set once a copy of one of them was sent, so both of its
     /// keys may hold an object.
     async fn copy_segment(
         &self,
@@ -1328,9 +1329,10 @@ impl CopyPass {
         peer: &dyn PeerReads,
         segment: &ManifestSegment,
         sent: &mut bool,
-        halt: &Halt,
-        token: &TierScopeToken,
+        clock: &PassClock,
+        scopes: &PassScopes,
     ) -> Result<(), String> {
+        let halt = &scopes.halt;
         let index_key = self.peer_key(segment, SegmentObject::Index);
         // Under the halt, so a read that still queues then is not sent.
         let index_size = halt
@@ -1358,7 +1360,7 @@ impl CopyPass {
             };
             // A copy that fails may have stored its object.
             *sent = true;
-            self.copy_object(own, peer, &copied_key, &mut claim, halt, token)
+            self.copy_object(own, peer, &copied_key, &mut claim, clock, scopes)
                 .await?;
             self.progress.counts.borrow_mut().bytes += size;
         }
@@ -1375,9 +1377,11 @@ impl CopyPass {
         peer: &dyn PeerReads,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
-        halt: &Halt,
-        token: &TierScopeToken,
+        clock: &PassClock,
+        scopes: &PassScopes,
     ) -> Result<(), String> {
+        let halt = &scopes.halt;
+        let token = &scopes.token();
         let failed = |error| format!("copying {} failed: {error}", object.from);
         let fallback = match &self.server_side {
             ServerSideCopy::Skip(fallback) => *fallback,
@@ -1385,7 +1389,7 @@ impl CopyPass {
                 let answer = if claim.is_some() {
                     ProbeAnswer::Copy(None)
                 } else {
-                    halt.or_wait(side.probe.ask(self.now).map(Ok))
+                    halt.or_wait(side.probe.ask(clock.now()).map(Ok))
                         .await
                         .map_err(failed)?
                 };
@@ -1409,7 +1413,7 @@ impl CopyPass {
                             Some(fallback) => {
                                 if side.probe.refuse(
                                     fallback,
-                                    self.now,
+                                    clock.now(),
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
                                     self.progress.counts.borrow_mut().refused = Some(fallback);

@@ -390,3 +390,35 @@ fn given_a_log_that_copies_when_its_pass_is_cancelled_should_count_the_index_and
         assert_eq!(outcome.refused, refused);
     }
 }
+
+/// The store refuses a copy that waited for its slot since the pass started.
+#[test]
+fn given_a_copy_refused_long_after_its_pass_started_should_hold_the_refusal_from_then() {
+    let peer = peer_with(&[(0, 9)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copies_queue.set(true);
+    own.copy_error.set(Some(|| {
+        ObjectStoreError::Auth("403 AccessDenied".to_owned())
+    }));
+    let clock = Rc::new(TestClock::default());
+    let mut pass = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .copy_pass();
+    let started_at = pass.now;
+    pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none(), "the copy queues");
+
+    clock.pass(REMOVAL_CHECK_INTERVAL);
+    let outcome = run.now_or_never().expect("the pass ends");
+
+    assert_eq!(outcome.refused, Some(CopyFallback::Denied));
+    let retry_at = started_at
+        + u64::try_from((REMOVAL_CHECK_INTERVAL + SERVER_SIDE_COPY_RETRY).as_micros()).unwrap();
+    assert_eq!(probe.refusal(retry_at - 1), Some(CopyFallback::Denied));
+    assert_eq!(probe.refusal(retry_at), None);
+}
