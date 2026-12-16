@@ -21,6 +21,7 @@
     reason = "test code discards the results that it does not assert on and reuses names for each step"
 )]
 
+mod endings;
 mod halts;
 
 use std::cell::{Cell, RefCell};
@@ -158,10 +159,11 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy or join to `slow_copy` lets them run several
-/// times. The copy, join and put to `queued` wait for their slot for good.
-/// No read gets an answer while `unreadable` is set. It joins objects inside
-/// itself only with `joins` set, and fails each join with `join_error` when
-/// that is set.
+/// times. The copy, join and put to `queued` wait for their slot for good,
+/// and the copy to `endless` starts and never ends. Each read fails while
+/// `unreadable` is set, and gets no answer while `hung` is. It joins objects
+/// inside itself only with `joins` set, and fails each join with `join_error`
+/// when that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -176,11 +178,15 @@ struct Bucket {
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
+    endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
     /// The bodies of the puts that wait for their slot, which a queue keeps
     /// when nobody waits for the put any more.
     queued_bodies: RefCell<Vec<PutBody>>,
+    /// The scopes of the jobs that wait for their slot.
+    queued_scopes: RefCell<Vec<TierScopeToken>>,
     unreadable: Cell<bool>,
+    hung: Cell<bool>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -246,6 +252,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
         async move {
+            if self.hung.get() {
+                return future::pending().await;
+            }
             if self.unreadable.get() {
                 return Err(ObjectStoreError::Transport("no answer".to_owned()));
             }
@@ -264,10 +273,10 @@ impl PeerCopyStore for Bucket {
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            if self.queues(key) {
+            if self.queues(key, token) {
                 self.queued_bodies.borrow_mut().push(body);
                 return future::pending().await;
             }
@@ -294,10 +303,10 @@ impl PeerCopyStore for Bucket {
         &'a self,
         key: &'a str,
         body: PutBody,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            if self.queues(key) {
+            if self.queues(key, token) {
                 return future::pending().await;
             }
             if self
@@ -364,14 +373,14 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         _size: u64,
         admits: &'a PeerAdmits,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
             let in_flight = self.copies_in_flight.get() + 1;
             self.copies_in_flight.set(in_flight);
             self.most_copies_in_flight
                 .set(self.most_copies_in_flight.get().max(in_flight));
-            let copied = self.copy_inside(source, from, to, admits).await;
+            let copied = self.copy_inside(source, from, to, admits, token).await;
             self.copies_in_flight.set(self.copies_in_flight.get() - 1);
             copied
         }
@@ -385,10 +394,10 @@ impl PeerCopyStore for Bucket {
         len: u64,
         crc32c: u32,
         admits: &'a PeerAdmits,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            if self.queues(to) {
+            if self.queues(to, token) {
                 return future::pending().await;
             }
             admits()?;
@@ -428,9 +437,14 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
-    /// Whether the job that writes `key` waits for its slot for good.
-    fn queues(&self, key: &str) -> bool {
-        self.queued.borrow().as_deref() == Some(key)
+    /// Whether the job of `token` that writes `key` waits for its slot for
+    /// good.
+    fn queues(&self, key: &str, token: &TierScopeToken) -> bool {
+        let queues = self.queued.borrow().as_deref() == Some(key);
+        if queues {
+            self.queued_scopes.borrow_mut().push(token.clone());
+        }
+        queues
     }
 
     async fn copy_inside(
@@ -439,8 +453,9 @@ impl Bucket {
         from: &str,
         to: &str,
         admits: &PeerAdmits,
+        token: &TierScopeToken,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        if self.queues(to) {
+        if self.queues(to, token) {
             return future::pending().await;
         }
         let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
@@ -450,6 +465,9 @@ impl Bucket {
         };
         assert_eq!(*source, peer_source());
         admits()?;
+        if self.endless.borrow().as_deref() == Some(to) {
+            return future::pending().await;
+        }
         for _ in 0..yields {
             yield_once().await;
         }
@@ -1533,7 +1551,7 @@ struct WaitingPass {
     clock: Rc<TestClock>,
     progress: Rc<PassProgress>,
     run: LocalBoxFuture<'static, CopyPassOutcome>,
-    _scope: TierScope,
+    scope: TierScope,
 }
 
 impl WaitingPass {
@@ -1573,7 +1591,7 @@ impl WaitingPass {
             clock,
             progress,
             run,
-            _scope: scope,
+            scope,
         }
     }
 
@@ -1658,6 +1676,18 @@ fn given_a_copy_manifest_that_a_new_primary_reads_when_its_copies_wait_should_te
     assert!(progress.checked().is_some());
 }
 
+/// [`CopiedPartition::observe`] with what the copy lacks of both manifests.
+fn observe(
+    copy: &mut CopiedPartition,
+    wanted: &PartitionManifest,
+    committed: Option<&PartitionManifest>,
+    now: u64,
+    bound: Duration,
+) -> Vec<(u64, u64)> {
+    let lacking = copy.lacking(wanted, committed);
+    copy.observe(lacking, now, bound)
+}
+
 /// Polls read every segment from the peer's store before the first pass, so
 /// the copy that it reads takes none of them away.
 #[test]
@@ -1670,14 +1700,55 @@ fn given_a_first_pass_in_flight_when_its_copy_lacks_segments_should_leave_them_t
         progress: Rc::default(),
         first: true,
     });
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
+        []
+    );
     copy.installed = Some(manifest(None, &[(0, 9)]));
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
+        []
+    );
 
     assert_eq!(copy.read_from_peer(), [(10, 19)]);
 
     copy.running = None;
     assert_eq!(copy.read_from_peer(), []);
+}
+
+/// The primary read a merge of both segments that did not commit yet, so
+/// polls still ask for the two, and no pass copies them any more.
+#[test]
+fn given_a_merge_read_but_not_committed_when_the_copy_lacks_its_sources_should_leave_them_to_the_peer()
+ {
+    let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap();
+    let sources = manifest(None, &[(0, 9), (10, 19)]);
+    let merged = manifest(None, &[(0, 19)]);
+    for first in [true, false] {
+        let mut copy = CopiedPartition::of(&target());
+        copy.installed = Some(manifest(None, &[]));
+        copy.running = Some(RunningPass {
+            id: 1,
+            _scope: TierScope::new(),
+            progress: Rc::default(),
+            first,
+        });
+
+        let exposed = observe(&mut copy, &merged, Some(&sources), HOUR, COPY_STALL_BOUND);
+        assert_eq!(exposed, []);
+        let served = copy.read_from_peer();
+        let sources_lacked = [(0, 9), (0, 19), (10, 19)];
+        assert_eq!(served, if first { &sources_lacked[..] } else { &[] });
+
+        let later = HOUR + bound;
+        let exposed = observe(&mut copy, &merged, Some(&sources), later, COPY_STALL_BOUND);
+        assert_eq!(exposed, sources_lacked, "first pass: {first}");
+        assert_eq!(
+            observe(&mut copy, &merged, Some(&merged), later, COPY_STALL_BOUND),
+            []
+        );
+        assert_eq!(copy.read_from_peer(), [(0, 19)], "after the commit");
+    }
 }
 
 #[test]
@@ -1736,7 +1807,10 @@ fn given_revoked_writes_when_the_peer_publishes_a_new_segment_should_expose_it_a
     copy.installed = Some(manifest(None, &[(0, 9)]));
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
 
-    assert_eq!(copy.observe(&wanted, HOUR, Duration::ZERO), [(10, 19)]);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, Duration::ZERO),
+        [(10, 19)]
+    );
     assert_eq!(copy.exposed, BTreeSet::from([(10, 19)]));
 }
 
@@ -1762,17 +1836,20 @@ fn given_a_segment_whose_copy_keeps_failing_when_observed_past_the_bound_should_
     copy.installed = Some(manifest(None, &[(0, 9)]));
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
 
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
     assert_eq!(
-        copy.observe(&wanted, HOUR + bound - 1, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
         []
     );
     assert_eq!(
-        copy.observe(&wanted, HOUR + bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + bound - 1, COPY_STALL_BOUND),
+        []
+    );
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR + bound, COPY_STALL_BOUND),
         [(10, 19)]
     );
     assert_eq!(
-        copy.observe(&wanted, HOUR + 2 * bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + 2 * bound, COPY_STALL_BOUND),
         [],
         "counted once"
     );
@@ -1780,7 +1857,7 @@ fn given_a_segment_whose_copy_keeps_failing_when_observed_past_the_bound_should_
 
     copy.installed = Some(wanted.clone());
     assert_eq!(
-        copy.observe(&wanted, HOUR + 3 * bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + 3 * bound, COPY_STALL_BOUND),
         []
     );
     assert!(
@@ -1798,15 +1875,13 @@ fn given_a_manifest_read_and_a_newer_one_committed_when_choosing_the_source_shou
     let newer = manifest(None, &[(0, 9), (10, 19)]);
 
     copy.read = Some(newer.clone());
-    assert_eq!(
-        copy.source(Some(&older)),
-        Some(&newer),
-        "read, not committed yet"
-    );
+    copy.forget_passed_read(Some(&older));
+    assert_eq!(copy.read, Some(newer.clone()), "read, not committed yet");
+    copy.forget_passed_read(None);
+    assert_eq!(copy.read, Some(newer.clone()));
     copy.read = Some(older);
-    assert_eq!(copy.source(Some(&newer)), Some(&newer));
-    copy.read = None;
-    assert_eq!(copy.source(None), None);
+    copy.forget_passed_read(Some(&newer));
+    assert_eq!(copy.read, None);
 }
 
 fn server_side_bucket(peer: &Rc<MemoryStore>) -> Bucket {
@@ -2114,7 +2189,7 @@ fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the
 }
 
 #[test]
-fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_delete_it_and_list_nothing_until_a_retry_matches()
+fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_queue_it_and_list_nothing_until_a_retry_matches()
  {
     let peer = peer_with(&[(0, 9)]);
     let own = server_side_bucket(&peer);
@@ -2130,8 +2205,7 @@ fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_delete_it
         "{failed:?}"
     );
     assert_eq!(failed.refused, None, "a retry may copy it right");
-    assert_eq!(own.deletes.borrow().as_slice(), std::slice::from_ref(&log));
-    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+    assert_eq!(*own.deletes.borrow(), Vec::<String>::new());
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
     assert!(failed.pending.iter().any(|pending| pending.key == log));
 
@@ -2387,7 +2461,8 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         .copy_pass()
     };
     let peer_objects = || Some(unheld(Rc::clone(&peer)));
-    let token = TierScope::new().token();
+    let scope = TierScope::new();
+    let token = scope.token();
 
     let (first, second) = block_on(future::join(
         pass().run(&first_own, peer_objects(), &token),

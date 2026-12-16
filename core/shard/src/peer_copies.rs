@@ -246,8 +246,9 @@ struct CopiedPartition {
     running: Option<RunningPass>,
     /// A newer manifest came while a pass ran: run another once it ends.
     again: bool,
-    /// Since when, in microseconds since the Unix epoch, each wanted
-    /// segment the copy lacks has waited, by first and last offset.
+    /// Since when, in microseconds since the Unix epoch, each wanted or
+    /// committed segment the copy lacks has waited, by first and last
+    /// offset.
     waiting: BTreeMap<(u64, u64), u64>,
     /// The segments that waited past [`COPY_STALL_BOUND`], which polls read
     /// from the peer's store.
@@ -271,7 +272,7 @@ impl PeerCopies {
             return;
         }
         for copy in self.partitions.borrow_mut().values_mut() {
-            copy.running = None;
+            copy.end_pass();
             copy.again = false;
             copy.held = None;
             copy.pending.clear();
@@ -297,17 +298,16 @@ impl CopiedPartition {
         }
     }
 
-    /// The manifest the copy follows: the newest one read, unless the
-    /// committed one went past it.
-    fn source<'a>(
-        &'a self,
-        committed: Option<&'a PartitionManifest>,
-    ) -> Option<&'a PartitionManifest> {
-        let newer = |manifest: &PartitionManifest| (manifest.trim_point, manifest.floor);
-        match (self.read.as_ref(), committed) {
-            (Some(read), Some(committed)) if newer(committed) > newer(read) => Some(committed),
-            (Some(read), _) => Some(read),
-            (None, committed) => committed,
+    /// Follow the committed manifest once it went past the newest one read.
+    fn forget_passed_read(&mut self, committed: Option<&PartitionManifest>) {
+        let reach = |manifest: &PartitionManifest| (manifest.trim_point, manifest.floor);
+        let passed = self
+            .read
+            .as_ref()
+            .zip(committed)
+            .is_some_and(|(read, committed)| reach(committed) > reach(read));
+        if passed {
+            self.read = None;
         }
     }
 
@@ -337,6 +337,15 @@ impl CopiedPartition {
         }
     }
 
+    /// Keep what the pass in flight told the shard, whose frame may still
+    /// wait, and cancel what is left of the pass.
+    fn end_pass(&mut self) {
+        self.install_newest();
+        if let Some(pass) = self.running.take() {
+            self.removal_checked_at = self.removal_checked_at.max(pass.progress.checked());
+        }
+    }
+
     /// The segments the copy lacks that polls read from the peer's store:
     /// the ones that waited too long, and all of them while the first pass
     /// runs, as before it started.
@@ -359,22 +368,35 @@ impl CopiedPartition {
         true
     }
 
-    /// Note at `now` which segments of `wanted` the copy lacks, and expose
-    /// the ones that waited past `bound`. Returns the ones exposed by this
-    /// call.
-    fn observe(
-        &mut self,
+    /// The segments, by first and last offset, of `wanted` and of `committed`
+    /// that the copy lacks. Polls ask for the committed ones, also for one
+    /// that `wanted` merged into another before the merge committed.
+    fn lacking(
+        &self,
         wanted: &PartitionManifest,
-        now: u64,
-        bound: Duration,
-    ) -> Vec<(u64, u64)> {
+        committed: Option<&PartitionManifest>,
+    ) -> BTreeSet<(u64, u64)> {
         let held = self
             .installed
             .as_ref()
             .map_or(&[][..], |installed| &installed.segments[..]);
-        let lacking: BTreeSet<(u64, u64)> = pass::lacking(&wanted.segments, held)
+        [Some(wanted), committed]
+            .into_iter()
+            .flatten()
+            .flat_map(|manifest| pass::lacking(&manifest.segments, held))
             .map(|segment| (segment.start_offset, segment.end_offset))
-            .collect();
+            .collect()
+    }
+
+    /// Note at `now` that the copy lacks the segments `lacking`, and expose
+    /// the ones that waited past `bound`. Returns the ones exposed by this
+    /// call.
+    fn observe(
+        &mut self,
+        lacking: BTreeSet<(u64, u64)>,
+        now: u64,
+        bound: Duration,
+    ) -> Vec<(u64, u64)> {
         self.waiting.retain(|segment, _| lacking.contains(segment));
         self.exposed.retain(|segment| lacking.contains(segment));
         self.failing.retain(|segment, _| lacking.contains(segment));
@@ -816,21 +838,6 @@ where
         start: bool,
     ) -> Option<StartedCopy> {
         let partitions = self.plane.partitions();
-        let (wanted, committed) = {
-            let partition = partitions
-                .get_by_ns(&namespace)
-                .filter(|partition| partition.created_revision() == copy.created_revision)?;
-            let committed = partition.committed_peer_manifest();
-            let source = copy.source(committed).cloned();
-            if source.as_ref() != copy.read.as_ref() {
-                copy.read = None;
-            }
-            (
-                partition.peer_copy_wanted(source.as_ref())?,
-                committed.cloned(),
-            )
-        };
-        copy.install_newest();
         // Without writes no pass copies what the copy lacks, so polls read
         // it from the peer's store at once.
         let bound = if self.peer_copy_store().is_some() {
@@ -839,7 +846,17 @@ where
             Duration::ZERO
         };
         let behind_before = copy.waiting.len();
-        let newly_exposed = copy.observe(&wanted, now.as_micros(), bound);
+        let newly_exposed = {
+            let partition = partitions
+                .get_by_ns(&namespace)
+                .filter(|partition| partition.created_revision() == copy.created_revision)?;
+            let committed = partition.committed_peer_manifest();
+            copy.forget_passed_read(committed);
+            copy.install_newest();
+            let wanted = partition.peer_copy_wanted(copy.read.as_ref())?;
+            let lacking = copy.lacking(wanted, committed);
+            copy.observe(lacking, now.as_micros(), bound)
+        };
         self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
         for (start_offset, end_offset) in newly_exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);
@@ -874,25 +891,30 @@ where
         if !start {
             return None;
         }
-        self.start_peer_copy(namespace, copy, wanted, committed, now)
+        self.start_peer_copy(namespace, copy, now)
     }
 
-    /// The pass to start on `copy` at `now`, toward `wanted` from
-    /// `committed`, if one may start: none runs, and the node may write to
-    /// its store. With a pass running, the next one starts once it ends.
+    /// The pass to start on `copy` at `now`, if one may start: none runs,
+    /// and the node may write to its store and does not stop. With a pass
+    /// running, the next one starts once it ends.
     fn start_peer_copy(
         &self,
         namespace: IggyNamespace,
         copy: &mut CopiedPartition,
-        wanted: PartitionManifest,
-        committed: Option<PartitionManifest>,
         now: IggyTimestamp,
     ) -> Option<StartedCopy> {
         if copy.running.is_some() {
             copy.again = true;
             return None;
         }
+        // The exit of the process would cut its requests.
+        if self.shutting_down.get() {
+            return None;
+        }
         let store = self.peer_copy_store()?;
+        let partition = self.plane.partitions().get_by_ns(&namespace)?;
+        let wanted = partition.peer_copy_wanted(copy.read.as_ref())?.clone();
+        let committed = partition.committed_peer_manifest().cloned();
         let copy_root = store.layout().peer_copy_root(&copy.origin).ok()?;
         let peer = self.peer_stores();
         let peer = peer.get(&copy.origin)?;
@@ -1048,8 +1070,7 @@ where
             }) else {
                 return;
             };
-            // Cancels the jobs of a pass that stopped early.
-            copy.running = None;
+            copy.end_pass();
             let outcome = finished.outcome;
             self.metrics.record_peer_copy(
                 &copy.origin,

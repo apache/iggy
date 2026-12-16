@@ -712,6 +712,8 @@ enum Stopped {
     /// No read of the marker succeeded for [`super::REMOVAL_CHECK_BOUND`], so
     /// a removal may have started and ended since.
     Unchecked,
+    /// The shard cancelled the pass.
+    Cancelled,
 }
 
 /// The time of a pass, in microseconds since the Unix epoch: the one it
@@ -729,8 +731,11 @@ impl PassClock<'_> {
     }
 
     async fn sleep_until(&self, at: u64) {
-        let left = Duration::from_micros(at.saturating_sub(self.now()));
-        self.runtime.sleep(left).await;
+        let left = at.saturating_sub(self.now());
+        // A timer that is due already may still let other work run first.
+        if left > 0 {
+            self.runtime.sleep(Duration::from_micros(left)).await;
+        }
     }
 }
 
@@ -827,11 +832,19 @@ impl CopyPass {
         }
         outcome.held = Some(held);
         let stopped = {
-            let watch = pin!(self.watch_removal(own, &clock, token));
-            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, token));
-            match future::select(watch, changes).await {
-                Either::Left((stopped, _)) => Some(stopped),
-                Either::Right(((), _)) => None,
+            // Dropped with the pass, so no job of a pass that stopped early
+            // starts or goes on after it.
+            let scope = TierScope::new();
+            let jobs = scope.token();
+            let watch = pin!(self.watch_removal(own, &clock, &jobs));
+            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, &jobs));
+            match token
+                .run_until_cancelled(future::select(watch, changes))
+                .await
+            {
+                Ok(Either::Left((stopped, _))) => Some(stopped),
+                Ok(Either::Right(((), _))) => None,
+                Err(_) => Some(Stopped::Cancelled),
             }
         };
         outcome.removal_checked_at = self.progress.checked().or(self.removal_checked_at);
@@ -844,6 +857,10 @@ impl CopyPass {
                      reads the copy again"
                         .to_owned(),
                 );
+            }
+            Some(Stopped::Cancelled) => {
+                outcome.held = None;
+                outcome.error = Some("the pass was cancelled".to_owned());
             }
             None => {}
         }
@@ -965,7 +982,8 @@ impl CopyPass {
     }
 
     /// Read the removal marker every [`super::REMOVAL_CHECK_INTERVAL`],
-    /// until the pass must stop.
+    /// until the pass must stop. A read without an answer holds the pass no
+    /// longer than [`super::REMOVAL_CHECK_BOUND`] after the last one.
     async fn watch_removal(
         &self,
         own: &dyn PeerCopyStore,
@@ -979,21 +997,24 @@ impl CopyPass {
             .unwrap_or(self.now);
         let mut asked_at = checked_at;
         loop {
+            let deadline = checked_at.saturating_add(micros(super::REMOVAL_CHECK_BOUND));
             let due = asked_at.saturating_add(micros(super::REMOVAL_CHECK_INTERVAL));
-            clock.sleep_until(due).await;
+            clock.sleep_until(due.min(deadline)).await;
             asked_at = clock.now();
-            let read = self.holds_marker(own, token).await;
-            let unchecked = clock.now().saturating_sub(checked_at);
-            match read {
-                Ok(true) => return Stopped::Removal,
-                _ if unchecked >= micros(super::REMOVAL_CHECK_BOUND) => return Stopped::Unchecked,
-                Ok(false) => {
-                    checked_at = asked_at;
-                    self.progress.checked.set(Some(asked_at));
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "reading the removal marker of a copy failed");
-                }
+            let read = pin!(self.holds_marker(own, token));
+            let lapses = pin!(clock.sleep_until(deadline));
+            match future::select(read, lapses).await {
+                Either::Left((Ok(true), _)) => return Stopped::Removal,
+                Either::Left((read, _)) if clock.now() < deadline => match read {
+                    Ok(_) => {
+                        checked_at = asked_at;
+                        self.progress.checked.set(Some(asked_at));
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "reading the removal marker of a copy failed");
+                    }
+                },
+                Either::Left(_) | Either::Right(_) => return Stopped::Unchecked,
             }
         }
     }
@@ -1462,17 +1483,14 @@ impl CopyPass {
         objects: FromPeer,
         copied: &mut CopiedSegment,
     ) -> Result<(), String> {
-        let Reach {
-            peer, halt, token, ..
-        } = reach;
+        let Reach { peer, halt, .. } = reach;
         let index = if objects == FromPeer::Log {
             None
         } else {
             let index_key = self.peer_key(segment, SegmentObject::Index);
-            // Inside the wait, so a halted pass sends no request.
-            let asked = async { peer.size(&index_key, token).await };
+            // Under the halt, so a read that still queues then is not sent.
             let index_size = halt
-                .or_wait(asked)
+                .or_wait(peer.size(&index_key, &halt.token()))
                 .await
                 .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
             Some((SegmentObject::Index, index_size, None))
@@ -1615,25 +1633,12 @@ impl CopyPass {
             Some(stored) if stored == expected => Ok(None),
             // The streamed put that follows replaces the copy.
             None => Ok(Some(CopyFallback::NoChecksum)),
-            Some(stored) => {
-                // Not listed, so no poll reads it, but nothing may keep it.
-                // Once the pass halted, another primary may have stored and
-                // listed the key since.
-                let discarded = if halt.is_set() {
-                    Err(halted())
-                } else {
-                    own.delete(std::slice::from_ref(&object.to.to_owned()), token)
-                        .await
-                };
-                Err(format!(
-                    "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not \
-                     {expected:#010x}{}",
-                    object.from,
-                    discarded.err().map_or_else(String::new, |error| format!(
-                        "; deleting it failed: {error}"
-                    ))
-                ))
-            }
+            // Not deleted here: the delete could run after another primary
+            // listed the key. The key waits for `delete_due` instead.
+            Some(stored) => Err(format!(
+                "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not {expected:#010x}",
+                object.from
+            )),
         }
     }
 
@@ -1889,9 +1894,14 @@ impl Halt {
         self.0.is_cancelled()
     }
 
+    /// The scope of jobs that the halt cancels.
+    fn token(&self) -> TierScopeToken {
+        self.0.token()
+    }
+
     /// A gate that also asks `admits`.
     fn gate(&self, admits: Option<&PeerAdmits>) -> JobGate {
-        let halt = self.0.token();
+        let halt = self.token();
         let admits = admits.map(Rc::clone);
         let started = Rc::new(Cell::new(false));
         let starts = Rc::clone(&started);
@@ -1914,8 +1924,7 @@ impl Halt {
         &self,
         wait: impl Future<Output = Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
-        self.0
-            .token()
+        self.token()
             .run_until_cancelled(wait)
             .await
             .unwrap_or_else(|_| Err(halted()))
@@ -1928,7 +1937,7 @@ impl Halt {
         gate: &JobGate,
         job: LocalBoxFuture<'_, Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
-        match future::select(self.0.token().cancelled(), job).await {
+        match future::select(self.token().cancelled(), job).await {
             Either::Left(((), job)) if gate.started.get() => job.await,
             Either::Left(_) => Err(halted()),
             Either::Right((output, _)) => output,

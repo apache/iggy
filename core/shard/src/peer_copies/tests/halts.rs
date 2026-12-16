@@ -316,3 +316,63 @@ async fn given_a_put_that_queued_when_its_gate_closes_before_it_starts_should_st
     assert!(matches!(put.await, Err(ObjectStoreError::Unavailable(_))));
     assert_eq!(own.get("object", &token).await.unwrap(), None);
 }
+
+/// The peer's objects, the size of one of which waits for its slot.
+struct QueuedSize {
+    peer: Rc<MemoryStore>,
+    queued: String,
+    scope: RefCell<Option<TierScopeToken>>,
+}
+
+impl PeerReads for QueuedSize {
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        if key == self.queued {
+            *self.scope.borrow_mut() = Some(token.clone());
+            return future::pending().boxed_local();
+        }
+        size_of(&*self.peer, key)
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        unreachable!("the store copies inside itself")
+    }
+}
+
+/// The version of the first segment fails while the size of the second one
+/// queues and the copy of the third one runs, which the pass waits for.
+#[test]
+fn given_a_size_that_queues_when_its_pass_halts_should_cancel_it_while_a_copy_runs_on() {
+    let listed = [(0, 9), (10, 19), (20, 29)];
+    let peer = peer_with(&listed);
+    let own = server_side_bucket(&peer);
+    *own.endless.borrow_mut() = Some(key(&copy_root(), 20, 29, SegmentObject::Index));
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+    let reads = Rc::new(QueuedSize {
+        peer: Rc::clone(&peer),
+        queued: key(&peer_root(), 10, 19, SegmentObject::Index),
+        scope: RefCell::default(),
+    });
+    let pass = Pass {
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &listed))
+    }
+    .copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+    let mut run = pass
+        .run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &token)
+        .boxed_local();
+
+    let ended = (0..64).any(|_| run.as_mut().now_or_never().is_some());
+
+    assert!(!ended, "the pass waits for the copy that runs");
+    let queued = reads.scope.take().expect("the size queued");
+    assert!(queued.is_cancelled(), "the queued read would still be sent");
+}
