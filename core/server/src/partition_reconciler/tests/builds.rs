@@ -267,6 +267,53 @@ async fn given_a_removed_boot_load_when_ids_return_next_pass_should_not_adopt_un
 }
 
 #[compio::test]
+async fn given_reused_ids_when_the_marker_read_fails_should_keep_the_queued_revision() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+    let ns = loads[0].ns;
+    let revision = loads[0].checked.metadata.created_revision;
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    let mut counters = PassCounters::default();
+    Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
+    std::fs::write(&marker, []).unwrap();
+    let mut next = Vec::new();
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut next
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(next.is_empty());
+    assert_eq!(ctx.unbuilt_owned.borrow()[&ns], Some(revision));
+    assert!(marker.exists());
+
+    std::fs::remove_file(marker).unwrap();
+    ctx.record_success(ns, FailureCause::Add);
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut next
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(next.is_empty());
+    assert!(!Path::new(&directory).exists());
+}
+
+#[compio::test]
 async fn given_a_sleeping_copy_when_checking_its_history_should_wake_only_to_record_it() {
     let tmp = TempDir::new().expect("data directory");
     let config = test_config(&tmp);

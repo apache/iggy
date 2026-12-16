@@ -2003,10 +2003,10 @@ async fn build_target(
     let created_revision = checked.metadata.created_revision;
     let queued = ctx.unbuilt_owned.borrow().get(&ns).copied().flatten();
     let superseded = queued.is_some_and(|revision| revision != created_revision);
-    let unmarked = prior_life_on_disk
+    let defer = prior_life_on_disk
         && (created_revision != epoch || superseded)
-        && tear_down_unmarked(ctx, ns, &partition_dir, counters).await;
-    if created_revision != epoch || unmarked {
+        && defer_replacement(ctx, ns, epoch, &partition_dir, counters).await;
+    if created_revision != epoch || defer {
         trace!(
             shard = shard_id,
             ns_raw = ns.inner(),
@@ -2071,18 +2071,31 @@ async fn build_target(
 
 /// The loader checks marked files against the committed revision. It would
 /// adopt unmarked files from an older server as the replacement's data.
-/// Leave unreadable markers for the loader to handle.
-async fn tear_down_unmarked(
+async fn defer_replacement(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
+    previous_revision: u64,
     directory: &str,
     counters: &mut PassCounters,
 ) -> bool {
-    if matches!(read_created_revision(directory).await, Ok(None)) {
-        tear_down_owned_partition(ctx, ns, counters).await;
-        return true;
+    match read_created_revision(directory).await {
+        Ok(Some(_)) => return false,
+        Ok(None) => tear_down_owned_partition(ctx, ns, counters).await,
+        Err(error) => {
+            // A retry can find no marker. Keep the prior incarnation until
+            // the loader can prove the files belong to the replacement.
+            let _: &mut u64 = ctx
+                .unbuilt_owned
+                .borrow_mut()
+                .entry(ns)
+                .or_default()
+                .get_or_insert(previous_revision);
+            ctx.record_failure(ns, FailureCause::Add, Instant::now());
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            error!(namespace_raw = ns.inner(), %error, "Cannot read the partition revision. Deferring the replacement.");
+        }
     }
-    false
+    true
 }
 
 struct BootLoad {
@@ -2102,7 +2115,7 @@ async fn load_boot_copies(
 ) {
     enum Change {
         Removed,
-        Recreated(IggyNamespace),
+        Recreated(IggyNamespace, u64),
     }
 
     let width = ctx
@@ -2115,7 +2128,10 @@ async fn load_boot_copies(
             // A delete or a move can commit while earlier copies load.
             let target = committed_target(ctx, load.ns).ok_or(Change::Removed)?;
             if target.created_revision != load.checked.metadata.created_revision {
-                return Err(Change::Recreated(load.ns));
+                return Err(Change::Recreated(
+                    load.ns,
+                    load.checked.metadata.created_revision,
+                ));
             }
             let built = load.checked.load(ctx, dates, load.ns).await;
             Ok((load, built))
@@ -2126,13 +2142,13 @@ async fn load_boot_copies(
             Ok(loaded) => loaded,
             Err(change) => {
                 counters.deferred += 1;
-                if let Change::Recreated(ns) = change {
+                if let Change::Recreated(ns, revision) = change {
                     let directory = ctx.config.get_partition_path(
                         ns.stream_id(),
                         ns.topic_id(),
                         ns.partition_id(),
                     );
-                    let _: bool = tear_down_unmarked(ctx, ns, &directory, counters).await;
+                    let _: bool = defer_replacement(ctx, ns, revision, &directory, counters).await;
                 }
                 continue;
             }
