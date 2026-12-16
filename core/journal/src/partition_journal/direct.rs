@@ -16,18 +16,20 @@
 // under the License.
 
 use std::cell::Cell;
+use std::hash::Hasher;
 use std::io;
 
-use compio::runtime::Runtime;
+use iggy_binary_protocol::batch::BatchVerifier;
 use server_common::disk_io::{BLOCK_SIZE, ByteBudget, covering_extent};
 use server_common::iobuf::{Frozen, Owned};
-use server_common::yield_to_reactor;
+use server_common::send_messages::{BatchRef, decode_prepare_slice, decode_prepare_slice_trusted};
+use twox_hash::XxHash3_64;
 
-use crate::durable_storage::DurableFile;
+use super::invalid;
+use crate::durable_storage::{DIRECT_BYTES_PER_TURN, DurableFile, yield_direct_io};
 
 /// Maximum in-flight segment append bytes per shard. A larger run goes alone.
 pub const APPEND_EXTENT_BYTES_MAX: u64 = 64 * 1024 * 1024;
-const COPY_BYTES_PER_TURN: usize = 1024 * 1024;
 
 thread_local! {
     static EXTENTS: ByteBudget = ByteBudget::new(APPEND_EXTENT_BYTES_MAX);
@@ -108,15 +110,13 @@ impl Tail {
             extent.extend_from_slice(prefix);
             self.carry = Some(carry);
         }
-        let mut room = COPY_BYTES_PER_TURN;
+        let mut room = DIRECT_BYTES_PER_TURN;
         for body in bodies {
             let mut remaining = body.as_slice();
             while !remaining.is_empty() {
                 if room == 0 {
-                    if Runtime::try_current().is_some() {
-                        yield_to_reactor().await;
-                    }
-                    room = COPY_BYTES_PER_TURN;
+                    yield_direct_io().await;
+                    room = DIRECT_BYTES_PER_TURN;
                 }
                 let (piece, rest) = remaining.split_at(room.min(remaining.len()));
                 extent.extend_from_slice(piece);
@@ -173,4 +173,36 @@ impl Tail {
         self.sealed = true;
         Ok(())
     }
+}
+
+pub(super) async fn checksum(bytes: &[u8], direct: bool) -> u64 {
+    if !direct || bytes.len() <= DIRECT_BYTES_PER_TURN {
+        return XxHash3_64::oneshot(bytes);
+    }
+    let mut hasher = XxHash3_64::new();
+    for (index, chunk) in bytes.chunks(DIRECT_BYTES_PER_TURN).enumerate() {
+        if index != 0 {
+            yield_direct_io().await;
+        }
+        hasher.write(chunk);
+    }
+    hasher.finish()
+}
+
+pub(super) async fn verify_messages(bytes: &[u8], direct: bool) -> io::Result<()> {
+    let mismatch = || invalid("referenced segment message checksum mismatch");
+    if !direct || bytes.len() <= DIRECT_BYTES_PER_TURN {
+        let _: BatchRef<'_> = decode_prepare_slice(bytes).map_err(|_| mismatch())?;
+        return Ok(());
+    }
+    let batch = decode_prepare_slice_trusted(bytes).map_err(|_| mismatch())?;
+    let mut verifier = BatchVerifier::new(&batch.header, batch.blob());
+    for end in (DIRECT_BYTES_PER_TURN..batch.blob().len()).step_by(DIRECT_BYTES_PER_TURN) {
+        verifier.verify_until(end).map_err(|_| mismatch())?;
+        yield_direct_io().await;
+    }
+    if verifier.finish() != Ok(batch.header.batch_checksum) {
+        return Err(mismatch());
+    }
+    Ok(())
 }

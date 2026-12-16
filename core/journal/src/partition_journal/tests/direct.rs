@@ -19,6 +19,10 @@ use super::*;
 #[cfg(target_os = "linux")]
 use nix::libc;
 use server_common::disk_io::{BLOCK_SIZE, DiskIo, direct_test_supported};
+use server_common::send_messages::{
+    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+};
+use server_common::sharding::IggyNamespace;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
@@ -104,6 +108,98 @@ async fn given_a_positioned_direct_rewrite_when_crossing_blocks_should_keep_both
         assert_eq!(file.length().await.unwrap(), expected.len() as u64);
         assert_eq!(file.read(0, expected.len()).await.unwrap(), expected);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_unaligned_inline_bodies_when_migrating_should_restore_the_tail_reservation() {
+    const MAX_SIZE: u64 = 1024 * 1024;
+    const BODY: usize = 512;
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await
+        || !supports_preallocation(partition.path(), MAX_SIZE).unwrap()
+    {
+        return;
+    }
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open_with_options(
+        &directory,
+        42,
+        7,
+        DiskStorage::new(DiskIo::Direct),
+        WalOpenOptions {
+            preallocate_segments: true,
+            ..WalOpenOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY);
+    let second = segment_prepare(2, first.header().checksum, 1, BODY);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), MAX_SIZE, None)
+        .await
+        .unwrap();
+    let metadata = std::fs::metadata(partition.path().join("00000000000000000000.log")).unwrap();
+    assert_eq!(metadata.len(), (2 * BODY) as u64);
+    assert!(metadata.blocks() * segment_durability::FILE_BLOCK_BYTES >= MAX_SIZE);
+}
+
+#[compio::test]
+async fn given_large_unaligned_bodies_when_reloading_direct_should_yield_and_check_the_last_byte() {
+    const SIZE: usize = 2 * DIRECT_BYTES_PER_TURN + 17;
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await {
+        return;
+    }
+    let directory = partition.path().join("prepares-7");
+    let storage = DiskStorage::new(DiskIo::Direct);
+    let mut journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * SIZE) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, SIZE);
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader::default(),
+        payload: vec![7; SIZE].into(),
+        user_headers: None,
+    });
+    let mut batch =
+        SendMessagesOwned::from_messages(IggyNamespace::new(0, 0, 0), &messages).unwrap();
+    batch.header.base_offset = 1;
+    batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
+    let size = size_of::<PrepareHeader>() + batch.header.total_size();
+    let mut second = sized_prepare(2, first.header().checksum, size);
+    let (header, body) = second
+        .as_mut_slice()
+        .split_at_mut(size_of::<PrepareHeader>());
+    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(header);
+    header.checksum_body = 0;
+    header.checksum = header.identity_checksum();
+    batch.header.encode_into(body);
+    body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    drop(journal);
+    let reopened = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
+        .await
+        .unwrap();
+    let recovered = reopened.prepares().await.unwrap();
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+    *second.as_mut_slice().last_mut().unwrap() ^= 1;
+    let mut check = Box::pin(super::super::direct::verify_messages(
+        second.as_slice(),
+        true,
+    ));
+    assert!(futures::poll!(check.as_mut()).is_pending());
+    assert_eq!(check.await.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
 #[compio::test]

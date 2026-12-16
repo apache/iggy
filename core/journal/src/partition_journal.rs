@@ -32,11 +32,13 @@ use server_common::{
     DISK_USAGE, Message,
     fatal::NoteDescriptorExhaustion,
     iobuf::{Frozen, Owned},
-    send_messages::{BatchRef, decode_prepare_slice},
 };
 use twox_hash::XxHash3_64;
 
-use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+use crate::durable_storage::{
+    DIRECT_BYTES_PER_TURN, DiskStorage, DurableFile, DurableStorage, OpenMode, read_direct_tail,
+    yield_direct_io,
+};
 use crate::write_back::WalWriteBack;
 
 mod direct;
@@ -457,13 +459,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 lost_publication,
             )
             .await?;
-        journal.recover_segment_files().await?;
+        let kept_from = kept_tail.then_some(state.length);
+        journal.recover_segment_files(kept_from).await?;
         if kept_tail {
             journal.unlink_name_kept_tail_passed(state).await?;
             journal.sync_kept_tail(state.length).await?;
         }
-        journal.reserve_recovered_tail().await;
         journal.migrate_segment_prepares().await?;
+        journal.reserve_recovered_tail().await;
         Ok(journal)
     }
 
@@ -1471,7 +1474,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let mut position = self.state.length;
         let discarded = loop {
             if position >= limit {
-                break None;
+                break (position < file_length).then(|| "partial or excess WAL record".to_owned());
             }
             let (prepare, entry, mut state) = match self
                 .verify_tail_record(position, limit, previous, checksum, reader)
@@ -1515,7 +1518,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 group = self.state.group,
                 incarnation = self.state.incarnation,
                 head = self.state.head,
-                discarded_bytes = limit - position,
+                discarded_bytes = file_length - position,
                 reason,
                 "discarding unpublished partition WAL records"
             );
@@ -1716,9 +1719,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 &payload[..size_of::<PrepareHeader>()],
             )
             .map_err(|_| invalid("invalid referenced prepare header"))?;
-            let mut prepare = Owned::zeroed(header.size as usize);
-            prepare.as_mut_slice()[..size_of::<PrepareHeader>()]
-                .copy_from_slice(&payload[..size_of::<PrepareHeader>()]);
             let key = (reference.generation, reference.start_offset);
             let segment = match reader {
                 Some(current) if current.key == key => current,
@@ -1730,7 +1730,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     reader.insert(SegmentReader::new(key, file))
                 }
             };
-            buffer = segment.read_body(reference.position, prepare).await?;
+            buffer = segment.read_body(reference.position, header).await?;
+        } else if self.file.is_direct() && frame_length > DIRECT_BYTES_PER_TURN {
+            for start in (0..frame_length).step_by(DIRECT_BYTES_PER_TURN) {
+                if start != 0 {
+                    yield_direct_io().await;
+                }
+                let end = (start + DIRECT_BYTES_PER_TURN).min(frame_length);
+                buffer
+                    .as_mut_slice()
+                    .copy_within(RECORD_PREFIX + start..RECORD_PREFIX + end, start);
+            }
+            buffer.truncate(frame_length);
         } else {
             buffer
                 .as_mut_slice()
@@ -1750,9 +1761,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             && ((header.checksum != 0 && header.identity_checksum() != header.checksum)
                 || (header.checksum_body != 0
                     && header.checksum_body
-                        != u128::from(XxHash3_64::oneshot(
-                            &message.as_slice()[size_of::<PrepareHeader>()..],
-                        ))))
+                        != u128::from(
+                            direct::checksum(
+                                &message.as_slice()[size_of::<PrepareHeader>()..],
+                                self.file.is_direct(),
+                            )
+                            .await,
+                        )))
         {
             return Err(invalid("referenced segment prepare checksum mismatch"));
         }
@@ -1762,8 +1777,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             if segments::is_placed(message.as_slice()) {
                 let _: BatchHeader = segments::decode_batch(message.as_slice())?;
             } else {
-                let _: BatchRef<'_> = decode_prepare_slice(message.as_slice())
-                    .map_err(|_| invalid("referenced segment message checksum mismatch"))?;
+                direct::verify_messages(message.as_slice(), self.file.is_direct()).await?;
             }
         }
         Ok((header, length, message, reference))
@@ -1790,6 +1804,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         let mut buffer = if length == PARTITION_WAL_BLOCK_SIZE {
             prefix
+        } else if self.file.is_direct() {
+            let mut bytes = Owned::with_capacity(length);
+            bytes.extend_from_slice(prefix.as_slice());
+            read_direct_tail(
+                &self.file,
+                position + PARTITION_WAL_BLOCK_SIZE as u64,
+                bytes,
+                length,
+            )
+            .await?
         } else {
             let mut bytes = Owned::zeroed(length);
             bytes.as_mut_slice()[..PARTITION_WAL_BLOCK_SIZE].copy_from_slice(prefix.as_slice());
@@ -1801,11 +1825,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 )
                 .await?
         };
-        let reference = self.verify_record(position, buffer.as_mut_slice(), frame_length)?;
+        let reference = self
+            .verify_record(position, buffer.as_mut_slice(), frame_length)
+            .await?;
         Ok((buffer, frame_length, reference))
     }
 
-    fn verify_record(
+    async fn verify_record(
         &self,
         position: u64,
         bytes: &mut [u8],
@@ -1817,7 +1843,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .map_err(|_| invalid("invalid WAL checksum"))?,
         );
         bytes[16..24].fill(0);
-        if XxHash3_64::oneshot(&bytes[..RECORD_PREFIX + frame_length]) != stored_hash {
+        if direct::checksum(
+            &bytes[..RECORD_PREFIX + frame_length],
+            self.file.is_direct(),
+        )
+        .await
+            != stored_hash
+        {
             return Err(invalid("partition WAL record checksum mismatch"));
         }
         let generation = u64::from_le_bytes(
@@ -2153,7 +2185,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     "partition WAL record length changed during rewrite",
                 ));
             }
-            let mut reference = self.verify_record(entry.position, record, frame_length)?;
+            let mut reference = self
+                .verify_record(entry.position, record, frame_length)
+                .await?;
             let payload = &record[RECORD_PREFIX..RECORD_PREFIX + frame_length];
             let mut next_offset = entry.next_offset;
             if op > state.checkpoint

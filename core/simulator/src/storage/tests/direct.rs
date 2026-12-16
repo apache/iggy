@@ -283,6 +283,45 @@ async fn reopen(storage: &SimStorage) -> io::Result<PartitionPrepareJournal<SimS
 }
 
 #[test]
+fn given_four_unpublished_bodies_when_recovered_should_trim_and_sync_the_segment_once() {
+    const BODY_BYTES: usize = 512;
+    block_on(async {
+        let (storage, mut journal) = direct_journal().await;
+        journal
+            .enable_segment_storage(SegmentPosition::default(), OWNED_BATCH_BYTES as u64, None)
+            .await
+            .unwrap();
+        let mut parent = 0;
+        for op in 1..=4 {
+            let prepare = sized_owned_prepare(op, parent, op - 1, 0, BODY_BYTES);
+            parent = prepare.header().checksum;
+            journal
+                .append_buffered(prepare.into_frozen())
+                .await
+                .unwrap();
+        }
+        drop(journal);
+        storage.crash(Crash::Process);
+        storage.clear_trace();
+        let recovered = reopen(&storage).await.unwrap();
+        let trace = storage.trace();
+        let count = |step| trace.iter().filter(|&&op| op == step).count();
+        assert_eq!(count(StorageOperation::Truncate), 1, "{trace:?}");
+        // The segment trim, the rewritten WAL and its frontier.
+        assert_eq!(count(StorageOperation::FileSync), 3, "{trace:?}");
+        assert_eq!(recovered.head(), 4);
+        let file = storage
+            .open_data(Path::new(SEGMENT), OpenMode::Read)
+            .await
+            .unwrap();
+        assert_eq!(file.length().await.unwrap(), (4 * BODY_BYTES) as u64);
+        drop(recovered);
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(reopen(&storage).await.unwrap().head(), 4);
+    });
+}
+
+#[test]
 fn given_a_direct_read_failure_when_reopening_should_preserve_unpublished_records() {
     block_on(async {
         let storage = unpublished_roll().await;
@@ -314,14 +353,14 @@ fn given_a_crash_during_a_sealed_rewrite_when_reopening_should_restore_the_last_
         let recovered = reopen(&storage).await.unwrap();
         let trace = storage.trace();
         let cut = trace
-            .windows(2)
-            .position(|ops| ops == [StorageOperation::Write, StorageOperation::Truncate])
-            .expect("the last body in the sealed file extends its final block");
+            .iter()
+            .position(|op| *op == StorageOperation::Truncate)
+            .expect("the rewritten segments need their final trim");
         let expected = recovered.prepares().await.unwrap();
         assert_eq!(expected.len(), 4);
         for mode in [DiskIo::Direct, DiskIo::Buffered] {
             let mut storage = unpublished_roll().await;
-            storage.fail_at(cut, FaultMode::After);
+            storage.fail_at(cut, FaultMode::Before);
             assert!(reopen(&storage).await.is_err());
             storage.crash(Crash::Process);
             let sealed = storage

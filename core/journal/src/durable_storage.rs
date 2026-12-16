@@ -24,11 +24,13 @@
 use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::runtime::Runtime;
 use futures::{Stream, stream};
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, covering_extent};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::{run_blocking, truncate_file};
 use server_common::iobuf::{Frozen, Owned};
+use server_common::yield_to_reactor;
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
@@ -39,6 +41,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
 const FILE_DIRECTORY_BUFFER: usize = 64;
+pub(crate) const DIRECT_BYTES_PER_TURN: usize = 1024 * 1024;
 static FILE_DIRECTORY_READERS: Semaphore = Semaphore::const_new(4);
 
 /// Paths to regular files from one directory scan, followed by any scan error.
@@ -603,11 +606,9 @@ impl DurableFile for DataFile {
         if let Self::Buffered(file) = self {
             return file.read_aligned_tail(offset, bytes, start).await;
         }
-        let tail = self
-            .read_range(offset, bytes.as_slice().len() - start)
-            .await?;
-        bytes.as_mut_slice()[start..].copy_from_slice(tail.as_slice());
-        Ok(bytes)
+        let length = bytes.as_slice().len();
+        bytes.truncate(start);
+        read_direct_tail(self, offset, bytes, length).await
     }
 
     async fn length(&self) -> io::Result<u64> {
@@ -630,6 +631,39 @@ impl DurableFile for DataFile {
     }
 }
 
+pub(crate) async fn yield_direct_io() {
+    if Runtime::try_current().is_some() {
+        yield_to_reactor().await;
+    }
+}
+
+/// Fill spare capacity a bounded aligned extent at a time. Only the first
+/// and last reads can cover bytes belonging to another record.
+pub(crate) async fn read_direct_tail<F: DurableFile>(
+    file: &F,
+    offset: u64,
+    mut bytes: Owned<BLOCK_SIZE>,
+    length: usize,
+) -> io::Result<Owned<BLOCK_SIZE>> {
+    let remaining = length - bytes.as_slice().len();
+    let (start, mut skip, extent) = covering_extent(offset, remaining)?;
+    for at in (0..extent).step_by(DIRECT_BYTES_PER_TURN) {
+        if at != 0 {
+            yield_direct_io().await;
+        }
+        let size = (extent - at).min(DIRECT_BYTES_PER_TURN);
+        let chunk = file.read_aligned(start + at as u64, size).await?;
+        let take = (length - bytes.as_slice().len()).min(size - skip);
+        let source = chunk
+            .as_slice()
+            .get(skip..skip + take)
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        bytes.extend_from_slice(source);
+        skip = 0;
+    }
+    Ok(bytes)
+}
+
 /// Rewriting a kept body may share both boundary blocks with other prepares.
 /// Only a live append may leave padding beyond the logical end.
 ///
@@ -643,6 +677,19 @@ pub async fn write_positioned<F: DurableFile>(
     if bytes.is_empty() {
         return Ok(());
     }
+    if let Some(end) = write_padded(file, offset, bytes).await? {
+        file.truncate(end).await?;
+    }
+    Ok(())
+}
+
+/// Return the logical end when the write extends beyond it. Recovery
+/// trims once at the last verified reference, even after an earlier crash.
+pub(crate) async fn write_padded<F: DurableFile>(
+    file: &mut F,
+    offset: u64,
+    bytes: &[u8],
+) -> io::Result<Option<u64>> {
     let (start, skip, length) = covering_extent(offset, bytes.len())?;
     let old_len = file.length().await?;
     let write_end = offset + bytes.len() as u64;
@@ -664,10 +711,7 @@ pub async fn write_positioned<F: DurableFile>(
     extent.as_mut_slice()[skip..skip + bytes.len()].copy_from_slice(bytes);
     file.write_aligned(start, extent).await?;
     let end = old_len.max(write_end);
-    if start + length as u64 > end {
-        file.truncate(end).await?;
-    }
-    Ok(())
+    Ok((start + length as u64 > end).then_some(end))
 }
 
 impl DurableFile for File {
