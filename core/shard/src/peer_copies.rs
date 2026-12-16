@@ -1079,9 +1079,6 @@ where
                     &[],
                 );
             }
-            if !in_flight {
-                return;
-            }
             self.metrics.record_peer_copy(
                 &copy.origin,
                 outcome.copied_segments,
@@ -1089,6 +1086,9 @@ where
                 outcome.deleted,
             );
             self.record_server_side_copies(&copy.origin, &outcome);
+            if !in_flight {
+                return;
+            }
             if let Some(error) = &outcome.error {
                 self.metrics.record_peer_copy_failure(&copy.origin);
                 tracing::debug!(

@@ -375,3 +375,26 @@ async fn given_a_pass_that_found_the_removal_marker_when_the_node_loses_its_writ
     owner.on_peer_copy_pass(IggyTimestamp::now(), vec![target]);
     assert!(!reads_copy(), "the next hand-out brought the copy back");
 }
+
+#[compio::test]
+async fn given_a_pass_that_copied_a_segment_when_the_node_loses_its_writes_should_count_the_segment()
+ {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+
+    owner.set_peer_copy_writes(false);
+    owner.on_peer_copy_finished(next_end(&owner).await);
+
+    let mut registry = Registry::default();
+    owner.metrics.register(&mut registry);
+    let mut scrape = String::new();
+    prometheus_client::encoding::text::encode(&mut scrape, &registry).unwrap();
+    assert!(
+        scrape.contains("geo_peer_copied_segments_total{origin=\"dc-a\"} 1\n"),
+        "{scrape}"
+    );
+    assert!(
+        !scrape.contains("geo_peer_copy_failures_total{"),
+        "{scrape}"
+    );
+}
