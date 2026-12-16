@@ -76,23 +76,24 @@ impl BinaryOperationLineage {
     }
 }
 
-/// What cached routes tell a send about the partition count of its topic.
+/// What cached routes tell a send about the partition count of its topic. A key is never mapped
+/// with a count that can be old: its write would learn the new count only after the pick, and the
+/// next write of the key would go to another partition.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutedCount {
     Known(u32),
+    /// The lookup of this route tells the count.
     Idle(IdleRoute),
+    /// Only the topic details tell the count.
     Unknown,
 }
 
-/// The partition of a key that has no route in use. The write looks its route up, and the reply
-/// can tell another count, which maps the key to another partition. So the lookup comes first.
+/// The partition of a key that has no route in use. Its write needs the same lookup.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IdleRoute {
     pub partition_id: u32,
-    /// The count that mapped the key to the partition.
-    pub partitions_count: u32,
 }
 
 pin_project! {

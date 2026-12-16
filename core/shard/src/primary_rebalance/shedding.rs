@@ -125,12 +125,12 @@ where
         );
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
+            answers_due_at: self.heartbeat_answers_due_at(&led),
             remaining: led,
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
-            began_at: partitions.tick_clock().now(),
         };
     }
 

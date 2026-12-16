@@ -28,7 +28,7 @@ use iggy_common::{
 use quinn::{ConnectError, Endpoint};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,10 +61,10 @@ pub enum Dialer {
 /// dial that needs it.
 #[derive(Debug, Default)]
 pub struct QuicEndpoints {
-    /// Bound to the configured client address.
+    /// Bound to the configured client address, or to any IPv4 one by default.
     configured: OnceCell<Endpoint>,
-    /// The default client address is an IPv4 one, which reaches no IPv6 server,
-    /// so a client that keeps it dials those servers from here.
+    /// An IPv4 address reaches no IPv6 server, so a client with the default
+    /// client address dials those servers from here.
     ipv6: OnceCell<Endpoint>,
 }
 
@@ -363,18 +363,24 @@ impl QuicEndpoints {
             endpoint.set_default_client_config(client_config.clone());
             Ok(endpoint)
         };
-        if server.is_ipv6() && config.client_address == QuicClientConfig::default().client_address {
-            let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        // A loopback socket reaches no server on another host.
+        let any_address = config.client_address == QuicClientConfig::default().client_address;
+        if any_address && server.is_ipv6() {
+            let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
             // A host without IPv6 can still reach the IPv4 servers.
             return self
                 .ipv6
                 .get_or_try_init(|| bind(address, IggyError::CannotEstablishConnection))
                 .await;
         }
-        let address = config
-            .client_address
-            .parse()
-            .map_err(|_| IggyError::InvalidClientAddress)?;
+        let address = if any_address {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            config
+                .client_address
+                .parse()
+                .map_err(|_| IggyError::InvalidClientAddress)?
+        };
         self.configured
             .get_or_try_init(|| bind(address, IggyError::CannotCreateEndpoint))
             .await
@@ -846,6 +852,48 @@ mod tests {
             assert_eq!(first.err(), Some(IggyError::CannotEstablishConnection));
             assert!(second.is_ok(), "{second:?}");
             assert!(accepted.is_ok(), "{accepted:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_address_when_binding_a_quic_socket_should_keep_all_but_the_default() {
+        let ipv4_server = SocketAddr::from(([192, 0, 2, 1], 8080));
+        let ipv6_server = "[2001:db8::1]:8080".parse().unwrap();
+        let default = QuicClientConfig::default().client_address;
+        let mut cases = vec![
+            (default.as_str(), ipv4_server, "0.0.0.0"),
+            ("127.0.0.1:00", ipv4_server, "127.0.0.1"),
+        ];
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            cases.extend([
+                (default.as_str(), ipv6_server, "::"),
+                ("[::1]:0", ipv6_server, "::1"),
+            ]);
+        }
+        for (client_address, server, bound) in cases {
+            let config = QuicClientConfig {
+                client_address: client_address.to_owned(),
+                ..Default::default()
+            };
+            let Dialer::Quic {
+                config,
+                endpoints,
+                client_config,
+            } = quic_dialer(config)
+            else {
+                unreachable!("the helper makes a QUIC dialer");
+            };
+
+            let endpoint = endpoints
+                .reaching(server, &config, &client_config)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                endpoint.local_addr().unwrap().ip().to_string(),
+                bound,
+                "{client_address} to {server}"
+            );
         }
     }
 

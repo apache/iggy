@@ -71,12 +71,7 @@ pub(super) struct LostPrimary {
 impl LostPrimary {
     /// Whether `peer` can still answer the probe that judges it at `now`.
     fn awaits_answer(&mut self, peer: &Peer, now: Instant) -> bool {
-        let waits = peer.nonce.is_some();
-        if !waits && self.probed_at == peer.sent_at {
-            // The bus refused that probe.
-            self.probed_at = None;
-        }
-        if waits && self.probed_at.is_none() {
+        if peer.nonce.is_some() && self.probed_at.is_none() {
             self.probed_at = peer.sent_at.filter(|sent| *sent > self.observed_at);
         }
         match self.probed_at {
@@ -84,6 +79,14 @@ impl LostPrimary {
             // A probe sent before the loss can hold up the next one for its
             // whole timeout, and the bus can refuse the ones after it.
             None => now.saturating_duration_since(self.observed_at) <= 2 * PROBE_TIMEOUT,
+        }
+    }
+
+    /// The bus refused the probe of `node` stamped `sent_at`, so the next one
+    /// judges the node.
+    pub(super) fn forget_unsent_probe(&mut self, node: u8, sent_at: Option<Instant>) {
+        if self.node == node && self.probed_at == sent_at {
+            self.probed_at = None;
         }
     }
 }

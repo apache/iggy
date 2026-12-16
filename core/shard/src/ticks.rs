@@ -92,6 +92,9 @@ where
         // After the flushes: a failed send records itself on its partition.
         self.settle_ticked_partitions(namespace_scratch);
         namespace_scratch.clear();
+        // After the sweep, so its count of running view changes holds those
+        // that started since the last tick.
+        self.tick_primary_handoff();
         fatal
     }
 

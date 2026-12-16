@@ -350,7 +350,13 @@ async fn given_probes_the_bus_refuses_after_a_loss_when_judging_should_wait_for_
         shard.bus.disconnected.set(!link_returns);
         tick_at(&shard, probed_at).await;
         let answered_at = probed_at + PROBE_TIMEOUT;
+        tick_at(
+            &shard,
+            answered_at.checked_sub(Duration::from_millis(10)).unwrap(),
+        )
+        .await;
         if link_returns {
+            assert_eq!(lost_primaries(&shard), vec![SOURCE]);
             shard.bus.now.set(Some(answered_at));
             answer_outstanding_probe(&shard, true).await;
         }

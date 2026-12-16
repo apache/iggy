@@ -150,6 +150,28 @@ pub(crate) struct Destination {
     pub(crate) topic: Arc<Identifier>,
 }
 
+impl Destination {
+    /// An identifier read by serde lost its `length`, which makes it unequal to the one that was
+    /// written, so both get the length of their value.
+    pub(crate) fn new(stream: Arc<Identifier>, topic: Arc<Identifier>) -> Self {
+        Self {
+            stream: with_length(stream),
+            topic: with_length(topic),
+        }
+    }
+}
+
+fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
+    match u8::try_from(identifier.value.len()) {
+        Ok(length) if length != identifier.length => Arc::new(Identifier {
+            kind: identifier.kind,
+            length,
+            value: identifier.value.clone(),
+        }),
+        _ => identifier,
+    }
+}
+
 /// A [`ShardMessage`] together with its charge against the dispatcher's byte budget.
 ///
 /// The optional permit is acquired before the message enters a shard queue and remains owned by
@@ -182,10 +204,10 @@ impl ShardMessageWithPermit {
     /// does.
     #[must_use]
     pub fn new(msg: ShardMessage, bytes_permit: Option<OwnedSemaphorePermit>) -> Self {
-        let topic_order = Arc::new(Destination {
-            stream: Arc::clone(&msg.stream),
-            topic: Arc::clone(&msg.topic),
-        });
+        let topic_order = Arc::new(Destination::new(
+            Arc::clone(&msg.stream),
+            Arc::clone(&msg.topic),
+        ));
         Self::in_order_of(topic_order, msg, bytes_permit)
     }
 

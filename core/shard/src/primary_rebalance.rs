@@ -416,8 +416,9 @@ pub enum PrimaryHandoff {
         leaving: u32,
         /// What the peers replied to the heartbeats of the pass.
         answers: HeartbeatAnswers,
-        /// The shard tick when the pass began.
-        began_at: u64,
+        /// The shard tick by which every peer had the time to answer a
+        /// heartbeat of each partition.
+        answers_due_at: u64,
     },
     /// The pass of a node that leaves visited every partition, and its view
     /// changes ended.
@@ -675,8 +676,13 @@ impl PrimaryRebalance {
     /// A probe the bus refused never left this node, so nothing can answer it.
     /// The peer is probed again at the regular cadence, not after the timeout,
     /// and gets the reports that probe carried in the next one.
-    fn forget_unsent(&mut self, member: u8, nonce: u128, unsent: StatusCursors) {
+    fn forget_unsent(&mut self, member: u8, node: u8, nonce: u128, unsent: StatusCursors) {
         if let Some(peer) = self.peers.get_mut(usize::from(member)) {
+            if peer.nonce == Some(nonce) {
+                for lost in &mut self.lost_primaries {
+                    lost.forget_unsent_probe(node, peer.sent_at);
+                }
+            }
             peer.forget_unsent(nonce);
             peer.status_cursor = unsent.status_cursor;
             peer.changes_sent = unsent.changes_sent;
@@ -933,16 +939,29 @@ where
             } => mem::take(handed_off),
             PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
         };
-        let partitions = self.plane.partitions();
+        let remaining: Vec<_> = self.plane.partitions().namespaces().copied().collect();
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
-            remaining: partitions.namespaces().copied().collect(),
+            answers_due_at: self.heartbeat_answers_due_at(&remaining),
+            remaining,
             handed_off,
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
-            began_at: partitions.tick_clock().now(),
         };
+    }
+
+    /// The tick by which every peer had the time to answer a heartbeat that
+    /// each of `namespaces` sends from now on.
+    fn heartbeat_answers_due_at(&self, namespaces: &[IggyNamespace]) -> u64 {
+        let partitions = self.plane.partitions();
+        let wait = namespaces
+            .iter()
+            .filter_map(|namespace| partitions.peek_by_ns(namespace))
+            .map(|partition| heartbeat_answer_ticks(partition.consensus().heartbeat_schedule()))
+            .max()
+            .unwrap_or(0);
+        partitions.tick_clock().now().saturating_add(wait)
     }
 
     /// Whether the handoff still has a partition to visit or a view change of
@@ -1157,13 +1176,14 @@ where
         }
         for (replica, probe) in outgoing {
             let (statuses, unsent) = self.next_status_batch(replica);
-            if !self
-                .send_rebalance(consensus.member_node(replica), probe, &statuses)
-                .await
-            {
-                self.primary_rebalance
-                    .borrow_mut()
-                    .forget_unsent(replica, probe.nonce, unsent);
+            let node = consensus.member_node(replica);
+            if !self.send_rebalance(node, probe, &statuses).await {
+                self.primary_rebalance.borrow_mut().forget_unsent(
+                    replica,
+                    node,
+                    probe.nonce,
+                    unsent,
+                );
             }
         }
         for (node, probe) in learner_probes {
@@ -2269,14 +2289,13 @@ where
             given,
             leaving,
             answers,
-            began_at,
+            answers_due_at,
         } = &mut *handoff
         else {
             return;
         };
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
-        let ticks = partitions.tick_clock().now();
         // The node waits for its own handoffs only. A view change that a peer
         // started ends without it, and one that lost its quorum never ends.
         // A target that cannot lead after all holds its view change until the
@@ -2294,16 +2313,14 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        let waiting = remaining.iter().any(|namespace| {
-            partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                let consensus = partition.consensus();
-                ticks
-                    < began_at
-                        .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
-                    && self.handoff_candidates(consensus, *leaving) & !answers.takers(*namespace)
+        let waiting = partitions.tick_clock().now() < *answers_due_at
+            && remaining.iter().any(|namespace| {
+                partitions.peek_by_ns(namespace).is_some_and(|partition| {
+                    self.handoff_candidates(partition.consensus(), *leaving)
+                        & !answers.takers(*namespace)
                         != 0
-            })
-        });
+                })
+            });
         if waiting {
             return;
         }

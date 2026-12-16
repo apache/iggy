@@ -115,10 +115,10 @@ impl ProducerCore {
             } else {
                 [None, None]
             };
-        Ok(Destination {
-            stream: numbered(stream, stream_number)?,
-            topic: numbered(topic, topic_number)?,
-        })
+        Ok(Destination::new(
+            numbered(stream, stream_number)?,
+            numbered(topic, topic_number)?,
+        ))
     }
 
     /// Adds the topics of `names` to `identities`. After a failed lookup, the others still count.
