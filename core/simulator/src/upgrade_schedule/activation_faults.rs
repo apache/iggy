@@ -18,17 +18,19 @@
 //! Release activation under faults: participants that stop before and
 //! after their receipts, view changes while barriers are open, and a voter
 //! that rejoins after the level is published. A watch reads every running
-//! replica after each step and fails the run when activation state moves
-//! backwards.
+//! replica after each step of the simulator and fails the run when
+//! activation state moves backwards.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{
     ActivationBarrier, ActivationGroup, ActivationGroupKey, ActivationOperation, ActivationPhase,
-    SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL,
+    ActivationState, SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL,
 };
 use server_common::sharding::IggyNamespace;
 
@@ -65,12 +67,11 @@ fn given_a_participant_losing_power_before_its_receipts_when_it_returns_should_c
 fn given_a_participant_losing_power_after_its_metadata_receipt_when_it_returns_should_complete_activation()
  {
     let mut cluster = Cluster::checkpointing(AFTER_RECEIPT_SEED, Patience::Settle);
-    let mut watch = ActivationWatch::new();
-    cluster.begin_activation();
+    let watch = cluster.begin_activation();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let participant = (coordinator + 1) % NODES;
-    let reported = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
-        activation(sim).is_some_and(|operation| {
+    let reported = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        latest_holds(sim, |operation| {
             operation
                 .metadata_group()
                 .is_some_and(|group| crossed(group, participant))
@@ -86,31 +87,30 @@ fn given_a_participant_losing_power_after_its_metadata_receipt_when_it_returns_s
     cluster.trace(format!(
         "node {participant} lost power after its metadata receipt"
     ));
-    cluster.step_watching(&mut watch, DOWN_STEPS, |_| false);
+    step_until(&mut cluster.sim, DOWN_STEPS, |_| false);
     Fault::restart(&mut cluster.sim, participant);
     cluster.trace(format!("node {participant} restarted"));
-    cluster.finish_activation(&mut watch);
+    cluster.finish_activation(&watch);
 }
 
 #[test]
 fn given_the_coordinator_stopping_after_dispatch_when_a_new_primary_resumes_should_complete_one_activation()
  {
     let mut cluster = Cluster::checkpointing(COORDINATOR_SEED, Patience::Settle);
-    let mut watch = ActivationWatch::new();
-    cluster.begin_activation();
-    cluster.await_dispatch(&mut watch);
+    let watch = cluster.begin_activation();
+    cluster.await_dispatch();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     cluster.sim.replica_kill(coordinator);
     cluster.disconnect(coordinator);
     cluster.trace(format!("coordinator {coordinator} stopped after dispatch"));
-    let elected = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
+    let elected = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
         metadata_primary(sim).is_some_and(|primary| primary != coordinator)
     });
     assert!(elected, "no new metadata primary: {}", cluster.describe());
 
     // The old coordinator is a participant with no receipt yet, so the new
     // one resumes the same operation and waits for its disk.
-    let early = cluster.step_watching(&mut watch, DOWN_STEPS, published_anywhere);
+    let early = step_until(&mut cluster.sim, DOWN_STEPS, published_anywhere);
     assert!(
         !early,
         "the level was published without the receipts of node {coordinator}: {}",
@@ -118,17 +118,16 @@ fn given_the_coordinator_stopping_after_dispatch_when_a_new_primary_resumes_shou
     );
     cluster.sim.replica_restart(coordinator);
     cluster.trace(format!("node {coordinator} restarted"));
-    cluster.finish_activation(&mut watch);
+    cluster.finish_activation(&watch);
 }
 
 #[test]
 fn given_a_partition_primary_stopping_while_its_barrier_is_open_when_a_new_primary_takes_over_should_complete_activation()
  {
     let mut cluster = Cluster::checkpointing(PARTITION_VIEW_SEED, Patience::Settle);
-    let mut watch = ActivationWatch::new();
     let namespaces = cluster.namespaces.clone();
-    cluster.begin_activation();
-    let open = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
+    let watch = cluster.begin_activation();
+    let open = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
         open_partition_barrier(sim, &namespaces).is_some()
     });
     assert!(
@@ -144,7 +143,7 @@ fn given_a_partition_primary_stopping_while_its_barrier_is_open_when_a_new_prima
     cluster.trace(format!(
         "primary {primary} of {namespace:?} stopped with the barrier open"
     ));
-    let elected = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
+    let elected = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
         live_partition_primary(sim, namespace).is_some_and(|node| node != primary)
     });
     assert!(
@@ -154,19 +153,18 @@ fn given_a_partition_primary_stopping_while_its_barrier_is_open_when_a_new_prima
     );
     cluster.sim.replica_restart(primary);
     cluster.trace(format!("node {primary} restarted"));
-    cluster.finish_activation(&mut watch);
+    cluster.finish_activation(&watch);
 }
 
 #[test]
 fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published_level_should_catch_up_at_level_two()
  {
     let mut cluster = Cluster::checkpointing(LAGGING_SEED, Patience::Settle);
-    let mut watch = ActivationWatch::new();
-    cluster.begin_activation();
+    let watch = cluster.begin_activation();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let lagging = (coordinator + 1) % NODES;
-    let reported = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
-        activation(sim).is_some_and(|operation| {
+    let reported = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        latest_holds(sim, |operation| {
             operation
                 .groups
                 .values()
@@ -182,7 +180,7 @@ fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published
     cluster.disconnect(lagging);
     cluster.trace(format!("node {lagging} stopped after every receipt"));
 
-    let published = cluster.step_watching(&mut watch, SETTLE_STEPS, |sim| {
+    let published = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
         (0..NODES)
             .filter(|node| *node != lagging)
             .all(|node| level(sim, node) == TARGET_RELEASE_LEVEL)
@@ -192,6 +190,8 @@ fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published
         "the other voters never published the level: {}",
         cluster.describe()
     );
+    // The watch keeps running in every step of these writes and of the
+    // catch-up below.
     for _ in 0..LAG_STREAMS {
         cluster
             .create_stream()
@@ -206,24 +206,25 @@ fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published
     cluster.trace(format!(
         "node {lagging} restarted {LAG_STREAMS} metadata writes behind"
     ));
-    cluster.finish_activation(&mut watch);
+    cluster.finish_activation(&watch);
 }
 
 /// Stop a participant once dispatch is authorized and before any of its
 /// receipts commits, then bring it back and finish.
 fn stopped_before_receipts(seed: u64, fault: Fault) {
     let mut cluster = Cluster::checkpointing(seed, Patience::Settle);
-    let mut watch = ActivationWatch::new();
-    cluster.begin_activation();
-    cluster.await_dispatch(&mut watch);
+    let watch = cluster.begin_activation();
+    cluster.await_dispatch();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let participant = (coordinator + 1) % NODES;
-    let pending = activation(&cluster.sim)
-        .expect("an active operation")
-        .groups
-        .values()
-        .filter(|group| !crossed(group, participant))
-        .count();
+    let pending = with_latest(&cluster.sim, |operation| {
+        operation
+            .groups
+            .values()
+            .filter(|group| !crossed(group, participant))
+            .count()
+    })
+    .expect("an active operation");
     assert!(
         pending > 0,
         "node {participant} reported every receipt before the fault: {}",
@@ -236,7 +237,7 @@ fn stopped_before_receipts(seed: u64, fault: Fault) {
     ));
 
     // A frozen disk that has not reported holds the operation open.
-    let early = cluster.step_watching(&mut watch, DOWN_STEPS, published_anywhere);
+    let early = step_until(&mut cluster.sim, DOWN_STEPS, published_anywhere);
     assert!(
         !early,
         "the level was published without the receipts of node {participant}: {}",
@@ -244,13 +245,21 @@ fn stopped_before_receipts(seed: u64, fault: Fault) {
     );
     Fault::restart(&mut cluster.sim, participant);
     cluster.trace(format!("node {participant} restarted"));
-    cluster.finish_activation(&mut watch);
+    cluster.finish_activation(&watch);
 }
 
 impl Cluster {
-    /// Ask for the target release level once every voter bound its disk,
-    /// as an operator does after a coordinated restart.
-    fn begin_activation(&mut self) {
+    /// Start the activation watch on every step, then ask for the target
+    /// release level once every voter bound its disk, as an operator does
+    /// after a coordinated restart.
+    fn begin_activation(&mut self) -> Rc<RefCell<ActivationWatch>> {
+        let watch = Rc::new(RefCell::new(ActivationWatch::new()));
+        let observer = Rc::clone(&watch);
+        self.sim.observe_steps(move |sim| {
+            if let Err(broken) = observer.borrow_mut().observe(sim) {
+                panic!("the activation watch failed: {broken}");
+            }
+        });
         let bound = step_until(&mut self.sim, SETTLE_STEPS, |sim| {
             sim.replicas.iter().all(|replica| {
                 let streams = replica.shards[0].plane.metadata().mux_stm.streams();
@@ -272,55 +281,32 @@ impl Cluster {
         )
         .unwrap_or_else(|violation| self.fail(&violation));
         self.trace("release activation requested".to_owned());
+        watch
     }
 
-    fn await_dispatch(&mut self, watch: &mut ActivationWatch) {
-        let dispatched = self.step_watching(watch, SETTLE_STEPS, |sim| {
-            activation(sim)
-                .is_some_and(|operation| operation.phase == ActivationPhase::DispatchAuthorized)
+    fn await_dispatch(&mut self) {
+        let dispatched = step_until(&mut self.sim, SETTLE_STEPS, |sim| {
+            latest_holds(sim, |operation| {
+                operation.phase == ActivationPhase::DispatchAuthorized
+            })
         });
         assert!(
             dispatched,
-            "dispatch was never authorized: {:?}, {}",
-            activation(&self.sim),
-            self.describe()
+            "dispatch was never authorized: {}",
+            self.describe_activation()
         );
-    }
-
-    /// Step up to `steps` times until `done` holds, and check the watch
-    /// before every step and after the last one.
-    fn step_watching(
-        &mut self,
-        watch: &mut ActivationWatch,
-        steps: usize,
-        done: impl Fn(&Simulator) -> bool,
-    ) -> bool {
-        for _ in 0..steps {
-            watch
-                .observe(&self.sim)
-                .unwrap_or_else(|broken| panic!("{broken}: {}", self.describe()));
-            if done(&self.sim) {
-                return true;
-            }
-            self.sim.step();
-        }
-        watch
-            .observe(&self.sim)
-            .unwrap_or_else(|broken| panic!("{broken}: {}", self.describe()));
-        done(&self.sim)
     }
 
     /// Step until every voter publishes the target level and runs it, then
     /// compare every node with the ledger.
-    fn finish_activation(&mut self, watch: &mut ActivationWatch) {
-        let published = self.step_watching(watch, SETTLE_STEPS, |sim| {
+    fn finish_activation(&mut self, watch: &Rc<RefCell<ActivationWatch>>) {
+        let published = step_until(&mut self.sim, SETTLE_STEPS, |sim| {
             (0..NODES).all(|node| !sim.is_crashed(node) && level(sim, node) == TARGET_RELEASE_LEVEL)
         });
         assert!(
             published,
-            "activation is still {:?}: {}",
-            activation(&self.sim),
-            self.describe()
+            "the level was never published: {}",
+            self.describe_activation()
         );
         self.check_every_node()
             .unwrap_or_else(|violation| self.fail(&violation));
@@ -333,10 +319,15 @@ impl Cluster {
             );
         }
         assert!(
-            watch.observations > 0,
+            watch.borrow().observations > 0,
             "the watch never ran: {}",
             self.describe()
         );
+    }
+
+    fn describe_activation(&self) -> String {
+        let latest = with_latest(&self.sim, |operation| format!("{operation:?}"));
+        format!("activation {latest:?}, {}", self.describe())
     }
 }
 
@@ -379,34 +370,14 @@ impl ActivationWatch {
                 self.seen[index] = None;
                 continue;
             }
-            let (level, operation) = sim.replicas[index].shards[0]
+            let seen = sim.replicas[index].shards[0]
                 .plane
                 .metadata()
                 .mux_stm
                 .streams()
-                .read(|state| {
-                    (
-                        state.cluster.activation.level(),
-                        state.cluster.activation.latest().cloned(),
-                    )
-                });
-            let Some(operation) = operation else {
-                if level != SOURCE_RELEASE_LEVEL {
-                    return Err(format!(
-                        "node {node} publishes level {level} without an operation"
-                    ));
-                }
+                .read(|state| self.inspect(node, &state.cluster.activation))?;
+            let Some(seen) = seen else {
                 continue;
-            };
-            self.check_operation(node, &operation)?;
-            let seen = Seen {
-                level,
-                phase: rank(operation.phase),
-                crossed: operation
-                    .groups
-                    .iter()
-                    .map(|(key, group)| (*key, group.crossed_slots))
-                    .collect(),
             };
             if let Some(previous) = &self.seen[index] {
                 check_progress(node, previous, &seen)?;
@@ -414,6 +385,35 @@ impl ActivationWatch {
             self.seen[index] = Some(seen);
         }
         Ok(())
+    }
+
+    /// Check the activation state of one running replica in place, and
+    /// return what the next step compares it with.
+    fn inspect(&mut self, node: u8, activation: &ActivationState) -> Result<Option<Seen>, String> {
+        let level = activation.level();
+        let Some(operation) = activation.latest() else {
+            if self.seen[usize::from(node)].is_some() {
+                return Err(format!(
+                    "node {node} lost its activation record while it ran"
+                ));
+            }
+            if level != SOURCE_RELEASE_LEVEL {
+                return Err(format!(
+                    "node {node} publishes level {level} without an operation"
+                ));
+            }
+            return Ok(None);
+        };
+        self.check_operation(node, operation)?;
+        Ok(Some(Seen {
+            level,
+            phase: rank(operation.phase),
+            crossed: operation
+                .groups
+                .iter()
+                .map(|(key, group)| (*key, group.crossed_slots))
+                .collect(),
+        }))
     }
 
     fn check_operation(&mut self, node: u8, operation: &ActivationOperation) -> Result<(), String> {
@@ -518,8 +518,9 @@ fn published_anywhere(sim: &Simulator) -> bool {
     (0..NODES).any(|node| !sim.is_crashed(node) && level(sim, node) == TARGET_RELEASE_LEVEL)
 }
 
-/// The latest activation on the live voter that applied the most metadata.
-fn activation(sim: &Simulator) -> Option<ActivationOperation> {
+/// Apply `f` to the latest activation on the live voter that applied the
+/// most metadata, without copying it.
+fn with_latest<R>(sim: &Simulator, f: impl FnOnce(&ActivationOperation) -> R) -> Option<R> {
     let reader = (0..NODES)
         .filter(|node| !sim.is_crashed(*node))
         .max_by_key(|node| {
@@ -534,16 +535,24 @@ fn activation(sim: &Simulator) -> Option<ActivationOperation> {
         .metadata()
         .mux_stm
         .streams()
-        .read(|state| state.cluster.activation.latest().cloned())
+        .read(|state| state.cluster.activation.latest().map(f))
+}
+
+fn latest_holds(sim: &Simulator, check: impl FnOnce(&ActivationOperation) -> bool) -> bool {
+    with_latest(sim, check).unwrap_or(false)
 }
 
 /// A partition of `namespaces` whose group has a barrier and still waits
 /// for a receipt.
 fn open_partition_barrier(sim: &Simulator, namespaces: &[IggyNamespace]) -> Option<IggyNamespace> {
-    let operation = activation(sim)?;
-    namespaces.iter().copied().find(|namespace| {
-        operation.groups.iter().any(|(key, group)| {
-            key.namespace == namespace.inner() && group.barrier.is_some() && !group.all_crossed()
+    with_latest(sim, |operation| {
+        namespaces.iter().copied().find(|namespace| {
+            operation.groups.iter().any(|(key, group)| {
+                key.namespace == namespace.inner()
+                    && group.barrier.is_some()
+                    && !group.all_crossed()
+            })
         })
     })
+    .flatten()
 }

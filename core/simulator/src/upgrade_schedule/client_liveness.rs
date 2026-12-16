@@ -20,7 +20,6 @@
 //! that stays silent loses its session and its partitions.
 
 use iggy_binary_protocol::KIND_CONSUMER_GROUP;
-
 use server_common::sharding::IggyNamespace;
 
 use super::{
@@ -64,22 +63,14 @@ fn given_a_pinging_group_member_when_it_idles_past_the_session_timeout_should_ke
 fn given_a_silent_group_member_when_it_idles_past_the_session_timeout_should_lose_its_partitions() {
     let (cluster, group_id, session) = idle_group_member(SILENT_SEED, false);
     let namespaces = cluster.persisted_namespaces();
-    assert!(
-        !owned_by(&cluster.sim, &namespaces, group_id, session),
-        "a silent member kept its partitions: {}",
-        cluster.describe()
-    );
+    assert_released(&cluster, &namespaces, group_id, session);
 }
 
 #[test]
 fn given_an_ended_session_when_storing_a_group_offset_should_join_again_and_store() {
     let (mut cluster, group_id, session) = idle_group_member(REJOIN_SEED, false);
     let namespaces = cluster.persisted_namespaces();
-    assert!(
-        !owned_by(&cluster.sim, &namespaces, group_id, session),
-        "the session of a silent member did not end: {}",
-        cluster.describe()
-    );
+    assert_released(&cluster, &namespaces, group_id, session);
     // An evicted SDK logs in again before its next request.
     cluster.connected = None;
     cluster
@@ -124,6 +115,23 @@ fn idle_group_member(seed: u64, pinging: bool) -> (Cluster, u64, u64) {
     }
     cluster.trace(format!("idle for {IDLE_STEPS} steps, pinging {pinging}"));
     (cluster, group_id, session)
+}
+
+/// Fail unless every partition of `namespaces` has a live primary, and none
+/// of those primaries still installs the expired `session` as the owner.
+fn assert_released(cluster: &Cluster, namespaces: &[IggyNamespace], group_id: u64, session: u64) {
+    for namespace in namespaces {
+        let primary = live_partition_primary(&cluster.sim, *namespace)
+            .unwrap_or_else(|| panic!("{namespace:?} has no live primary: {}", cluster.describe()));
+        let owner = cluster
+            .sim
+            .installed_group_owner(usize::from(primary), *namespace, group_id);
+        assert!(
+            owner.is_none_or(|owner| owner.client_id != CLIENT || owner.session != session),
+            "{namespace:?} still belongs to the expired session {session}: {owner:?}, {}",
+            cluster.describe()
+        );
+    }
 }
 
 impl Cluster {
