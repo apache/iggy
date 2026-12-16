@@ -1811,10 +1811,10 @@ mod tests {
             matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
             "{refused:?}"
         );
-        let refused = peer.manifest_objects().head(&key).await;
+        let refused_head = peer.manifest_objects().head(&key).await;
         assert!(
-            matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
-            "{refused:?}"
+            matches!(&refused_head, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
+            "{refused_head:?}"
         );
         assert_eq!(calls.all(), Vec::new());
 
