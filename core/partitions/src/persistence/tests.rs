@@ -30,6 +30,31 @@ use server_common::{Message, iobuf::Owned};
 use tempfile::tempdir;
 
 #[compio::test]
+async fn given_a_cached_segment_without_a_wal_when_opening_direct_should_report_a_new_frontier() {
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await {
+        return;
+    }
+    let path = partition.path().join("00000000000000000000.log");
+    std::fs::write(&path, b"cached").unwrap();
+    let segment = DataFile::open(&path, DiskIo::Buffered).await.unwrap();
+    assert!(segment.cached_pages().unwrap() > 0);
+    drop(segment);
+    let directory = partition.path().join("prepares-7");
+    for existing in [false, true] {
+        let (writer, _) = PartitionPersistence::open_with_storage(
+            &directory,
+            42,
+            7,
+            crate::WalStorage::new(DiskIo::Direct),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer.recovered_frontier(), existing);
+    }
+}
+
+#[compio::test]
 async fn given_cached_partition_logs_when_switching_to_direct_should_recover_then_evict_both() {
     let partition = tempdir().unwrap();
     if !direct_test_supported(partition.path()).await {

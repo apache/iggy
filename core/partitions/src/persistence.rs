@@ -153,7 +153,7 @@ impl<S: DurableStorage + Clone> Logs<S> {
         storage: S,
         capacity: u64,
         preallocate_segments: bool,
-    ) -> io::Result<(Self, Option<S>)> {
+    ) -> io::Result<(Self, Option<S>, bool)> {
         let open = |backend| {
             Self::open_pair(
                 directory,
@@ -164,17 +164,21 @@ impl<S: DurableStorage + Clone> Logs<S> {
                 preallocate_segments,
             )
         };
+        let mut recovered_frontier = None;
         if let Some(buffered) = storage.buffered_recovery()
             && cached_data_files(&buffered, directory, false).await?
         {
             // A failed writeback can leave the only copy of a kept prepare
             // in a clean page. Recover both logs before evicting any pages.
             let (mut logs, _) = open(buffered.clone()).await?;
+            recovered_frontier = Some(logs.data.recovered_frontier());
             drop(merge_recovered_logs(&mut logs).await?);
             drop(logs);
             let _: bool = cached_data_files(&buffered, directory, true).await?;
         }
-        open(storage).await
+        let (logs, commands) = open(storage).await?;
+        let recovered = recovered_frontier.unwrap_or_else(|| logs.data.recovered_frontier());
+        Ok((logs, commands, recovered))
     }
 
     /// Open the data log, and the state-machine log once a command created it.
@@ -825,7 +829,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         } else {
             None
         };
-        let (mut logs, command_storage) = Logs::open(
+        let (mut logs, command_storage, recovered_frontier) = Logs::open(
             directory,
             group,
             incarnation,
@@ -860,7 +864,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group,
             incarnation,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-            recovered_frontier: journal.recovered_frontier(),
+            recovered_frontier,
             lease,
             epoch: Cell::new(0),
             accepted_head: Cell::new(head),
