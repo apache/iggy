@@ -18,9 +18,9 @@
 //! Verify and reclaim local files left behind by a durable segment trim.
 
 use super::{
-    Chain, ChainRecord, FileScanner, PartitionIdentity, PartitionRecoveryError,
-    PartitionRecoveryRefusal, PlannedSegment, ScanScratch, SegmentLoad, file_len, fsync_dir,
-    open_messages_file, walk_chain_from_anchor,
+    Chain, ChainRecord, FileScanner, PartitionRecoveryError, PartitionRecoveryRefusal,
+    PlannedSegment, ScanScratch, SegmentLoad, file_len, fsync_dir, open_messages_file,
+    walk_chain_from_anchor,
 };
 use crate::IggyIndex;
 use compio::fs;
@@ -29,7 +29,7 @@ use tracing::warn;
 
 // Use the local trim: metadata can trail the last truncation this replica enforced.
 pub(super) fn verify_trimmed_front(
-    identity: PartitionIdentity<'_>,
+    load: &SegmentLoad<'_>,
     chain: &Chain,
     trim_point: u64,
     first: Option<&PlannedSegment>,
@@ -37,28 +37,29 @@ pub(super) fn verify_trimmed_front(
 ) -> Result<(), PartitionRecoveryError> {
     if let Some(first) = first {
         if first.segment.start_offset > trim_point.saturating_add(1) {
-            return Err(
-                identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
+            return Err(load
+                .identity
+                .refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
                     first_start: first.segment.start_offset,
                     trim_point,
-                }),
-            );
+                }));
         }
     } else if found_residue
         && let Some(start_offset) = chain
             .records
             .iter()
             .filter_map(ChainRecord::segment)
+            .filter(|segment| load.includes_segment(segment.start_offset))
             .filter(|segment| segment.end_offset > trim_point)
             .map(|segment| segment.start_offset)
             .min()
     {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
+        return Err(load
+            .identity
+            .refusal(PartitionRecoveryRefusal::MissingUntrimmedSegment {
                 start_offset,
                 trim_point,
-            }),
-        );
+            }));
     }
     Ok(())
 }
@@ -81,6 +82,7 @@ pub(super) async fn verify_trimmed_prefix(
         .records
         .iter()
         .filter_map(ChainRecord::segment)
+        .filter(|record| load.includes_segment(record.start_offset))
         .find(|record| {
             record.end_offset > trim_point && trimmed.binary_search(&record.start_offset).is_ok()
         })

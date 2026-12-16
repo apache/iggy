@@ -1058,10 +1058,7 @@ async fn load_segments(
         planned.push(PlannedSegment::tiered(config, namespace, record, max_size));
     }
     for &start_offset in local_starts {
-        if let Some(checkpoint) = checkpoint
-            && start_offset >= checkpoint.next_offset
-            && start_offset != checkpoint.start_offset
-        {
+        if !load.includes_segment(start_offset) {
             continue;
         }
         let previous_end = planned.last().map(|previous| previous.segment.end_offset);
@@ -1074,7 +1071,7 @@ async fn load_segments(
 
     if let (Some(chain), Some(trim_point)) = (chain.as_ref(), trim_point) {
         verify_trimmed_front(
-            identity,
+            &load,
             chain,
             trim_point,
             planned.first(),
@@ -1123,6 +1120,14 @@ struct SegmentLoad<'load> {
     either_shape: bool,
     durable_segments: bool,
     max_size: IggyByteSize,
+}
+
+impl SegmentLoad<'_> {
+    fn includes_segment(&self, start_offset: u64) -> bool {
+        self.checkpoint.is_none_or(|checkpoint| {
+            start_offset < checkpoint.next_offset || start_offset == checkpoint.start_offset
+        })
+    }
 }
 
 /// Pass A for one local segment: derive its bounds without touching an
