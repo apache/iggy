@@ -387,9 +387,9 @@ fn given_a_log_that_copies_when_its_pass_is_cancelled_should_count_the_index_and
         assert_eq!(outcome.copied_bytes, index_len);
         let (inside, streamed, refused) = if denied {
             let streamed = BTreeMap::from([(CopyFallback::Denied, 1)]);
-            ((0, 0), streamed, Some(CopyFallback::Denied))
+            ((0, 0), streamed.clone(), streamed)
         } else {
-            ((1, index_len), BTreeMap::new(), None)
+            ((1, index_len), BTreeMap::new(), BTreeMap::new())
         };
         assert_eq!(
             (outcome.server_side_objects, outcome.server_side_bytes),
@@ -425,7 +425,7 @@ fn given_a_copy_refused_long_after_its_pass_started_should_hold_the_refusal_from
     clock.pass(REMOVAL_CHECK_INTERVAL);
     let outcome = run.now_or_never().expect("the pass ends");
 
-    assert_eq!(outcome.refused, Some(CopyFallback::Denied));
+    assert_eq!(outcome.refused, BTreeMap::from([(CopyFallback::Denied, 1)]));
     let retry_at = started_at
         + u64::try_from((REMOVAL_CHECK_INTERVAL + SERVER_SIDE_COPY_RETRY).as_micros()).unwrap();
     assert_eq!(probe.refusal(retry_at - 1), Some(CopyFallback::Denied));
@@ -564,4 +564,41 @@ async fn given_a_version_that_the_store_took_when_nobody_reads_the_answer_should
         "{taken:?}"
     );
     assert_eq!(told.get(), 1, "a version that is taken was not stored");
+}
+
+/// The stream of the `.index` outlasts the refusal of its copy, so the `.log`
+/// asks the store again, which refuses it for another reason.
+#[test]
+fn given_a_second_refusal_after_the_first_lapsed_when_one_pass_meets_both_should_count_each() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    own.copy_error.set(Some(|| {
+        ObjectStoreError::Auth("403 AccessDenied".to_owned())
+    }));
+    let (answer, slow_put) = oneshot::channel();
+    *own.slow_put.borrow_mut() = Some(slow_put);
+    let clock = Rc::new(TestClock::default());
+    let mut pass = Pass {
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .copy_pass();
+    pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none(), "the put waits");
+    for _ in 0..SERVER_SIDE_COPY_RETRY.as_secs() / REMOVAL_CHECK_INTERVAL.as_secs() {
+        clock.pass(REMOVAL_CHECK_INTERVAL);
+        assert!(run.as_mut().now_or_never().is_none());
+    }
+
+    own.copy_error
+        .set(Some(iggy_object_store::copies_unsupported));
+    answer.send(()).unwrap();
+    let outcome = block_on(run);
+
+    assert_eq!(outcome.error, None);
+    let once_each = BTreeMap::from([(CopyFallback::Denied, 1), (CopyFallback::Unsupported, 1)]);
+    assert_eq!(outcome.refused, once_each);
+    assert_eq!(outcome.streamed, once_each);
 }

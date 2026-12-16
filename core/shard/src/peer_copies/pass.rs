@@ -554,7 +554,8 @@ struct CopyCounts {
     server_side_bytes: u64,
     /// The objects they streamed, by why they were.
     streamed: BTreeMap<CopyFallback, usize>,
-    refused: Option<CopyFallback>,
+    /// The refusals that were new, by their reason.
+    refused: BTreeMap<CopyFallback, usize>,
 }
 
 impl PassProgress {
@@ -638,9 +639,9 @@ pub struct CopyPassOutcome {
     pub server_side_bytes: u64,
     /// The objects streamed through this node, by why they were.
     pub streamed: BTreeMap<CopyFallback, usize>,
-    /// A refusal of a copy inside the store that this pass met first, and
-    /// that holds for the passes of the peer from then on.
-    pub refused: Option<CopyFallback>,
+    /// The refusals of a copy inside the store that this pass met first, by
+    /// their reason. Each holds for the passes of the peer for a while.
+    pub refused: BTreeMap<CopyFallback, usize>,
     /// The keys of `pending`.
     queued: HashSet<String>,
 }
@@ -1470,7 +1471,8 @@ impl CopyPass {
                                     clock.now(),
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
-                                    self.progress.counts.borrow_mut().refused = Some(fallback);
+                                    let mut counts = self.progress.counts.borrow_mut();
+                                    *counts.refused.entry(fallback).or_default() += 1;
                                 }
                                 *claim = None;
                                 fallback

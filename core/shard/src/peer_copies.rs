@@ -1148,7 +1148,7 @@ where
     }
 
     /// Count what a pass of a copy of `origin` copied inside the store and
-    /// what it streamed, and remember a refusal that it met.
+    /// what it streamed, and report the refusals that it met first.
     fn record_server_side_copies(&self, origin: &str, outcome: &CopyPassOutcome) {
         self.metrics.record_peer_server_side_copies(
             origin,
@@ -1159,19 +1159,20 @@ where
             self.metrics
                 .record_peer_copy_fallbacks(origin, fallback.label(), *objects);
         }
-        let Some(refused) = outcome.refused else {
-            return;
-        };
-        self.metrics
-            .record_peer_server_side_copy_refusal(origin, refused.label());
-        tracing::warn!(
-            shard = self.id,
-            origin,
-            reason = refused.label(),
-            retry_in_secs = SERVER_SIDE_COPY_RETRY.as_secs(),
-            "the store refused to copy the geo peer's segments inside it; the copies read them \
-             from the peer's store and write them to this cluster's store until it tries again"
-        );
+        for (refused, refusals) in &outcome.refused {
+            self.metrics
+                .record_peer_server_side_copy_refusals(origin, refused.label(), *refusals);
+            tracing::warn!(
+                shard = self.id,
+                origin,
+                reason = refused.label(),
+                refusals,
+                retry_in_secs = SERVER_SIDE_COPY_RETRY.as_secs(),
+                "the store refused to copy the geo peer's segments inside it; the copies read \
+                 them from the peer's store and write them to this cluster's store until it \
+                 tries again"
+            );
+        }
     }
 
     /// Move the gauge of the segments that the copies of `origin` lack by

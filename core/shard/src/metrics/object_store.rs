@@ -493,14 +493,19 @@ impl ShardMetrics {
 
     /// A refusal of the store to copy an object of the geo peer `origin`
     /// inside itself, for `reason`.
-    pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
+    pub fn record_peer_server_side_copy_refusals(
+        &self,
+        origin: &str,
+        reason: &'static str,
+        refusals: usize,
+    ) {
         let _: u64 = self
             .geo_peer_server_side_copy_refusals_total
             .get_or_create(&GeoPeerReasonLabel {
                 origin: origin.to_owned(),
                 reason,
             })
-            .inc();
+            .inc_by(refusals as u64);
     }
 
     /// The segments of the geo peer `origin` that the shadow partitions

@@ -530,7 +530,7 @@ fn given_copies_that_queue_when_another_is_refused_should_stream_without_asking_
 
     assert_eq!(outcome.error, None);
     assert_eq!(own.copies.borrow().len(), 1, "{:?}", own.copies.borrow());
-    assert_eq!(outcome.refused, Some(CopyFallback::Denied));
+    assert_eq!(outcome.refused, BTreeMap::from([(CopyFallback::Denied, 1)]));
     assert_eq!(
         outcome.streamed,
         BTreeMap::from([(CopyFallback::Denied, 6)])

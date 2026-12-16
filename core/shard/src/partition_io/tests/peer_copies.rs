@@ -22,7 +22,7 @@ use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
 use crate::peer_copies::{
-    ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget, REMOVAL_MARKER_BODY,
+    CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget, REMOVAL_MARKER_BODY,
 };
 use crate::peers::{PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use crate::tier_service::test_store::TestStore;
@@ -530,5 +530,29 @@ async fn given_a_version_in_the_inbox_when_the_node_loses_its_writes_should_read
             .peer_copy()
             .is_some_and(|copy| copy.holds(0, 9) && copy.holds(10, 19));
         assert!(holds_both, "takes version: {takes_version}");
+    }
+}
+
+#[compio::test]
+async fn given_a_pass_that_met_refusals_for_two_reasons_when_it_ends_should_count_each() {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+    owner.on_peer_copy_pass(IggyTimestamp::now(), Vec::new());
+    let mut end = next_end(&owner).await;
+    let refused = [(CopyFallback::Denied, 2), (CopyFallback::NoChecksum, 1)];
+    end.outcome.refused = refused.into_iter().collect();
+
+    owner.on_peer_copy_finished(end);
+
+    let scrape = scrape(&owner);
+    for (reason, refusals) in refused {
+        let counted = format!("reason=\"{}\"}} {refusals}", reason.label());
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("geo_peer_server_side_copy_refusals_total{")
+                    && line.ends_with(&counted)
+            }),
+            "{scrape}"
+        );
     }
 }
