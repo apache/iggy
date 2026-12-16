@@ -18,7 +18,9 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
+use crate::clients::producer_sharding::ShardMessage;
 use crate::http::scripted_server::{Reply, ScriptedServer};
+use futures::future::join_all;
 use iggy_common::{SendMessagesResponse, calculate_32};
 use std::collections::HashSet;
 
@@ -240,49 +242,67 @@ async fn given_ended_write_retries_when_a_picked_partition_is_gone_should_fail_t
 
 /// Two names of one topic have one producer each, so nothing but the worker keeps their order.
 #[tokio::test(start_paused = true)]
-async fn given_a_topic_named_by_name_and_by_number_when_the_first_write_is_refused_should_write_in_send_order()
+async fn given_a_topic_named_in_two_ways_when_the_first_write_is_refused_should_write_in_send_order()
  {
-    let (cluster, plain) = connected_producer().await;
-    let producer = background_producer(plain.core.client.clone());
-    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-    cluster.script(
-        &endpoint(0),
-        SEND_MESSAGES_CODE,
-        refusals
-            .take(REFUSALS)
-            .chain([confirmation(0), confirmation(1)]),
-    );
-    let named = |name: &str| Arc::new(Identifier::named(name).unwrap());
-    let numbered = || Arc::new(Identifier::numeric(1).unwrap());
+    let named = |name: &str| Identifier::named(name).unwrap();
+    let read_by_serde = |name: &str| -> Identifier {
+        serde_json::from_str(&serde_json::to_string(&named(name)).unwrap()).unwrap()
+    };
+    let numbered = || Identifier::numeric(1).unwrap();
+    for (stream, topic) in [
+        (numbered(), numbered()),
+        (read_by_serde("stream"), read_by_serde("topic")),
+    ] {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals
+                .take(REFUSALS)
+                .chain([confirmation(0), confirmation(1)]),
+        );
+        let second = format!("{stream:?}");
 
-    producer
-        .send_to(
-            named("stream"),
-            named("topic"),
-            vec![message(b"first")],
-            None,
-        )
+        producer
+            .send_to(
+                Arc::new(named("stream")),
+                Arc::new(named("topic")),
+                vec![message(b"first")],
+                None,
+            )
+            .await
+            .unwrap();
+        producer
+            .send_to(
+                Arc::new(stream),
+                Arc::new(topic),
+                vec![message(b"second")],
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(100 * OPERATION_TIMEOUT, async {
+            while cluster.count(SEND_MESSAGES_CODE) < REFUSALS + 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
         .await
-        .unwrap();
-    producer
-        .send_to(numbered(), numbered(), vec![message(b"second")], None)
-        .await
-        .unwrap();
-    tokio::time::timeout(100 * OPERATION_TIMEOUT, async {
-        while cluster.count(SEND_MESSAGES_CODE) < REFUSALS + 2 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("both are written");
-    producer.shutdown().await;
+        .expect("both are written");
+        producer.shutdown().await;
 
-    let sends = cluster.received(SEND_MESSAGES_CODE);
-    let carries =
-        |payload: &[u8], body: &[u8]| body.windows(payload.len()).any(|window| window == payload);
-    let (last, earlier) = sends.split_last().unwrap();
-    assert!(earlier.iter().all(|sent| carries(b"first", &sent.body)));
-    assert!(carries(b"second", &last.body));
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        let carries = |payload: &[u8], body: &[u8]| {
+            body.windows(payload.len()).any(|window| window == payload)
+        };
+        let (last, earlier) = sends.split_last().unwrap();
+        assert!(
+            earlier.iter().all(|sent| carries(b"first", &sent.body)),
+            "{second}"
+        );
+        assert!(carries(b"second", &last.body), "{second}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -782,90 +802,149 @@ async fn given_a_topic_that_grew_while_idle_when_writing_one_key_should_pick_the
     );
 }
 
+/// What the route cache knows about the partition of a key when the topic grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRoute {
+    Idle,
+    Stale,
+    Missing,
+    /// Idle, and every replica refuses its lookup.
+    Refused,
+}
+
+const REPLICAS: u8 = 3;
+const BUSY: u32 = 0;
+/// The partition of the key while the topic has 2 partitions.
+const OLD_PARTITION: u32 = 1;
+/// The partition of the key once the topic has 3 partitions.
+const NEW_PARTITION: u32 = 2;
+
+fn topic_is(cluster: &FakeCluster, primary_replica: u8, partitions_count: u32) {
+    *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        incarnation: 7,
+        configuration_epoch: 0,
+        metadata_op: 9 + u64::from(partitions_count),
+        view: 0,
+        partitions_count,
+        primary_replica,
+    });
+    for replica in 0..REPLICAS {
+        cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
+        cluster.script(
+            &endpoint(replica),
+            GET_TOPIC_CODE,
+            (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+        );
+    }
+}
+
+fn refuse_route_lookups(cluster: &FakeCluster, times: usize) {
+    for replica in 0..REPLICAS {
+        cluster.script(
+            &endpoint(replica),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            (0..times).map(|_| Answer::Refuse(IggyError::TransientNotAccepted)),
+        );
+    }
+}
+
+async fn write_to(producer: &IggyProducer, partition_id: u32) -> Result<(), IggyError> {
+    let partitioning = Arc::new(Partitioning::partition_id(partition_id));
+    producer
+        .send_with_partitioning(vec![message(b"new")], Some(partitioning))
+        .await
+        .map(drop)
+}
+
+/// Leaves the old partition with `route` and the busy one with a primary that answered lately.
+async fn prepare_routes(cluster: &FakeCluster, producer: &IggyProducer, route: KeyRoute) {
+    topic_is(cluster, 1, 2);
+    if route != KeyRoute::Missing {
+        cluster.script(&endpoint(1), SEND_MESSAGES_CODE, [confirmation(0)]);
+        write_to(producer, OLD_PARTITION).await.unwrap();
+    }
+    if route == KeyRoute::Stale {
+        cluster.script(
+            &endpoint(1),
+            SEND_MESSAGES_CODE,
+            [Answer::RefuseInView(IggyError::TransientNotAccepted, 1)],
+        );
+        refuse_route_lookups(cluster, REFUSALS * 100);
+        write_to(producer, OLD_PARTITION).await.unwrap_err();
+        for replica in 0..REPLICAS {
+            cluster.unscript(&endpoint(replica), GET_PARTITION_EPOCH_ROUTE_CODE);
+        }
+    }
+    topic_is(cluster, 0, 2);
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, (0..4).map(confirmation));
+    write_to(producer, BUSY).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        write_to(producer, BUSY).await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn given_a_topic_that_grew_when_the_primary_of_another_partition_is_busy_should_count_again_for_an_idle_key()
+async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_count_again_before_the_pick()
  {
-    const BUSY: u32 = 0;
-    const NEW_PARTITION: u32 = 2;
     let key = (0..100)
         .map(|id| format!("key-{id}"))
         .find(|key| {
             let hash = calculate_32(key.as_bytes());
-            hash % 2 == 1 && hash % 3 == NEW_PARTITION
+            hash % 2 == OLD_PARTITION && hash % 3 == NEW_PARTITION
         })
         .unwrap();
-    let keyed = || Arc::new(Partitioning::messages_key_str(&key).unwrap());
-    let cluster = FakeCluster::new(3);
-    let client = TcpClient::from_links(connected(&cluster, 3).await);
-    let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
-    let topic_is = |primary_replica, partitions_count| {
-        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
-            incarnation: 7,
-            configuration_epoch: 0,
-            metadata_op: 9 + u64::from(partitions_count),
-            view: 0,
-            partitions_count,
-            primary_replica,
-        });
-        for replica in 0..3 {
-            cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
-            cluster.script(
-                &endpoint(replica),
-                GET_TOPIC_CODE,
-                (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+    let keyed = || Some(Arc::new(Partitioning::messages_key_str(&key).unwrap()));
+    for (route, topic_reads) in [
+        (KeyRoute::Idle, 0),
+        (KeyRoute::Stale, 2),
+        (KeyRoute::Missing, 0),
+        (KeyRoute::Refused, 2),
+    ] {
+        let cluster = FakeCluster::new(REPLICAS);
+        let client = TcpClient::from_links(connected(&cluster, REPLICAS.into()).await);
+        let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+        prepare_routes(&cluster, &producer, route).await;
+        topic_is(&cluster, 1, 3);
+        cluster.script(&endpoint(1), SEND_MESSAGES_CODE, (0..2).map(confirmation));
+        if route == KeyRoute::Refused {
+            refuse_route_lookups(&cluster, 2);
+        }
+        let reads = cluster.count(GET_TOPIC_CODE);
+
+        let target = producer
+            .core
+            .target_partition(producer.stream(), producer.topic(), &[], keyed())
+            .await;
+        for _ in 0..2 {
+            producer
+                .send_with_partitioning(vec![message(b"new")], keyed())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            target.unwrap(),
+            SendTarget::Keyed {
+                partition_id: NEW_PARTITION,
+                partitions_count: 3
+            },
+            "{route:?}"
+        );
+        assert_eq!(
+            cluster.count(GET_TOPIC_CODE) - reads,
+            topic_reads,
+            "{route:?}"
+        );
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        for sent in &sends[sends.len() - 2..] {
+            assert_eq!(
+                sent_partition(&sent.body),
+                WirePartitioning::PartitionId(NEW_PARTITION),
+                "{route:?}"
             );
         }
-    };
-    for replica in [0, 1] {
-        cluster.script(
-            &endpoint(replica),
-            SEND_MESSAGES_CODE,
-            (0..4).map(confirmation),
-        );
     }
-    let write =
-        |partitioning| producer.send_with_partitioning(vec![message(b"new")], Some(partitioning));
-    let busy = || Arc::new(Partitioning::partition_id(BUSY));
-    topic_is(1, 2);
-    write(keyed()).await.unwrap();
-    topic_is(0, 2);
-    write(busy()).await.unwrap();
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        write(busy()).await.unwrap();
-    }
-    topic_is(1, 3);
-    let count_lookups = cluster.count(GET_TOPIC_CODE);
-
-    let target = producer
-        .core
-        .target_partition(producer.stream(), producer.topic(), &[], Some(keyed()))
-        .await;
-    write(keyed()).await.unwrap();
-    write(keyed()).await.unwrap();
-
-    assert_eq!(
-        target.unwrap(),
-        SendTarget::Keyed {
-            partition_id: NEW_PARTITION,
-            partitions_count: 3
-        }
-    );
-    assert_eq!(
-        cluster.count(GET_TOPIC_CODE),
-        count_lookups,
-        "the route lookup tells the count"
-    );
-    let sent: Vec<_> = cluster
-        .received(SEND_MESSAGES_CODE)
-        .iter()
-        .map(|sent| sent_partition(&sent.body))
-        .collect();
-    assert_eq!(
-        sent,
-        [1, BUSY, BUSY, BUSY, BUSY, NEW_PARTITION, NEW_PARTITION]
-            .map(WirePartitioning::PartitionId)
-    );
 }
 
 /// More refusals than one operation deadline retries.
@@ -1348,6 +1427,48 @@ async fn shut_down_refused(
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_senders_that_wait_for_buffer_room_when_the_retries_end_should_wait_for_one_refusal()
+{
+    const SENDERS: usize = 4;
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+            .take(REFUSALS * 100),
+    );
+    let one_batch = ShardMessage {
+        stream: plain.core.stream_id.clone(),
+        topic: plain.core.topic_id.clone(),
+        messages: vec![message(b"new")],
+        partitioning: None,
+    };
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .max_buffer_size(one_batch.get_size_bytes())
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    let sends = join_all((0..SENDERS).map(|_| producer.send(vec![message(b"new")])));
+    let started = Instant::now();
+
+    let (sent, ()) = tokio::join!(sends, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        producer.end_write_retries();
+    });
+    producer.shutdown().await;
+
+    assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+    assert_eq!(failed.drain().count(), SENDERS);
+    let elapsed = started.elapsed();
+    assert!(elapsed < 2 * OPERATION_TIMEOUT, "{elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_encryptor_when_a_shutdown_ends_unsent_batches_should_hand_all_of_them_back_encrypted_once()
  {
     let key = EncryptorKind::Aes256Gcm(Aes256GcmEncryptor::new(&[1; 32]).unwrap());
@@ -1453,7 +1574,7 @@ async fn given_idempotent_writes_of_many_workers_when_their_partition_refuses_at
     producer.end_write_retries();
 
     let writes = (0..WORKERS).map(|_| write(&producer, b"payload"));
-    let results = futures::future::join_all(writes).await;
+    let results = join_all(writes).await;
 
     for result in results {
         assert_eq!(cause_of(result), IggyError::TransientNotAccepted);

@@ -368,6 +368,49 @@ async fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_t
     assert!(deferred(), "one view change ended");
 }
 
+/// Grants of the coordinator arrive between two ticks, so the pass must count
+/// them before it starts more.
+#[compio::test]
+async fn given_grants_up_to_the_inflight_limit_since_the_last_tick_when_the_shard_ticks_should_start_no_handoff()
+ {
+    const GRANTS: usize = crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let led = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, led);
+    let granted: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    let grant = |namespace: &IggyNamespace| {
+        insert_led_partition(&shard, *namespace);
+        let partition = partitions.get_mut_by_ns(namespace).unwrap();
+        let request = PreparedPrimaryTransfer {
+            created_revision: partition.created_revision(),
+            configuration_epoch: partition.consensus().configuration_epoch(),
+            expected_view: partition.consensus().view(),
+            target: TARGET,
+            expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+        };
+        assert!(partition.defer_primary_transfer(request));
+    };
+    let (before, since) = granted.split_at(granted.len() - GRANTS);
+    before.iter().for_each(grant);
+    sweep_partitions(&shard).await;
+    since.iter().for_each(grant);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    sweep_partitions(&shard).await;
+
+    assert!(shard.primary_handoff_pending());
+    assert!(
+        !partitions
+            .get_by_ns(&led)
+            .unwrap()
+            .primary_transfer_pending()
+    );
+}
+
 /// A view change whose target never answers outlives its status timeout. It
 /// then waits for its peers, not for the I/O lane, so it stops holding the pass.
 #[compio::test]
@@ -407,7 +450,7 @@ async fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_s
     );
 }
 
-/// One sweep of the partitions on this shard, whose frames reach no peer.
+/// One partition tick of this shard, whose frames reach no peer.
 async fn sweep_partitions(shard: &TestShard) {
     shard.bus.disconnected.set(true);
     assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
@@ -594,6 +637,41 @@ fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never
             u32::try_from(crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX).unwrap();
         assert_eq!(handoffs_given(&shard), given, "{case}");
     }
+}
+
+/// The pass waits for the partition whose peers may answer last.
+#[test]
+fn given_partitions_with_different_heartbeat_intervals_when_a_member_does_not_answer_should_wait_for_the_longest()
+ {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let [short, long] = [0, 1].map(|partition_id| IggyNamespace::new(1, 1, partition_id));
+    for namespace in [short, long] {
+        insert_led_partition(&shard, namespace);
+    }
+    let consensus = partitions.get_by_ns(&long).unwrap().consensus();
+    let schedule = consensus.heartbeat_schedule();
+    consensus.set_heartbeat_schedule(HeartbeatSchedule {
+        idle_interval_ticks: 2 * schedule.idle_interval_ticks,
+        ..schedule
+    });
+    let wait = heartbeat_answer_wait(&shard, long);
+    assert!(wait > heartbeat_answer_wait(&shard, short));
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE], 0);
+    for tick in 0..wait {
+        shard.tick_primary_handoff();
+        assert_eq!(
+            handoffs_given(&shard),
+            [0; HANDOFF_NODES],
+            "a handoff on tick {tick}"
+        );
+        partitions.tick_clock().advance();
+    }
+    shard.tick_primary_handoff();
+
+    assert_eq!(handoffs_given(&shard)[usize::from(SOURCE)], 2);
 }
 
 /// A handoff to the only member left would hold its view change until the
@@ -907,7 +985,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
         given: Box::new([0; HANDOFF_NODES]),
         leaving: 0,
         answers: HeartbeatAnswers::default(),
-        began_at: 0,
+        answers_due_at: 0,
     };
 
     shard.tick_primary_handoff();

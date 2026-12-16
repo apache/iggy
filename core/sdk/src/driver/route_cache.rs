@@ -173,21 +173,17 @@ impl RouteCache {
         else {
             return RoutedCount::Known(partitions_count);
         };
-        // The lookup of a stale route can take as long as its partition has no primary, so the
-        // later sends to the topic must not wait for it.
-        let needs_no_lookup = self
+        let route = self
             .topic(stream_id, topic_id)
-            .and_then(|routes| routes.get(&partition_id))
-            .is_some_and(|entry| {
-                entry.stale || (entry.is_usable(fence, watermark) && self.confirmed(entry))
-            });
-        if needs_no_lookup {
-            RoutedCount::Known(partitions_count)
-        } else {
-            RoutedCount::Idle(IdleRoute {
-                partition_id,
-                partitions_count,
-            })
+            .and_then(|routes| routes.get(&partition_id));
+        match route {
+            Some(entry) if entry.is_usable(fence, watermark) && self.confirmed(entry) => {
+                RoutedCount::Known(partitions_count)
+            }
+            // The partition can be without a primary for long, and the other sends to the topic
+            // must not wait for its route.
+            Some(entry) if entry.stale => RoutedCount::Unknown,
+            _ => RoutedCount::Idle(IdleRoute { partition_id }),
         }
     }
 
@@ -1094,12 +1090,7 @@ mod tests {
         };
         let hash_of = |partition_id| Some(PARTITIONS_COUNT + partition_id);
         let known = RoutedCount::Known(PARTITIONS_COUNT);
-        let idle_at = |partition_id| {
-            RoutedCount::Idle(IdleRoute {
-                partition_id,
-                partitions_count: PARTITIONS_COUNT,
-            })
-        };
+        let idle_at = |partition_id| RoutedCount::Idle(IdleRoute { partition_id });
         assert_eq!(count(&cache, hash_of(PARTITION_ID)), known);
 
         tokio::time::advance(ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
@@ -1119,7 +1110,11 @@ mod tests {
         );
         assert_eq!(count(&cache, None), known);
         cache.failed(&idle, PARTITION_ID);
-        assert_eq!(count(&cache, hash_of(PARTITION_ID)), known);
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID)),
+            RoutedCount::Unknown,
+            "the partition can have no primary"
+        );
     }
 
     #[test]

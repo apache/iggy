@@ -468,10 +468,7 @@ impl ProducerDispatcher {
         topic: Arc<Identifier>,
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<(), IggyError> {
-        let topic_order = Arc::new(Destination {
-            stream: Arc::clone(&stream),
-            topic: Arc::clone(&topic),
-        });
+        let topic_order = Arc::new(Destination::new(Arc::clone(&stream), Arc::clone(&topic)));
         self.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
             .await
     }

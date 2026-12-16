@@ -28,10 +28,10 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use iggy_common::{IggyError, with_binary_lineage};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use topic::{Numbered, Start, TopicLanes};
+use topic::{Numbered, Refusals, Start, TopicLanes};
 use tracing::error;
 
 /// How often a batch takes another partition after its partition went away. Each time means that
@@ -49,6 +49,9 @@ pub(super) struct PartitionLanes<C> {
     err_sender: flume::Sender<ErrorCtx>,
     merge_bytes_max: u64,
     topics: HashMap<Arc<Destination>, TopicLanes>,
+    /// The refusals of the topics without batches whose order a sender still holds, such as one
+    /// that waits for buffer room.
+    idle_refusals: HashMap<Destination, (Weak<Destination>, Refusals)>,
     /// The writes that can start, in the order they became ready.
     ready: VecDeque<(Arc<Destination>, Start)>,
     /// The wait for a slot while `ready` has a write and no slot is free. The batches stay in
@@ -119,6 +122,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             err_sender,
             merge_bytes_max,
             topics: HashMap::new(),
+            idle_refusals: HashMap::new(),
             ready: VecDeque::new(),
             slot: None,
             lookups: FuturesUnordered::new(),
@@ -147,9 +151,17 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             self.routed += 1;
             self.queued += 1;
             let topic = Arc::clone(&batch.topic_order);
+            let idle_refusals = &mut self.idle_refusals;
             self.topics
                 .entry(Arc::clone(&topic))
-                .or_default()
+                .or_insert_with(|| {
+                    idle_refusals
+                        .remove(&*topic)
+                        .filter(|(order, _)| order.ptr_eq(&Arc::downgrade(&topic)))
+                        .map_or_else(TopicLanes::default, |(_, refusals)| {
+                            TopicLanes::with_refusals(refusals)
+                        })
+                })
                 .arrive(seq);
             self.look_up(topic, Numbered { seq, batch }, Lookup::First);
         }
@@ -282,8 +294,8 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         self.collect_ready(&topic);
     }
 
-    /// Moves the writes of `topic` that became ready to the end of the line, and forgets a topic
-    /// without batches.
+    /// Moves the writes of `topic` that became ready to the end of the line, and keeps only the
+    /// refusals of a topic without batches.
     fn collect_ready(&mut self, topic: &Arc<Destination>) {
         let Some(lanes) = self.topics.get_mut(topic) else {
             return;
@@ -291,8 +303,15 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         for start in lanes.take_ready() {
             self.ready.push_back((Arc::clone(topic), start));
         }
-        if lanes.is_empty() {
-            let _: Option<TopicLanes> = self.topics.remove(topic);
+        if lanes.is_empty()
+            && let Some(refusals) = self.topics.remove(topic).map(TopicLanes::into_refusals)
+            && !refusals.is_empty()
+        {
+            self.idle_refusals
+                .retain(|_, (order, _)| order.strong_count() > 0);
+            let _: Option<(Weak<Destination>, Refusals)> = self
+                .idle_refusals
+                .insert(Destination::clone(topic), (Arc::downgrade(topic), refusals));
         }
     }
 
@@ -394,8 +413,9 @@ async fn write<C: ProducerCoreBackend>(
     start: Start,
     err_sender: &flume::Sender<ErrorCtx>,
 ) -> WriteEnd {
-    let lengths: Vec<usize> = batches
+    let lengths_behind: Vec<usize> = batches
         .iter()
+        .skip(1)
         .map(|numbered| numbered.batch.inner.messages.len())
         .collect();
     let mut messages = Vec::new();
@@ -438,9 +458,15 @@ async fn write<C: ProducerCoreBackend>(
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
-            for (numbered, length) in batches.iter_mut().zip(lengths).rev() {
+            let mut behind = batches.iter_mut();
+            let oldest = behind.next();
+            for (numbered, length) in behind.zip(lengths_behind).rev() {
                 let kept = unwritten.len().saturating_sub(length);
                 numbered.batch.inner.messages = unwritten.split_off(kept);
+                numbered.batch.transforms = transforms;
+            }
+            if let Some(numbered) = oldest {
+                numbered.batch.inner.messages = unwritten;
                 numbered.batch.transforms = transforms;
             }
             WriteEnd::Missing { batches, error }
