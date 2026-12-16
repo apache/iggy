@@ -174,6 +174,79 @@ fn given_a_composite_of_another_crc32c_or_size_when_composing_should_never_touch
     }
 }
 
+/// The manifest of another primary may name the key already, so only a read
+/// that shows other bytes in the generation of this upload lets it go.
+#[test]
+fn given_a_publish_that_reports_no_crc32c_when_composing_should_delete_only_what_it_read() {
+    /// The publish of generation 8, and `live` to a read of the object.
+    fn answer(request: &Recorded, live: fn() -> Answer) -> Answer {
+        match request.method.as_str() {
+            "GET" => live(),
+            "POST" if composes_into(request) == TO => {
+                let body = serde_json::json!({
+                    "name": TO,
+                    "size": (SOURCE.len() * 2).to_string(),
+                    "generation": "8",
+                    "timeCreated": "2026-12-15T10:00:00Z",
+                });
+                (200, Vec::new(), body.to_string().into_bytes())
+            }
+            "POST" => composed(request),
+            _ => (204, Vec::new(), Vec::new()),
+        }
+    }
+    fn live(generation: u64, crc32c: u32) -> Answer {
+        object(TO, generation, SOURCE.len() * 2, crc32c)
+    }
+    type Expected = fn(&Result<(), ObjectStoreError>) -> bool;
+    type Case = (fn(&Recorded) -> Answer, Expected, usize);
+    fn joined() -> u32 {
+        crc32c::crc32c(&SOURCE.repeat(2))
+    }
+    let cases: [Case; 4] = [
+        (
+            |request| answer(request, || live(8, joined())),
+            Result::is_ok,
+            0,
+        ),
+        (
+            |request| answer(request, || live(9, 99)),
+            |ended| matches!(ended, Err(ObjectStoreError::Unavailable(_))),
+            0,
+        ),
+        (
+            |request| answer(request, || error_answer(503, "backendError")),
+            |ended| matches!(ended, Err(ObjectStoreError::Throttled(_))),
+            0,
+        ),
+        (
+            |request| answer(request, || live(8, 99)),
+            |ended| matches!(ended, Err(ObjectStoreError::ChecksumMismatch { .. })),
+            1,
+        ),
+    ];
+    for (answer, expected, deleted) in cases {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let ended = run(join(&store, &sources(2)));
+
+        assert!(expected(&ended), "{ended:?}");
+        let deletes: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "DELETE")
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(deletes.len(), deleted, "{deletes:?}");
+        assert!(
+            deletes
+                .iter()
+                .all(|target| target.ends_with("generation=8"))
+        );
+    }
+}
+
 #[test]
 fn given_more_sources_than_one_compose_takes_when_composing_should_refuse() {
     let store = store("http://localhost:4443");

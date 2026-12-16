@@ -447,6 +447,19 @@ impl GcsStore {
         Err(self.failure(status, &error, &Subject::Upload(key)))
     }
 
+    /// The live generation of the object under `key`.
+    async fn live_object(&self, key: &str) -> Result<ObjectResource, ObjectStoreError> {
+        let url = self.object_url(key);
+        let response = self
+            .send(Method::GET, &url, &[], cyper::Body::empty())
+            .await?;
+        if !response.status().is_success() {
+            let (status, error) = read_failure(response).await;
+            return Err(self.failure(status, &error, &Subject::Object(key)));
+        }
+        json::parse_object(&response.bytes().await.map_err(transport)?)
+    }
+
     /// Deletes version `generation` of the object under `key` for good, also
     /// on a bucket that keeps noncurrent versions. A missing version counts
     /// as deleted.
@@ -737,19 +750,7 @@ impl ObjectStore for GcsStore {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         validate_key(key)?;
-        let response = self
-            .send(
-                Method::GET,
-                &self.object_url(key),
-                &[],
-                cyper::Body::empty(),
-            )
-            .await?;
-        if !response.status().is_success() {
-            let (status, error) = read_failure(response).await;
-            return Err(self.failure(status, &error, &Subject::Object(key)));
-        }
-        json::parse_object(&response.bytes().await.map_err(transport)?)?.meta()
+        self.live_object(key).await?.meta()
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -983,6 +984,20 @@ impl ObjectStore for GcsStore {
                 key,
             )
             .await?;
+        // An answer without a CRC32C proves no mismatch, and a manifest may
+        // name the key already, so only a read of this generation decides.
+        let published = if published.crc32c.is_some() {
+            published
+        } else {
+            let live = self.live_object(key).await?;
+            if live.generation != published.generation || live.crc32c.is_none() {
+                return Err(ObjectStoreError::Unavailable(format!(
+                    "no CRC32C of generation {} of {key:?} to check",
+                    published.generation
+                )));
+            }
+            live
+        };
         // One checked source composes into the same bytes, so a mismatch here
         // is a fault of the store, and the object goes.
         if !holds(&published, len, expected)? {
