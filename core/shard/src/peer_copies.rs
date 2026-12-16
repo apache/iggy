@@ -245,8 +245,9 @@ struct CopiedPartition {
     running: Option<RunningPass>,
     /// A newer manifest came while a pass ran: run another once it ends.
     again: bool,
-    /// Since when, in microseconds since the Unix epoch, each wanted
-    /// segment the copy lacks has waited, by first and last offset.
+    /// Since when, in microseconds since the Unix epoch, each wanted or
+    /// committed segment the copy lacks has waited, by first and last
+    /// offset.
     waiting: BTreeMap<(u64, u64), u64>,
     /// The segments that waited past [`COPY_STALL_BOUND`], which polls read
     /// from the peer's store.
@@ -367,22 +368,35 @@ impl CopiedPartition {
         true
     }
 
-    /// Note at `now` which segments of `wanted` the copy lacks, and expose
-    /// the ones that waited past `bound`. Returns the ones exposed by this
-    /// call.
-    fn observe(
-        &mut self,
+    /// The segments, by first and last offset, of `wanted` and of `committed`
+    /// that the copy lacks. Polls ask for the committed ones, also for one
+    /// that `wanted` merged into another before the merge committed.
+    fn lacking(
+        &self,
         wanted: &PartitionManifest,
-        now: u64,
-        bound: Duration,
-    ) -> Vec<(u64, u64)> {
+        committed: Option<&PartitionManifest>,
+    ) -> BTreeSet<(u64, u64)> {
         let held = self
             .installed
             .as_ref()
             .map_or(&[][..], |installed| &installed.segments[..]);
-        let lacking: BTreeSet<(u64, u64)> = pass::lacking(&wanted.segments, held)
+        [Some(wanted), committed]
+            .into_iter()
+            .flatten()
+            .flat_map(|manifest| pass::lacking(&manifest.segments, held))
             .map(|segment| (segment.start_offset, segment.end_offset))
-            .collect();
+            .collect()
+    }
+
+    /// Note at `now` that the copy lacks the segments `lacking`, and expose
+    /// the ones that waited past `bound`. Returns the ones exposed by this
+    /// call.
+    fn observe(
+        &mut self,
+        lacking: BTreeSet<(u64, u64)>,
+        now: u64,
+        bound: Duration,
+    ) -> Vec<(u64, u64)> {
         self.waiting.retain(|segment, _| lacking.contains(segment));
         self.exposed.retain(|segment| lacking.contains(segment));
         self.failing.retain(|segment, _| lacking.contains(segment));
@@ -824,7 +838,8 @@ where
             Duration::ZERO
         };
         let behind_before = copy.waiting.len();
-        let newly_exposed = copy.observe(&wanted, now.as_micros(), bound);
+        let lacking = copy.lacking(&wanted, committed.as_ref());
+        let newly_exposed = copy.observe(lacking, now.as_micros(), bound);
         self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
         for (start_offset, end_offset) in newly_exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);

@@ -1615,6 +1615,18 @@ fn given_a_copy_manifest_that_a_new_primary_reads_when_its_copies_wait_should_te
     assert!(progress.checked().is_some());
 }
 
+/// [`CopiedPartition::observe`] with what the copy lacks of both manifests.
+fn observe(
+    copy: &mut CopiedPartition,
+    wanted: &PartitionManifest,
+    committed: Option<&PartitionManifest>,
+    now: u64,
+    bound: Duration,
+) -> Vec<(u64, u64)> {
+    let lacking = copy.lacking(wanted, committed);
+    copy.observe(lacking, now, bound)
+}
+
 /// Polls read every segment from the peer's store before the first pass, so
 /// the copy that it reads takes none of them away.
 #[test]
@@ -1627,14 +1639,55 @@ fn given_a_first_pass_in_flight_when_its_copy_lacks_segments_should_leave_them_t
         progress: Rc::default(),
         first: true,
     });
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
+        []
+    );
     copy.installed = Some(manifest(None, &[(0, 9)]));
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
+        []
+    );
 
     assert_eq!(copy.read_from_peer(), [(10, 19)]);
 
     copy.running = None;
     assert_eq!(copy.read_from_peer(), []);
+}
+
+/// The primary read a merge of both segments that did not commit yet, so
+/// polls still ask for the two, and no pass copies them any more.
+#[test]
+fn given_a_merge_read_but_not_committed_when_the_copy_lacks_its_sources_should_leave_them_to_the_peer()
+ {
+    let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap();
+    let sources = manifest(None, &[(0, 9), (10, 19)]);
+    let merged = manifest(None, &[(0, 19)]);
+    for first in [true, false] {
+        let mut copy = CopiedPartition::of(&target());
+        copy.installed = Some(manifest(None, &[]));
+        copy.running = Some(RunningPass {
+            id: 1,
+            _scope: TierScope::new(),
+            progress: Rc::default(),
+            first,
+        });
+
+        let exposed = observe(&mut copy, &merged, Some(&sources), HOUR, COPY_STALL_BOUND);
+        assert_eq!(exposed, []);
+        let served = copy.read_from_peer();
+        let sources_lacked = [(0, 9), (0, 19), (10, 19)];
+        assert_eq!(served, if first { &sources_lacked[..] } else { &[] });
+
+        let later = HOUR + bound;
+        let exposed = observe(&mut copy, &merged, Some(&sources), later, COPY_STALL_BOUND);
+        assert_eq!(exposed, sources_lacked, "first pass: {first}");
+        assert_eq!(
+            observe(&mut copy, &merged, Some(&merged), later, COPY_STALL_BOUND),
+            []
+        );
+        assert_eq!(copy.read_from_peer(), [(0, 19)], "after the commit");
+    }
 }
 
 #[test]
@@ -1693,7 +1746,10 @@ fn given_revoked_writes_when_the_peer_publishes_a_new_segment_should_expose_it_a
     copy.installed = Some(manifest(None, &[(0, 9)]));
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
 
-    assert_eq!(copy.observe(&wanted, HOUR, Duration::ZERO), [(10, 19)]);
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR, Duration::ZERO),
+        [(10, 19)]
+    );
     assert_eq!(copy.exposed, BTreeSet::from([(10, 19)]));
 }
 
@@ -1719,17 +1775,20 @@ fn given_a_segment_whose_copy_keeps_failing_when_observed_past_the_bound_should_
     copy.installed = Some(manifest(None, &[(0, 9)]));
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
 
-    assert_eq!(copy.observe(&wanted, HOUR, COPY_STALL_BOUND), []);
     assert_eq!(
-        copy.observe(&wanted, HOUR + bound - 1, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR, COPY_STALL_BOUND),
         []
     );
     assert_eq!(
-        copy.observe(&wanted, HOUR + bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + bound - 1, COPY_STALL_BOUND),
+        []
+    );
+    assert_eq!(
+        observe(&mut copy, &wanted, None, HOUR + bound, COPY_STALL_BOUND),
         [(10, 19)]
     );
     assert_eq!(
-        copy.observe(&wanted, HOUR + 2 * bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + 2 * bound, COPY_STALL_BOUND),
         [],
         "counted once"
     );
@@ -1737,7 +1796,7 @@ fn given_a_segment_whose_copy_keeps_failing_when_observed_past_the_bound_should_
 
     copy.installed = Some(wanted.clone());
     assert_eq!(
-        copy.observe(&wanted, HOUR + 3 * bound, COPY_STALL_BOUND),
+        observe(&mut copy, &wanted, None, HOUR + 3 * bound, COPY_STALL_BOUND),
         []
     );
     assert!(
