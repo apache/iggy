@@ -53,7 +53,7 @@ use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages::{
     decode_batch_slice, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
 };
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::RemoteSegments;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
@@ -209,9 +209,10 @@ impl PlacedReadPlan {
     /// charges these allocations before handing the plan to a detached task.
     pub(crate) fn snapshot(
         query: MessageLookup,
+        budget: usize,
         entries: impl Iterator<Item = Frozen<MESSAGE_ALIGN>>,
     ) -> (Vec<Frozen<MESSAGE_ALIGN>>, bool) {
-        let mut wanted = Wanted::new(query, REPLY_TARGET, usize::MAX);
+        let mut wanted = Wanted::new(query, budget.min(REPLY_TARGET), usize::MAX);
         let mut resident = Vec::new();
         for entry in entries {
             let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice()) else {
@@ -635,7 +636,9 @@ impl PlacedReadPlan {
                         DiskFault::Tiered,
                         |bytes| {
                             let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Tiered)?;
-                            if wanted.admit(&batch.header, PREPARE_HEADER_SIZE + bytes.len()) {
+                            if wanted
+                                .admit_prepare(&batch.header, PREPARE_HEADER_SIZE + bytes.len())
+                            {
                                 batches.push(whole_prepare(&batch.header, batch.blob())?);
                             }
                             Ok(!wanted.is_full())
@@ -736,15 +739,14 @@ impl PlacedReadPlan {
                             }
                             let batch =
                                 decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
-                            let prepare = whole_prepare(&batch.header, batch.blob())?;
-                            wanted.take(
-                                LogBatch::Whole {
+                            if wanted
+                                .admit_prepare(&batch.header, PREPARE_HEADER_SIZE + bytes.len())
+                            {
+                                taken.push(LogBatch::Whole {
                                     header: batch.header,
-                                    prepare,
-                                },
-                                taken,
-                                false,
-                            );
+                                    prepare: whole_prepare(&batch.header, batch.blob())?,
+                                });
+                            }
                             Ok(!wanted.is_full())
                         },
                     )
@@ -1422,9 +1424,24 @@ impl Wanted<'_> {
         } else {
             batch.held_bytes()
         };
-        if self.admit(batch.header(), held) {
+        if self.admit_prepare(batch.header(), held) {
             taken.push(batch);
         }
+    }
+
+    fn admit_prepare(&mut self, header: &BatchHeader, length: usize) -> bool {
+        if length == 0 {
+            return self.admit(header, 0);
+        }
+        let Some(bytes) = Frozen::<MESSAGE_ALIGN>::allocation_size(length) else {
+            self.limited = true;
+            return false;
+        };
+        if self.permit.is_some() && length > journal::partition_journal::PREPARE_BYTES_MAX {
+            self.limited = true;
+            return false;
+        }
+        self.admit(header, bytes)
     }
 
     /// Count the batch of `header`, which the read holds as `held` bytes,
@@ -1443,12 +1460,10 @@ impl Wanted<'_> {
             return false;
         }
         if self.over_limit(held)
-            || self.permit.as_deref_mut().is_some_and(|permit| {
-                held != 0
-                    && (held > journal::partition_journal::PREPARE_BYTES_MAX
-                        || !Frozen::<MESSAGE_ALIGN>::allocation_size(held)
-                            .is_some_and(|bytes| permit.try_grow(bytes, self.messages == 0)))
-            })
+            || self
+                .permit
+                .as_deref_mut()
+                .is_some_and(|permit| held != 0 && !permit.try_grow(held, self.messages == 0))
         {
             self.limited = true;
             return false;
@@ -1807,9 +1822,10 @@ async fn open_segment(
     disk_io: DiskIo,
 ) -> Result<DataFile, DiskFault> {
     let path = format!("{directory}/{start_offset:0>20}.log");
-    DataFile::open(path, disk_io)
-        .await
-        .map_err(|_| DiskFault::Retryable)
+    DataFile::open(&path, disk_io).await.map_err(|error| {
+        warn!(target: "iggy.partitions.diag", plane = "partitions", path, %error, "placed poll failed to open segment file");
+        DiskFault::Retryable
+    })
 }
 
 /// Hand `visit` each whole batch of the local `segment` from

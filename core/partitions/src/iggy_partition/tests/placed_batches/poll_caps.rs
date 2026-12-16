@@ -59,6 +59,19 @@ async fn direct_placed_poll_only_pins_the_requested_journal_entry() {
     let permit = plan.reserve_snapshot(&budget).unwrap();
     assert_eq!(budget.used(), bytes as u64);
     drop((plan, permit));
+    let args = PollingArgs::new(iggy_common::PollingStrategy::offset(offset), 10, false);
+    let plan = partition.build_poll_plan_with_limits(
+        PollingConsumer::Consumer(1, 0),
+        &args,
+        false,
+        usize::MAX,
+        2 * bytes,
+    );
+    let PollTier::Placed { placed, .. } = &plan.tier else {
+        panic!("a placed batch requires a placed read");
+    };
+    assert_eq!(placed.resident.len(), 2);
+    assert!(placed.resident_limited);
     assert_eq!(budget.used(), 0);
 }
 
@@ -107,7 +120,7 @@ async fn maximum_capacity_snapshot_can_pack_a_whole_batch_when_alone() {
 
 /// Bytes of the buffer a poll holds one batch of [`whole_and_placed`] in.
 fn held_batch_bytes(whole: &[Vec<u8>]) -> usize {
-    size_of::<PrepareHeader>() + whole[0].len()
+    Frozen::<MESSAGE_ALIGN>::allocation_size(size_of::<PrepareHeader>() + whole[0].len()).unwrap()
 }
 
 /// Poll from `offset` on with `max_bytes` of read buffers, and return the

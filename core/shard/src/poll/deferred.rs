@@ -1641,10 +1641,11 @@ where
             &waiter.request.options,
             self.deferred_polls.config.borrow().max_read_bytes,
         );
-        let Some(plan) = self.plane.partitions().build_poll_snapshot_within(
+        let Some(plan) = self.plane.partitions().build_poll_snapshot_with_limits(
             &waiter.namespace,
             waiter.request.consumer,
             &waiter.request.args,
+            max_selected_bytes,
             read_bytes / READ_BUDGET_PARTS,
         ) else {
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
@@ -1757,14 +1758,9 @@ where
             || waiter.terminal
             || self.bus.monotonic_micros() >= waiter.request.deadline
         {
-            // Charge what the reply carries, not what the read walked over. A
-            // selection that borrows journal buffers can still pin more than
-            // the reservation, so copy it out instead of refusing a serveable
-            // poll.
-            if result.retained_bytes() > max_read_bytes {
-                result = result.compacted();
-            }
-            if matches!(waiter.request.context.quota, PollQuotaIdentity::User(_)) {
+            if matches!(waiter.request.context.quota, PollQuotaIdentity::User(_))
+                && self.poll_completions.reply_budget().is_some()
+            {
                 let Some(reserved) = self.poll_completions.reserve_reply(result, &waiter.reply)
                 else {
                     self.remove_deferred_poll(id, &waiter);
@@ -1775,6 +1771,8 @@ where
                     return;
                 };
                 result = ready;
+            } else if result.retained_bytes() > max_read_bytes {
+                result = result.compacted();
             }
             self.finish_deferred_poll(id, waiter, result).await;
             return;

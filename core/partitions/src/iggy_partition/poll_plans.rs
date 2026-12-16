@@ -138,20 +138,32 @@ where
         plan
     }
 
-    /// [`Self::build_poll_plan`] for a poll whose reply holds at most
-    /// `byte_budget` bytes of messages. Its reads of the store use the
-    /// partition's read settings as they are at each read.
-    ///
-    /// The snapshot ends at the segment that covers the poll's count or its
-    /// budget, whichever comes first. Remote segments make the list as long
-    /// as total retention, so a snapshot that ran to the tail would cost a
-    /// poll near the front of a long topic a clone per segment.
+    #[cfg(test)]
     pub(crate) fn build_poll_plan_within(
         &mut self,
         consumer: PollingConsumer,
         args: &PollingArgs,
         validate_checksum: bool,
         byte_budget: usize,
+    ) -> PollPlan {
+        self.build_poll_plan_with_limits(
+            consumer,
+            args,
+            validate_checksum,
+            byte_budget,
+            byte_budget,
+        )
+    }
+
+    /// Stop at the segment covering the requested count or wire bytes.
+    /// The snapshot budget separately bounds pinned direct journal buffers.
+    pub(crate) fn build_poll_plan_with_limits(
+        &mut self,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        validate_checksum: bool,
+        max_selected_bytes: usize,
+        snapshot_bytes: usize,
     ) -> PollPlan {
         let read_settings = self.read_policy.clone();
         // Reads the durable commit frontier (`self.offset`, stored only on
@@ -221,22 +233,27 @@ where
                 tier: PollTier::Placed {
                     placed: crate::placed_read::PlacedReadPlan {
                         read_settings,
-                        ..self.placed_read_plan(Some(query))
+                        ..self.placed_read_plan(Some((query, snapshot_bytes)))
                     },
                     query,
                 },
             };
         }
 
+        let journal_bytes = if self.disk_io() == DiskIo::Direct {
+            snapshot_bytes
+        } else {
+            max_selected_bytes
+        };
         let tier = self
-            .resident_poll_tier(query, byte_budget)
+            .resident_poll_tier(query, journal_bytes)
             .unwrap_or_else(|| {
                 self.disk_poll_tier(
                     &mut context,
                     query,
-                    args.count,
                     validate_checksum,
-                    byte_budget,
+                    max_selected_bytes,
+                    journal_bytes,
                     read_settings,
                 )
             });
@@ -322,16 +339,16 @@ where
     }
 
     /// The disk tier of a poll for `query`: the segments that the walk visits,
-    /// cut at `count` messages or `byte_budget` bytes, and a snapshot of the
+    /// cut at the query count or `max_selected_bytes`, and a snapshot of the
     /// resident journal tail. [`PollTier::Empty`] when a peer copy holds no
     /// first segment yet.
     fn disk_poll_tier(
         &mut self,
         context: &mut PollContext,
         query: MessageLookup,
-        count: u32,
         validate_checksum: bool,
-        byte_budget: usize,
+        max_selected_bytes: usize,
+        journal_bytes: usize,
         read_settings: crate::remote_segments::ReadPolicy,
     ) -> PollTier {
         let (start_segment, start_position, start_index_offset) = self.disk_poll_start(&query);
@@ -346,7 +363,11 @@ where
         // reuses (or fills) the cached fd; only a sealed one also resolves its
         // start byte from the shared sparse index.
         let object_prefix = self.read_prefix();
-        let walked = walked_segments(&self.log.segments()[start_segment..], count, byte_budget);
+        let walked = walked_segments(
+            &self.log.segments()[start_segment..],
+            query.count(),
+            max_selected_bytes,
+        );
         let Some((remote, walked)) = self.peer_copy_run(start_segment, walked) else {
             return PollTier::Empty;
         };
@@ -427,7 +448,8 @@ where
         // borrow) so the straddle splice runs off-task on owned data with no
         // partition reference. Point-in-time, so immune to a concurrent commit
         // evicting the run just past the disk match.
-        let resident_tail = self.resident_tail_snapshot(query, byte_budget, start_segment, walked);
+        let resident_tail =
+            self.resident_tail_snapshot(query, journal_bytes, start_segment, walked);
         PollTier::Disk {
             disk,
             query,
@@ -535,14 +557,14 @@ where
     /// segments that hold a batch, and the placed batches still in its
     /// journal. Taken under the partition borrow, so the read runs without.
     ///
-    /// `query` is the poll the plan is for, and picks the long-term segments
-    /// it carries. A read that starts above the long-term floor passes none.
+    /// A poll supplies its query and journal snapshot budget. A read that
+    /// starts above the long-term floor passes none.
     pub(crate) fn placed_read_plan(
         &self,
-        query: Option<MessageLookup>,
+        poll: Option<(MessageLookup, usize)>,
     ) -> crate::placed_read::PlacedReadPlan {
         let long_term = self.long_term_segments();
-        let first = match query {
+        let first = match poll.map(|(query, _)| query) {
             Some(MessageLookup::Offset { offset, .. }) => {
                 long_term.partition_point(|segment| segment.end_offset < offset)
             }
@@ -581,7 +603,7 @@ where
             .log
             .journal()
             .inner
-            .resident_message_snapshot(query.filter(|_| self.disk_io() == DiskIo::Direct));
+            .resident_message_snapshot(poll.filter(|_| self.disk_io() == DiskIo::Direct));
         crate::placed_read::PlacedReadPlan {
             cache: self.log.read_cache(),
             disk_io: self.disk_io(),

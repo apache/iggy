@@ -2481,13 +2481,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
 
     pub(crate) fn resident_message_snapshot(
         &self,
-        query: Option<MessageLookup>,
+        poll: Option<(MessageLookup, usize)>,
     ) -> (Vec<JournalBuffer>, bool) {
         let offset_to_op = unsafe { &*self.offset_to_op.get() };
         let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
         let inner = unsafe { &*self.inner.get() };
         let read = |op: &u64| inner.storage.read_at_sync(*op_to_storage_offset.get(op)?);
-        if let Some(query) = query {
+        if let Some((query, budget)) = poll {
             let offset = match query {
                 MessageLookup::Offset { offset, .. } => offset,
                 MessageLookup::Timestamp { first_offset, .. } => first_offset,
@@ -2500,7 +2500,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 .range(start..)
                 .take_while(|(base, _)| **base <= query.ceiling())
                 .filter_map(|(_, op)| read(op));
-            return crate::placed_read::PlacedReadPlan::snapshot(query, entries);
+            return crate::placed_read::PlacedReadPlan::snapshot(query, budget, entries);
         }
         let mut entries = Vec::with_capacity(offset_to_op.len());
         entries.extend(offset_to_op.values().filter_map(read));

@@ -1063,6 +1063,10 @@ async fn given_a_poll_that_later_segments_cover_when_planning_should_stop_the_sn
     assert_eq!(planned_segments(&by_bytes), (vec![0, 2], true));
     let whole = plan_within(10, usize::MAX);
     assert_eq!(planned_segments(&whole), (vec![0, 2, 4], false));
+    let args = PollingArgs::new(PollingStrategy::offset(0), 10, false);
+    let deferred =
+        partition.build_poll_plan_with_limits(consumer, &args, false, usize::MAX, batch_len);
+    assert_eq!(planned_segments(&deferred), planned_segments(&whole));
 
     // A snapshot that stops early still serves a prefix of the same bytes,
     // and never claims the partition ends there.

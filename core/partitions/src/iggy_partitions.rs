@@ -2001,13 +2001,32 @@ where
         args: &PollingArgs,
         byte_budget: usize,
     ) -> Option<PollPlan> {
+        self.build_poll_snapshot_with_limits(namespace, consumer, args, byte_budget, byte_budget)
+    }
+
+    /// Deferred reads can visit more segment bytes than their reservation
+    /// allows them to pin in the direct journal.
+    pub fn build_poll_snapshot_with_limits(
+        &self,
+        namespace: &IggyNamespace,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        max_selected_bytes: usize,
+        snapshot_bytes: usize,
+    ) -> Option<PollPlan> {
         // `build_poll_plan` touches the partition's sealed-read-handle LRU, so it
         // needs `&mut`. Sound on the pump: it is fully synchronous (no `.await`
         // inside), so no sibling task can remove the partition under it.
         // Read the knob first: the `&mut` borrow below covers `self.config` too.
         let validate_checksum = self.config.validate_checksum;
         let partition = self.get_mut_with_remote(namespace)?;
-        Some(partition.build_poll_plan_within(consumer, args, validate_checksum, byte_budget))
+        Some(partition.build_poll_plan_with_limits(
+            consumer,
+            args,
+            validate_checksum,
+            max_selected_bytes,
+            snapshot_bytes,
+        ))
     }
 
     /// Validate and accept a poll synchronously on the owning pump.
