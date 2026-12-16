@@ -155,17 +155,20 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 }
 
 /// This cluster's store, which records its puts, copies and deletes and
-/// refuses the puts of keys that end with `refuse`. It copies inside itself
+/// refuses the puts and deletes of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy or join to `slow_copy` lets them run several
-/// times. The copy, join and put to `queued` wait for their slot for good,
-/// and the copy to `endless` starts and never ends. Each read fails while
-/// `unreadable` is set, and gets no answer while `hung` is. It joins objects
-/// inside itself only with `joins` set, and fails each join with `join_error`
-/// when that is set.
+/// times, and with `copies_queue` set each copy waits a while before it
+/// starts. The copy, join and put to `queued` wait for their slot for good,
+/// and the copy to `endless` starts and never ends. With `refused_midway` set,
+/// another copy is refused between two requests of the first one. Each read
+/// fails while `unreadable` is set, and gets no answer while `hung` is. A
+/// listing of the segments of the copy reads them and answers only once
+/// `slow_listing` is sent. It joins objects inside itself only with `joins`
+/// set, and fails each join with `join_error` when that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -179,6 +182,8 @@ struct Bucket {
     miscopied: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
+    copies_queue: Cell<bool>,
+    refused_midway: RefCell<Option<Rc<CopyProbe>>>,
     slow_copy: RefCell<Option<String>>,
     endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
@@ -189,6 +194,7 @@ struct Bucket {
     queued_scopes: RefCell<Vec<TierScopeToken>>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
+    slow_listing: RefCell<Option<oneshot::Receiver<()>>>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -335,12 +341,19 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Vec<String>, ObjectStoreError>> {
         async move {
-            Ok(self
+            let listed = self
                 .store
                 .keys()
                 .into_iter()
                 .filter(|key| key.starts_with(prefix))
-                .collect())
+                .collect();
+            if prefix == copy_root().incarnation_prefix(&PREFIX) {
+                let slow_listing = self.slow_listing.take();
+                if let Some(answer) = slow_listing {
+                    answer.await.unwrap();
+                }
+            }
+            Ok(listed)
         }
         .boxed_local()
     }
@@ -351,6 +364,10 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            let refuse = *self.refuse.borrow();
+            if refuse.is_some_and(|refused| keys.iter().any(|key| key.ends_with(refused))) {
+                return Err(ObjectStoreError::Unavailable("refused".to_owned()));
+            }
             let outcome = ObjectStore::delete(&*self.store, keys).await?;
             assert!(outcome.is_complete());
             self.deletes.borrow_mut().extend_from_slice(keys);
@@ -466,9 +483,16 @@ impl Bucket {
             usize::from(self.copy_yields.get())
         };
         assert_eq!(*source, peer_source());
+        if self.copies_queue.get() {
+            yield_once().await;
+        }
         admits()?;
         if self.endless.borrow().as_deref() == Some(to) {
             return future::pending().await;
+        }
+        if let Some(probe) = self.refused_midway.take() {
+            assert!(probe.refuse(CopyFallback::Denied, 10 * HOUR, SERVER_SIDE_COPY_RETRY));
+            admits()?;
         }
         for _ in 0..yields {
             yield_once().await;
@@ -698,16 +722,17 @@ impl Pass {
         }
     }
 
-    /// The next pass of the same primary after `outcome`, at `now`,
-    /// towards `wanted`.
+    /// A later pass of the same primary after `outcome`, at `now`, towards
+    /// `wanted`. The passes between them found no removal marker.
     fn after(outcome: &CopyPassOutcome, wanted: PartitionManifest, now: u64) -> Self {
+        let last_pass = now - u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
         Self {
             committed: Some(wanted.clone()),
             wanted,
             held: outcome.held.clone(),
             pending: outcome.pending.clone(),
             failing: outcome.failed.iter().map(|segment| (*segment, 0)).collect(),
-            removal_checked_at: outcome.removal_checked_at,
+            removal_checked_at: outcome.removal_checked_at.map(|at| at.max(last_pass)),
             now,
             grace: Duration::from_hours(1),
             server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),

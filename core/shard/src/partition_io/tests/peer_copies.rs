@@ -427,3 +427,89 @@ async fn given_a_pass_that_joined_segments_when_the_node_loses_its_writes_should
         assert!(scrape.contains(counted), "{counted}{scrape}");
     }
 }
+
+#[compio::test]
+async fn given_a_pass_that_copied_a_segment_when_its_partition_moves_away_should_count_the_segment()
+{
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+
+    owner.on_peer_copy_pass(IggyTimestamp::now(), Vec::new());
+    owner.on_peer_copy_finished(next_end(&owner).await);
+
+    let scrape = scrape(&owner);
+    assert!(
+        scrape.contains("geo_peer_copied_segments_total{origin=\"dc-a\"} 1\n"),
+        "{scrape}"
+    );
+}
+
+/// The copy holds every segment, so the pass only reads its manifest and
+/// ends, both before the shard takes a frame.
+#[compio::test]
+async fn given_a_version_and_the_end_of_its_pass_in_the_inbox_when_taking_them_should_read_the_copy_once()
+ {
+    for end_is_taken in [true, false] {
+        let own = MemoryStore::new();
+        let held = manifest(2);
+        put_segments(&own, &copy_root(), &held).await;
+        let version = copy_root().manifest_version_key(&PEER_PREFIX, 4);
+        put(&own, &version, held.encode()).await;
+        let owner = copier(own).await;
+        let targets = pumped(&owner, follow_the_peer(&owner)).await;
+        assert!(owner.shutting_down.replace(false), "the pump ended");
+        let hand_out = || {
+            ShardFrame::lifecycle(LifecycleFrame::PeerCopyPass {
+                now: IggyTimestamp::now(),
+                targets: Vec::new(),
+            })
+        };
+        if !end_is_taken {
+            while owner.senders[0].try_send(hand_out()).is_ok() {}
+            assert!(owner.inbox.try_recv().is_ok(), "room for the version alone");
+        }
+
+        owner.on_peer_copy_pass(IggyTimestamp::now(), targets);
+
+        let (stored, end) = if end_is_taken {
+            let mut stored = None;
+            let end = loop {
+                match owner.inbox.try_recv() {
+                    Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyStored(frame))) => {
+                        stored = Some(frame);
+                    }
+                    Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(end))) => break *end,
+                    Ok(_) => {}
+                    Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+                }
+            };
+            (stored, end)
+        } else {
+            until(&owner, |owner| {
+                !owner.peer_copies.undelivered.borrow().is_empty()
+            })
+            .await;
+            let end = owner.peer_copies.undelivered.borrow_mut().pop().unwrap();
+            let stored = std::iter::from_fn(|| owner.inbox.try_recv().ok()).find_map(|frame| {
+                if let ShardFrame::Lifecycle(LifecycleFrame::PeerCopyStored(stored)) = frame {
+                    Some(stored)
+                } else {
+                    None
+                }
+            });
+            (stored, end)
+        };
+        let holds_both = || {
+            let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+            partition
+                .peer_copy()
+                .is_some_and(|copy| copy.holds(0, 9) && copy.holds(10, 19))
+        };
+
+        owner.on_peer_copy_stored(&stored.expect("the pass told of the version"));
+
+        assert_eq!(holds_both(), !end_is_taken);
+        owner.on_peer_copy_finished(end);
+        assert!(holds_both());
+    }
+}

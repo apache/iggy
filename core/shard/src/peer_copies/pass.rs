@@ -46,12 +46,15 @@
 //!    back as the one this pass holds. Another primary may still be passing,
 //!    and may store and list the key of any segment that is not retired, so
 //!    only a retired key is deleted, whatever version is current.
-//! 6. A pass that read the copy manifest, or whose last read of the removal
-//!    marker is [`super::REMOVAL_CHECK_INTERVAL`] old, reads it before any
-//!    write, and again at that interval for as long as it runs, whatever its
-//!    copies wait for. The sweep of removed copies stores that marker before
-//!    it deletes anything, so a pass that finds it stops, holds no copy
-//!    manifest, and the partition stops reading the copy.
+//! 6. A pass that is to read the copy manifest, or whose last read of the
+//!    removal marker is [`super::REMOVAL_CHECK_INTERVAL`] old, reads the
+//!    marker first, and again at that interval for as long as it runs,
+//!    whatever its listings and copies wait for. The sweep of removed copies
+//!    stores that marker before it deletes anything, so a pass that finds it
+//!    stops, holds no copy manifest, and the partition stops reading the
+//!    copy. So does a pass that read no marker for
+//!    [`super::REMOVAL_CHECK_BOUND`]: the marker stays for longer than that,
+//!    so no removal starts and ends between two reads of a pass that goes on.
 //!
 //! An object is copied inside the store first (S3 `CopyObject`, GCS
 //! `objects.rewrite`), so its bytes never pass through this node. That
@@ -87,9 +90,10 @@ use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use iggy_object_store::{
-    ComposeSource, CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment,
-    ManifestWriter, ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey,
-    SegmentObject, TierScope, TierScopeToken, compose_unsupported, copies_unsupported,
+    ComposeSource, CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey,
+    MAX_KEYS_PER_REQUEST, ManifestSegment, ManifestWriter, ObjectPrefix, ObjectStoreError,
+    PartitionManifest, PutBody, SegmentKey, SegmentObject, TierScope, TierScopeToken,
+    compose_unsupported, copies_unsupported,
 };
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -356,6 +360,31 @@ pub struct ServerSide {
     pub admits: PeerAdmits,
 }
 
+impl ServerSide {
+    /// What `self` admits, unless the probe holds a refusal when the copy
+    /// sends its first request, which goes to `refused` then. A copy that the
+    /// store took before goes on.
+    fn admits_unless_refused(
+        &self,
+        clock: &PassClock,
+        refused: &Rc<Cell<Option<CopyFallback>>>,
+    ) -> PeerAdmits {
+        let (side, clock, refused) = (self.clone(), clock.clone(), Rc::clone(refused));
+        let sent = Cell::new(false);
+        Rc::new(move || {
+            if !sent.get()
+                && let Some(fallback) = side.probe.refusal(clock.now())
+            {
+                refused.set(Some(fallback));
+                return Err(copies_unsupported());
+            }
+            (side.admits)()?;
+            sent.set(true);
+            Ok(())
+        })
+    }
+}
+
 impl std::fmt::Debug for ServerSide {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -432,17 +461,19 @@ impl CopyProbe {
         }
     }
 
-    /// Record at `now` that the store refused a copy, until `retry` passed.
-    /// Returns whether the refusal is new, not one in force already.
+    /// Record at `now` that the store refused a copy, until `retry` passed,
+    /// unless a refusal is in force already. Returns whether it was recorded.
     pub fn refuse(&self, fallback: CopyFallback, now: u64, retry: Duration) -> bool {
-        let new = self.refusal(now).is_none();
+        if self.refusal(now).is_some() {
+            return false;
+        }
         self.state.set(ProbeState::Refused {
             until: now.saturating_add(micros(retry)),
             fallback,
         });
         self.copied_one.set(false);
         self.wake_all();
-        new
+        true
     }
 
     /// Wait until the store is known to copy `objects`, to refuse, or until
@@ -590,6 +621,26 @@ pub struct PassProgress {
     on_stored: Option<Box<dyn Fn() -> bool>>,
     /// Such a frame waits in the inbox.
     told: Cell<bool>,
+    /// The result of the pass waits in the inbox.
+    end_queued: Cell<bool>,
+    /// Here and not in the copies, which a pass that stops early drops.
+    counts: RefCell<CopyCounts>,
+}
+
+/// What the copies of a pass did so far.
+#[derive(Default)]
+struct CopyCounts {
+    /// The bytes of the objects they stored.
+    bytes: u64,
+    server_side_objects: usize,
+    server_side_bytes: u64,
+    /// The objects they streamed, by why they were.
+    streamed: BTreeMap<CopyFallback, usize>,
+    refused: Option<CopyFallback>,
+    /// The merged segments whose `.log` the store joined, and their bytes.
+    composed_segments: usize,
+    composed_bytes: u64,
+    compose_fallbacks: Vec<ComposeFallback>,
 }
 
 impl PassProgress {
@@ -621,6 +672,19 @@ impl PassProgress {
     /// after that needs another frame.
     pub fn take_notice(&self) {
         self.told.set(false);
+    }
+
+    /// The inbox took the result of the pass, which has the shard read
+    /// [`Self::stored`] too.
+    pub fn note_end_queued(&self) {
+        self.end_queued.set(true);
+    }
+
+    /// Whether the result of the pass waits in the inbox, behind every frame
+    /// of [`Self::stored`].
+    #[must_use]
+    pub const fn end_queued(&self) -> bool {
+        self.end_queued.get()
     }
 
     pub(super) fn note_stored(&self, manifest: &PartitionManifest) {
@@ -675,20 +739,16 @@ pub struct CopyPassOutcome {
 }
 
 impl CopyPassOutcome {
-    /// Count what the copy of one segment did.
-    fn count(&mut self, copied: &CopiedSegment) {
-        self.copied_bytes += copied.bytes;
-        self.server_side_objects += copied.server_side_objects;
-        self.server_side_bytes += copied.server_side_bytes;
-        for fallback in &copied.streamed {
-            *self.streamed.entry(*fallback).or_default() += 1;
-        }
-        self.refused = self.refused.or(copied.refused);
-        if let Some(bytes) = copied.composed {
-            self.composed_segments += 1;
-            self.composed_bytes += bytes;
-        }
-        self.compose_fallbacks.extend(copied.compose_fallback);
+    /// Take what the copies of the pass did.
+    fn count(&mut self, counts: CopyCounts) {
+        self.copied_bytes = counts.bytes;
+        self.server_side_objects = counts.server_side_objects;
+        self.server_side_bytes = counts.server_side_bytes;
+        self.streamed = counts.streamed;
+        self.refused = counts.refused;
+        self.composed_segments = counts.composed_segments;
+        self.composed_bytes = counts.composed_bytes;
+        self.compose_fallbacks = counts.compose_fallbacks;
     }
 
     /// Queue `key` for deletion at `now`, once.
@@ -698,12 +758,26 @@ impl CopyPassOutcome {
         }
     }
 
-    /// The removal of the copy started: hold nothing of it.
-    fn note_removal(&mut self) {
-        self.removing = true;
+    /// The pass stopped early: hold nothing of the copy.
+    fn stop(&mut self, stopped: &Stopped) {
         self.held = None;
-        self.removal_checked_at = None;
-        self.unqueue(|_| true);
+        match stopped {
+            Stopped::Removal => {
+                self.removing = true;
+                self.removal_checked_at = None;
+                self.unqueue(|_| true);
+            }
+            Stopped::Unchecked => {
+                self.error = Some(
+                    "no read of the removal marker of the copy succeeded in time; the next pass \
+                     reads the copy again"
+                        .to_owned(),
+                );
+            }
+            Stopped::Cancelled => {
+                self.error = Some("the pass was cancelled".to_owned());
+            }
+        }
     }
 
     /// Stop waiting to delete the keys that `drop` picks.
@@ -767,13 +841,14 @@ enum Stopped {
 
 /// The time of a pass, in microseconds since the Unix epoch: the one it
 /// started with, plus what the monotonic clock counted since.
-struct PassClock<'a> {
-    runtime: &'a dyn ReadRuntime,
+#[derive(Clone)]
+struct PassClock {
+    runtime: Rc<dyn ReadRuntime>,
     started: Instant,
     started_at: u64,
 }
 
-impl PassClock<'_> {
+impl PassClock {
     fn now(&self) -> u64 {
         let passed = self.runtime.now().saturating_duration_since(self.started);
         self.started_at.saturating_add(micros(passed))
@@ -851,41 +926,20 @@ impl CopyPass {
             ..CopyPassOutcome::default()
         };
         let clock = PassClock {
-            runtime: &*self.runtime,
+            runtime: Rc::clone(&self.runtime),
             started: self.runtime.now(),
             started_at: self.now,
         };
-        // Before the load too, so a copy that is being removed costs one
-        // read a pass rather than a listing of all its objects.
-        if self.held.is_none() && !self.check_removal(own, &clock, &mut outcome, token).await {
-            return outcome;
-        }
-        let (held, vanished) = match self.held.clone() {
-            Some(held) => (held, Vec::new()),
-            None => match self.load(own, &mut outcome, token).await {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    outcome.error = Some(error);
-                    return outcome;
-                }
-            },
-        };
-        // After the load: a pass that read the version the sweep stored
-        // before its deletes finds the marker that the sweep stored first.
+        // Before the load, so a copy that is being removed costs one read a
+        // pass rather than a listing of all its objects.
         if (self.held.is_none() || self.removal_check_due())
             && !self.check_removal(own, &clock, &mut outcome, token).await
         {
             return outcome;
         }
-        // The copy as loaded, unless `unlist` stores the version to serve.
-        if self.held.is_none() && vanished.is_empty() {
-            self.progress.note_stored(&held.manifest);
-        }
-        outcome.held = Some(held);
         let stopped = {
             let watch = pin!(self.watch_removal(own, &clock, token));
-            let changes =
-                pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, scopes));
+            let changes = pin!(self.change_copy(own, peer, &mut outcome, &clock, scopes));
             match token
                 .run_until_cancelled(future::select(watch, changes))
                 .await
@@ -895,39 +949,53 @@ impl CopyPass {
                 Err(_) => Some(Stopped::Cancelled),
             }
         };
+        outcome.count(self.progress.counts.take());
+        // The pass may have unlisted them long after it started.
+        let queued_here = |pending: &&mut PendingDelete| pending.since >= self.now;
+        for pending in outcome.pending.iter_mut().filter(queued_here) {
+            pending.since = clock.now();
+        }
         outcome.removal_checked_at = self.progress.checked().or(self.removal_checked_at);
-        match stopped {
-            Some(Stopped::Removal) => outcome.note_removal(),
-            Some(Stopped::Unchecked) => {
-                outcome.held = None;
-                outcome.error = Some(
-                    "no read of the removal marker of the copy succeeded in time; the next pass \
-                     reads the copy again"
-                        .to_owned(),
-                );
-            }
-            Some(Stopped::Cancelled) => {
-                outcome.held = None;
-                outcome.error = Some("the pass was cancelled".to_owned());
-            }
-            None => {}
+        if let Some(stopped) = stopped {
+            outcome.stop(&stopped);
         }
         outcome
     }
 
-    /// Bring the copy that `outcome` holds toward what is wanted, without
-    /// `vanished`, segments that it lists and whose objects are gone.
+    /// Load the copy unless `outcome` holds it, and bring it toward what is
+    /// wanted.
     async fn change_copy(
         &self,
         own: &dyn PeerCopyStore,
-        vanished: &[ManifestSegment],
         peer: Option<Rc<dyn PeerReads>>,
         outcome: &mut CopyPassOutcome,
-        clock: &PassClock<'_>,
+        clock: &PassClock,
         scopes: &PassScopes,
     ) {
         let token = &scopes.token();
-        if let Err(error) = self.unlist(own, vanished, outcome, token).await {
+        let vanished = if outcome.held.is_some() {
+            Vec::new()
+        } else {
+            let (held, gone) = match self.load(own, outcome, token).await {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    outcome.error = Some(error);
+                    return;
+                }
+            };
+            // A removal may have deleted what the load read. The watch ends
+            // the pass then, but its timer may fire only after this.
+            if clock.now() >= self.checked_until() {
+                return future::pending().await;
+            }
+            // The copy as loaded, unless `unlist` stores the version to serve.
+            if gone.is_empty() {
+                self.progress.note_stored(&held.manifest);
+            }
+            outcome.held = Some(held);
+            gone
+        };
+        if let Err(error) = self.unlist(own, &vanished, outcome, token).await {
             // The held manifest may still list the vanished segments, so the
             // next pass reads the copy again rather than serve them.
             outcome.held = None;
@@ -997,27 +1065,50 @@ impl CopyPass {
     async fn check_removal(
         &self,
         own: &dyn PeerCopyStore,
-        clock: &PassClock<'_>,
+        clock: &PassClock,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> bool {
         let asked_at = clock.now();
-        match self.holds_marker(own, token).await {
-            Ok(false) => {
+        // What an earlier pass held is as old as the last check of it.
+        let holds_since = self.held.as_ref().and(self.removal_checked_at);
+        let deadline = holds_since
+            .unwrap_or(asked_at)
+            .saturating_add(micros(super::REMOVAL_CHECK_BOUND));
+        match self.read_marker(own, clock, deadline, token).await {
+            Ok(Ok(())) => {
                 outcome.removal_checked_at = Some(asked_at);
                 self.progress.checked.set(Some(asked_at));
                 true
             }
-            Ok(true) => {
-                outcome.note_removal();
-                false
-            }
-            Err(error) => {
+            Ok(Err(error)) => {
                 outcome.error = Some(format!(
                     "reading the removal marker of the copy failed: {error}"
                 ));
                 false
             }
+            Err(stopped) => {
+                outcome.stop(&stopped);
+                false
+            }
+        }
+    }
+
+    /// Read the removal marker, until `deadline` at most. `Ok(Ok(()))` when
+    /// it is not there.
+    async fn read_marker(
+        &self,
+        own: &dyn PeerCopyStore,
+        clock: &PassClock,
+        deadline: u64,
+        token: &TierScopeToken,
+    ) -> Result<Result<(), ObjectStoreError>, Stopped> {
+        let read = pin!(self.holds_marker(own, token));
+        let lapses = pin!(clock.sleep_until(deadline));
+        match future::select(read, lapses).await {
+            Either::Left((Ok(true), _)) => Err(Stopped::Removal),
+            Either::Left((read, _)) if clock.now() < deadline => Ok(read.map(|_absent| ())),
+            Either::Left(_) | Either::Right(_) => Err(Stopped::Unchecked),
         }
     }
 
@@ -1036,36 +1127,38 @@ impl CopyPass {
     async fn watch_removal(
         &self,
         own: &dyn PeerCopyStore,
-        clock: &PassClock<'_>,
+        clock: &PassClock,
         token: &TierScopeToken,
     ) -> Stopped {
-        let mut checked_at = self
-            .progress
-            .checked()
-            .or(self.removal_checked_at)
-            .unwrap_or(self.now);
-        let mut asked_at = checked_at;
+        let mut asked_at = self.last_checked();
         loop {
-            let deadline = checked_at.saturating_add(micros(super::REMOVAL_CHECK_BOUND));
+            let deadline = self.checked_until();
             let due = asked_at.saturating_add(micros(super::REMOVAL_CHECK_INTERVAL));
             clock.sleep_until(due.min(deadline)).await;
             asked_at = clock.now();
-            let read = pin!(self.holds_marker(own, token));
-            let lapses = pin!(clock.sleep_until(deadline));
-            match future::select(read, lapses).await {
-                Either::Left((Ok(true), _)) => return Stopped::Removal,
-                Either::Left((read, _)) if clock.now() < deadline => match read {
-                    Ok(_) => {
-                        checked_at = asked_at;
-                        self.progress.checked.set(Some(asked_at));
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "reading the removal marker of a copy failed");
-                    }
-                },
-                Either::Left(_) | Either::Right(_) => return Stopped::Unchecked,
+            match self.read_marker(own, clock, deadline, token).await {
+                Ok(Ok(())) => self.progress.checked.set(Some(asked_at)),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "reading the removal marker of a copy failed");
+                }
+                Err(stopped) => return stopped,
             }
         }
+    }
+
+    /// When a pass last found no removal marker of the copy that this one
+    /// holds or reads.
+    fn last_checked(&self) -> u64 {
+        self.progress
+            .checked()
+            .or(self.removal_checked_at)
+            .unwrap_or(self.now)
+    }
+
+    /// Until when the pass may go on from its last check of the marker.
+    fn checked_until(&self) -> u64 {
+        self.last_checked()
+            .saturating_add(micros(super::REMOVAL_CHECK_BOUND))
     }
 
     fn removal_check_due(&self) -> bool {
@@ -1267,7 +1360,7 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         outcome: &mut CopyPassOutcome,
-        clock: &PassClock<'_>,
+        clock: &PassClock,
         scopes: &PassScopes,
     ) -> Result<(), String> {
         let token = &scopes.token();
@@ -1289,12 +1382,14 @@ impl CopyPass {
             peer,
             halt,
             token,
+            clock,
         };
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
             .map(|attempt| async move {
-                let (copied, result) = self.copy_attempt(reach, attempt).await;
-                (&attempt.segment, copied, result)
+                let mut sent = false;
+                let result = self.copy_attempt(reach, attempt, &mut sent).await;
+                (&attempt.segment, sent, result)
             })
             .collect();
         let mut first_error = None;
@@ -1313,12 +1408,11 @@ impl CopyPass {
                 ended.push(next);
             }
             let mut stored = Vec::new();
-            for (segment, copied, result) in mem::take(&mut ended) {
-                outcome.count(&copied);
+            for (segment, sent, result) in mem::take(&mut ended) {
                 match result {
                     Ok(()) => stored.push(segment),
                     Err(error) => {
-                        if copied.sent {
+                        if sent {
                             self.queue_objects(segment, outcome);
                         }
                         // A copy that the stop cut short did not fail.
@@ -1335,7 +1429,7 @@ impl CopyPass {
             if stopped.is_none() {
                 // The copies go on meanwhile: one that only a poll moves
                 // holds its slots until then.
-                let listed = pin!(self.list_copied(own, &stored, outcome, clock, token));
+                let listed = pin!(self.list_copied(own, &stored, outcome, token));
                 if let Err(error) = while_copying(listed, &mut copies, &mut ended).await {
                     stopped = Some(error);
                     halt.set();
@@ -1394,7 +1488,6 @@ impl CopyPass {
         own: &dyn PeerCopyStore,
         copied: &[&ManifestSegment],
         outcome: &mut CopyPassOutcome,
-        clock: &PassClock<'_>,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let Some(held) = outcome.held.as_ref() else {
@@ -1417,11 +1510,8 @@ impl CopyPass {
         let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
         self.store_manifest(own, next, outcome, token).await?;
         outcome.copied_segments += copied.len();
-        // The grace starts as they leave the copy, long after a pass began
-        // whose copies waited for their slots.
-        let left_at = clock.now();
         for key in replaced_keys {
-            outcome.queue(key, left_at);
+            outcome.queue(key, self.now);
         }
         Ok(())
     }
@@ -1441,28 +1531,25 @@ impl CopyPass {
         &self,
         reach: Reach<'_>,
         attempt: &Attempt,
-    ) -> (CopiedSegment, Result<(), String>) {
-        let mut copied = CopiedSegment::default();
+        sent: &mut bool,
+    ) -> Result<(), String> {
         let segment = &attempt.segment;
-        let result = match &attempt.merged_from {
+        match &attempt.merged_from {
             MergedFrom::Nothing => {
-                self.copy_segment(reach, segment, FromPeer::Both, &mut copied)
+                self.copy_segment(reach, segment, FromPeer::Both, sent)
                     .await
             }
-            MergedFrom::Sources(sources) => {
-                self.copy_merged(reach, segment, sources, &mut copied).await
-            }
+            MergedFrom::Sources(sources) => self.copy_merged(reach, segment, sources, sent).await,
             MergedFrom::Not(fallback) => {
                 tracing::debug!(
                     to = self.copy_key(&self.wanted, segment, SegmentObject::Log),
                     reason = fallback.label(),
                     "a merged segment cannot be joined from the copy; copying it from the peer"
                 );
-                self.copy_unjoined(reach, segment, FromPeer::Both, *fallback, &mut copied)
+                self.copy_unjoined(reach, segment, FromPeer::Both, *fallback, sent)
                     .await
             }
-        };
-        (copied, result)
+        }
     }
 
     /// Copy the `.index` of `segment`, a merged one, from the peer, and join
@@ -1475,12 +1562,12 @@ impl CopyPass {
         reach: Reach<'_>,
         segment: &ManifestSegment,
         sources: &[ManifestSegment],
-        copied: &mut CopiedSegment,
+        sent: &mut bool,
     ) -> Result<(), String> {
         let Reach {
             own, halt, token, ..
         } = reach;
-        self.copy_segment(reach, segment, FromPeer::Index, copied)
+        self.copy_segment(reach, segment, FromPeer::Index, sent)
             .await?;
         if halt.is_set() {
             return Err(halted().to_string());
@@ -1513,10 +1600,12 @@ impl CopyPass {
                 "joining a merged segment from the copy failed; copying it from the peer"
             );
             return self
-                .copy_unjoined(reach, segment, FromPeer::Log, fallback, copied)
+                .copy_unjoined(reach, segment, FromPeer::Log, fallback, sent)
                 .await;
         }
-        copied.composed = Some(segment.size);
+        let mut counts = self.progress.counts.borrow_mut();
+        counts.composed_segments += 1;
+        counts.composed_bytes += segment.size;
         Ok(())
     }
 
@@ -1529,10 +1618,11 @@ impl CopyPass {
         segment: &ManifestSegment,
         objects: FromPeer,
         fallback: ComposeFallback,
-        copied: &mut CopiedSegment,
+        sent: &mut bool,
     ) -> Result<(), String> {
-        self.copy_segment(reach, segment, objects, copied).await?;
-        copied.compose_fallback = Some(fallback);
+        self.copy_segment(reach, segment, objects, sent).await?;
+        let mut counts = self.progress.counts.borrow_mut();
+        counts.compose_fallbacks.push(fallback);
         Ok(())
     }
 
@@ -1543,14 +1633,15 @@ impl CopyPass {
         }
     }
 
-    /// Copy `objects` of `segment` from the peer, counting what it did in
-    /// `copied`, until the pass halts.
+    /// Copy `objects` of `segment` from the peer, until the pass halts. `sent`
+    /// is set once a copy of one of them was sent, so both of its keys may
+    /// hold an object.
     async fn copy_segment(
         &self,
         reach: Reach<'_>,
         segment: &ManifestSegment,
         objects: FromPeer,
-        copied: &mut CopiedSegment,
+        sent: &mut bool,
     ) -> Result<(), String> {
         let Reach { peer, halt, .. } = reach;
         let index = if objects == FromPeer::Log {
@@ -1585,10 +1676,10 @@ impl CopyPass {
                 crc32c,
             };
             // A copy that fails may have stored its object.
-            copied.sent = true;
-            self.copy_object(reach, objects, &copied_key, &mut claim, copied)
+            *sent = true;
+            self.copy_object(reach, objects, &copied_key, &mut claim)
                 .await?;
-            copied.bytes += size;
+            self.progress.counts.borrow_mut().bytes += size;
         }
         Ok(())
     }
@@ -1603,13 +1694,13 @@ impl CopyPass {
         objects: FromPeer,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
-        copied: &mut CopiedSegment,
     ) -> Result<(), String> {
         let Reach {
             own,
             peer,
             halt,
             token,
+            clock,
         } = reach;
         let failed = |error| format!("copying {} failed: {error}", object.from);
         let fallback = match &self.server_side {
@@ -1618,7 +1709,7 @@ impl CopyPass {
                 let answer = if claim.is_some() {
                     ProbeAnswer::Copy(None)
                 } else {
-                    halt.or_wait(side.probe.ask(self.now, objects).map(Ok))
+                    halt.or_wait(side.probe.ask(clock.now(), objects).map(Ok))
                         .await
                         .map_err(failed)?
                 };
@@ -1628,7 +1719,7 @@ impl CopyPass {
                         if claimed.is_some() {
                             *claim = claimed;
                         }
-                        match self.copy_inside(own, side, object, halt, token).await? {
+                        match self.copy_inside(reach, side, object).await? {
                             None => {
                                 if object.crc32c.is_some() {
                                     side.probe.copies();
@@ -1636,17 +1727,18 @@ impl CopyPass {
                                 } else {
                                     side.probe.copied_unchecked();
                                 }
-                                copied.server_side_objects += 1;
-                                copied.server_side_bytes += object.size;
+                                let mut counts = self.progress.counts.borrow_mut();
+                                counts.server_side_objects += 1;
+                                counts.server_side_bytes += object.size;
                                 return Ok(());
                             }
                             Some(fallback) => {
                                 if side.probe.refuse(
                                     fallback,
-                                    self.now,
+                                    clock.now(),
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
-                                    copied.refused = Some(fallback);
+                                    self.progress.counts.borrow_mut().refused = Some(fallback);
                                 }
                                 *claim = None;
                                 fallback
@@ -1665,21 +1757,30 @@ impl CopyPass {
         let gate = halt.gate(None);
         let put = own.put(object.to, body, object.crc32c, &gate.admits, token);
         halt.or_start(&gate, put).await.map_err(failed)?;
-        copied.streamed.push(fallback);
+        let mut counts = self.progress.counts.borrow_mut();
+        *counts.streamed.entry(fallback).or_default() += 1;
         Ok(())
     }
 
     /// Copy one object inside the store. `Ok(None)` once it is stored and
-    /// checked, and the fallback when the store refused the copy for good.
+    /// checked, and the fallback when the store refused the copy for good, or
+    /// refused another one for good while this one queued.
     async fn copy_inside(
         &self,
-        own: &dyn PeerCopyStore,
+        reach: Reach<'_>,
         side: &ServerSide,
         object: &CopiedKey<'_>,
-        halt: &Halt,
-        token: &TierScopeToken,
     ) -> Result<Option<CopyFallback>, String> {
-        let gate = halt.gate(Some(&side.admits));
+        let Reach {
+            own,
+            halt,
+            token,
+            clock,
+            ..
+        } = reach;
+        let refused = Rc::new(Cell::new(None));
+        let admits = side.admits_unless_refused(clock, &refused);
+        let gate = halt.gate(Some(&admits));
         let copy = own.copy(
             &side.source,
             object.from,
@@ -1691,6 +1792,9 @@ impl CopyPass {
         let copied = match halt.or_start(&gate, copy).await {
             Ok(copied) => copied,
             Err(error) => {
+                if refused.get().is_some() {
+                    return Ok(refused.get());
+                }
                 return CopyFallback::of(&error).map(Some).ok_or_else(|| {
                     format!("copying {} inside the store failed: {error}", object.from)
                 });
@@ -1799,12 +1903,16 @@ impl CopyPass {
                 "another writer stored the copy manifest; the next pass reads it".to_owned(),
             );
         }
-        own.delete(&due, token)
-            .await
-            .map_err(|error| format!("deleting copied objects failed: {error}"))?;
-        outcome.deleted += due.len();
-        let due: HashSet<String> = due.into_iter().collect();
-        outcome.unqueue(|key| due.contains(key));
+        // A request at a time, so a pass that stops between two of them
+        // counts the deletes of the ones that ended.
+        for batch in due.chunks(MAX_KEYS_PER_REQUEST) {
+            own.delete(batch, token)
+                .await
+                .map_err(|error| format!("deleting copied objects failed: {error}"))?;
+            outcome.deleted += batch.len();
+            let batch: HashSet<&str> = batch.iter().map(String::as_str).collect();
+            outcome.unqueue(|key| batch.contains(key));
+        }
         Ok(())
     }
 
@@ -2024,24 +2132,6 @@ fn halted() -> ObjectStoreError {
     ObjectStoreError::Unavailable("the pass stopped".to_owned())
 }
 
-/// What the copy of one segment did, for the outcome of its pass.
-#[derive(Debug, Default)]
-struct CopiedSegment {
-    /// The bytes of the objects it stored.
-    bytes: u64,
-    server_side_objects: usize,
-    server_side_bytes: u64,
-    /// Why each object it streamed was.
-    streamed: Vec<CopyFallback>,
-    refused: Option<CopyFallback>,
-    /// A copy of one of its objects was sent, so both of its keys may hold
-    /// an object.
-    sent: bool,
-    /// The bytes of its `.log`, which the store joined from the copy.
-    composed: Option<u64>,
-    compose_fallback: Option<ComposeFallback>,
-}
-
 /// The objects of one segment that a pass copies from the peer, the
 /// `.index` first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2059,6 +2149,7 @@ struct Reach<'a> {
     peer: &'a dyn PeerReads,
     halt: &'a Halt,
     token: &'a TierScopeToken,
+    clock: &'a PassClock,
 }
 
 /// One object that a pass copies: its key in the peer's store and in the

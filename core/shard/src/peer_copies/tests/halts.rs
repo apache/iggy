@@ -509,3 +509,56 @@ async fn given_an_upload_that_streams_when_its_pass_halts_should_stop_its_reads_
     .await
     .expect("both slots free");
 }
+
+/// The copies of three segments queue when the store refuses the first.
+#[test]
+fn given_copies_that_queue_when_another_is_refused_should_stream_without_asking_the_store() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let peer = peer_with(&segments);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copies_queue.set(true);
+    own.copy_error.set(Some(|| {
+        ObjectStoreError::Auth("403 AccessDenied".to_owned())
+    }));
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &segments))
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.copies.borrow().len(), 1, "{:?}", own.copies.borrow());
+    assert_eq!(outcome.refused, Some(CopyFallback::Denied));
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Denied, 6)])
+    );
+    assert_eq!(outcome.copied_segments, 3);
+}
+
+/// A rewrite of GCS takes several requests.
+#[test]
+fn given_a_copy_of_several_requests_when_another_is_refused_midway_should_go_on() {
+    let peer = peer_with(&[(0, 9)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    *own.refused_midway.borrow_mut() = Some(Rc::clone(&probe));
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        *own.copies.borrow(),
+        [key(&copy_root(), 0, 9, SegmentObject::Index)]
+    );
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Denied, 1)])
+    );
+}
