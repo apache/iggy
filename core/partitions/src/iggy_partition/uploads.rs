@@ -31,6 +31,9 @@ use tracing::{debug, error, warn};
 
 const MICROS_PER_SEC: u64 = 1_000_000;
 
+/// The shortest time that [`IggyPartition::upload_demand`] takes a rate over.
+const SHORTEST_FILL_MICROS: u64 = MICROS_PER_SEC;
+
 /// What the uploads of a partition have to read, see
 /// [`IggyPartition::upload_demand`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,7 +41,8 @@ pub struct UploadDemand {
     /// The rate at which the partition fills segments, twice that while more
     /// than one of them waits.
     pub bytes_per_sec: u64,
-    /// The bytes of one segment.
+    /// The bytes of one segment, `0` while the next one is late to seal and
+    /// none waits.
     pub segment_bytes: u64,
 }
 
@@ -248,33 +252,55 @@ where
         if stands { slot } else { 0 }
     }
 
-    /// What the uploads of this primary have to read to keep up with its
-    /// sends, taken from the newest sealed segment. The rate is doubled while
-    /// more than one segment waits.
+    /// What the uploads of this primary have to read at `now` to keep up with
+    /// its sends: the rate at which its newest sealed segment filled, doubled
+    /// while more than one segment waits.
+    ///
+    /// A fill shorter than [`SHORTEST_FILL_MICROS`] says too little, so the
+    /// segments sealed before it count until they cover that time. Once no
+    /// segment waits and the next one takes longer to seal than that fill, its
+    /// longer time counts, so the rate falls for as long as nothing seals.
     ///
     /// Nothing on a replica that uploads nothing, and before the first seal.
-    /// A segment that filled within a second counts as filled in one.
     #[must_use]
-    pub fn upload_demand(&self) -> UploadDemand {
+    pub fn upload_demand(&self, now: IggyTimestamp) -> UploadDemand {
         if !self.is_tiered() || !self.consensus.is_primary() {
             return UploadDemand::default();
         }
         let segments = self.log.segments();
-        let Some(newest) = segments.iter().rev().find(|segment| segment.sealed) else {
+        let Some(newest) = segments.iter().rposition(|segment| segment.sealed) else {
             return UploadDemand::default();
         };
-        let segment_bytes = newest.size.as_bytes_u64();
-        let filled_in = newest
-            .end_timestamp
-            .saturating_sub(newest.start_timestamp)
-            .max(MICROS_PER_SEC);
-        let rate = u128::from(segment_bytes) * u128::from(MICROS_PER_SEC) / u128::from(filled_in);
-        let rate = u64::try_from(rate).unwrap_or(u64::MAX);
-        let behind = self
-            .oldest_unuploaded_segment()
-            .is_some_and(|oldest| segments[oldest + 1..].iter().any(waits_for_upload));
+        let sealed_at = segments[newest].end_timestamp;
+        let mut bytes = 0;
+        let (mut rate, mut filled_in) = (0, SHORTEST_FILL_MICROS);
+        for segment in segments[..=newest].iter().rev() {
+            bytes += u128::from(segment.size.as_bytes_u64());
+            let span = sealed_at.saturating_sub(segment.start_timestamp);
+            let counted = span.max(SHORTEST_FILL_MICROS);
+            let over_span = bytes * u128::from(MICROS_PER_SEC) / u128::from(counted);
+            if over_span > rate {
+                (rate, filled_in) = (over_span, counted);
+            }
+            // No start means that the span is not known.
+            if span >= SHORTEST_FILL_MICROS || segment.start_timestamp == 0 {
+                break;
+            }
+        }
+        let mut segment_bytes = segments[newest].size.as_bytes_u64();
+        match self.oldest_unuploaded_segment() {
+            Some(oldest) if segments[oldest + 1..].iter().any(waits_for_upload) => rate *= 2,
+            Some(_) => {}
+            None => {
+                let unsealed_for = now.as_micros().saturating_sub(sealed_at);
+                if unsealed_for > filled_in {
+                    rate = rate * u128::from(filled_in) / u128::from(unsealed_for);
+                    segment_bytes = 0;
+                }
+            }
+        }
         UploadDemand {
-            bytes_per_sec: if behind { rate.saturating_mul(2) } else { rate },
+            bytes_per_sec: u64::try_from(rate).unwrap_or(u64::MAX),
             segment_bytes,
         }
     }

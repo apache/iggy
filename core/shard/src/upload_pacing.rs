@@ -272,6 +272,8 @@ pub struct UploadPacing {
     pub budget: Rc<RefCell<ReadBudget>>,
     /// What each partition's uploads have to read to keep up.
     demands: HashMap<IggyNamespace, UploadDemand>,
+    /// The sum of the rates in `demands`.
+    demanded: u128,
     limits: UploadLimits,
     running: usize,
     running_bytes: u64,
@@ -293,6 +295,7 @@ impl UploadPacing {
         Self {
             budget: Rc::new(RefCell::new(ReadBudget::full(UPLOAD_RATE_MIN, now))),
             demands: HashMap::new(),
+            demanded: 0,
             limits: UPLOAD_LIMITS,
             running: 0,
             running_bytes: 0,
@@ -320,7 +323,9 @@ impl UploadPacing {
         } else {
             self.demands.insert(namespace, demand)
         };
-        if before.unwrap_or_default() != demand {
+        let before = before.unwrap_or_default().bytes_per_sec;
+        if before != demand.bytes_per_sec {
+            self.demanded = self.demanded - u128::from(before) + u128::from(demand.bytes_per_sec);
             self.set_rate(now);
         }
     }
@@ -330,12 +335,7 @@ impl UploadPacing {
     }
 
     fn rate(&self) -> u64 {
-        let demand: u128 = self
-            .demands
-            .values()
-            .map(|demand| u128::from(demand.bytes_per_sec))
-            .sum();
-        let rate = demand * u128::from(UPLOAD_RATE_PERCENT) / 100;
+        let rate = self.demanded * u128::from(UPLOAD_RATE_PERCENT) / 100;
         u64::try_from(rate).unwrap_or(u64::MAX).max(UPLOAD_RATE_MIN)
     }
 
@@ -498,6 +498,11 @@ impl UploadPacing {
         self.lagging.retain(|namespace| hosted.contains(namespace));
         self.demands
             .retain(|namespace, _| hosted.contains(namespace));
+        self.demanded = self
+            .demands
+            .values()
+            .map(|demand| u128::from(demand.bytes_per_sec))
+            .sum();
         self.set_rate(now);
     }
 

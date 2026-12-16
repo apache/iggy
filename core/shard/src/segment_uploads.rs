@@ -303,9 +303,10 @@ where
         let Some(partition) = partitions.get_by_ns(&namespace) else {
             return;
         };
+        let demand = partition.upload_demand(self.bus.realtime_micros().into());
         self.upload_pacing
             .borrow_mut()
-            .note_demand(namespace, partition.upload_demand(), now);
+            .note_demand(namespace, demand, now);
         self.start_upload(namespace, partition.created_revision(), false, now);
     }
 

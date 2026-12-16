@@ -1018,34 +1018,93 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
         segment.end_timestamp = 1_000_000 + filled_in_secs * 1_000_000;
     }
 
+    let sealed_at = IggyTimestamp::from(partition.log.segments()[1].end_timestamp);
     let demand = |bytes_per_sec| UploadDemand {
         bytes_per_sec,
         segment_bytes: 1_000,
     };
     let twice = "two wait, so twice the rate";
-    assert_eq!(partition.upload_demand(), demand(200), "{twice}");
+    assert_eq!(partition.upload_demand(sealed_at), demand(200), "{twice}");
 
     let oldest = partition.next_segment_upload().unwrap().record;
     partition.note_segment_uploaded(&oldest).unwrap();
-    assert_eq!(partition.upload_demand(), demand(100));
+    assert_eq!(partition.upload_demand(sealed_at), demand(100));
 
     let newest = partition.next_segment_upload().unwrap().record;
     partition.note_segment_uploaded(&newest).unwrap();
     let same = "the next segment fills as this one did";
-    assert_eq!(partition.upload_demand(), demand(100), "{same}");
-
-    partition.log.segments_mut()[1].end_timestamp = 1_000_000;
-    let at_once = "filled at once, which counts as one second";
-    assert_eq!(partition.upload_demand(), demand(1_000), "{at_once}");
+    assert_eq!(partition.upload_demand(sealed_at), demand(100), "{same}");
 
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
     let backup = "a backup uploads nothing";
     assert_eq!(
-        partition.upload_demand(),
+        partition.upload_demand(sealed_at),
         UploadDemand::default(),
         "{backup}"
     );
+}
+
+/// Marks the two sealed segments of the fixture as stored.
+fn store_sealed_segments(partition: &mut IggyPartition<IggyMessageBus>) {
+    while let Some(upload) = partition.next_segment_upload() {
+        partition.note_segment_uploaded(&upload.record).unwrap();
+    }
+}
+
+/// Sets when each sealed segment of the fixture took its first and its last
+/// batch, in milliseconds, and its size to 1,200 bytes.
+fn set_fills(partition: &mut IggyPartition<IggyMessageBus>, fills: [(u64, u64); 2]) {
+    for (segment, (from, to)) in partition.log.segments_mut().iter_mut().zip(fills) {
+        segment.size = IggyByteSize::from(1_200);
+        segment.start_timestamp = from * 1_000;
+        segment.end_timestamp = to * 1_000;
+    }
+}
+
+#[compio::test]
+async fn given_segments_that_fill_within_a_second_when_asked_for_the_demand_should_count_successive_ones()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    store_sealed_segments(&mut partition);
+    let mut rate = |fills: [(u64, u64); 2]| {
+        set_fills(&mut partition, fills);
+        let sealed_at = IggyTimestamp::from(fills[1].1 * 1_000);
+        partition.upload_demand(sealed_at).bytes_per_sec
+    };
+
+    assert_eq!(rate([(5_000, 5_600), (5_600, 6_200)]), 2_000);
+    assert_eq!(rate([(5_000, 5_250), (5_250, 5_500)]), 2_400);
+    let quiet = "the time without sends before the newest one does not count";
+    assert_eq!(rate([(5_000, 5_250), (95_000, 95_250)]), 1_200, "{quiet}");
+    let alone = "the newest one covers a second by itself";
+    assert_eq!(rate([(5_000, 5_001), (5_001, 7_001)]), 600, "{alone}");
+}
+
+#[compio::test]
+async fn given_no_segment_that_waits_when_the_next_seal_is_late_should_lower_the_demand() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    set_fills(&mut partition, [(1_000, 2_000), (2_000, 4_000)]);
+    let after = |millis: u64| IggyTimestamp::from((4_000 + millis) * 1_000);
+    let demand = |bytes_per_sec, segment_bytes| UploadDemand {
+        bytes_per_sec,
+        segment_bytes,
+    };
+    let oldest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&oldest).unwrap();
+    let waits = "a segment waits";
+    let late = after(8_000);
+    assert_eq!(partition.upload_demand(late), demand(600, 1_200), "{waits}");
+
+    store_sealed_segments(&mut partition);
+
+    assert_eq!(partition.upload_demand(after(2_000)), demand(600, 1_200));
+    assert_eq!(partition.upload_demand(after(4_000)), demand(300, 0));
+    assert_eq!(partition.upload_demand(late), demand(150, 0));
+    let never = after(3_600_000_000);
+    assert_eq!(partition.upload_demand(never), UploadDemand::default());
 }
 
 #[compio::test]
