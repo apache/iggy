@@ -39,8 +39,8 @@
 //!    object of an incarnation follows a version that lists nothing, so the
 //!    sweep of removed copies finds the copy by its manifest. A segment that
 //!    overlaps one the copy lists waits until that one is retired. A merged
-//!    segment whose sources the copy lists, all retired, is listed in their
-//!    place in one version, and the sources stay listed until then.
+//!    segment is listed in one version in the place of the retired segments
+//!    that the peer merged into it, which stay listed until then.
 //! 5. An object that waited out the grace, that no listed segment names and
 //!    whose segment is retired is deleted, once the current version is read
 //!    back as the one this pass holds. Another primary may still be passing,
@@ -854,7 +854,7 @@ impl CopyPass {
             .held
             .as_ref()
             .map_or_else(Merges::default, |copy| self.merges(&copy.manifest));
-        if let Err(error) = self.drop_unwanted(own, &merges, outcome, token).await {
+        if let Err(error) = self.drop_unwanted(own, outcome, token).await {
             outcome.error = Some(error);
             return;
         }
@@ -1128,13 +1128,31 @@ impl CopyPass {
         })
     }
 
-    /// Store a copy manifest without the retired segments, but for the
-    /// sources of a merged segment that `merges` joins, and queue their
-    /// objects.
+    /// The wanted segment that the peer merged `segment` into, one that
+    /// `held` lists and the peer retired.
+    fn merged_into(
+        &self,
+        held: &PartitionManifest,
+        segment: &ManifestSegment,
+    ) -> Option<&ManifestSegment> {
+        // Keyed by the first offset alone, a merged segment and its first
+        // source share their keys.
+        if !held.segments_keyed_by_both_offsets || !self.wanted.segments_keyed_by_both_offsets {
+            return None;
+        }
+        let wanted = &self.wanted.segments;
+        let after = wanted.partition_point(|wanted| wanted.start_offset <= segment.start_offset);
+        wanted[..after].last().filter(|merged| {
+            merged.end_offset >= segment.end_offset && bounds(merged) != bounds(segment)
+        })
+    }
+
+    /// Store a copy manifest without the retired segments, but for the ones
+    /// that the peer merged into a wanted one, which takes their place once
+    /// it is copied, and queue their objects.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
-        merges: &Merges,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -1151,7 +1169,7 @@ impl CopyPass {
         let dropped: Vec<ManifestSegment> = unlisted
             .into_iter()
             .filter(|segment| covers(committed, segment.end_offset))
-            .filter(|segment| !merges.joins(segment))
+            .filter(|segment| self.merged_into(held, segment).is_none())
             .copied()
             .collect();
         if dropped.is_empty() {
@@ -1191,7 +1209,7 @@ impl CopyPass {
             return Ok(());
         };
         let first_version = held.version == 0;
-        let attempts = self.attempts(&held.manifest, merges);
+        let attempts = self.attempts(&held.manifest);
         if attempts.is_empty() {
             return Ok(());
         }
@@ -1271,7 +1289,7 @@ impl CopyPass {
 
     /// The wanted segments that the pass tries to copy, none of which `held`
     /// lists: the oldest first, and those that failed before last.
-    fn attempts(&self, held: &PartitionManifest, merges: &Merges) -> Vec<ManifestSegment> {
+    fn attempts(&self, held: &PartitionManifest) -> Vec<ManifestSegment> {
         if !held.segments.is_empty()
             && held.segments_keyed_by_both_offsets != self.wanted.segments_keyed_by_both_offsets
         {
@@ -1279,8 +1297,7 @@ impl CopyPass {
         }
         let missing = || {
             lacking(&self.wanted.segments, &held.segments).filter(|segment| {
-                !overlaps_any(&held.segments, segment)
-                    || self.replaces_retired(&held.segments, segment, merges)
+                !overlaps_any(&held.segments, segment) || self.replaces_retired(held, segment)
             })
         };
         let mut retried: Vec<(u64, &ManifestSegment)> = missing()
@@ -1336,22 +1353,13 @@ impl CopyPass {
         Ok(())
     }
 
-    /// Whether `segment`, a merged segment the copy lacks, may be listed in
-    /// the place of the segments of `listed` that it overlaps: they are
-    /// exactly the sources it is joined from, and all retired.
-    fn replaces_retired(
-        &self,
-        listed: &[ManifestSegment],
-        segment: &ManifestSegment,
-        merges: &Merges,
-    ) -> bool {
-        merges
-            .joinable
-            .get(&bounds(segment))
-            .is_some_and(|sources| {
-                overlapping(listed, segment) == sources.as_slice()
-                    && sources.iter().all(|source| self.retires(source))
-            })
+    /// Whether `segment`, which the copy lacks, may be listed in the place
+    /// of the segments of `held` that it overlaps: the peer merged them all
+    /// into it, and retired them.
+    fn replaces_retired(&self, held: &PartitionManifest, segment: &ManifestSegment) -> bool {
+        overlapping(&held.segments, segment)
+            .iter()
+            .all(|listed| self.retires(listed) && self.merged_into(held, listed) == Some(segment))
     }
 
     /// Copy `segment`, and join its `.log` from the copy where `merges`
@@ -1980,15 +1988,6 @@ struct Merges {
     joinable: BTreeMap<(u64, u64), Vec<ManifestSegment>>,
     /// Those that cover listed segments they cannot be joined from, and why.
     unjoinable: BTreeMap<(u64, u64), ComposeFallback>,
-}
-
-impl Merges {
-    /// Whether `segment` is a source of a merged segment that is joined.
-    fn joins(&self, segment: &ManifestSegment) -> bool {
-        self.joinable
-            .values()
-            .any(|sources| sources.contains(segment))
-    }
 }
 
 /// What `held` lists of the segments that a merged segment covers.

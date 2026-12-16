@@ -652,8 +652,9 @@ other from the first offset of the merged segment to its last. Their sizes and C
 to the size and the CRC32C that the peer's manifest lists for the merged segment, and the store
 checks the built object again: one whose size or CRC32C differs is deleted and the merged
 segment is copied from the peer's bucket. The sources stay in the copy until the shadow partition
-committed the manifest that replaces them, and one copy manifest version lists the merged segment
-in their place. Their objects are deleted an hour later, as any trimmed segment's.
+committed the manifest that replaces them and the merged segment is stored, built or copied. One
+copy manifest version then lists it in their place. Their objects are deleted an hour later, as
+any trimmed segment's.
 
 A build that the store refuses, a source the copy lacks, or sources that do not add up make the
 node copy the merged segment from the peer's bucket, as any new segment, and count it in

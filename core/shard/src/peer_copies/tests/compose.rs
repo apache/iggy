@@ -466,3 +466,23 @@ async fn given_a_join_that_waits_for_the_only_copy_slot_when_its_pass_halts_shou
 
     assert!(matches!(join.await, Err(ObjectStoreError::Throttled(_))));
 }
+
+/// The peer trimmed (20, 29) and (40, 49), which no merged segment covers.
+#[test]
+fn given_retired_segments_next_to_a_merged_one_when_the_peer_is_not_read_should_keep_only_its_sources()
+ {
+    let segments = [(0, 9), (10, 19), (20, 29), (30, 39), (40, 49), (50, 59)];
+    let (peer, merged) = peer_with_merge(&segments, &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &segments);
+    let wanted = listing(vec![merged, segment(30, 39), segment(50, 59)]);
+
+    let outcome = Pass::after(&first, wanted, 10 * HOUR + 1).run(&own, None);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        own.manifest(),
+        Some(manifest(None, &[(0, 9), (10, 19), (30, 39), (50, 59)]))
+    );
+    assert_eq!(queued(&outcome), keys_of(&[(20, 29), (40, 49)]));
+}
