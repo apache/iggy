@@ -2280,17 +2280,13 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         durable: &mut bool,
         epoch: u64,
     ) -> io::Result<()> {
-        let segment_limit = if !*durable && journal.is_direct() {
-            DIRECT_APPEND_BYTES_MAX
-        } else {
-            APPEND_BATCH_SEGMENT_BYTES_MAX
-        };
         let mut queue = self.queue.borrow_mut();
         while batch.len() < APPEND_BATCH_OPS_MAX {
             let Some(Mutation::Append {
                 epoch: next_epoch,
                 operation,
                 prepare: front_prepare,
+                durable: next_durable,
                 ..
             }) = queue.front()
             else {
@@ -2303,6 +2299,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 journal.append_lengths(*operation, front_prepare.len())?;
             let next_wal_bytes = next_wal_bytes as u64;
             let next_segment_bytes = next_segment_body_bytes as u64;
+            let segment_limit = if !*durable && !*next_durable && journal.is_direct() {
+                DIRECT_APPEND_BYTES_MAX
+            } else {
+                APPEND_BATCH_SEGMENT_BYTES_MAX
+            };
             // Inline prepares count their full padded WAL extent and zero segment
             // bytes. Segment-backed SendMessages count a padded reference record
             // in the WAL and their unpadded body bytes against the segment limit.

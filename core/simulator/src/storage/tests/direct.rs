@@ -29,7 +29,7 @@ const SEGMENT: &str = "/partition/00000000000000000000.log";
 fn given_a_direct_writer_backlog_when_grouping_bodies_should_keep_persisted_writes_together() {
     const HALF_MIB: usize = 512 * 1024;
     block_on(async {
-        for (durable, extents) in [(false, 3), (true, 1)] {
+        for (durable_op, extents) in [(None, 3), (Some(1), 1), (Some(2), 1), (Some(3), 1)] {
             let mut storage = storage_for_partition().await;
             storage.disk_io = DiskIo::Direct;
             let (writer, _) =
@@ -41,7 +41,9 @@ fn given_a_direct_writer_backlog_when_grouping_bodies_should_keep_persisted_writ
             for (op, size) in (1..).zip([HALF_MIB, HALF_MIB, HALF_MIB, 3 * HALF_MIB]) {
                 let prepare = sized_owned_prepare(op, parent, op - 1, 0, size);
                 parent = prepare.header().checksum;
-                writer.append(prepare.into_frozen(), durable).unwrap();
+                writer
+                    .append(prepare.into_frozen(), durable_op == Some(op))
+                    .unwrap();
             }
             let _ = DirectIoStats::take();
             writer.sync();

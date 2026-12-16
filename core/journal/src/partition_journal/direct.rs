@@ -18,13 +18,16 @@
 use std::cell::Cell;
 use std::io;
 
+use compio::runtime::Runtime;
 use server_common::disk_io::{BLOCK_SIZE, ByteBudget, covering_extent};
 use server_common::iobuf::{Frozen, Owned};
+use server_common::yield_to_reactor;
 
 use crate::durable_storage::DurableFile;
 
 /// Maximum in-flight segment append bytes per shard. A larger run goes alone.
 pub const APPEND_EXTENT_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const COPY_BYTES_PER_TURN: usize = 1024 * 1024;
 
 thread_local! {
     static EXTENTS: ByteBudget = ByteBudget::new(APPEND_EXTENT_BYTES_MAX);
@@ -105,8 +108,21 @@ impl Tail {
             extent.extend_from_slice(prefix);
             self.carry = Some(carry);
         }
+        let mut room = COPY_BYTES_PER_TURN;
         for body in bodies {
-            extent.extend_from_slice(body.as_slice());
+            let mut remaining = body.as_slice();
+            while !remaining.is_empty() {
+                if room == 0 {
+                    if Runtime::try_current().is_some() {
+                        yield_to_reactor().await;
+                    }
+                    room = COPY_BYTES_PER_TURN;
+                }
+                let (piece, rest) = remaining.split_at(room.min(remaining.len()));
+                extent.extend_from_slice(piece);
+                room -= piece.len();
+                remaining = rest;
+            }
         }
         let end = extent.as_slice().len();
         let partial = end % BLOCK_SIZE;
