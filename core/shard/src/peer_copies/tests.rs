@@ -1071,6 +1071,42 @@ fn given_a_version_another_primary_stored_when_deleting_should_delete_nothing_an
     assert_eq!(own.manifest(), Some(trimmed));
 }
 
+/// Another primary listed (0, 9) and dropped it again since this one queued
+/// its keys.
+#[test]
+fn given_keys_queued_before_another_primary_dropped_them_when_reading_its_version_should_start_their_grace_again()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    let trimmed = manifest(Some(9), &[(10, 19)]);
+    let other = Pass::of(manifest(None, &[(0, 9), (10, 19)])).run(&own, Some(&peer));
+    let dropped = Pass::after(&other, trimmed.clone(), 12 * HOUR - 1).run(&own, Some(&peer));
+    let mut pending = dropped.pending;
+    for pending in &mut pending {
+        pending.since = 10 * HOUR;
+    }
+
+    let reread = Pass {
+        pending,
+        now: 12 * HOUR,
+        ..Pass::of(trimmed.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(reread.error, None);
+    assert_eq!(
+        reread.deleted, 0,
+        "polls of the other primary may read them"
+    );
+    assert!(own.holds(0, 9, SegmentObject::Log).is_some());
+
+    let later = Pass::after(&reread, trimmed, 13 * HOUR).run(&own, Some(&peer));
+
+    assert_eq!(later.error, None);
+    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+    assert_eq!(own.holds(0, 9, SegmentObject::Index), None);
+}
+
 #[test]
 fn given_a_former_primary_that_stores_late_when_a_new_primary_reads_the_copy_should_list_every_copied_segment()
  {

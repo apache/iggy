@@ -474,3 +474,37 @@ fn given_deletes_that_fail_after_the_first_request_when_passing_should_count_the
     let pending: Vec<&str> = outcome.pending.iter().map(|it| it.key.as_str()).collect();
     assert_eq!(pending, ["last"]);
 }
+
+/// The first copy of the segment failed here and a retry listed it, before a
+/// conflict had the pass forget what it held.
+#[test]
+fn given_keys_queued_long_ago_that_the_loaded_manifest_lists_when_the_peer_trims_them_should_start_their_grace_again()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    Pass::of(manifest(None, &[(0, 9), (10, 19)])).run(&own, Some(&peer));
+    let trimmed = manifest(Some(9), &[(10, 19)]);
+    let pending = SegmentObject::ALL
+        .map(|object| PendingDelete {
+            key: key(&copy_root(), 0, 9, object),
+            since: 10 * HOUR,
+        })
+        .to_vec();
+
+    let outcome = Pass {
+        pending,
+        now: 12 * HOUR,
+        ..Pass::of(trimmed.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.manifest(), Some(trimmed.clone()));
+    assert_eq!(outcome.deleted, 0, "polls planned before may read them");
+    assert!(own.holds(0, 9, SegmentObject::Log).is_some());
+
+    let later = Pass::after(&outcome, trimmed, 13 * HOUR).run(&own, Some(&peer));
+
+    assert_eq!(later.error, None);
+    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+}
