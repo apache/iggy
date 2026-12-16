@@ -64,9 +64,8 @@ async fn compose(
     joined: &[u8],
 ) -> Result<(), ObjectStoreError> {
     let len = joined.len() as u64;
-    store
-        .compose(sources, TO, len, crc32c::crc32c(joined))
-        .await
+    let crc32c = crc32c::crc32c(joined);
+    store.compose(sources, TO, len, crc32c, &|| Ok(())).await
 }
 
 /// The requests of `provider`: uploads begun, part copies sent,
@@ -115,7 +114,7 @@ fn given_sources_that_cannot_be_joined_when_composing_should_send_nothing() {
     let (bus, store) = parts_store();
     let (two, joined) = sources(store.provider(), 2);
 
-    let short = bus.run(store.compose(&two, TO, 1, crc32c::crc32c(&joined)));
+    let short = bus.run(store.compose(&two, TO, 1, crc32c::crc32c(&joined), &|| Ok(())));
     store.provider().limits.set(None);
     let unsupported = bus.run(compose(&store, &two, &joined));
 
@@ -350,6 +349,73 @@ fn given_a_source_that_is_gone_when_composing_should_name_it_and_not_retry() {
 
     assert!(
         matches!(refused, Err(ObjectStoreError::NotFound { ref key }) if *key == sources[0].key),
+        "{refused:?}"
+    );
+    assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
+/// A pass that halts while a compose runs sends none of its later requests,
+/// and still removes the upload that the compose began.
+#[test]
+fn given_a_gate_that_closes_when_composing_should_send_no_later_request_and_abort_the_upload() {
+    // The begin, the copy of each of two parts and the completion.
+    for admitted in 0..4 {
+        let bus = VirtualBus::default();
+        let policy = StoreCallPolicy {
+            parts: PartsPolicy {
+                in_flight: 1,
+                ..parts_policy().parts
+            },
+            ..parts_policy()
+        };
+        let store = TierStore::new(parts_provider(&bus), bus.clone(), policy, parts_writer());
+        let (sources, joined) = sources(store.provider(), 2);
+        let asked = Cell::new(0);
+        let admits = || {
+            asked.set(asked.get() + 1);
+            if asked.get() > admitted {
+                return Err(ObjectStoreError::Unavailable("the pass halted".to_owned()));
+            }
+            Ok(())
+        };
+
+        let len = joined.len() as u64;
+        let refused = bus.run(store.compose(&sources, TO, len, crc32c::crc32c(&joined), &admits));
+
+        assert!(
+            matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason == "the pass halted"),
+            "{refused:?}"
+        );
+        assert_eq!(asked.get(), admitted + 1, "no retry asks again");
+        let [begun, copies, completions, aborts, releases] = requests(store.provider());
+        assert_eq!(begun + copies + completions, admitted);
+        assert_eq!([aborts, releases], [begun, 0]);
+        assert!(store.provider().uploads.borrow().is_empty());
+    }
+}
+
+#[test]
+fn given_a_gate_that_closes_between_attempts_when_composing_should_not_begin_another_upload() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(lost)));
+    let closed = || store.provider().aborts.get() > 0;
+    let admits = || {
+        if closed() {
+            return Err(ObjectStoreError::Unavailable("the pass halted".to_owned()));
+        }
+        Ok(())
+    };
+
+    let len = joined.len() as u64;
+    let refused = bus.run(store.compose(&sources, TO, len, crc32c::crc32c(&joined), &admits));
+
+    assert!(
+        matches!(&refused, Err(ObjectStoreError::Unavailable(reason)) if reason == "the pass halted"),
         "{refused:?}"
     );
     assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);

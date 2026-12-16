@@ -384,6 +384,9 @@ pub trait ObjectStore {
     /// object under `to`, inside the provider, so that no byte passes
     /// through this node. It creates nothing unless the joined bytes are
     /// `len` long and hash to `crc32c`, and it replaces an object under `to`.
+    /// `admits` decides before each request of the join, retries included,
+    /// and its error ends the call. Only the requests that remove what the
+    /// call itself left in the store do not ask it.
     ///
     /// A provider leaves this call to the store that times and retries its
     /// calls, which joins the sources through an upload in parts, see
@@ -393,16 +396,18 @@ pub trait ObjectStore {
     /// [`ObjectStoreError::Unsupported`] when the provider cannot join these
     /// sources, [`ObjectStoreError::NotFound`] when a source is gone,
     /// [`ObjectStoreError::ChecksumMismatch`] when the joined bytes are not
-    /// `len` long or do not hash to `crc32c`, and any error the store
-    /// returns.
+    /// `len` long or do not hash to `crc32c`, the error of `admits`, and any
+    /// error the store returns.
     fn compose(
         &self,
         sources: &[ComposeSource],
         to: &str,
         len: u64,
         crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
         let _: (&[ComposeSource], &str, u64, u32) = (sources, to, len, crc32c);
+        let _: &dyn Fn() -> Result<(), ObjectStoreError> = admits;
         std::future::ready(Err(compose_unsupported()))
     }
 

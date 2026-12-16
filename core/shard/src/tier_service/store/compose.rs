@@ -74,13 +74,16 @@ where
     /// One upload in parts of `compose`, from its begin to its object,
     /// aborted when it ends without it or runs out of time. It stays within
     /// [`PartsPolicy::deadline`], which the sweep of abandoned uploads
-    /// counts on.
+    /// counts on. `admits` decides before each request, except for those that
+    /// remove what the upload kept.
     ///
     /// [`PartsPolicy::deadline`]: super::PartsPolicy::deadline
     pub(super) async fn compose_attempt(
         &self,
         compose: &Compose<'_>,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
+        admits()?;
         let timeout = self
             .policy
             .parts
@@ -105,7 +108,7 @@ where
             .bounded_by(
                 "COMPOSE",
                 left,
-                self.copies_and_completion(&upload, compose, &failed),
+                self.copies_and_completion(&upload, compose, &failed, admits),
             )
             .await;
         // A part copy that failed decides, also when another one then ran
@@ -128,6 +131,7 @@ where
         upload: &PartsUpload,
         compose: &Compose<'_>,
         failed: &RefCell<Option<ObjectStoreError>>,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
         let copies = (1..)
             .zip(&compose.parts)
@@ -135,7 +139,10 @@ where
                 if failed.borrow().is_some() {
                     return Ok(None);
                 }
-                let copied = self.provider.copy_part(upload, number, sources).await;
+                let copied = match admits() {
+                    Ok(()) => self.provider.copy_part(upload, number, sources).await,
+                    Err(refused) => Err(refused),
+                };
                 copied.map(Some).or_else(|error| {
                     let _: &mut ObjectStoreError = failed.borrow_mut().get_or_insert(error);
                     Ok(None)
@@ -146,6 +153,7 @@ where
             return Err(error);
         }
         let parts: Vec<StoredPart> = stored.into_iter().flatten().collect();
+        admits()?;
         self.provider
             .complete_parts(upload, &parts, &compose.options, compose.len)
             .await

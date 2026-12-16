@@ -605,7 +605,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {
             admits()?;
-            ObjectStore::compose(&*store, &sources, &to, len, crc32c).await
+            ObjectStore::compose(&*store, &sources, &to, len, crc32c, &|| Ok(())).await
         });
         async move {
             job.await

@@ -872,15 +872,17 @@ where
         to: &str,
         len: u64,
         crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<(), ObjectStoreError> {
         // The compose writes `to`, as a put does.
         let _mutation = self.admit_mutation()?;
         let compose = self.plan_compose(sources, to, len, crc32c)?;
-        let mismatched = Cell::new(false);
-        self.retried_unbounded_while("COMPOSE", to, &mismatched, || async {
-            let composed = self.compose_attempt(&compose).await;
+        let stopped = Cell::new(false);
+        let admitted = || admits().inspect_err(|_| stopped.set(true));
+        self.retried_unbounded_while("COMPOSE", to, &stopped, || async {
+            let composed = self.compose_attempt(&compose, &admitted).await;
             if let Err(ObjectStoreError::ChecksumMismatch { .. }) = composed {
-                mismatched.set(true);
+                stopped.set(true);
             }
             composed
         })
