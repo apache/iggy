@@ -58,6 +58,8 @@ public sealed class TransientHttpRetryHandlerTests
     [InlineData(ProxyPage)]
     [InlineData("")]
     [InlineData(TransientNotAccepted)]
+    [InlineData("""{"id":"4109"}""")]
+    [InlineData("""{"id":null}""")]
     public async Task given_a_send_answered_with_a_507_that_is_not_the_servers_should_not_send_it_again(string body)
     {
         var server = new RecordingHandler(

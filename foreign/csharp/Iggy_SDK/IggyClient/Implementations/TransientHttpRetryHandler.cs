@@ -114,6 +114,7 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
             using var body = JsonDocument.Parse(bytes);
             return body.RootElement.ValueKind == JsonValueKind.Object
                    && body.RootElement.TryGetProperty("id", out var id)
+                   && id.ValueKind == JsonValueKind.Number
                    && id.TryGetInt32(out var value)
                 ? value
                 : null;
