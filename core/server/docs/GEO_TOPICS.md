@@ -590,9 +590,9 @@ When both clusters keep their data with the same provider, the node asks this cl
 copy each object from the peer's bucket inside itself: S3 `CopyObject` and GCS `objects.rewrite`.
 No byte of the segment passes through the node, and the store reports the CRC32C of the copy,
 which must be the one the peer's manifest lists for the `.log`. A copy whose CRC32C differs is
-deleted at once and counts as a failed copy: the next pass copies it again, and the 30 second
-bound above applies. There is no setting for it: the node tries it whenever it can and falls back
-by itself.
+never listed and counts as a failed copy: the next pass copies the object again in its place, and
+the 30 second bound above applies. There is no setting for it: the node tries it whenever it can
+and falls back by itself.
 
 The store sends the copy with this cluster's credentials, so they must be allowed to read the
 peer's bucket:

@@ -1341,25 +1341,12 @@ impl CopyPass {
             Some(stored) if stored == expected => Ok(None),
             // The streamed put that follows replaces the copy.
             None => Ok(Some(CopyFallback::NoChecksum)),
-            Some(stored) => {
-                // Not listed, so no poll reads it, but nothing may keep it.
-                // Once the pass halted, another primary may have stored and
-                // listed the key since.
-                let discarded = if halt.is_set() {
-                    Err(halted())
-                } else {
-                    own.delete(std::slice::from_ref(&object.to.to_owned()), token)
-                        .await
-                };
-                Err(format!(
-                    "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not \
-                     {expected:#010x}{}",
-                    object.from,
-                    discarded.err().map_or_else(String::new, |error| format!(
-                        "; deleting it failed: {error}"
-                    ))
-                ))
-            }
+            // Not deleted here: the delete could run after another primary
+            // listed the key. The key waits for `delete_due` instead.
+            Some(stored) => Err(format!(
+                "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not {expected:#010x}",
+                object.from
+            )),
         }
     }
 

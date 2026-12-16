@@ -2058,7 +2058,7 @@ fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the
 }
 
 #[test]
-fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_delete_it_and_list_nothing_until_a_retry_matches()
+fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_queue_it_and_list_nothing_until_a_retry_matches()
  {
     let peer = peer_with(&[(0, 9)]);
     let own = server_side_bucket(&peer);
@@ -2074,8 +2074,7 @@ fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_delete_it
         "{failed:?}"
     );
     assert_eq!(failed.refused, None, "a retry may copy it right");
-    assert_eq!(own.deletes.borrow().as_slice(), std::slice::from_ref(&log));
-    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+    assert_eq!(*own.deletes.borrow(), Vec::<String>::new());
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
     assert!(failed.pending.iter().any(|pending| pending.key == log));
 
