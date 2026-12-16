@@ -223,7 +223,9 @@ impl GcsStore {
     /// refuses a compose with `ifGenerationMatch=0` over an object. Turn
     /// them on for another endpoint only when it decides that condition
     /// atomically, as the tests of the provider do on an emulator for the
-    /// cases that never meet an object under the key.
+    /// cases that never meet an object under the key. The upload of an
+    /// overwrite, such as that of a compose, has no condition and begins at
+    /// any endpoint.
     #[must_use]
     pub const fn with_uploads_in_parts(mut self, on: bool) -> Self {
         self.uploads_in_parts = on;
@@ -813,7 +815,8 @@ impl ObjectStore for GcsStore {
         options: &PutOptions,
         layout: &KeyLayout,
     ) -> Result<PartsUpload, ObjectStoreError> {
-        if !self.uploads_in_parts {
+        // An overwrite sends no condition that the endpoint could ignore.
+        if !self.uploads_in_parts && options.mode != PutMode::Overwrite {
             return Err(ObjectStoreError::Unsupported(format!(
                 "uploads in parts at {}, which may compose over an object whatever the \
                  condition says",
@@ -882,17 +885,19 @@ impl ObjectStore for GcsStore {
     }
 
     /// Composes the temporary objects into a temporary composite, compares
-    /// its CRC32C with the expected one, and only then composes the
-    /// composite into the object, with `ifGenerationMatch=0` for a
-    /// create-only put and the user metadata. A compose takes no CRC32C to
-    /// check, so the object never holds bytes that the provider did not
-    /// check. The temporary objects stay for [`ObjectStore::release_parts`].
+    /// its size and its CRC32C with the expected ones, and only then composes
+    /// the composite into the object, with `ifGenerationMatch=0` for a
+    /// create-only put and the user metadata. A single part was compared
+    /// when it was stored, so it needs no composite. A compose takes no
+    /// CRC32C to check, so the object never holds bytes that the provider did
+    /// not check. The temporary objects stay for
+    /// [`ObjectStore::release_parts`].
     async fn complete_parts(
         &self,
         upload: &PartsUpload,
         parts: &[StoredPart],
         options: &PutOptions,
-        _len: u64,
+        len: u64,
     ) -> Result<(), ObjectStoreError> {
         let key = upload.key.as_str();
         validate_key(key)?;
@@ -920,27 +925,36 @@ impl ObjectStore for GcsStore {
                 Ok((temporary_key(upload, part.number), Some(generation)))
             })
             .collect::<Result<Vec<_>, ObjectStoreError>>()?;
-        let composite_key = temporary_key(upload, COMPOSITE_NUMBER);
-        let composite = self
-            .compose_into(
-                &composite_key,
-                &sources,
-                &PutMode::Overwrite,
-                &UserMetadata::new(),
-                expected,
-                key,
-            )
-            .await?;
-        if composed_crc32c(&composite)? != Some(expected) {
-            // The composite stays for the abort of the upload.
-            return Err(ObjectStoreError::ChecksumMismatch {
-                key: key.to_owned(),
-            });
-        }
+        let mismatch = || ObjectStoreError::ChecksumMismatch {
+            key: key.to_owned(),
+        };
+        let checked = if let [part] = parts {
+            if part.crc32c != expected {
+                return Err(mismatch());
+            }
+            sources
+        } else {
+            let composite_key = temporary_key(upload, COMPOSITE_NUMBER);
+            let composite = self
+                .compose_into(
+                    &composite_key,
+                    &sources,
+                    &PutMode::Overwrite,
+                    &UserMetadata::new(),
+                    expected,
+                    key,
+                )
+                .await?;
+            if !holds(&composite, len, expected)? {
+                // The composite stays for the abort of the upload.
+                return Err(mismatch());
+            }
+            vec![(composite_key, Some(composite.generation))]
+        };
         let published = self
             .compose_into(
                 key,
-                &[(composite_key, Some(composite.generation))],
+                &checked,
                 &options.mode,
                 &options.metadata,
                 expected,
@@ -949,11 +963,9 @@ impl ObjectStore for GcsStore {
             .await?;
         // One checked source composes into the same bytes, so a mismatch here
         // is a fault of the store, and the object goes.
-        if composed_crc32c(&published)? != Some(expected) {
+        if !holds(&published, len, expected)? {
             self.delete_version(key, published.generation).await?;
-            return Err(ObjectStoreError::ChecksumMismatch {
-                key: key.to_owned(),
-            });
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -999,16 +1011,23 @@ impl ObjectStore for GcsStore {
         self.release_parts(upload).await
     }
 
-    /// One `objects.compose` of up to [`MAX_COMPOSE_SOURCES`] objects,
-    /// checked once the store answered with what it stored.
-    async fn compose(
+    /// One part of up to [`MAX_COMPOSE_SOURCES`] sources.
+    fn compose_parts<'a>(
         &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::composable(sources)?;
+        Ok(vec![sources])
+    }
+
+    /// `objects.compose` of the sources into a temporary object.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
         sources: &[ComposeSource],
-        to: &str,
-        len: u64,
-        crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
-        self.compose_sources(sources, to, len, crc32c).await
+    ) -> Result<StoredPart, ObjectStoreError> {
+        self.compose_part(upload, number, sources).await
     }
 
     /// Lists every version of the temporary objects of uploads in parts,
@@ -1120,13 +1139,15 @@ fn compose_request(
     .to_string()
 }
 
-/// The CRC32C that the answer to a compose reports for the object.
-fn composed_crc32c(composed: &ObjectResource) -> Result<Option<u32>, ObjectStoreError> {
-    composed
+/// Whether the object that a compose stored is `len` bytes long and hashes
+/// to `crc32c`, as the store reports it.
+fn holds(composed: &ObjectResource, len: u64, crc32c: u32) -> Result<bool, ObjectStoreError> {
+    let stored = composed
         .crc32c
         .as_deref()
         .map(json::parse_crc32c)
-        .transpose()
+        .transpose()?;
+    Ok(composed.size == len && stored == Some(crc32c))
 }
 
 /// What one answer to a listing makes of the page.

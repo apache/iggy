@@ -1,0 +1,319 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Composes against the scripted provider, on the virtual clock.
+
+use iggy_object_store::{TierExecutor, TierJobClass, TierJobRequest, TierScope};
+use metadata::AppliedFrontier;
+
+use super::parts::{
+    in_parts, large, parts_counted, parts_policy, parts_provider, parts_store, parts_writer,
+};
+use super::*;
+use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
+
+const TO: &str = "peers/dc-a/merged.log";
+
+/// How long an attempt at a compose of a few bytes under [`parts_policy`]
+/// runs: the request timeout, and the second that its bytes round up to.
+const ATTEMPT: Duration = Duration::from_secs(31);
+
+/// `count` objects of 1 KiB in the store of `provider`, and their bytes back
+/// to back.
+fn sources(provider: &ScriptedStore, count: u8) -> (Vec<ComposeSource>, Vec<u8>) {
+    let mut joined = Vec::new();
+    let sources = (1..=count)
+        .map(|fill| {
+            let bytes = vec![fill; 1024];
+            joined.extend_from_slice(&bytes);
+            let source = ComposeSource {
+                key: format!("peers/dc-a/{fill}.log"),
+                size: bytes.len() as u64,
+                crc32c: crc32c::crc32c(&bytes),
+            };
+            futures::executor::block_on(provider.objects.put(
+                &source.key,
+                PutBody::from_bytes(bytes),
+                &PutOptions::default(),
+            ))
+            .unwrap();
+            source
+        })
+        .collect();
+    (sources, joined)
+}
+
+/// Composes `sources`, which hold `joined` back to back, into [`TO`].
+async fn compose(
+    store: &Store,
+    sources: &[ComposeSource],
+    joined: &[u8],
+) -> Result<(), ObjectStoreError> {
+    let len = joined.len() as u64;
+    store
+        .compose(sources, TO, len, crc32c::crc32c(joined))
+        .await
+}
+
+/// The requests of `provider`: uploads begun, part copies sent,
+/// completions, aborts and releases.
+fn requests(provider: &ScriptedStore) -> [usize; 5] {
+    [
+        provider.begun.get(),
+        provider.part_attempts.get(),
+        provider.completions.get(),
+        provider.aborts.get(),
+        provider.releases.get(),
+    ]
+}
+
+fn denied() -> ObjectStoreError {
+    ObjectStoreError::Auth("403 AccessDenied".to_owned())
+}
+
+#[test]
+fn given_sources_when_composing_should_join_them_in_order_through_one_upload_and_release_it() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 5);
+    // The first part ends last.
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::commit_after(Duration::from_secs(1)));
+    put_by_another_writer(&store, TO, &object(9), UserMetadata::new());
+
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+
+    assert_eq!(stored(&store, TO), joined, "it replaces what the key held");
+    assert_eq!(requests(store.provider()), [1, 5, 1, 0, 1]);
+    assert_eq!(store.provider().most_parts_running.get(), 3);
+    assert_eq!(store.parts_in_flight(), 0);
+    assert_eq!(
+        parts_counted(&store),
+        (0, 0, 0, 0, 0),
+        "the counters of the uploads of this node leave it out"
+    );
+}
+
+#[test]
+fn given_sources_that_cannot_be_joined_when_composing_should_send_nothing() {
+    let (bus, store) = parts_store();
+    let (two, joined) = sources(store.provider(), 2);
+
+    let short = bus.run(store.compose(&two, TO, 1, crc32c::crc32c(&joined)));
+    store.provider().limits.set(None);
+    let unsupported = bus.run(compose(&store, &two, &joined));
+
+    assert!(
+        matches!(short, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
+        "{short:?}"
+    );
+    assert!(
+        matches!(unsupported, Err(ObjectStoreError::Unsupported(_))),
+        "{unsupported:?}"
+    );
+    assert_eq!(requests(store.provider()), [0; 5]);
+}
+
+#[test]
+fn given_a_transient_failure_when_composing_should_abort_the_upload_and_begin_another() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(|| {
+            ObjectStoreError::Throttled("503 SlowDown".to_owned())
+        })));
+    store
+        .provider()
+        .complete_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::LoseAnswer(lost)));
+
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+
+    assert_eq!(stored(&store, TO), joined);
+    let [begun, _, completions, aborts, releases] = requests(store.provider());
+    assert_eq!([begun, completions, aborts, releases], [3, 2, 2, 1]);
+    assert!(store.provider().uploads.borrow().is_empty());
+}
+
+#[test]
+fn given_a_refusal_or_a_mismatch_when_composing_should_abort_the_upload_and_not_retry() {
+    let mismatch: fn() -> ObjectStoreError = || ObjectStoreError::ChecksumMismatch {
+        key: "peers/dc-a/1.log".to_owned(),
+    };
+    for error in [denied as fn() -> ObjectStoreError, mismatch] {
+        let (bus, store) = parts_store();
+        let (sources, joined) = sources(store.provider(), 1);
+        store
+            .provider()
+            .part_scripts
+            .borrow_mut()
+            .push_back(Script::of(Outcome::Refuse(error)));
+
+        let refused = bus.run(compose(&store, &sources, &joined)).unwrap_err();
+
+        assert_eq!(refused.to_string(), error().to_string());
+        assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+    }
+}
+
+/// The store keeps the parts of an upload, and bills them, until the upload
+/// ends.
+#[test]
+fn given_part_copies_that_never_answer_when_composing_should_abort_each_upload_before_the_next() {
+    for abort_hangs in [false, true] {
+        let (bus, store) = parts_store();
+        let (sources, joined) = sources(store.provider(), 2);
+        store
+            .provider()
+            .part_scripts
+            .borrow_mut()
+            .extend([Script::of(Outcome::Hang); 8]);
+        store.provider().abort_hangs.set(abort_hangs);
+
+        let failed = bus.run(compose(&store, &sources, &joined));
+
+        assert!(
+            matches!(failed, Err(ObjectStoreError::Transport(_))),
+            "{failed:?}"
+        );
+        assert_eq!(requests(store.provider()), [4, 8, 0, 4, 0]);
+        assert!(store.provider().uploads.borrow().is_empty());
+        assert_eq!(store.parts_in_flight(), 0);
+        let backoff = Duration::from_millis(100 + 200 + 400);
+        let aborts = if abort_hangs {
+            policy().request_timeout * 4
+        } else {
+            Duration::ZERO
+        };
+        assert_eq!(bus.now(), ATTEMPT * 4 + aborts + backoff);
+    }
+}
+
+#[test]
+fn given_one_copy_job_and_one_part_slot_when_composing_should_send_one_part_copy_at_a_time() {
+    let bus = VirtualBus::default();
+    let provider = parts_provider(&bus);
+    provider
+        .part_scripts
+        .borrow_mut()
+        .extend([Script::commit_after(FAST); 8]);
+    let (sources, joined) = sources(&provider, 4);
+    let config = TierServiceConfig {
+        peer_copy: ClassLimits {
+            jobs: 1,
+            bytes: None,
+        },
+        calls: StoreCallPolicy {
+            parts: PartsPolicy {
+                in_flight: 1,
+                ..parts_policy().parts
+            },
+            ..parts_policy()
+        },
+        ..TierServiceConfig::default()
+    };
+    let service = TierService::with_writer(provider, bus.clone(), &config, parts_writer());
+    let scope = TierScope::new();
+    let submit = || {
+        let (sources, joined) = (sources.clone(), joined.clone());
+        service.submit(
+            TierJobRequest::new(TierJobClass::PeerCopy, scope.token()),
+            move |store| async move { compose(&store, &sources, &joined).await },
+        )
+    };
+
+    let (first, second) = bus.run(future::join(submit(), submit()));
+
+    first.unwrap().unwrap();
+    second.unwrap().unwrap();
+    let provider = service.store().provider();
+    assert_eq!(provider.most_parts_running.get(), 1);
+    assert_eq!(requests(provider), [2, 8, 2, 0, 2]);
+}
+
+#[test]
+fn given_a_put_in_parts_beside_a_compose_should_share_the_slots_and_each_send_one_part_at_least() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 4);
+    let bytes = large(4);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .extend([Script::commit_after(FAST); 8]);
+    let options = in_parts(&bytes);
+
+    let (put, composed) = bus.run(future::join(
+        store.put("a/b", body(&bytes), &options),
+        compose(&store, &sources, &joined),
+    ));
+
+    put.unwrap();
+    composed.unwrap();
+    // Three slots for the put, and one part copy outside them.
+    assert_eq!(store.provider().most_parts_running.get(), 4);
+    assert_eq!(stored(&store, "a/b"), bytes);
+    assert_eq!(stored(&store, TO), joined);
+}
+
+#[test]
+fn given_fenced_store_writes_when_composing_should_wait_for_the_compose_in_flight_and_send_no_other()
+ {
+    let frontier = Arc::new(AppliedFrontier::default());
+    let bus = VirtualBus::default();
+    let writer = StoreWriter {
+        frontier: Some(Arc::clone(&frontier)),
+        ..parts_writer()
+    };
+    let store = TierStore::new(parts_provider(&bus), bus.clone(), parts_policy(), writer);
+    let (sources, joined) = sources(store.provider(), 1);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::commit_after(FAST));
+
+    let in_flight = compose(&store, &sources, &joined).boxed_local();
+    let raced = bus.run(future::select(in_flight, bus.sleep(FAST / 2)));
+    let future::Either::Right(((), in_flight)) = raced else {
+        panic!("the compose ended before the timer");
+    };
+    assert!(
+        !frontier.fence_store_mutations_for_tests(true),
+        "the compose in flight is a store write"
+    );
+    bus.run(in_flight).unwrap();
+    assert!(frontier.fence_store_mutations_for_tests(true));
+
+    let refused = bus.run(compose(&store, &sources, &joined)).unwrap_err();
+
+    assert!(
+        matches!(refused, ObjectStoreError::NotSent(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        requests(store.provider()),
+        [1, 1, 1, 0, 1],
+        "the fenced compose sent nothing"
+    );
+}

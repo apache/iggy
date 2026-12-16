@@ -23,8 +23,10 @@
 
 use super::*;
 use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::layout::KeyLayout;
 use crate::s3::sigv4::Credentials;
 use crate::s3::{S3Config, UrlStyle, encode_crc32c};
+use crate::store::{ObjectStore, PutOptions};
 
 const TO: &str = "dc-b/peers/dc-a/00000000000000000000-00000000000000000019.log";
 const UPLOAD: &str = "upload-1";
@@ -66,6 +68,23 @@ fn sources(sizes: &[u64]) -> Vec<ComposeSource> {
 
 fn len(sources: &[ComposeSource]) -> u64 {
     sources.iter().map(|source| source.size).sum()
+}
+
+/// One upload in parts that joins `sources` into [`TO`].
+async fn join(store: &S3Store, sources: &[ComposeSource]) -> Result<(), ObjectStoreError> {
+    let options = PutOptions {
+        crc32c: Some(CRC32C),
+        ..PutOptions::default()
+    };
+    let layout = KeyLayout::new("dc-b").unwrap();
+    let upload = store.begin_parts(TO, &options, &layout).await?;
+    let mut parts = Vec::new();
+    for (number, part) in (1..).zip(store.compose_parts(sources)?) {
+        parts.push(store.copy_part(&upload, number, part).await?);
+    }
+    store
+        .complete_parts(&upload, &parts, &options, len(sources))
+        .await
 }
 
 /// A store that creates the upload, copies every part with the CRC32C of
@@ -113,12 +132,6 @@ fn error_answer(status: u16, code: &str) -> Answer {
     (status, Vec::new(), body.into_bytes())
 }
 
-fn aborted(requests: &[Recorded]) -> bool {
-    requests.last().is_some_and(|last| {
-        last.method == "DELETE" && last.target.ends_with(&format!("?uploadId={UPLOAD}"))
-    })
-}
-
 #[test]
 fn given_sources_of_the_bucket_when_composing_should_copy_each_as_a_part_and_complete_with_the_size_and_crc32c()
  {
@@ -126,7 +139,7 @@ fn given_sources_of_the_bucket_when_composing_should_copy_each_as_a_part_and_com
     let store = store(&fake.endpoint);
     let sources = sources(&[6 * MIB, 5 * MIB, MIB]);
 
-    run(store.compose(&sources, TO, len(&sources), CRC32C)).unwrap();
+    run(join(&store, &sources)).unwrap();
 
     let requests = fake.requests();
     assert_eq!(requests.len(), 5, "{requests:?}");
@@ -174,107 +187,67 @@ fn given_sources_of_the_bucket_when_composing_should_copy_each_as_a_part_and_com
 }
 
 #[test]
-fn given_a_source_below_the_part_size_that_is_not_the_last_when_composing_should_send_nothing() {
-    let fake = Recorder::start(composes);
-    let store = store(&fake.endpoint);
+fn given_a_source_below_the_part_size_that_is_not_the_last_when_composing_should_refuse() {
+    let store = store("http://localhost:4566");
 
     for sizes in [&[MIB, 6 * MIB][..], &[6 * MIB, MIB, MIB], &[]] {
         let sources = sources(sizes);
 
-        let refused = run(store.compose(&sources, TO, len(&sources), CRC32C));
+        let refused = store.compose_parts(&sources);
 
         assert!(
             matches!(refused, Err(ObjectStoreError::Unsupported(_))),
             "{sizes:?}: {refused:?}"
         );
     }
-    assert!(fake.requests().is_empty());
+}
+
+/// The error of a compose of one source whose copy as a part the store
+/// answers with `answer`, and that source.
+fn refused_copy(answer: fn(&Recorded) -> Answer) -> (ObjectStoreError, ComposeSource) {
+    let fake = Recorder::start(answer);
+    let store = store(&fake.endpoint);
+    let source = sources(&[MIB]).remove(0);
+
+    let error = run(join(&store, std::slice::from_ref(&source))).unwrap_err();
+
+    let last = fake.requests().pop().unwrap();
+    assert_eq!(last.method, "PUT", "nothing follows the copy: {last:?}");
+    (error, source)
 }
 
 #[test]
-fn given_a_part_of_another_crc32c_when_composing_should_abort_the_upload() {
-    let fake = Recorder::start(|request| {
-        if request.method == "PUT" && part_number(request) == 2 {
-            return copied_part(2, 99);
-        }
-        composes(request)
+fn given_a_part_of_another_crc32c_when_composing_should_fail_before_the_completion() {
+    let (error, source) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => copied_part(1, 99),
+        _ => composes(request),
     });
-    let store = store(&fake.endpoint);
-    let sources = sources(&[6 * MIB, MIB]);
-
-    let refused = run(store.compose(&sources, TO, len(&sources), CRC32C));
 
     assert!(
-        matches!(refused, Err(ObjectStoreError::ChecksumMismatch { ref key }) if *key == sources[1].key),
-        "{refused:?}"
-    );
-    let requests = fake.requests();
-    assert!(aborted(&requests), "{requests:?}");
-    assert!(
-        !requests
-            .iter()
-            .any(|request| { request.method == "POST" && request.target.contains("uploadId=") })
+        matches!(error, ObjectStoreError::ChecksumMismatch { ref key } if *key == source.key),
+        "{error:?}"
     );
 }
 
 #[test]
-fn given_a_completion_that_the_store_refuses_for_its_crc32c_when_composing_should_abort_the_upload()
-{
-    let fake = Recorder::start(|request| {
-        if request.method == "POST" && request.target.contains("uploadId=") {
-            return error_answer(400, "BadDigest");
-        }
-        composes(request)
+fn given_a_source_that_is_gone_when_composing_should_name_it() {
+    let (error, source) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => error_answer(404, "NoSuchKey"),
+        _ => composes(request),
     });
-    let store = store(&fake.endpoint);
-    let sources = sources(&[6 * MIB, MIB]);
-
-    let refused = run(store.compose(&sources, TO, len(&sources), CRC32C));
 
     assert!(
-        matches!(refused, Err(ObjectStoreError::ChecksumMismatch { .. })),
-        "{refused:?}"
+        matches!(error, ObjectStoreError::NotFound { ref key } if *key == source.key),
+        "{error:?}"
     );
-    assert!(aborted(&fake.requests()));
-}
-
-#[test]
-fn given_a_source_that_is_gone_when_composing_should_name_it_and_abort_the_upload() {
-    let fake = Recorder::start(|request| {
-        if request.method == "PUT" {
-            return error_answer(404, "NoSuchKey");
-        }
-        composes(request)
-    });
-    let store = store(&fake.endpoint);
-    let sources = sources(&[6 * MIB, MIB]);
-
-    let refused = run(store.compose(&sources, TO, len(&sources), CRC32C));
-
-    assert!(
-        matches!(refused, Err(ObjectStoreError::NotFound { ref key })
-            if sources.iter().any(|source| source.key == *key)),
-        "{refused:?}"
-    );
-    assert!(aborted(&fake.requests()));
 }
 
 #[test]
 fn given_a_part_copy_that_fails_inside_a_200_when_composing_should_take_the_embedded_error() {
-    let fake = Recorder::start(|request| {
-        if request.method == "PUT" {
-            return error_answer(200, "SlowDown");
-        }
-        composes(request)
+    let (error, _) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => error_answer(200, "SlowDown"),
+        _ => composes(request),
     });
-    let store = store(&fake.endpoint);
-    let sources = sources(&[6 * MIB, MIB]);
 
-    let refused = run(store.compose(&sources, TO, len(&sources), CRC32C));
-
-    assert!(
-        matches!(refused, Err(ObjectStoreError::Throttled(_))),
-        "{refused:?}"
-    );
-    assert!(aborted(&fake.requests()));
+    assert!(matches!(error, ObjectStoreError::Throttled(_)), "{error:?}");
 }

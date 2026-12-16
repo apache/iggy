@@ -768,33 +768,6 @@ async fn given_transient_failures_when_copying_inside_the_store_should_retry_and
     assert_eq!(store.provider().calls.get(), 3);
 }
 
-#[compio::test]
-async fn given_transient_failures_when_composing_should_retry_and_never_retry_a_mismatch() {
-    let provider = TestStore::default();
-    provider
-        .failures
-        .borrow_mut()
-        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
-    let store = tier_store(provider);
-
-    store.compose(&[], "c/d", 1, 0).await.unwrap();
-
-    assert_eq!(store.provider().calls.get(), 2);
-    store
-        .provider()
-        .failures
-        .borrow_mut()
-        .push_back(ObjectStoreError::ChecksumMismatch {
-            key: "c/d".to_owned(),
-        });
-    let mismatched = store.compose(&[], "c/d", 1, 0).await.unwrap_err();
-    assert!(
-        matches!(mismatched, ObjectStoreError::ChecksumMismatch { .. }),
-        "{mismatched:?}"
-    );
-    assert_eq!(store.provider().calls.get(), 3);
-}
-
 /// A geo peer can retire, or fail its identity check, while a copy of its
 /// object waits for a retry. The retry must not reach the peer's bucket.
 #[compio::test]
@@ -881,41 +854,6 @@ async fn given_fenced_store_writes_when_copying_inside_the_store_should_wait_for
         store.provider().calls.get(),
         1,
         "the fenced copy sent nothing"
-    );
-}
-
-#[compio::test]
-async fn given_fenced_store_writes_when_composing_should_wait_for_the_compose_in_flight_and_send_no_other()
- {
-    let frontier = Arc::new(AppliedFrontier::default());
-    let provider = TestStore::default();
-    provider.hangs.set(true);
-    let writer = StoreWriter {
-        frontier: Some(Arc::clone(&frontier)),
-        ..StoreWriter::default()
-    };
-    let store = TierStore::new(provider, bus(), quick_calls(), writer);
-
-    let mut in_flight = Box::pin(store.compose(&[], "c/d", 1, 0));
-    assert!(in_flight.as_mut().now_or_never().is_none());
-    assert_eq!(store.provider().calls.get(), 1);
-    assert!(
-        !frontier.fence_store_mutations_for_tests(true),
-        "the compose in flight is a store write"
-    );
-    drop(in_flight);
-    assert!(frontier.fence_store_mutations_for_tests(true));
-
-    store.provider().hangs.set(false);
-    let refused = store.compose(&[], "c/d", 1, 0).await.unwrap_err();
-    assert!(
-        matches!(refused, ObjectStoreError::NotSent(_)),
-        "{refused:?}"
-    );
-    assert_eq!(
-        store.provider().calls.get(),
-        1,
-        "the fenced compose sent nothing"
     );
 }
 

@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use iggy_object_store::{
-    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore,
-    ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
+    CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
 };
 
 #[derive(Default)]
@@ -152,15 +152,5 @@ impl ObjectStore for TestStore {
         Ok(CopiedObject {
             crc32c: Some(crc32c),
         })
-    }
-
-    async fn compose(
-        &self,
-        _sources: &[ComposeSource],
-        _to: &str,
-        _len: u64,
-        _crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
-        self.enter().await
     }
 }

@@ -385,13 +385,13 @@ pub trait ObjectStore {
     /// through this node. It creates nothing unless the joined bytes are
     /// `len` long and hash to `crc32c`, and it replaces an object under `to`.
     ///
-    /// A store that checks the joined object only after it stored it
-    /// deletes it again on a mismatch.
+    /// A provider leaves this call to the store that times and retries its
+    /// calls, which joins the sources through an upload in parts, see
+    /// [`Self::compose_parts`] and [`Self::copy_part`].
     ///
     /// # Errors
     /// [`ObjectStoreError::Unsupported`] when the provider cannot join these
-    /// sources, such as too many of them or one too small to be a part,
-    /// [`ObjectStoreError::NotFound`] when a source is gone,
+    /// sources, [`ObjectStoreError::NotFound`] when a source is gone,
     /// [`ObjectStoreError::ChecksumMismatch`] when the joined bytes are not
     /// `len` long or do not hash to `crc32c`, and any error the store
     /// returns.
@@ -403,6 +403,38 @@ pub trait ObjectStore {
         crc32c: u32,
     ) -> impl Future<Output = Result<(), ObjectStoreError>> {
         let _: (&[ComposeSource], &str, u64, u32) = (sources, to, len, crc32c);
+        std::future::ready(Err(compose_unsupported()))
+    }
+
+    /// The sources of each part, in order, of an upload in parts that joins
+    /// `sources` into one object, for [`Self::copy_part`] to store.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the provider cannot join these
+    /// sources, such as too many of them or one too small to be a part.
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        let _: &[ComposeSource] = sources;
+        Err(compose_unsupported())
+    }
+
+    /// Stores part `number`, from 1, of `upload` from the objects of this
+    /// store under the keys of `sources`, one of the groups of
+    /// [`Self::compose_parts`], in one request and inside the provider.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::NotFound`] when a source is gone,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the store reports other
+    /// bytes than those of the sources, and any error the store returns.
+    fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> impl Future<Output = Result<StoredPart, ObjectStoreError>> {
+        let _: (&PartsUpload, u32, &[ComposeSource]) = (upload, number, sources);
         std::future::ready(Err(compose_unsupported()))
     }
 }
@@ -438,7 +470,8 @@ pub struct PartsUpload {
     pub id: String,
 }
 
-/// A part that [`ObjectStore::put_part`] stored, as its completion names it.
+/// A part that [`ObjectStore::put_part`] or [`ObjectStore::copy_part`]
+/// stored, as its completion names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPart {
     /// From 1.
@@ -446,7 +479,8 @@ pub struct StoredPart {
     /// What the store answered for the part: its etag on S3, the generation
     /// of its temporary object on GCS.
     pub tag: String,
-    /// CRC32C of the part's bytes, as [`ObjectStore::put_part`] was given it.
+    /// CRC32C of the part's bytes, as [`ObjectStore::put_part`] was given it
+    /// or as the sources of [`ObjectStore::copy_part`] add up to it.
     pub crc32c: u32,
 }
 

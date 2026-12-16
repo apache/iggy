@@ -882,16 +882,30 @@ impl ObjectStore for S3Store {
         self.copy(source, from, to, size).await
     }
 
-    /// A multipart upload whose parts are `UploadPartCopy`s of the sources,
-    /// completed with the full object CRC32C.
-    async fn compose(
+    /// One part for each source.
+    fn compose_parts<'a>(
         &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::parts_allowed(sources)?;
+        Ok(sources.chunks(1).collect())
+    }
+
+    /// `UploadPartCopy` of the one source of the part.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
         sources: &[ComposeSource],
-        to: &str,
-        len: u64,
-        crc32c: u32,
-    ) -> Result<(), ObjectStoreError> {
-        self.compose_sources(sources, to, len, crc32c).await
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let [source] = sources else {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "part {number} of {:?} copies {} objects, and S3 takes one",
+                upload.key,
+                sources.len()
+            )));
+        };
+        self.copy_into_part(upload, number, source).await
     }
 }
 

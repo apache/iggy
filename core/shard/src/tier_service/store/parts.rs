@@ -63,7 +63,7 @@ pub struct PartsPolicy {
     /// provider's limits can make a part longer.
     pub part_len: u64,
     /// The most parts in flight at once on one store, over all its uploads
-    /// in parts. An upload with no part in flight sends one even when every
+    /// in parts, those of the composes included. An upload with no part in flight sends one even when every
     /// slot is taken, so no upload waits for the others to end.
     pub in_flight: usize,
     /// The longest an upload in parts runs from the request that begins it,
@@ -267,7 +267,7 @@ where
     /// Removes what a completed `upload` kept apart from its object, within
     /// the request timeout, so a stalled delete never holds the put. What
     /// stays goes with the sweep of abandoned uploads.
-    async fn release(&self, upload: &PartsUpload) {
+    pub(super) async fn release(&self, upload: &PartsUpload) {
         if let Err(error) = self
             .bounded("RELEASE", self.provider.release_parts(upload))
             .await
@@ -283,7 +283,7 @@ where
 
     /// Removes what `upload` kept, as far as the store lets it. What it
     /// keeps goes with the sweep of abandoned uploads.
-    async fn abort(&self, upload: &PartsUpload, parts: u32) {
+    pub(super) async fn abort(&self, upload: &PartsUpload, parts: u32) {
         if let Err(error) = self
             .bounded("ABORT", self.provider.abort_parts(upload, parts))
             .await
