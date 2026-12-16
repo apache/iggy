@@ -325,7 +325,10 @@ async fn given_a_small_count_on_a_shadow_of_wide_batches_when_polled_should_read
     assert_eq!(reserved(), 0);
 
     let second = submit(&owner, poll()).await;
-    assert_eq!(reserved(), READ_BUDGET_PARTS * wide.len());
+    let held = server_common::iobuf::Frozen::<4096>::allocation_size(
+        size_of::<iggy_binary_protocol::PrepareHeader>() + wide.len(),
+    );
+    assert_eq!(reserved(), READ_BUDGET_PARTS * held.unwrap());
     Box::pin(finish_read(&owner)).await;
     assert_eq!(offsets(&second), [WIDE_OFFSET]);
 }

@@ -19,7 +19,7 @@ use super::*;
 
 /// Bytes of the buffer a poll holds one batch of [`whole_and_placed`] in.
 fn held_batch_bytes(whole: &[Vec<u8>]) -> usize {
-    size_of::<PrepareHeader>() + whole[0].len()
+    crate::placed_read::prepare_allocation(whole[0].len())
 }
 
 /// Poll from `offset` on with `max_bytes` of read buffers, and return the
@@ -261,11 +261,12 @@ async fn given_a_released_committed_placed_batch_when_retransmitted_should_ack_o
 async fn given_a_limit_on_the_first_batch_when_polling_placed_batches_should_refuse_a_wider_one_and_learn_its_width()
  {
     let (_directory, mut partition, held, _) = Box::pin(placing_partition_to_poll()).await;
+    let encoded = whole_and_placed(RECEIVER_OPS).0[0].len();
     // A restart forgets what the partition committed before it.
     partition.read_policy = crate::remote_segments::ReadPolicy::default();
     for (limit, last, over_limit, widest) in [
         (held - 1, None, true, 0),
-        (held, Some(RECEIVER_OPS - 1), false, held as u64),
+        (held, Some(RECEIVER_OPS - 1), false, encoded as u64),
     ] {
         let args = PollingArgs::new(iggy_common::PollingStrategy::offset(0), 10, false);
         let result = partition

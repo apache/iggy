@@ -149,14 +149,19 @@ impl LogBatch {
         }
     }
 
-    /// Bytes of the prepare that holds the batch once the read has it whole.
-    fn held_bytes(&self) -> usize {
+    /// Bytes of the batch, its header and its messages, once the read has it
+    /// whole.
+    fn encoded_len(&self) -> usize {
         match self {
-            Self::Placed(placed) => held_bytes(placed),
-            Self::Whole { prepare, .. } => prepare.as_slice().len(),
-            Self::Stored { header, .. } => usize::try_from(header.batch_length)
+            Self::Placed(placed) => usize::try_from(placed.placement.length)
                 .unwrap_or(usize::MAX)
-                .saturating_add(PREPARE_HEADER_SIZE),
+                .saturating_add(BATCH_HEADER_SIZE),
+            Self::Whole { prepare, .. } => {
+                prepare.as_slice().len().saturating_sub(PREPARE_HEADER_SIZE)
+            }
+            Self::Stored { header, .. } => {
+                usize::try_from(header.batch_length).unwrap_or(usize::MAX)
+            }
         }
     }
 }
@@ -1169,6 +1174,13 @@ fn whole_prepare(header: &BatchHeader, blob: &[u8]) -> Result<Frozen<4096>, Disk
     Ok(prepare.into())
 }
 
+/// Bytes of the allocation that [`whole_prepare`] makes for a batch of
+/// `encoded` bytes, its header and its messages.
+pub fn prepare_allocation(encoded: usize) -> usize {
+    Frozen::<4096>::allocation_size(PREPARE_HEADER_SIZE.saturating_add(encoded))
+        .unwrap_or(usize::MAX)
+}
+
 /// What one chunk of a long-term segment gave.
 enum Read {
     /// Bytes of whole batches walked from the chunk's start.
@@ -1199,7 +1211,7 @@ fn take_whole_batches(
             break;
         }
         let batch = decode_batch_slice(&rest[..total]).map_err(|_| DiskFault::Tiered)?;
-        if wanted.admit(&batch.header, PREPARE_HEADER_SIZE + total) {
+        if wanted.admit(&batch.header, total) {
             batches.push(whole_prepare(&batch.header, batch.blob())?);
         }
         at += total;
@@ -1222,8 +1234,8 @@ struct Wanted {
     /// Bytes of the batches taken, as a reply counts them.
     selected_bytes: usize,
     max_selected_bytes: usize,
-    /// Bytes of the batches taken, as the read holds them once they are put
-    /// back together.
+    /// Bytes of the allocations of the batches taken, once they are put back
+    /// together.
     held_bytes: usize,
     max_bytes: usize,
     /// A byte limit turned away a batch the poll would have taken. Nothing
@@ -1234,7 +1246,7 @@ struct Wanted {
     /// [`Self::first_batch_limit`] turned away the batch that `limited` is
     /// about.
     refused_first_batch: bool,
-    /// Bytes of the widest batch taken, as the read holds it.
+    /// Bytes of the widest batch taken, as its header counts them.
     widest: usize,
 }
 
@@ -1285,7 +1297,7 @@ impl Wanted {
         }
     }
 
-    /// Whether taking a batch that the read holds as `held` bytes would pass
+    /// Whether taking a batch whose prepare allocates `held` bytes would pass
     /// a byte limit. Never before a batch counted a message of the poll.
     const fn over_limit(&self, held: usize) -> bool {
         self.messages > 0
@@ -1293,10 +1305,11 @@ impl Wanted {
                 || self.held_bytes.saturating_add(held) > self.max_bytes)
     }
 
-    /// Whether a limit turns away a batch that the read holds as `held`
-    /// bytes, which then ends the read. The limit of the first batch covers
-    /// the batches held ahead of it too, which counted no message yet.
-    fn turns_away(&mut self, held: usize) -> bool {
+    /// Whether a limit turns away a batch of `encoded` bytes, which then ends
+    /// the read. The limit of the first batch covers the batches held ahead
+    /// of it too, which counted no message yet.
+    fn turns_away(&mut self, encoded: usize) -> bool {
+        let held = prepare_allocation(encoded);
         self.refused_first_batch = self.messages == 0
             && self
                 .first_batch_limit
@@ -1308,8 +1321,7 @@ impl Wanted {
     /// [`Self::turns_away`] of a batch of `stored` bytes wider than a chunk,
     /// asked before the read fetches the rest of it.
     fn turns_away_stored(&mut self, stored: u64) -> bool {
-        let stored = usize::try_from(stored).unwrap_or(usize::MAX);
-        self.turns_away(stored.saturating_add(PREPARE_HEADER_SIZE))
+        self.turns_away(usize::try_from(stored).unwrap_or(usize::MAX))
     }
 
     const fn check_first_batch(&self) -> Result<(), DiskFault> {
@@ -1364,15 +1376,15 @@ impl Wanted {
 
     /// Take `batch` when the poll has not passed it and may still use it.
     fn take(&mut self, batch: LogBatch, taken: &mut Vec<LogBatch>) {
-        if self.admit(batch.header(), batch.held_bytes()) {
+        if self.admit(batch.header(), batch.encoded_len()) {
             taken.push(batch);
         }
     }
 
-    /// Count the batch of `header`, which the read holds as `held` bytes,
+    /// Count the batch of `header`, of `encoded` bytes with its messages,
     /// towards what the poll takes, when the poll has not passed it and may
     /// still use it. Returns whether it did.
-    fn admit(&mut self, header: &BatchHeader, held: usize) -> bool {
+    fn admit(&mut self, header: &BatchHeader, encoded: usize) -> bool {
         if self.is_full()
             || header.base_offset < self.next_offset
             || header.base_offset > self.query.ceiling()
@@ -1380,16 +1392,16 @@ impl Wanted {
         {
             return false;
         }
-        if self.turns_away(held) {
+        if self.turns_away(encoded) {
             return false;
         }
-        self.widest = self.widest.max(held);
+        self.widest = self.widest.max(encoded);
         self.next_offset = header.base_offset + u64::from(header.message_count);
         self.messages += self.counted_messages(header);
         self.selected_bytes = self
             .selected_bytes
             .saturating_add(usize::try_from(header.batch_length).unwrap_or(usize::MAX));
-        self.held_bytes = self.held_bytes.saturating_add(held);
+        self.held_bytes = self.held_bytes.saturating_add(prepare_allocation(encoded));
         true
     }
 
@@ -1827,14 +1839,6 @@ fn prove_entry(
         "long-term walk: an index entry does not name the batch at its position"
     );
     Err(DiskFault::Unreadable)
-}
-
-/// Bytes of the buffer that holds `batch` once [`PlacedReadPlan::assemble`]
-/// put it back together.
-fn held_bytes(batch: &PlacedBatch) -> usize {
-    usize::try_from(batch.placement.length)
-        .unwrap_or(usize::MAX)
-        .saturating_add(PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE)
 }
 
 /// `count` placed batches of `file`, from the `index`-th one on. Each one
@@ -2768,6 +2772,34 @@ mod tests {
         );
     }
 
+    /// The allocation of a small batch is far larger than the batch, and the
+    /// limits bound what the read allocates.
+    #[compio::test]
+    async fn given_small_batches_when_reading_should_count_the_allocations_that_hold_them() {
+        let log = log_of_whole_batches(&[(0, 100), (0, 100)]);
+        let encoded = log.len() / 2;
+        let directory = tempfile::tempdir().unwrap();
+        let objects = Rc::new(Objects::default());
+        let query = MessageLookup::Offset {
+            offset: 0,
+            count: 2,
+            ceiling: 1,
+        };
+
+        let on_disk = log.len();
+        for (name, plan) in plans_of_segment(log, on_disk, directory.path(), &objects) {
+            let both = 2 * prepare_allocation(encoded);
+            for (max_bytes, batches) in [(both - 1, 1), (both, 2)] {
+                let read = plan.read(query, max_bytes, usize::MAX).await.unwrap();
+                assert_eq!(read.batches.len(), batches, "{name}");
+                assert_eq!(read.truncated, batches == 1, "{name}");
+                let held: usize = read.batches.iter().map(Frozen::allocation_bytes).sum();
+                assert!(held <= max_bytes, "{name}: {held}");
+            }
+            assert_eq!(plan.read_settings.widest_batch(), encoded as u64, "{name}");
+        }
+    }
+
     /// A read holds a batch stamped before the poll's start, which can still
     /// end after it, and no message of it counts.
     #[compio::test]
@@ -2775,7 +2807,7 @@ mod tests {
      {
         const LEN: usize = 768 << 10;
         let log = log_of_whole_batches(&[(10, LEN), (20, LEN)]);
-        let both = log.len() + 2 * PREPARE_HEADER_SIZE;
+        let both = 2 * prepare_allocation(log.len() / 2);
         let directory = tempfile::tempdir().unwrap();
         let objects = Rc::new(Objects::default());
         let on_disk = log.len();
