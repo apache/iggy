@@ -71,3 +71,49 @@ fn given_a_job_that_queues_when_its_pass_stops_early_should_cancel_it_at_once() 
         assert!(queued[0].is_cancelled(), "{ending}");
     }
 }
+
+/// The first pass read the copy manifest and found no removal marker, and no
+/// pass checked the marker before it.
+#[test]
+fn given_a_first_pass_in_flight_when_the_node_loses_its_writes_should_keep_reading_the_copy() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let seeded = Pass::server_side(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+    assert_eq!(seeded.copied_segments, 1);
+    *own.queued.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+    let mut pass = Pass::of(manifest(None, &[(0, 9), (10, 19)])).copy_pass();
+    pass.server_side = server_side_with(&answered_probe(&peer), admitted());
+    let progress = Rc::clone(&pass.progress);
+    let started_at = pass.now;
+    let scope = TierScope::new();
+    let token = scope.token();
+    assert!(
+        pass.run(&own, Some(unheld(peer)), &token)
+            .now_or_never()
+            .is_none(),
+        "a copy waits"
+    );
+    let copies = PeerCopies::default();
+    copies.set_writes(true);
+    let mut copy = CopiedPartition::of(&target());
+    copy.running = Some(RunningPass {
+        id: 1,
+        _scope: scope,
+        progress,
+        first: true,
+    });
+    copies
+        .partitions
+        .borrow_mut()
+        .insert(target().namespace, copy);
+
+    copies.set_writes(false);
+
+    let mut partitions = copies.partitions.borrow_mut();
+    let copy = partitions.get_mut(&target().namespace).unwrap();
+    assert!(copy.running.is_none());
+    assert_eq!(copy.held, None, "the next pass reads the copy manifest");
+    assert_eq!(copy.removal_checked_at, Some(started_at));
+    assert!(!copy.forget_lapsed(started_at + 1));
+    assert_eq!(copy.installed, Some(manifest(None, &[(0, 9)])));
+}

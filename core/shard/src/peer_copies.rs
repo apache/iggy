@@ -270,7 +270,7 @@ impl PeerCopies {
             return;
         }
         for copy in self.partitions.borrow_mut().values_mut() {
-            copy.running = None;
+            copy.end_pass();
             copy.again = false;
             copy.held = None;
             copy.pending.clear();
@@ -333,6 +333,15 @@ impl CopiedPartition {
             .or_else(|| self.held.as_ref().map(|held| &held.manifest));
         if newest.is_some() && self.installed.as_ref() != newest {
             self.installed = newest.cloned();
+        }
+    }
+
+    /// Keep what the pass in flight told the shard, whose frame may still
+    /// wait, and cancel what is left of the pass.
+    fn end_pass(&mut self) {
+        self.install_newest();
+        if let Some(pass) = self.running.take() {
+            self.removal_checked_at = self.removal_checked_at.max(pass.progress.checked());
         }
     }
 
@@ -1024,8 +1033,7 @@ where
             }) else {
                 return;
             };
-            // Cancels the jobs of a pass that stopped early.
-            copy.running = None;
+            copy.end_pass();
             let outcome = finished.outcome;
             self.metrics.record_peer_copy(
                 &copy.origin,
