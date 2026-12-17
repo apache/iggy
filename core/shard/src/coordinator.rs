@@ -90,13 +90,19 @@ pub struct ShardPlacement {
     /// plus one, or 0 if never. Every shard of the node reads it, see
     /// `IggyShard::primary_probation`.
     pub(crate) primary_lost_at_micros: AtomicU64,
+    partition_tick: AtomicU64,
     failover_pending: AtomicBool,
 }
 
 impl ShardPlacement {
-    /// Advisory only. The coordinator needs no other data from this sweep.
-    pub(crate) fn set_failover_pending(&self, pending: bool) {
+    pub(crate) fn record_partition_tick(&self, tick: u64, pending: bool) {
         self.failover_pending.store(pending, Ordering::Relaxed);
+        // Publish the sweep's vote status before the coordinator counts its tick.
+        self.partition_tick.store(tick, Ordering::Release);
+    }
+
+    pub(crate) fn partition_tick(&self) -> u64 {
+        self.partition_tick.load(Ordering::Acquire)
     }
 
     pub(crate) fn failover_pending(&self) -> bool {

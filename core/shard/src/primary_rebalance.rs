@@ -60,9 +60,9 @@ use server_common::sharding::IggyNamespace;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::mem;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
+use std::{iter, mem};
 
 /// Normal interval between metadata probes, whose replies carry partition
 /// reports. Rounds of moves and replication scans start at most this often.
@@ -351,7 +351,7 @@ pub struct PrimaryRebalance {
     view_since: Instant,
     next_quorum_scan: Instant,
     stable_since: Instant,
-    stable_tick: u64,
+    stable_ticks: Vec<u64>,
     next_move: Instant,
     cursor: Option<IggyNamespace>,
     /// Moves planned, probed or granted whose new view no report shows yet.
@@ -959,7 +959,7 @@ impl Default for PrimaryRebalance {
             view_since: Instant::now(),
             next_quorum_scan: Instant::now(),
             stable_since: Instant::now(),
-            stable_tick: 0,
+            stable_ticks: Vec::new(),
             next_move: Instant::now(),
             cursor: None,
             pending: BTreeMap::new(),
@@ -1324,7 +1324,7 @@ where
         // A voter can decline new primaries long before it stops answering.
         if changed || (state.readiness_known && state.live_nodes & !live_nodes != 0) {
             state.stable_since = now;
-            state.stable_tick = self.ticks();
+            state.stable_ticks = self.partition_ticks().collect();
             state.keep_granted_moves();
         }
         let local_follower =
@@ -1417,7 +1417,7 @@ where
             next_quorum_scan: now,
             backoffs: vec![TargetBackoff::default(); node_slots],
             stable_since: now,
-            stable_tick: self.ticks(),
+            stable_ticks: self.partition_ticks().collect(),
             next_move: now,
             next_watch: now,
             received_probe: state.received_probe,
@@ -1699,6 +1699,15 @@ where
         }
     }
 
+    fn partition_ticks(&self) -> impl Iterator<Item = u64> {
+        iter::once(self.ticks()).chain(
+            self.senders
+                .iter()
+                .filter(|sender| sender.shard_id() != self.id)
+                .map(|sender| sender.placement().partition_tick()),
+        )
+    }
+
     /// A departing peer stops taking placements before it finishes handing
     /// off. After a crash even the first vote can wait an idle heartbeat.
     /// A shard may still have votes waiting for its next sweep after the
@@ -1709,16 +1718,19 @@ where
         consensus: &VsrConsensus<B>,
         now: Instant,
     ) -> bool {
+        let wait = consensus
+            .heartbeat_schedule()
+            .backup_wait_ticks(HeartbeatState::Idle);
         now.duration_since(state.stable_since) < FAILOVER_WAIT_MAX
             && consensus
                 .members()
                 .nodes()
                 .iter()
                 .any(|&node| !state.eligible[usize::from(node)])
-            && (self.ticks().saturating_sub(state.stable_tick)
-                < consensus
-                    .heartbeat_schedule()
-                    .backup_wait_ticks(HeartbeatState::Idle)
+            && (self
+                .partition_ticks()
+                .zip(&state.stable_ticks)
+                .any(|(tick, &start)| tick.saturating_sub(start) < wait)
                 || self.plane.partitions().primary_changes_in_flight() > 0
                 || self
                     .senders

@@ -135,7 +135,7 @@ where
         if let Some(sender) = self.senders.get(usize::from(self.id)) {
             sender
                 .placement()
-                .set_failover_pending(levels.failover_pending != 0);
+                .record_partition_tick(self.ticks(), levels.failover_pending != 0);
         }
         partitions.set_recovering_partitions(levels.recovery_backlog);
         self.metrics

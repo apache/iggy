@@ -98,17 +98,28 @@ fn given_another_shard_with_votes_pending_when_the_heartbeat_wait_ends_should_bo
     let mut state = shard.primary_rebalance.borrow_mut();
     state.eligible[usize::from(TARGET)] = false;
     state.stable_since = now;
-    state.stable_tick = shard.ticks();
-    for _ in 0..consensus.heartbeat_schedule().idle_timeout_ticks {
+    let wait = consensus
+        .heartbeat_schedule()
+        .backup_wait_ticks(HeartbeatState::Idle);
+    other.placement().record_partition_tick(wait, false);
+    state.stable_ticks = shard.partition_ticks().collect();
+    for _ in 0..wait {
         shard.plane.partitions().tick_clock().advance();
     }
     let mut captures = Vec::new();
-    other.placement().set_failover_pending(true);
+    other
+        .placement()
+        .record_partition_tick(wait + wait - 1, false);
+    assert!(shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+    other.placement().record_partition_tick(wait + wait, true);
     shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
     assert_eq!(captures.len(), 0);
     assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
 
-    other.placement().set_failover_pending(false);
+    other
+        .placement()
+        .record_partition_tick(wait + wait + 1, false);
     shard.plan_primary_moves(
         &mut state,
         consensus,
@@ -164,7 +175,7 @@ fn given_a_longer_busy_timeout_when_a_peer_is_lost_should_wait_for_the_backup_de
     let mut state = shard.primary_rebalance.borrow_mut();
     state.eligible[usize::from(TARGET)] = false;
     state.stable_since = now;
-    state.stable_tick = shard.ticks();
+    state.stable_ticks = shard.partition_ticks().collect();
     for _ in 0..schedule.idle_timeout_ticks {
         shard.plane.partitions().tick_clock().advance();
     }
@@ -182,7 +193,7 @@ fn given_a_lost_peer_when_planning_voluntary_moves_should_wait_for_failover_but_
     let mut state = shard.primary_rebalance.borrow_mut();
     state.eligible[usize::from(TARGET)] = false;
     state.stable_since = now;
-    state.stable_tick = shard.ticks();
+    state.stable_ticks = shard.partition_ticks().collect();
     let mut captures = Vec::new();
     shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
     assert_eq!(captures.len(), 0);
