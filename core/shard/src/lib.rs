@@ -2448,9 +2448,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,

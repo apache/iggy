@@ -147,6 +147,8 @@ Under both policies, the partition WAL references message bodies in segment file
 
 At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
 
+Each shard loads existing copies one at a time during initial startup. During the boot reconciliation pass, it can load up to two deferred copies concurrently, or one if `sharding.partition_io_capacity` is 1.
+
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
 
 When a prepare WAL exists, recovery reconciles it with materialized segment and offset state. Unrecoverable partition data is fenced and repaired from peers when available. It must not be replaced by an empty healthy partition. A singleton has no peer copy to fetch.
@@ -191,7 +193,7 @@ interval = "1 m"          # default
 
 **Time-based retention** (`message_expiry`): sealed segments whose newest message is older than the expiry are deleted.
 
-Both policies can be active at once. Deletion only removes sealed segments. It stops at the minimum committed consumer or consumer-group offset, and pending persistence checkpoints can defer it.
+Both policies can be active at once. The cleaner removes only sealed segments. When deleting messages, it stops at the minimum committed consumer or consumer-group offset. When removing a local copy whose messages remain readable from long-term storage, it can proceed past that offset. A pending persistence checkpoint can defer either removal.
 
 For local storage, when the newest message in a nonempty active segment expires, the primary can replicate a request to seal it. This lets the cleaner remove expired messages even if the producer never sends again. The replacement active segment and the partition's consensus group remain. Expiring every message in many partitions can therefore cause a burst of writes and file deletions while the number of partitions stays the same.
 

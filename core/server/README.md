@@ -195,16 +195,22 @@ New partition primaries are spread across the configured replicas using each
 partition's last observed primary, or its committed initial view before an
 observation arrives. Concurrent creates count pending assignments too. Once
 readiness probes identify eligible replicas, the coordinator assigns new
-primaries only to those replicas. After the eligible replica set
-has been stable for five seconds, the metadata primary balances existing primary
-counts, with up to 512 moves in flight. For each move it confirms the source's
-committed frontier and the target's applied history, then grants the move to
-the source primary. The
-source finishes its accepted writes before it requests a persisted consensus
-view change.
+primaries only to those replicas. The metadata primary waits for five seconds
+of stable eligibility before balancing existing primary counts, with up to
+512 moves in flight. If a voter is ineligible, the coordinator can wait up to
+30 seconds in total for local shards to reach their idle heartbeat deadlines
+and finish pending elections. A change in eligibility or loss of contact
+restarts this wait.
+
+Before granting a move, the coordinator captures the source's commit point.
+It requires confirmation from a view-change quorum of that partition in the
+same view, including the target. The source stops accepting new writes,
+applies known commits and waits up to 500 ms for outstanding prepares to
+commit. The next primary settles any remaining prepares.
+
 The coordinator avoids assigning primaries to a node when its receive slots
-are full or its recovery backlog reaches the smaller of the node's receive
-capacity and the transfer limit. A move target checks capacity again on the
+are full or its recovery backlog reaches the smaller of four and the node's
+boot-time `transfer_slots` count. A move target checks capacity again on the
 partition probe. The node can still serve as a follower or give up a primary.
 Elections remain available.
 Balancing primary counts does not balance bytes, throughput or CPU load. A hot
@@ -221,19 +227,22 @@ The shutdown waits for every shard to finish, at most
 the handoff, and so do `"disabled"`, `"none"` and `"unlimited"`, which also read
 as zero. Handoff is best effort. Each shard starts at most four transfers
 per tick and waits for heartbeat answers first. Partitions still led by the
-stopping node at the deadline need elections. A second stop signal ends the handoff. The metadata group has no
-handoff and still waits for the timeout.
+stopping node at the deadline need elections. A second stop signal ends the
+handoff. The metadata group has no handoff and still waits for the timeout.
 
 When a node fails, each partition it led elects a new primary after a heartbeat
-timeout. Each shard starts at most 4 of these elections per 10 ms tick, and none
-while 128 of its partitions are in a view change. A view change stops counting
+timeout. Each shard admits up to four local heartbeat-timeout votes per
+10 ms tick. Early peer requests get priority once the local heartbeat expires.
+The shard reserves one vote for ordinary timeouts when any are due. It holds
+local votes while 128 view changes count against the limit. Backups can still
+join a peer's vote. A view change stops counting
 once `cluster.view_change_status_timeout` (5 s by default) passes after its
 replica wrote the new view to disk. Each view change in a row doubles that
 time, up to 16x. Thus partitions that lost their quorum do not stop the
 elections of other partitions.
 `/metrics` reports `partitions_in_view_change`, every partition of a shard in a
-view change, and `partition_view_change_votes_held`, the elections it holds
-back.
+view change, and `partition_view_change_votes_held`, the local heartbeat
+votes delayed by the shard's limits.
 
 After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
 
@@ -1746,11 +1755,13 @@ partition directories and `partition-initialization`. To roll back, stop every
 node, restore the copies on all of them and start the old build. Everything
 written after the copy is lost.
 
-A directory that an older server made has no such file. A delete that did not
-finish before a restart leaves such a directory on disk, and a later create
-with the same stream, topic and partition ids finds it. Recovery then loads the
-leftover directory as the new partition. Only a leftover superblock with a
-nonzero `log_view` below `created_view` trips the superblock refusal. The WAL
+A directory that an older server made has no such file. If the stream, topic
+and partition IDs are reused while a copy waits to load, the reconciler
+detects the changed creation revision and discards the old unmarked directory.
+If the delete and recreate both predate the first revision the node observes,
+recovery can still adopt an unmarked directory left by an incomplete delete.
+Only a leftover superblock with a nonzero `log_view` below `created_view`
+trips the superblock refusal. The WAL
 refusal does not apply, because each partition has its own `prepares-{revision}`
 WAL directory. Recovery logs `adopting a nonempty partition directory without
 created.revision` before adopting such a directory, since it cannot distinguish

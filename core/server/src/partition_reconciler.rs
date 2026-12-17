@@ -21,7 +21,7 @@
 //! repair step), it checks each namespace of its work set against committed
 //! `Streams` STM and local `IggyPartitions`:
 //! - non-owned namespaces: seed `shards_table` row pointing at owner.
-//! - owned namespaces: `build_partition_fresh` then enqueue
+//! - owned namespaces: load an existing copy or build a fresh one, then enqueue
 //!   `ReconcileOp::InsertOwned` for pump-side apply.
 //! - ghosts: two-phase tombstone, disk delete, `ConfirmRemove`.
 //!

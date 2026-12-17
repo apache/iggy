@@ -54,8 +54,8 @@ pub struct PlacementContext {
     pub available: u32,
     /// A node that declines primaries still contributes to rack diversity.
     pub(crate) reachable: u32,
-    /// Only a timed-out probe permits waiving a release. A negative readiness
-    /// reply or missing evidence in a new view does not.
+    /// Only an unreachable node can have its release waived. A negative
+    /// readiness reply or missing evidence in a new view is insufficient.
     pub(crate) unreachable: u32,
     /// The rack of each node, by node id.
     pub racks: Vec<Option<u32>>,

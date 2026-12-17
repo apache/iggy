@@ -1191,7 +1191,8 @@ change_log_activity_capacity = 16384
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
 # Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
-# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# In cluster mode, the receive budget targets half that memory, with at least one slot and at most four per owning shard.
+# The node receives at most four transfers at once across all shards, or fewer if the boot budget allows fewer slots.
 # Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
 # transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
 # Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
@@ -1206,7 +1207,8 @@ change_log_activity_capacity = 16384
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
 #   message_expiry   - delete sealed segments older than this ("none" when unset)
-# Both policies can be active at once. The active segment is never touched.
+# Both policies can be active at once. For local storage, the cleaner can
+# request a seal when the newest message in the active segment expires.
 # WAL-backed partitions request a checkpoint before deleting referenced segments;
 # retention waits for that checkpoint, even below the usual WAL capacity trigger.
 # Call GET /options/topic (or the SDK's describe_options) for the full catalog
@@ -1472,9 +1474,9 @@ wal_reload_node_bytes_max = "4 GiB"
 # Must be > 0 and <= "64 GiB".
 transfer_served_cache_bytes_max = "2176 MiB"
 
-# Alloc ceiling for ONE received state-transfer artifact, per shard. The
-# receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
+# Allocation ceiling for one received state-transfer artifact. The receiver
+# holds it resident through verification, the walk and the staging write.
+# The ceiling must cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with

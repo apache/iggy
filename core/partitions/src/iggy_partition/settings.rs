@@ -247,12 +247,10 @@ where
         self.transfer_refusals = 0;
     }
 
-    /// Charge one TRANSIENT refusal and return the consecutive count.
+    /// Count a transient peer refusal or a local rejection of a stale offer.
     ///
     /// Separate from [`Self::record_transfer_failure`] on purpose: a transient
-    /// refusal must not touch the exponential backoff (the flat retry interval
-    /// is the point), but a partition refused for hours still has to be
-    /// visible.
+    /// refusal keeps a flat retry interval, even as the donor turn grows.
     /// Reset by [`Self::note_transfer_installed`] alongside the failure count.
     pub const fn record_transfer_refusal(&mut self) -> u32 {
         self.transfer_refusals = self.transfer_refusals.saturating_add(1);
