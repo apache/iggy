@@ -119,6 +119,7 @@ impl Transfer {
             prefix_len as u64,
             false,
             &Cell::new(false),
+            self.receiver.disk_io(),
         )
         .await
         .unwrap();

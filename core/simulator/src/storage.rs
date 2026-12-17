@@ -17,8 +17,11 @@
 
 //! Deterministic filesystem model for persistence ordering and power-loss tests.
 
-use journal::durable_storage::{DurableFile, DurableStorage, OpenMode, StorageEntry};
-use server_common::iobuf::Frozen;
+use journal::durable_storage::{
+    DurableFile, DurableStorage, OpenMode, StorageEntry, write_positioned,
+};
+use server_common::disk_io::{BLOCK_SIZE, DiskIo, check_extent, covering_extent};
+use server_common::iobuf::{Frozen, Owned};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -40,8 +43,17 @@ pub(crate) enum Crash {
     PowerLoss,
 }
 
-/// How an injected fault hits one storage operation.
+/// Atomic units for a simulated device tear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TearUnit {
+    /// A physical block.
+    Block,
+    /// A 512-byte logical sector.
+    Sector,
+}
+
+/// How an injected fault hits one storage operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultMode {
     /// The operation fails with an error and changes nothing.
     Before,
@@ -55,6 +67,13 @@ pub enum FaultMode {
     /// block and completes the operation tells nobody, and only the record's own
     /// checksum can refuse it on the way back.
     SilentTornWrite,
+    /// Persist only the selected units of this write before failing.
+    TornUnits {
+        /// Atomic write size on this device.
+        unit: TearUnit,
+        /// Zero-based indices relative to the write.
+        keep: Vec<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,10 +98,12 @@ pub(crate) enum StorageOperation {
 #[derive(Clone, Default)]
 pub(crate) struct SimStorage {
     state: Rc<RefCell<State>>,
+    disk_io: DiskIo,
 }
 
 pub(crate) struct SimFile {
     storage: SimStorage,
+    direct: bool,
     inode: usize,
     epoch: u64,
     /// errseq sample taken at open. A writeback failure recorded before this
@@ -109,6 +130,8 @@ struct State {
     epoch: u64,
     trace: Vec<StorageOperation>,
     written_bytes: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    direct_write: bool,
     write_errors: BTreeMap<usize, u64>,
     /// Pages of an inode that a failed writeback left in the cache, clean and
     /// not on stable storage. A write to one makes it dirty again.
@@ -119,10 +142,22 @@ struct State {
 }
 
 impl SimStorage {
+    pub(super) fn new(disk_io: DiskIo) -> Self {
+        Self {
+            disk_io,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn trace(&self) -> Vec<StorageOperation> {
         self.state.borrow().trace.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wrote_directly(&self) -> bool {
+        self.state.borrow().direct_write
     }
 
     #[cfg(test)]
@@ -144,6 +179,10 @@ impl SimStorage {
     pub fn crash(&self, crash: Crash) {
         let mut state = self.state.borrow_mut();
         state.epoch += 1;
+        #[cfg(test)]
+        {
+            state.direct_write = false;
+        }
         if crash == Crash::PowerLoss {
             for inode in &mut state.inodes {
                 match inode {
@@ -213,7 +252,7 @@ impl SimStorage {
 
     /// Fail every pending writeback the way ext4 and XFS report a failing
     /// device: a dirty page keeps its new content in the cache and is marked
-    /// clean. Reads still return it, so a restarted process finds bytes that
+    /// clean. Buffered reads still return it, so a restarted process finds bytes that
     /// are not on stable storage, and a sync writes it only after a new write
     /// to the page. The handles that were open see the error once, as with
     /// [`Self::fail_writeback`].
@@ -284,26 +323,19 @@ impl SimStorage {
     fn perform<T>(
         &self,
         operation: StorageOperation,
-        action: impl FnOnce(&mut State, bool) -> io::Result<T>,
+        action: impl FnOnce(&mut State, Option<&FaultMode>) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut state = self.state.borrow_mut();
         let index = state.trace.len();
         state.trace.push(operation);
         let mode = state
             .fault
-            .filter(|(at, _)| *at == index)
+            .take_if(|(at, _)| *at == index)
             .map(|(_, mode)| mode);
-        if mode.is_some() {
-            state.fault = None;
-        }
         if mode == Some(FaultMode::Before) {
             return Err(io::Error::other("injected storage failure"));
         }
-        let torn = matches!(
-            mode,
-            Some(FaultMode::TornWrite | FaultMode::SilentTornWrite)
-        );
-        let result = action(&mut state, torn)?;
+        let result = action(&mut state, mode.as_ref())?;
         if mode.is_some() && mode != Some(FaultMode::SilentTornWrite) {
             return Err(io::Error::other("injected failure after storage effect"));
         }
@@ -318,6 +350,13 @@ impl SimStorage {
 )]
 impl DurableStorage for SimStorage {
     type File = SimFile;
+
+    fn buffered_recovery(&self) -> Option<Self> {
+        (self.disk_io == DiskIo::Direct).then(|| Self {
+            state: Rc::clone(&self.state),
+            disk_io: DiskIo::Buffered,
+        })
+    }
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
         // The epoch is the simulated process incarnation. A lease that a cancelled
@@ -334,6 +373,12 @@ impl DurableStorage for SimStorage {
     // a writer that never drains hangs the test instead of timing out.
     fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> {
         futures::future::pending()
+    }
+
+    async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
+        let mut file = self.open(path, mode).await?;
+        file.direct = self.disk_io == DiskIo::Direct;
+        Ok(file)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFile> {
@@ -379,6 +424,7 @@ impl DurableStorage for SimStorage {
         })?;
         Ok(SimFile {
             storage: self.clone(),
+            direct: false,
             inode,
             epoch,
             error_seen: Cell::new(errors),
@@ -542,26 +588,99 @@ impl DurableStorage for SimStorage {
               writes and `sync` wait, in `wait_for`"
 )]
 impl DurableFile for SimFile {
-    async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    fn cached_pages(&self) -> io::Result<u64> {
+        Ok(self
+            .storage
+            .state
+            .borrow()
+            .unwritten
+            .get(&self.inode)
+            .map_or(0, |pages| pages.len() as u64))
+    }
+
+    async fn evict_after_sync(&self) -> io::Result<()> {
+        let mut state = self.storage.state.borrow_mut();
+        if let Inode::File { buffered, stable } = &mut state.inodes[self.inode] {
+            buffered.clone_from(stable);
+        }
+        let _: Option<BTreeSet<usize>> = state.unwritten.remove(&self.inode);
+        Ok(())
+    }
+
+    fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    async fn read_aligned(&self, offset: u64, length: usize) -> io::Result<Owned<BLOCK_SIZE>> {
+        if self.direct {
+            check_extent(offset, length)?;
+        }
         self.storage.perform(StorageOperation::Read, |state, _| {
             let buffered = state.file(self.inode, self.epoch)?;
             let offset = usize::try_from(offset).map_err(|_| invalid("offset overflow"))?;
             let end = offset
                 .checked_add(length)
                 .ok_or_else(|| invalid("read overflow"))?;
-            buffered
-                .get(offset..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            let range = if self.direct {
+                offset.min(buffered.len())..end.min(buffered.len())
+            } else {
+                offset..end
+            };
+            let mut bytes = buffered
+                .get(range)
+                .map(Owned::copy_from_slice)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            if self.direct
+                && let Some(pages) = state.unwritten.get(&self.inode)
+                && let Inode::File { stable, .. } = &state.inodes[self.inode]
+            {
+                for page in pages.range(offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE)) {
+                    let start = (page * CACHE_PAGE_SIZE).max(offset);
+                    let stop = ((page + 1) * CACHE_PAGE_SIZE).min(end).min(buffered.len());
+                    if start < stop {
+                        let target = &mut bytes.as_mut_slice()[start - offset..stop - offset];
+                        target.fill(0);
+                        if let Some(source) = stable.get(start..stop.min(stable.len())) {
+                            target[..source.len()].copy_from_slice(source);
+                        }
+                    }
+                }
+            }
+            Ok(bytes)
         })
     }
 
+    async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let (start, skip, extent) = if self.direct {
+            covering_extent(offset, length)?
+        } else {
+            (offset, 0, length)
+        };
+        let bytes = self.read_aligned(start, extent).await?;
+        bytes
+            .as_slice()
+            .get(skip..skip + length)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    async fn write_aligned(&mut self, offset: u64, bytes: Owned<BLOCK_SIZE>) -> io::Result<()> {
+        self.write_chunks(offset, std::iter::once(bytes.as_slice()))
+            .await
+    }
+
     async fn write(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
+        if self.direct {
+            return write_positioned(self, offset, &bytes).await;
+        }
         self.write_chunks(offset, std::iter::once(bytes.as_slice()))
             .await
     }
 
     async fn write_frozen(&mut self, offset: u64, bytes: Frozen<4096>) -> io::Result<()> {
+        if self.direct {
+            return write_positioned(self, offset, bytes.as_slice()).await;
+        }
         self.write_chunks(offset, std::iter::once(bytes.as_slice()))
             .await
     }
@@ -571,6 +690,9 @@ impl DurableFile for SimFile {
         offset: u64,
         buffers: Vec<Frozen<4096>>,
     ) -> io::Result<()> {
+        if self.direct {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         self.write_chunks(offset, buffers.iter().map(Frozen::as_slice))
             .await
     }
@@ -590,7 +712,11 @@ impl DurableFile for SimFile {
                     pages.retain(|page| page * CACHE_PAGE_SIZE < length);
                 }
                 Ok(())
-            })
+            })?;
+        if self.direct {
+            self.sync().await?;
+        }
+        Ok(())
     }
 
     async fn sync(&self) -> io::Result<()> {
@@ -626,9 +752,16 @@ impl SimFile {
                 .checked_add(chunk.len())
                 .ok_or_else(|| invalid("write overflow"))
         })?;
+        if self.direct {
+            check_extent(offset, length)?;
+        }
         self.storage.wait_for(StorageOperation::Write).await;
         self.storage
-            .perform(StorageOperation::Write, |state, torn| {
+            .perform(StorageOperation::Write, |state, mode| {
+                let torn = matches!(
+                    mode,
+                    Some(FaultMode::TornWrite | FaultMode::SilentTornWrite)
+                );
                 let buffered = state.file_mut(self.inode, self.epoch)?;
                 let offset = usize::try_from(offset).map_err(|_| invalid("offset overflow"))?;
                 let length = if torn { length / 2 } else { length };
@@ -647,7 +780,32 @@ impl SimFile {
                         break;
                     }
                 }
+                if let Some(FaultMode::TornUnits { unit, keep }) = mode {
+                    let unit = match unit {
+                        TearUnit::Block => BLOCK_SIZE,
+                        TearUnit::Sector => 512,
+                    };
+                    let Inode::File { buffered, stable } = &mut state.inodes[self.inode] else {
+                        return Err(invalid("write to directory"));
+                    };
+                    for &index in keep {
+                        let begin = index
+                            .checked_mul(unit)
+                            .filter(|&at| at < length)
+                            .ok_or_else(|| invalid("torn unit outside write"))?
+                            + offset;
+                        let limit = (begin + unit).min(end);
+                        if stable.len() < limit {
+                            stable.resize(limit, 0);
+                        }
+                        stable[begin..limit].copy_from_slice(&buffered[begin..limit]);
+                    }
+                }
                 *state.written_bytes.entry(self.inode).or_default() += length;
+                #[cfg(test)]
+                {
+                    state.direct_write |= self.direct && length > 0;
+                }
                 let written = offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE);
                 if end > offset
                     && let Some(pages) = state.unwritten.get_mut(&self.inode)
@@ -667,6 +825,8 @@ impl Default for State {
             epoch: 0,
             trace: Vec::new(),
             written_bytes: BTreeMap::new(),
+            #[cfg(test)]
+            direct_write: false,
             write_errors: BTreeMap::new(),
             unwritten: BTreeMap::new(),
             fault: None,

@@ -31,6 +31,7 @@ use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, PartitionStats, TopicRuntimeOptions};
 use journal::partition_journal::SegmentPosition;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::io;
@@ -141,8 +142,10 @@ impl WalRecoveryEvidence {
         namespace: IggyNamespace,
         created_revision: u64,
         committed_frontier: u64,
+        disk_io: DiskIo,
     ) -> Result<Self, PartitionRecoveryError> {
         let identity = PartitionIdentity {
+            disk_io,
             partition_path,
             stream_id: namespace.stream_id(),
             topic_id: namespace.topic_id(),
@@ -371,7 +374,7 @@ pub(super) async fn plan_active_tail(
                 // A singleton replays the roll without a view truncation.
                 return Ok(None);
             };
-            let hashes = hash_segment_file(&last.messages_path, seal.size)
+            let hashes = hash_segment_file(&last.messages_path, seal.size, identity.disk_io)
                 .await
                 .map_err(|error| {
                     error!(path = %last.messages_path, %error, "cannot verify sealed checkpoint");

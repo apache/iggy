@@ -321,13 +321,13 @@ class BackgroundProducerConfig:
     def max_in_flight(self) -> builtins.int:
         r"""
         Maximum number of requests written concurrently across all workers.
-        A value of zero uses the runtime's maximum semaphore permit count.
+        A value of zero, the default, uses the runtime's maximum semaphore permit count.
         """
     @property
     def sharding(self) -> ProducerSharding:
         r"""
         Strategy used to assign each send to a worker shard.
-        Ordered sharding preserves per-destination dispatch order, while balanced
+        Ordered sharding preserves the dispatch order of each partition, while balanced
         sharding distributes sends round-robin and may reorder them.
         """
     def __new__(
@@ -339,7 +339,7 @@ class BackgroundProducerConfig:
         batch_length: builtins.int = 1000,
         max_buffer_size: builtins.int = 33554432,
         failure_mode: BackpressureMode = ...,
-        max_in_flight: builtins.int = 1,
+        max_in_flight: builtins.int = 0,
         sharding: ProducerSharding = ...,
     ) -> BackgroundProducerConfig:
         r"""
@@ -6663,10 +6663,10 @@ class QuicConfig:
         Args:
             `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
             `client_address`: `host:port` to bind the local UDP socket to. Defaults to
-                `127.0.0.1:0`, which binds to any available port. That exact value,
-                passed or defaulted, binds `[::1]:0` instead when `server_address`
-                resolves to IPv6, so the socket in use may not be the address read
-                back here. Any other value binds as given.
+                `127.0.0.1:0`. That exact value, passed or defaulted, binds any
+                address of the server's family and any available port, so the
+                socket in use is not at the address read back here. Any other
+                value binds as given.
             `server_name`: Server name used for the QUIC/TLS handshake. Defaults to
                 `localhost`.
             `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.

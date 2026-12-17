@@ -40,6 +40,7 @@ pub use iggy_object_store::ObjectPrefix;
 use iggy_object_store::SEGMENT_HASH_LEN;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
 use tracing::warn;
@@ -630,9 +631,13 @@ pub(crate) async fn sync_chain_file(path: &str) -> io::Result<()> {
 ///
 /// # Errors
 /// Any I/O failure, including a file shorter than `size`.
-pub async fn hash_segment_file(log_path: &str, size: u64) -> io::Result<SegmentHashes> {
+pub async fn hash_segment_file(
+    log_path: &str,
+    size: u64,
+    disk_io: DiskIo,
+) -> io::Result<SegmentHashes> {
     let mut hasher = SegmentHasher::default();
-    hash_segment_range(log_path, 0, size, &mut hasher, None).await?;
+    hash_segment_range(log_path, 0, size, &mut hasher, None, disk_io).await?;
     Ok(hasher.finalize())
 }
 
@@ -878,6 +883,8 @@ pub enum TieringJob {
     /// record from its `.log`, and record the segment once `digest` holds all
     /// of it. `append` holds the record with a zero hash.
     Hash {
+        /// Data I/O mode of the partition that scheduled this read.
+        disk_io: DiskIo,
         /// The segment's `.log`.
         log_path: String,
         /// The record to write once the hash is whole.
@@ -912,10 +919,11 @@ impl TieringJob {
                 TieringResult::Appended(append.execute().await.map(|()| append.record))
             }
             Self::Hash {
+                disk_io,
                 log_path,
                 append,
                 digest,
-            } => hash_step(&log_path, append, digest)
+            } => hash_step(&log_path, append, digest, disk_io)
                 .await
                 .unwrap_or_else(|error| TieringResult::Appended(Err(error))),
         }
@@ -926,6 +934,7 @@ async fn hash_step(
     log_path: &str,
     mut append: ChainAppend,
     mut digest: Box<SegmentDigest>,
+    disk_io: DiskIo,
 ) -> io::Result<TieringResult> {
     let ChainRecord::Sealed(segment) = &mut append.record else {
         return Err(io::Error::other(
@@ -934,7 +943,7 @@ async fn hash_step(
     };
     let from = digest.hashed_len;
     let to = from + digest.step_len(segment.size) as u64;
-    hash_segment_range(log_path, from, to, &mut *digest, None).await?;
+    hash_segment_range(log_path, from, to, &mut *digest, None, disk_io).await?;
     if !digest.covers(segment.start_offset, segment.size) {
         return Ok(TieringResult::Hashed(digest));
     }

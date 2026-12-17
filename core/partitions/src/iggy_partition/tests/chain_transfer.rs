@@ -94,6 +94,7 @@ async fn store_sealed(
                 .into_owned()
         };
         let upload = SegmentUpload {
+            disk_io: partition.disk_io(),
             prefix: PREFIX,
             record: partition.sealed_segment_record(start_offset).unwrap(),
             log_path: path("log"),
@@ -1259,6 +1260,7 @@ async fn given_a_stored_segment_missing_from_the_store_when_installed_should_kee
 
     lose(&store, 4, SegmentObject::Log).await;
     let upload = SegmentUpload {
+        disk_io: origin.disk_io(),
         prefix: PREFIX,
         record: sealed[2],
         log_path: origin_directory

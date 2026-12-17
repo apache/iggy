@@ -17,7 +17,7 @@
 
 use crate::{
     ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext,
+    PartitionContext, Partitioning,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -51,7 +51,7 @@ tokio::task_local! {
 /// The caller sign-in shared by every request of one public operation.
 /// The owner is stable across session recovery and distinguishes nested clients.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BinaryOperationLineage {
     owner: u128,
     lineage: u64,
@@ -74,6 +74,26 @@ impl BinaryOperationLineage {
     pub const fn lineage(self) -> u64 {
         self.lineage
     }
+}
+
+/// What cached routes tell a send about the partition count of its topic. A key is never mapped
+/// with a count that can be old: its write would learn the new count only after the pick, and the
+/// next write of the key would go to another partition.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedCount {
+    Known(u32),
+    /// The lookup of this route tells the count.
+    Idle(IdleRoute),
+    /// Only the topic details tell the count.
+    Unknown,
+}
+
+/// The partition of a key that has no route in use. Its write needs the same lookup.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdleRoute {
+    pub partition_id: u32,
 }
 
 pin_project! {
@@ -251,15 +271,30 @@ pub trait BinaryTransport {
     ) -> Result<Bytes, IggyError>
     where
         Self: Sync;
-    /// The partition count from the newest usable route for this topic.
+    /// What the cached routes of the topic tell a send with `partitioning` about the partition
+    /// count.
     #[doc(hidden)]
     fn routed_partition_count(
         &self,
         _stream_id: &Identifier,
         _topic_id: &Identifier,
-    ) -> Option<u32> {
-        None
+        _partitioning: &Partitioning,
+    ) -> RoutedCount {
+        RoutedCount::Unknown
     }
+
+    /// The partition count of the topic after a lookup of the route of `partition_id`, unless
+    /// the cached one is usable.
+    #[doc(hidden)]
+    async fn partition_count_by_route(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partition_id: u32,
+    ) -> Result<u32, IggyError> {
+        Err(IggyError::FeatureUnavailable)
+    }
+
     /// Route a poll with bounded server wait and response size.
     async fn send_poll_with_response_and_options(
         &self,

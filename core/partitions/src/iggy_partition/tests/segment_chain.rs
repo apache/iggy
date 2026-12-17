@@ -82,9 +82,13 @@ async fn assert_records_hash_the_logs<B: MessageBus>(
             (segment.end_offset, segment.size.as_bytes_u64())
         );
         let log = directory.join(format!("{start_offset:020}.log"));
-        let on_disk = hash_segment_file(&log.to_string_lossy(), record.size)
-            .await
-            .unwrap();
+        let on_disk = hash_segment_file(
+            &log.to_string_lossy(),
+            record.size,
+            server_common::disk_io::DiskIo::Buffered,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (record.hash, record.crc32c),
             (on_disk.blake3, on_disk.crc32c),
@@ -243,9 +247,13 @@ async fn given_a_chain_opened_mid_segment_when_that_segment_seals_should_hash_it
     let first = partition.sealed_segment_record(0).unwrap();
     assert_eq!(first.source, HashSource::Disk);
     let log = directory.path().join(format!("{:020}.log", 0));
-    let on_disk = hash_segment_file(&log.to_string_lossy(), first.size)
-        .await
-        .unwrap();
+    let on_disk = hash_segment_file(
+        &log.to_string_lossy(),
+        first.size,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .unwrap();
     assert_eq!((first.hash, first.crc32c), (on_disk.blake3, on_disk.crc32c));
     assert_records_hash_the_logs(&partition, directory.path(), &[2]).await;
 }

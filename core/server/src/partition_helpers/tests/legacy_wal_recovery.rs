@@ -230,6 +230,7 @@ async fn sealed_checkpoint_with_options(
     let hashes = segment_chain::hash_segment_file(
         &solo_partitions_config(config).get_messages_path(1, 1, 0, 0),
         checkpoint.length,
+        config.partition.disk_io,
     )
     .await
     .unwrap();

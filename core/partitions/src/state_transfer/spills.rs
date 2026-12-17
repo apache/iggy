@@ -79,6 +79,7 @@ where
             let _: Option<StagedSegmentMeta> = memo.adopted.remove(&entry.frontier);
         }
         Ok(SegmentSpillJob {
+            disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
             partition_dir,
             entry: *entry,
@@ -172,6 +173,7 @@ where
             .map(|(entry, index)| (index, *entry, self.held_segment(entry)))
             .collect();
         Some(ReuseScanJob {
+            disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
             partition_dir,
             namespace_raw: self.consensus().group(),
@@ -303,9 +305,11 @@ where
                     return false;
                 };
                 let placed = self.keeps_long_term_log();
+                let disk_io = self.disk_io();
                 let read =
                     self.spawn_local_work(prefix_read_stopped, move |cancelled| async move {
-                        read_segment_prefix(&log_path, entry, len, placed, &cancelled).await
+                        read_segment_prefix(&log_path, entry, len, placed, &cancelled, disk_io)
+                            .await
                     });
                 if let Some(session) = self.transfer_mut() {
                     session.seed = Some(PrefixSeed::Reading { artifact, read });

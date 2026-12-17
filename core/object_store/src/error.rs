@@ -148,12 +148,12 @@ pub enum ObjectStoreError {
     /// or a put mode that the provider does not know.
     #[error("the store does not support {0}")]
     Unsupported(String),
-    /// A put or a delete reached a store that only reads, such as the store
+    /// A call that writes reached a store that only reads, such as the store
     /// of another cluster, see [`crate::ReadOnlyStore`]. No provider got the
     /// call.
     #[error("the store is read-only, so it refused the {operation} of {key:?}")]
     ReadOnly {
-        /// The refused call: `PUT`, `DELETE` or `COPY`.
+        /// The refused call: `PUT`, `DELETE`, `COPY` or `COMPOSE`.
         operation: &'static str,
         /// The key of the call, the first key of a delete, or empty for a
         /// delete without keys.

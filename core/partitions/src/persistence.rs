@@ -18,13 +18,14 @@
 use crate::FILE_SYNC_CONCURRENCY;
 use crate::FreeSpaceReserve;
 use crate::offset_storage::{OffsetFilePermit, RetainedOffsetFile, RetainedOffsetFiles};
+use crate::repair_memory::{RepairFloor, ReplayFloor};
 use crate::segment_recovery::WalRecoveryEvidence;
 use futures::future::Either;
 use futures::{FutureExt, TryStreamExt};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
-use journal::durable_storage::{DurableFile, DurableStorage};
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::{
     PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentBodies, SegmentPosition,
     SegmentReference, WalOpenOptions,
@@ -32,7 +33,7 @@ use journal::partition_journal::{
 use server_common::Message;
 use server_common::iobuf::Frozen;
 use smallvec::SmallVec;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -49,10 +50,14 @@ use std::time::{Duration, Instant};
 // the whole group instead of each prepare paying its own. The byte budget is
 // charged against the padded WAL extent, which is one reference record for a
 // message body retained in segment storage.
-const APPEND_BATCH_WAL_BYTES_MAX: u64 = 8 * 1024 * 1024;
+/// WAL bytes per append group, except for a single larger prepare.
+pub const APPEND_BATCH_WAL_BYTES_MAX: u64 = 8 * 1024 * 1024;
 // Bound segment body work independently of the WAL extent. References make the
 // WAL cheap, but do not make copying their bodies into segment storage cheap.
 const APPEND_BATCH_SEGMENT_BYTES_MAX: u64 = 8 * 1024 * 1024;
+// Large direct writes queue behind one another across partitions. Keep the
+// wider group when it also amortizes a durability barrier.
+const DIRECT_APPEND_BYTES_MAX: u64 = 1024 * 1024;
 const APPEND_BATCH_OPS_MAX: usize = 256;
 const CHECKPOINT_DIRTY_FILES_MAX: usize = 1024;
 /// Writer backlog a Replicated commit may run ahead of while no checkpoint is
@@ -131,16 +136,61 @@ impl<S: DurableStorage> Logs<S> {
     fn reload_bytes(&self) -> u64 {
         self.each().map(PartitionPrepareJournal::reload_bytes).sum()
     }
+
+    fn replay_floor(&self) -> RepairFloor {
+        let checkpoint = self.data.checkpoint_op();
+        self.each()
+            .flat_map(|journal| journal.replay_buffers(checkpoint))
+            .map(|(operation, capacity)| RepairFloor::for_replay(operation, capacity))
+            .fold(RepairFloor::default(), RepairFloor::max)
+    }
 }
 
 impl<S: DurableStorage + Clone> Logs<S> {
+    async fn open(
+        directory: &Path,
+        group: u64,
+        incarnation: u64,
+        storage: S,
+        capacity: u64,
+        preallocate_segments: bool,
+        evidence: Option<&WalRecoveryEvidence>,
+    ) -> io::Result<(Self, Option<S>, bool)> {
+        let open = |backend| {
+            Self::open_pair(
+                directory,
+                group,
+                incarnation,
+                backend,
+                capacity,
+                preallocate_segments,
+                evidence,
+            )
+        };
+        let mut recovered_frontier = None;
+        if let Some(buffered) = storage.buffered_recovery()
+            && cached_data_files(&buffered, directory, false).await?
+        {
+            // A failed writeback can leave the only copy of a kept prepare
+            // in a clean page. Recover both logs before evicting any pages.
+            let (mut logs, _) = open(buffered.clone()).await?;
+            recovered_frontier = Some(logs.data.recovered_frontier());
+            drop(merge_recovered_logs(&mut logs).await?);
+            drop(logs);
+            let _: bool = cached_data_files(&buffered, directory, true).await?;
+        }
+        let (logs, commands) = open(storage).await?;
+        let recovered = recovered_frontier.unwrap_or_else(|| logs.data.recovered_frontier());
+        Ok((logs, commands, recovered))
+    }
+
     /// Open the data log, and the state-machine log once a command created it.
     /// Each is sparse only beside the other. Returns the storage that creates
     /// the state-machine log while it does not exist.
     ///
     /// The data log opens strict or sparse, so whether the other log exists
     /// has to be known before either opens, which costs one lookup.
-    async fn open(
+    async fn open_pair(
         directory: &Path,
         group: u64,
         incarnation: u64,
@@ -177,7 +227,7 @@ impl<S: DurableStorage + Clone> Logs<S> {
                 Some(storage),
             ));
         }
-        let commands = PartitionPrepareJournal::open_with_options(
+        let commands = Box::pin(PartitionPrepareJournal::open_with_options(
             &command_directory,
             group,
             incarnation,
@@ -187,7 +237,7 @@ impl<S: DurableStorage + Clone> Logs<S> {
                 sparse,
                 ..WalOpenOptions::default()
             },
-        )
+        ))
         .await?;
         Ok((
             Self {
@@ -359,6 +409,9 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     /// The retained bytes above the checkpoint of either log, which a boot
     /// loads again.
     reload_bytes: Cell<u64>,
+    /// The direct journal must be able to reload the checkpoint and any
+    /// later prepare, even if a flush has already released its body.
+    pub(crate) replay_floor: OnceCell<Rc<Cell<ReplayFloor>>>,
     segment_checkpoint: Cell<Option<SegmentPosition>>,
     queued_bytes: PendingBytes,
     in_flight_bytes: PendingBytes,
@@ -687,6 +740,18 @@ enum Mutation<S: DurableStorage> {
     },
 }
 
+impl<S: DurableStorage> Mutation<S> {
+    fn replay_floor(&self, segments: bool) -> RepairFloor {
+        let Self::Append {
+            operation, prepare, ..
+        } = self
+        else {
+            return RepairFloor::default();
+        };
+        RepairFloor::for_prepare(Some(*operation), prepare.len(), segments, 0)
+    }
+}
+
 /// What a checkpoint syncs before the logs drop the history it covers.
 type CheckpointFiles<S> = (
     Vec<PathBuf>,
@@ -801,7 +866,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         } else {
             None
         };
-        let (mut logs, command_storage) = Logs::open(
+        let (mut logs, command_storage, recovered_frontier) = Logs::open(
             directory,
             group,
             incarnation,
@@ -835,7 +900,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group,
             incarnation,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-            recovered_frontier: journal.recovered_frontier(),
+            recovered_frontier,
             recovered_checkpoint_is_reserved: journal.segment_checkpoint_is_reserved(),
             lease,
             epoch: Cell::new(0),
@@ -858,6 +923,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             disk_bytes: Cell::new(logs.size_bytes()),
             retained_bytes: Cell::new(retained_bytes),
             reload_bytes: Cell::new(reload_bytes),
+            replay_floor: OnceCell::new(),
             segment_checkpoint: Cell::new(journal.segment_checkpoint()),
             segment_references: RefCell::new(segment_references),
             holds_commands: Cell::new(logs.commands.is_some()),
@@ -1224,14 +1290,20 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             .push_back(header.checksum);
         self.accepted_head.set(header.op);
         let (op, operation) = (header.op, header.operation);
-        self.queue.borrow_mut().push_back(Mutation::Append {
+        let append = Mutation::Append {
             epoch: self.epoch.get(),
             op,
             operation,
             prepare,
             durable,
             retained_bytes,
-        });
+        };
+        if let Some(replay) = self.replay_floor.get() {
+            let mut state = replay.get();
+            state.floor = state.floor.max(append.replay_floor(state.segments));
+            replay.set(state);
+        }
+        self.queue.borrow_mut().push_back(append);
         Ok(())
     }
 
@@ -1344,7 +1416,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.checkpoint_requested.set(through_op);
         self.checkpoint_needed.set(false);
         let (offset_files, synced_files) = self.offset_files.take_checkpoint();
-        self.queue.borrow_mut().push_back(Mutation::Checkpoint {
+        let checkpoint = Mutation::Checkpoint {
             epoch: self.epoch.get(),
             through_op,
             checksum: self.checksum(through_op),
@@ -1353,7 +1425,23 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             barriers,
             offset_files,
             synced_files,
-        });
+        };
+        // Write the uncommitted suffix straight into the new generation. Never
+        // overtake a barrier, a command (which syncs both logs), or a durable append.
+        let mut queue = self.queue.borrow_mut();
+        let mut at = queue.len();
+        while let Some(Mutation::Append {
+            op,
+            operation,
+            durable: false,
+            ..
+        }) = at.checked_sub(1).and_then(|index| queue.get(index))
+            && *op > through_op
+            && *operation != Operation::StateMachineCommand
+        {
+            at -= 1;
+        }
+        queue.insert(at, checkpoint);
     }
 
     /// Queue a durability barrier through retained original writers without
@@ -1846,6 +1934,18 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         if rebuild_references {
             references.clear();
             references.extend(journal.written_segment_references(0));
+            if let Some(replay) = self.replay_floor.get() {
+                // A checkpoint can run while the partition admits more prepares.
+                // Include every queued append before giving any room back.
+                let segments = journal.segment_checkpoint().is_some();
+                let floor = self
+                    .queue
+                    .borrow()
+                    .iter()
+                    .map(|mutation| mutation.replay_floor(segments))
+                    .fold(logs.replay_floor(), RepairFloor::max);
+                replay.set(ReplayFloor { floor, segments });
+            }
         } else if let Some(from_op) = self.written_head.get().checked_add(1) {
             references.extend(journal.written_segment_references(from_op));
         }
@@ -2278,6 +2378,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 epoch: next_epoch,
                 operation,
                 prepare: front_prepare,
+                durable: next_durable,
                 ..
             }) = queue.front()
             else {
@@ -2290,12 +2391,16 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 journal.append_lengths(*operation, front_prepare.len())?;
             let next_wal_bytes = next_wal_bytes as u64;
             let next_segment_bytes = next_segment_body_bytes as u64;
+            let segment_limit = if !*durable && !*next_durable && journal.is_direct() {
+                DIRECT_APPEND_BYTES_MAX
+            } else {
+                APPEND_BATCH_SEGMENT_BYTES_MAX
+            };
             // Inline prepares count their full padded WAL extent and zero segment
             // bytes. Segment-backed SendMessages count a padded reference record
             // in the WAL and their unpadded body bytes against the segment limit.
             if bytes.wal_extent.saturating_add(next_wal_bytes) > APPEND_BATCH_WAL_BYTES_MAX
-                || bytes.segment_body.saturating_add(next_segment_bytes)
-                    > APPEND_BATCH_SEGMENT_BYTES_MAX
+                || bytes.segment_body.saturating_add(next_segment_bytes) > segment_limit
             {
                 break;
             }
@@ -2386,6 +2491,42 @@ fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short prepare"))?;
     bytemuck::checked::try_from_bytes(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid prepare"))
+}
+
+async fn cached_data_files(
+    storage: &impl DurableStorage,
+    directory: &Path,
+    evict: bool,
+) -> io::Result<bool> {
+    let partition = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let commands = directory.join(STATE_MACHINE_LOG_DIRECTORY);
+    for root in [partition, directory, &commands] {
+        if !storage.exists(root).await? {
+            continue;
+        }
+        let mut files = storage.regular_files(root).await?;
+        while let Some(path) = files.try_next().await? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            if !(extension == Some("log")
+                || (root != partition && name.starts_with("prepares-") && extension == Some("wal")))
+            {
+                continue;
+            }
+            let data = storage.open(&path, OpenMode::Read).await?;
+            if data.cached_pages()? == 0 {
+                continue;
+            }
+            if !evict {
+                return Ok(true);
+            }
+            data.sync().await?;
+            data.evict_after_sync().await?;
+        }
+    }
+    Ok(false)
 }
 
 /// The prepares both logs recovered, merged back into the group's sequence.

@@ -18,6 +18,59 @@
 use super::*;
 
 #[compio::test]
+async fn given_a_wal_behind_the_committed_frontier_when_reopening_should_discard_only_padding() {
+    const BODY: usize = PARTITION_WAL_BLOCK_SIZE - 17;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let log = partition.path().join("00000000000000000000.log");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    drop(journal);
+    let original = std::fs::read(&log).unwrap();
+    assert_eq!(original.len(), BODY);
+
+    let open = || {
+        PartitionPrepareJournal::open_with_segment_guard(
+            &directory,
+            42,
+            7,
+            DiskStorage::default(),
+            WalOpenOptions::default(),
+            2,
+            &|_, _| false,
+        )
+    };
+    // The final direct write pads its last block with zeroes. Reopen with
+    // buffered I/O too, as when recovery has to drain cached WAL pages.
+    let mut padded = original.clone();
+    padded.resize(PARTITION_WAL_BLOCK_SIZE, 0);
+    std::fs::write(&log, &padded).unwrap();
+    drop(open().await.unwrap());
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+
+    padded[BODY] = 1;
+    std::fs::write(&log, &padded).unwrap();
+    let result = open().await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(std::fs::read(&log).unwrap(), padded);
+
+    padded[BODY] = 0;
+    padded.push(0);
+    std::fs::write(&log, &padded).unwrap();
+    let result = open().await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(std::fs::read(&log).unwrap(), padded);
+}
+
+#[compio::test]
 async fn a_reserved_checkpoint_keeps_its_marker_until_filled_or_rolled() {
     const BODY_BYTES: usize = 4096;
     const REANCHOR_OFFSET: u64 = 8;

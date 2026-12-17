@@ -1060,27 +1060,7 @@ async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'stat
         .expect("activation harness");
     harness.start().await.expect("start the voters");
     let client = harness.tcp_root_client().await.expect("root client");
-    let deadline = Instant::now() + MOVE_BUDGET;
-    loop {
-        let members = client
-            .get_cluster_members_page(&PageQuery::default())
-            .await
-            .expect("read members");
-        if members.members.items.len() == VOTERS.len()
-            && harness.all_servers().iter().all(|server| {
-                registered_disks(server, members.revision)
-                    .into_iter()
-                    .eq(VOTERS)
-            })
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "all required votes must have a bound disk"
-        );
-        sleep(POLL_INTERVAL).await;
-    }
+    await_registered_disks(&harness, &client).await;
     create_topic(
         &client,
         STREAM_NAME,
@@ -1097,6 +1077,33 @@ async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'stat
     let topic = Identifier::named(TOPIC_NAME).expect("topic");
     send(&client, &stream, &topic, 0, 0..8).await;
     harness
+}
+
+pub(super) async fn await_registered_disks(
+    harness: &TestHarness,
+    client: &IggyClient,
+) -> ClusterMembers {
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read members");
+        if members.members.items.len() == VOTERS.len()
+            && harness.all_servers().iter().all(|server| {
+                registered_disks(server, members.revision)
+                    .into_iter()
+                    .eq(VOTERS)
+            })
+        {
+            return members;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all required votes must have a bound disk"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {

@@ -118,6 +118,15 @@ pub fn reply_request_id(header_bytes: &[u8; HEADER_SIZE]) -> u64 {
     read_u64_field(header_bytes, REQUEST_OFFSET)
 }
 
+/// The view that a reply names, read by wire offset like [`read_operation`].
+/// A partition primary names the view it is in when it refuses a request.
+pub fn reply_view(header_bytes: &[u8; HEADER_SIZE]) -> u32 {
+    const VIEW_OFFSET: usize = std::mem::offset_of!(ReplyHeader, view);
+    let mut value = [0; size_of::<u32>()];
+    value.copy_from_slice(&header_bytes[VIEW_OFFSET..VIEW_OFFSET + size_of::<u32>()]);
+    u32::from_le_bytes(value)
+}
+
 /// A metadata reply header that carries `commit`.
 #[cfg(test)]
 pub fn metadata_reply_header(commit: u64) -> [u8; HEADER_SIZE] {

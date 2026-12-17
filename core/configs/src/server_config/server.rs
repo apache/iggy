@@ -58,6 +58,7 @@ pub(super) const QUIC_ADDRESS: &str = "quic.address";
 /// Vars used by sibling binaries (iggy CLI) or test/CI-only. These suppress
 /// unknown-name warnings but are not advertised by the server.
 const SERVER_SCAN_ONLY_ENV_VARS: &[&str] = &[
+    "IGGY_REQUIRE_DIRECT_IO",
     "IGGY_TEST_VERBOSE",
     "IGGY_TEST_CLUSTER_NODES",
     "IGGY_TEST_CLEANUP_DISABLED",
@@ -674,6 +675,83 @@ mod tests {
             .expect("config with the env override deserializes");
 
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
+    }
+
+    #[test]
+    fn given_a_config_file_without_the_overload_section_when_loading_should_use_the_defaults() {
+        const SECTION_START: &str = "[cluster.overload]\n";
+        const SECTION_END: &str = "\n# Shard-0 coordinator placement.";
+        let shipped = include_str!("../../../server/config.toml");
+        let start = shipped
+            .find(SECTION_START)
+            .expect("the shipped file has it");
+        let end = start
+            + shipped[start..]
+                .find(SECTION_END)
+                .expect("the coordinator section follows it");
+        let without = format!("{}{}", &shipped[..start], &shipped[end..]);
+
+        let cfg: ServerConfig = Figment::new()
+            .merge(Toml::string(&without))
+            .extract()
+            .expect("TOML without the section deserializes");
+
+        let overload = cfg.cluster.overload;
+        assert_eq!(overload.window.get_duration(), Duration::from_secs(10));
+        assert_eq!(overload.ticks_run_percent_min, 70);
+        assert_eq!(
+            overload.tick_lateness_p99_max.get_duration(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            overload.entry_interval.get_duration(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            overload.recovery_interval.get_duration(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            overload.recovery_tick_lateness_p99_max.get_duration(),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_overload_env_vars_when_loading_should_override_the_file() {
+        let cfg = load_with_env_vars(&[
+            ("IGGY_CLUSTER_OVERLOAD_WINDOW", "0"),
+            ("IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN", "50"),
+            ("IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX", "400 ms"),
+            ("IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL", "45 s"),
+            ("IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL", "2 m"),
+            (
+                "IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX",
+                "20 ms",
+            ),
+        ])
+        .expect("config with the overload overrides deserializes");
+
+        let overload = cfg.cluster.overload;
+        assert!(overload.window.get_duration().is_zero());
+        assert_eq!(overload.ticks_run_percent_min, 50);
+        assert_eq!(
+            overload.tick_lateness_p99_max.get_duration(),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            overload.entry_interval.get_duration(),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            overload.recovery_interval.get_duration(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            overload.recovery_tick_lateness_p99_max.get_duration(),
+            Duration::from_millis(20)
+        );
     }
 
     #[test]
@@ -1353,6 +1431,7 @@ mod tests {
     fn server_process_env_vars_include_every_scan_only_name() {
         let process_names = server_process_env_vars().collect::<std::collections::HashSet<_>>();
         for name in [
+            "IGGY_REQUIRE_DIRECT_IO",
             "IGGY_TEST_VERBOSE",
             "IGGY_TEST_CLUSTER_NODES",
             "IGGY_TEST_CLEANUP_DISABLED",

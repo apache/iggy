@@ -134,6 +134,7 @@ async fn upload_eviction_copies<B: MessageBus>(
             .unwrap();
         let (log_path, index_path) = partition.log.storages()[slot].segment_and_index_paths();
         let upload = SegmentUpload {
+            disk_io: partition.disk_io(),
             prefix,
             record: partition.sealed_segment_record(start).unwrap(),
             log_path: log_path.unwrap(),
