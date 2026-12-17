@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
 
@@ -52,6 +53,15 @@ func (c *fakeClient) SendMessages(context.Context, iggcon.Identifier, iggcon.Ide
 ) (*iggcon.SendMessagesResponse, error) {
 	c.sends.Add(1)
 	return &iggcon.SendMessagesResponse{}, nil
+}
+
+// GetClient decodes the empty reply of a missing client, as the SDK does.
+func (c *fakeClient) GetClient(context.Context, uint32) (*iggcon.ClientInfoDetails, error) {
+	return binaryserialization.DeserializeClient(nil), nil
+}
+
+func (c *fakeClient) GetMe(context.Context) (*iggcon.ClientInfoDetails, error) {
+	panic("a fault of the agent")
 }
 
 func TestReadLines_HandsOverEachLineWholeAndSkipsBlankOnes(t *testing.T) {
@@ -171,5 +181,27 @@ func TestAgent_AnswersAMessagesKeyThatTheSDKRefusesWithAnSDKError(t *testing.T) 
 		if answer.err == nil || answer.err.Code != 0 || answer.err.Message == "" {
 			t.Errorf("a key of %d bytes answered %+v, want the SDK error", len(key), answer)
 		}
+	}
+}
+
+func TestAgent_AnswersAPanicInsideTheSDKWithCodeZero(t *testing.T) {
+	a := newAgent()
+	a.clients["client0"] = &fakeClient{}
+	answer := a.call(a.callScope(), "client0", "get_client", json.RawMessage(`{"client_id": 7}`), "")
+	if answer.err == nil || answer.err.Code != 0 || !strings.HasPrefix(answer.err.Message, "panic: ") {
+		t.Fatalf("a panic inside the SDK answered %+v", answer)
+	}
+}
+
+func TestAgent_LetsAPanicOfTheAgentItselfGoOn(t *testing.T) {
+	a := newAgent()
+	a.clients["client0"] = &fakeClient{}
+	value := func() (value any) {
+		defer func() { value = recover() }()
+		a.call(a.callScope(), "client0", "get_me", nil, "")
+		return nil
+	}()
+	if value != "a fault of the agent" {
+		t.Fatalf("the call ended with %v, want the panic of the agent", value)
 	}
 }

@@ -23,38 +23,49 @@ use super::{RustAgent, sdk_error};
 use crate::api::{
     AbandonOperationArgs, ActivateReleaseArgs, AdmitClusterNodeArgs, BinaryRequestArgs,
     BinaryRequestToReplicaArgs, BuildConsumerArgs, BuildReaderArgs, CancelClusterOperationArgs,
-    ClusterNodeEndpointArg, ClusterOperationSelectorArg, Commit, ConsumerArg, ConsumerGroupArgs,
-    CreateConsumerGroupArgs, CreateStreamArgs, CreateTopicArgs, CreateUserArgs,
-    DescribeOptionsArgs, EvacuateClusterNodeArgs, Expiry, ExpiryKeyword, GetClusterOperationArgs,
-    Id, LoginUserArgs, MaintainClusterNodeArgs, MessageArg, MetadataChangesArgs, MetadataStart,
-    Method, MoveClusterPartitionArgs, NextArgs, NoArgs, OptionsScope, PageOrderArg, PageQueryArgs,
-    Partitioning, PollMessagesArgs, PromoteMetadataVotersArgs, RedistributeClusterNodesArgs,
-    RemoveMetadataVoterArgs, ReplaceClusterNodeArgs, ResolveOperationArgs, SendMessagesArgs,
-    Strategy, StreamArgs, TopicArgs, TopicSize, TopicSizeKeyword, UpdateStreamArgs,
-    UpdateTopicArgs, UpdateUserArgs, UserArgs, UserStatus,
+    ChangePasswordArgs, CheckpointArg, ClientArgs, ClusterNodeEndpointArg,
+    ClusterOperationSelectorArg, Commit, ConsumerArg, ConsumerGroupArgs, ConsumerGroupsPageArgs,
+    ConsumerOffsetArgs, ConsumerPositionArgs, CreateConsumerGroupArgs,
+    CreatePersonalAccessTokenArgs, CreateStreamArgs, CreateTopicArgs, CreateUserArgs,
+    DeleteSegmentsArgs, DescribeOptionsArgs, EvacuateClusterNodeArgs, Expiry, ExpiryKeyword,
+    GetClusterOperationArgs, Id, LoginUserArgs, LoginWithPersonalAccessTokenArgs,
+    MaintainClusterNodeArgs, MessageArg, MetadataChangesArgs, MetadataStart, Method,
+    MoveClusterPartitionArgs, NamedPageArgs, NextArgs, NoArgs, OptionsScope, PageOrderArg,
+    PageQueryArgs, Partitioning, PartitionsArgs, PartitionsPageArgs, PermissionsArg,
+    PersonalAccessTokenArgs, PollMessagesArgs, PromoteMetadataVotersArgs,
+    RedistributeClusterNodesArgs, RemoveMetadataVoterArgs, ReplaceClusterNodeArgs,
+    ResolveOperationArgs, RetireGeoOriginArgs, SendMessagesArgs, SnapshotArgs,
+    SnapshotCompressionArg, SnapshotTypeArg, StoreConsumerOffsetArgs, Strategy, StreamArgs,
+    TopicArgs, TopicSize, TopicSizeKeyword, TopicsPageArgs, UpdatePermissionsArgs,
+    UpdateStreamArgs, UpdateTopicArgs, UpdateUserArgs, UserArgs, UserStatus,
 };
 use crate::canonical::{
-    ClusterMetadataResult, ConnectionInfoResult, ConsumerGroupResult, IdentityResult,
-    MessageResult, OptionSpecResult, PolledMessagesResult, RawResult, ReceivedMessageResult,
-    StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
+    ClientInfoDetailsResult, ClientInfoResult, ClusterMetadataResult, ConnectionInfoResult,
+    ConsumerGroupResult, ConsumerGroupSummaryResult, ConsumerOffsetResult, IdentityResult,
+    MessageResult, OptionSpecResult, PageResult, PartitionResult, PersonalAccessTokenResult,
+    PolledMessagesResult, RawPersonalAccessTokenResult, RawResult, ReceivedMessageResult,
+    SnapshotResult, StatsResult, StreamDetailsResult, StreamResult, TopicDetailsResult,
+    TopicResult, UserDetailsResult, UserResult,
 };
 use crate::protocol::Reply;
 use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
-    ActivateRelease, AdmitClusterNode, AutoCommit, CancelClusterOperation, Client, ClusterClient,
-    ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector, ClusterRequestId, CommitAfter,
-    CommitEvery, CommitPolicy, Consumer, ConsumerGroupClient, EvacuateClusterNode,
-    GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient, IggyConsumer, IggyDuration,
-    IggyError, IggyExpiry, IggyMessage, IggyTimestamp, JoinGrantVerifier, MaintainClusterNode,
-    MaxTopicSize, MessageClient, MetadataChangeCursor, MetadataChangeStart, MetadataChangesQuery,
-    MetadataCurrentPageToken, MoveClusterPartition, OptionsScope as SdkOptionsScope, PageCursor,
-    PageOrder, PageQuery, PartitionReader, Permissions, PollOptions, PollingStrategy,
-    PromoteMetadataVoters, ReadError, RedistributeClusterNodes, RemoveMetadataVoter,
-    ReplaceClusterNode, StreamClient, StreamCreateOptions, StreamEncryptionKey,
-    StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions, TopicUpdateOptions,
-    UserClient, UserCreateOptions, UserStatus as SdkUserStatus, UserUpdateOptions,
+    ActivateRelease, AdmitClusterNode, AutoCommit, CancelClusterOperation, Checkpoint, Client,
+    ClusterClient, ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector, ClusterRequestId,
+    CommitAfter, CommitEvery, CommitPolicy, Consumer, ConsumerGroupClient, ConsumerOffsetClient,
+    EvacuateClusterNode, GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient,
+    IggyConsumer, IggyDuration, IggyError, IggyExpiry, IggyMessage, IggyTimestamp,
+    JoinGrantVerifier, MaintainClusterNode, MaxTopicSize, MessageClient, MetadataChangeCursor,
+    MetadataChangeStart, MetadataChangesQuery, MetadataCurrentPageToken, MoveClusterPartition,
+    NamedPageQuery, OptionsScope as SdkOptionsScope, PageCursor, PageOrder, PageQuery,
+    PartitionClient, PartitionReader, Permissions, PersonalAccessTokenClient, PollOptions,
+    PollingStrategy, PromoteMetadataVoters, ReadError, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, SnapshotCompression, StreamClient,
+    StreamCreateOptions, StreamEncryptionKey, StreamUpdateOptions, SystemClient,
+    SystemSnapshotType, TopicClient, TopicCreateOptions, TopicUpdateOptions, UserClient,
+    UserCreateOptions, UserStatus as SdkUserStatus, UserUpdateOptions,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -78,7 +89,7 @@ pub(super) async fn call(
         return Reply::Unsupported(format!("the method {method_name}"));
     };
     let outcome = if let Some(client) = agent.client(entity) {
-        client_call(agent, &client, method, args, save_as).await
+        client_call(agent, entity, &client, method, args, save_as).await
     } else if let Some(reader) = agent.reader(entity) {
         reader_call(&reader, method, args).await
     } else if let Some(consumer) = agent.consumer(entity) {
@@ -158,6 +169,7 @@ fn read_error(failure: &ReadError) -> Reply {
 
 async fn client_call(
     agent: &RustAgent,
+    entity: &str,
     client: &IggyClient,
     method: Method,
     args: Value,
@@ -171,19 +183,38 @@ async fn client_call(
         Method::LogoutUser => logout_user(client, args).await?,
         Method::GetStream => get_stream(client, args).await?,
         Method::GetStreams => get_streams(client, args).await?,
+        Method::GetStreamsPage => get_streams_page(client, args).await?,
         Method::CreateStream => create_stream(client, args).await?,
         Method::UpdateStream => update_stream(client, args).await?,
         Method::DeleteStream => delete_stream(client, args).await?,
         Method::GetTopic => get_topic(client, args).await?,
         Method::GetTopics => get_topics(client, args).await?,
+        Method::GetTopicsPage => get_topics_page(client, args).await?,
         Method::CreateTopic => create_topic(client, args).await?,
         Method::UpdateTopic => update_topic(client, args).await?,
         Method::DeleteTopic => delete_topic(client, args).await?,
+        Method::CreatePartitions => create_partitions(client, args).await?,
+        Method::DeletePartitions => delete_partitions(client, args).await?,
+        Method::DeleteSegments => delete_segments(client, args).await?,
+        Method::GetPartitionsPage => get_partitions_page(client, args).await?,
         Method::SendMessages => send_messages(client, args).await?,
-        Method::PollMessages => poll_messages(client, args).await?,
+        Method::PollMessages => poll_messages(agent, entity, client, args).await?,
         Method::CreateConsumerGroup => create_consumer_group(client, args).await?,
         Method::GetConsumerGroup => get_consumer_group(client, args).await?,
         Method::DeleteConsumerGroup => delete_consumer_group(client, args).await?,
+        Method::StoreConsumerOffset => store_consumer_offset(client, args).await?,
+        Method::GetConsumerOffset => get_consumer_offset(client, args).await?,
+        Method::DeleteConsumerOffset => delete_consumer_offset(client, args).await?,
+        Method::StoreConsumerPosition => {
+            store_consumer_position(agent, entity, client, args).await?
+        }
+        Method::DeleteConsumerPosition => {
+            delete_consumer_position(agent, entity, client, args).await?
+        }
+        Method::GetConsumerGroups => get_consumer_groups(client, args).await?,
+        Method::GetConsumerGroupsPage => get_consumer_groups_page(client, args).await?,
+        Method::JoinConsumerGroup => join_consumer_group(client, args).await?,
+        Method::LeaveConsumerGroup => leave_consumer_group(client, args).await?,
         Method::BuildReader => build_reader(agent, client, args, save_as).await?,
         Method::ResolveOperation => resolve_operation(client, args).await?,
         Method::AbandonOperation => abandon_operation(client, args).await?,
@@ -191,14 +222,30 @@ async fn client_call(
         Method::SendBinaryRequest => send_binary_request(client, args).await?,
         Method::SendBinaryRequestToReplica => send_binary_request_to_replica(client, args).await?,
         Method::DescribeOptions => describe_options(client, args).await?,
+        Method::GetMe => get_me(client, args).await?,
+        Method::GetClient => get_client(client, args).await?,
+        Method::GetClients => get_clients(client, args).await?,
+        Method::GetStats => get_stats(client, args).await?,
+        Method::Snapshot => snapshot(client, args).await?,
         Method::CreateUser => create_user(client, args).await?,
         Method::GetUser => get_user(client, args).await?,
         Method::UpdateUser => update_user(client, args).await?,
         Method::DeleteUser => delete_user(client, args).await?,
+        Method::GetUsers => get_users(client, args).await?,
+        Method::GetUsersPage => get_users_page(client, args).await?,
+        Method::UpdatePermissions => update_permissions(client, args).await?,
+        Method::ChangePassword => change_password(client, args).await?,
+        Method::GetPersonalAccessTokens => get_personal_access_tokens(client, args).await?,
+        Method::CreatePersonalAccessToken => create_personal_access_token(client, args).await?,
+        Method::DeletePersonalAccessToken => delete_personal_access_token(client, args).await?,
+        Method::LoginWithPersonalAccessToken => {
+            login_with_personal_access_token(client, args).await?
+        }
         Method::GetMetadataChanges => get_metadata_changes(client, args).await?,
         Method::GetConnectionInfo => get_connection_info(client, args).await?,
         Method::GetClusterMetadata => get_cluster_metadata(client, args).await?,
         Method::GetClusterIdentity => get_cluster_identity(client, args).await?,
+        Method::RetireGeoOrigin => retire_geo_origin(client, args).await?,
         Method::GetClusterMembersPage => get_cluster_members_page(client, args).await?,
         Method::GetClusterOperation => get_cluster_operation(client, args).await?,
         Method::AdmitClusterNode => admit_cluster_node(client, args).await?,
@@ -275,6 +322,28 @@ async fn get_streams(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     json(&streams)
 }
 
+async fn get_streams_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: NamedPageArgs = decode(args)?;
+    let query = named_page_query(
+        page_query(
+            args.order,
+            args.descending,
+            args.limit,
+            args.cursor.as_deref(),
+        )?,
+        args.name,
+    );
+    let page = client.get_streams_page(&query).await.map_err(sdk)?;
+    json(&PageResult {
+        items: page
+            .items
+            .iter()
+            .map(StreamResult::try_from)
+            .collect::<Result<Vec<_>, ConvertError>>()?,
+        next: page.next.map(|cursor| cursor.to_string()),
+    })
+}
+
 async fn create_stream(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: CreateStreamArgs = decode(args)?;
     let options = StreamCreateOptions {
@@ -340,6 +409,31 @@ async fn get_topics(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     json(&topics)
 }
 
+async fn get_topics_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: TopicsPageArgs = decode(args)?;
+    let query = named_page_query(
+        page_query(
+            args.order,
+            args.descending,
+            args.limit,
+            args.cursor.as_deref(),
+        )?,
+        args.name,
+    );
+    let page = client
+        .get_topics_page(&identifier(&args.stream_id)?, &query)
+        .await
+        .map_err(sdk)?;
+    json(&PageResult {
+        items: page
+            .items
+            .iter()
+            .map(TopicResult::try_from)
+            .collect::<Result<Vec<_>, ConvertError>>()?,
+        next: page.next.map(|cursor| cursor.to_string()),
+    })
+}
+
 async fn create_topic(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: CreateTopicArgs = decode(args)?;
     let options = TopicCreateOptions {
@@ -384,6 +478,72 @@ async fn delete_topic(client: &IggyClient, args: Value) -> Result<Value, Reply> 
     Ok(Value::Null)
 }
 
+async fn create_partitions(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PartitionsArgs = decode(args)?;
+    client
+        .create_partitions(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            args.partitions_count,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn delete_partitions(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PartitionsArgs = decode(args)?;
+    client
+        .delete_partitions(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            args.partitions_count,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn delete_segments(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: DeleteSegmentsArgs = decode(args)?;
+    client
+        .delete_segments(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            args.partition_id,
+            args.segments_count,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn get_partitions_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PartitionsPageArgs = decode(args)?;
+    let query = page_query(
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
+    )?;
+    let page = client
+        .get_partitions_page(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &query,
+        )
+        .await
+        .map_err(sdk)?;
+    json(&PageResult {
+        items: page
+            .items
+            .iter()
+            .map(PartitionResult::from)
+            .collect::<Vec<_>>(),
+        next: page.next.map(|cursor| cursor.to_string()),
+    })
+}
+
 async fn send_messages(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: SendMessagesArgs = decode(args)?;
     let mut messages = args
@@ -403,7 +563,12 @@ async fn send_messages(client: &IggyClient, args: Value) -> Result<Value, Reply>
     Ok(Value::Null)
 }
 
-async fn poll_messages(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+async fn poll_messages(
+    agent: &RustAgent,
+    entity: &str,
+    client: &IggyClient,
+    args: Value,
+) -> Result<Value, Reply> {
     let args: PollMessagesArgs = decode(args)?;
     let options = PollOptions {
         count: args.count,
@@ -425,7 +590,9 @@ async fn poll_messages(client: &IggyClient, args: Value) -> Result<Value, Reply>
         )
         .await
         .map_err(sdk)?;
-    json(&PolledMessagesResult::try_from(&polled)?)
+    let result = json(&PolledMessagesResult::try_from(&polled)?);
+    agent.keep_poll(entity, polled);
+    result
 }
 
 async fn create_consumer_group(client: &IggyClient, args: Value) -> Result<Value, Reply> {
@@ -460,6 +627,158 @@ async fn delete_consumer_group(client: &IggyClient, args: Value) -> Result<Value
     let args: ConsumerGroupArgs = decode(args)?;
     client
         .delete_consumer_group(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &identifier(&args.group_id)?,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn store_consumer_offset(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: StoreConsumerOffsetArgs = decode(args)?;
+    client
+        .store_consumer_offset(
+            &consumer(Some(&args.consumer))?,
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            Some(args.partition_id),
+            args.offset.0,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn get_consumer_offset(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ConsumerOffsetArgs = decode(args)?;
+    let offset = client
+        .get_consumer_offset(
+            &consumer(Some(&args.consumer))?,
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            Some(args.partition_id),
+        )
+        .await
+        .map_err(sdk)?;
+    offset.map_or(Ok(Value::Null), |offset| {
+        json(&ConsumerOffsetResult::from(&offset))
+    })
+}
+
+async fn delete_consumer_offset(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ConsumerOffsetArgs = decode(args)?;
+    client
+        .delete_consumer_offset(
+            &consumer(Some(&args.consumer))?,
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            Some(args.partition_id),
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn store_consumer_position(
+    agent: &RustAgent,
+    entity: &str,
+    client: &IggyClient,
+    args: Value,
+) -> Result<Value, Reply> {
+    let args: ConsumerPositionArgs = decode(args)?;
+    client
+        .store_consumer_position(
+            &consumer(Some(&args.consumer))?,
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &checkpoint(agent, entity, &args.checkpoint)?,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn delete_consumer_position(
+    agent: &RustAgent,
+    entity: &str,
+    client: &IggyClient,
+    args: Value,
+) -> Result<Value, Reply> {
+    let args: ConsumerPositionArgs = decode(args)?;
+    client
+        .delete_consumer_position(
+            &consumer(Some(&args.consumer))?,
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &checkpoint(agent, entity, &args.checkpoint)?,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn get_consumer_groups(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: TopicArgs = decode(args)?;
+    let groups = client
+        .get_consumer_groups(&identifier(&args.stream_id)?, &identifier(&args.topic_id)?)
+        .await
+        .map_err(sdk)?;
+    json(
+        &groups
+            .iter()
+            .map(ConsumerGroupSummaryResult::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
+async fn get_consumer_groups_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ConsumerGroupsPageArgs = decode(args)?;
+    let query = named_page_query(
+        page_query(
+            args.order,
+            args.descending,
+            args.limit,
+            args.cursor.as_deref(),
+        )?,
+        args.name,
+    );
+    let page = client
+        .get_consumer_groups_page(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &query,
+        )
+        .await
+        .map_err(sdk)?;
+    json(&PageResult {
+        items: page
+            .items
+            .iter()
+            .map(ConsumerGroupSummaryResult::from)
+            .collect::<Vec<_>>(),
+        next: page.next.map(|cursor| cursor.to_string()),
+    })
+}
+
+async fn join_consumer_group(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ConsumerGroupArgs = decode(args)?;
+    client
+        .join_consumer_group(
+            &identifier(&args.stream_id)?,
+            &identifier(&args.topic_id)?,
+            &identifier(&args.group_id)?,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn leave_consumer_group(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ConsumerGroupArgs = decode(args)?;
+    client
+        .leave_consumer_group(
             &identifier(&args.stream_id)?,
             &identifier(&args.topic_id)?,
             &identifier(&args.group_id)?,
@@ -613,26 +932,54 @@ async fn describe_options(client: &IggyClient, args: Value) -> Result<Value, Rep
     json(&specs)
 }
 
+async fn get_me(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let me = client.get_me().await.map_err(sdk)?;
+    json(&ClientInfoDetailsResult::from(&me))
+}
+
+async fn get_client(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ClientArgs = decode(args)?;
+    let found = client.get_client(args.client_id).await.map_err(sdk)?;
+    found.map_or(Ok(Value::Null), |found| {
+        json(&ClientInfoDetailsResult::from(&found))
+    })
+}
+
+async fn get_clients(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let clients = client.get_clients().await.map_err(sdk)?;
+    json(
+        &clients
+            .iter()
+            .map(ClientInfoResult::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
+async fn get_stats(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let stats = client.get_stats().await.map_err(sdk)?;
+    json(&StatsResult::from(&stats))
+}
+
+async fn snapshot(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: SnapshotArgs = decode(args)?;
+    let snapshot = client
+        .snapshot(
+            snapshot_compression(args.compression),
+            args.snapshot_types.into_iter().map(snapshot_type).collect(),
+        )
+        .await
+        .map_err(sdk)?;
+    json(&SnapshotResult {
+        payload_hex: hex::encode(&snapshot.0),
+    })
+}
+
 async fn create_user(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: CreateUserArgs = decode(args)?;
-    let permissions = args.permissions.map(|permissions| {
-        let global = permissions.global;
-        Permissions {
-            global: GlobalPermissions {
-                manage_servers: global.manage_servers,
-                read_servers: global.read_servers,
-                manage_users: global.manage_users,
-                read_users: global.read_users,
-                manage_streams: global.manage_streams,
-                read_streams: global.read_streams,
-                manage_topics: global.manage_topics,
-                read_topics: global.read_topics,
-                poll_messages: global.poll_messages,
-                send_messages: global.send_messages,
-            },
-            streams: None,
-        }
-    });
+    let permissions = args.permissions.map(sdk_permissions);
     let user = client
         .create_user(
             &args.username,
@@ -681,6 +1028,104 @@ async fn delete_user(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     Ok(Value::Null)
 }
 
+async fn get_users(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let users = client.get_users().await.map_err(sdk)?;
+    let users = users
+        .iter()
+        .map(UserResult::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    json(&users)
+}
+
+async fn get_users_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: NamedPageArgs = decode(args)?;
+    let query = named_page_query(
+        page_query(
+            args.order,
+            args.descending,
+            args.limit,
+            args.cursor.as_deref(),
+        )?,
+        args.name,
+    );
+    let page = client.get_users_page(&query).await.map_err(sdk)?;
+    json(&PageResult {
+        items: page
+            .items
+            .iter()
+            .map(UserResult::try_from)
+            .collect::<Result<Vec<_>, ConvertError>>()?,
+        next: page.next.map(|cursor| cursor.to_string()),
+    })
+}
+
+async fn update_permissions(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: UpdatePermissionsArgs = decode(args)?;
+    client
+        .update_permissions(
+            &identifier(&args.user_id)?,
+            args.permissions.map(sdk_permissions),
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn change_password(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ChangePasswordArgs = decode(args)?;
+    client
+        .change_password(
+            &identifier(&args.user_id)?,
+            &args.current_password,
+            &args.new_password,
+        )
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn get_personal_access_tokens(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let tokens = client.get_personal_access_tokens().await.map_err(sdk)?;
+    json(
+        &tokens
+            .iter()
+            .map(PersonalAccessTokenResult::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
+async fn create_personal_access_token(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: CreatePersonalAccessTokenArgs = decode(args)?;
+    let token = client
+        .create_personal_access_token(&args.name, expiry(args.expiry))
+        .await
+        .map_err(sdk)?;
+    json(&RawPersonalAccessTokenResult::from(&token))
+}
+
+async fn delete_personal_access_token(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PersonalAccessTokenArgs = decode(args)?;
+    client
+        .delete_personal_access_token(&args.name)
+        .await
+        .map_err(sdk)?;
+    Ok(Value::Null)
+}
+
+async fn login_with_personal_access_token(
+    client: &IggyClient,
+    args: Value,
+) -> Result<Value, Reply> {
+    let args: LoginWithPersonalAccessTokenArgs = decode(args)?;
+    let identity = client
+        .login_with_personal_access_token(&args.token)
+        .await
+        .map_err(sdk)?;
+    json(&IdentityResult::from(&identity))
+}
+
 async fn get_metadata_changes(client: &IggyClient, args: Value) -> Result<Value, Reply> {
     let args: MetadataChangesArgs = decode(args)?;
     let start = match args.start {
@@ -727,6 +1172,12 @@ async fn get_cluster_identity(client: &IggyClient, args: Value) -> Result<Value,
     let NoArgs {} = decode(args)?;
     let identity = client.get_cluster_identity().await.map_err(sdk)?;
     json(&identity)
+}
+
+async fn retire_geo_origin(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: RetireGeoOriginArgs = decode(args)?;
+    client.retire_geo_origin(&args.origin).await.map_err(sdk)?;
+    Ok(Value::Null)
 }
 
 async fn get_cluster_members_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
@@ -927,6 +1378,10 @@ fn page_query(
     Ok(query)
 }
 
+const fn named_page_query(page: PageQuery, name: Option<String>) -> NamedPageQuery {
+    NamedPageQuery { page, name }
+}
+
 fn cluster_request_id(text: &str) -> Result<ClusterRequestId, Reply> {
     ClusterRequestId::from_str(text).map_err(sdk)
 }
@@ -994,11 +1449,62 @@ fn identifier(id: &Id) -> Result<Identifier, Reply> {
     .map_err(sdk)
 }
 
+const fn sdk_permissions(permissions: PermissionsArg) -> Permissions {
+    let global = permissions.global;
+    Permissions {
+        global: GlobalPermissions {
+            manage_servers: global.manage_servers,
+            read_servers: global.read_servers,
+            manage_users: global.manage_users,
+            read_users: global.read_users,
+            manage_streams: global.manage_streams,
+            read_streams: global.read_streams,
+            manage_topics: global.manage_topics,
+            read_topics: global.read_topics,
+            poll_messages: global.poll_messages,
+            send_messages: global.send_messages,
+        },
+        streams: None,
+    }
+}
+
+const fn snapshot_compression(compression: SnapshotCompressionArg) -> SnapshotCompression {
+    match compression {
+        SnapshotCompressionArg::Stored => SnapshotCompression::Stored,
+        SnapshotCompressionArg::Deflated => SnapshotCompression::Deflated,
+        SnapshotCompressionArg::Bzip2 => SnapshotCompression::Bzip2,
+        SnapshotCompressionArg::Zstd => SnapshotCompression::Zstd,
+        SnapshotCompressionArg::Lzma => SnapshotCompression::Lzma,
+        SnapshotCompressionArg::Xz => SnapshotCompression::Xz,
+    }
+}
+
+const fn snapshot_type(snapshot_type: SnapshotTypeArg) -> SystemSnapshotType {
+    match snapshot_type {
+        SnapshotTypeArg::FilesystemOverview => SystemSnapshotType::FilesystemOverview,
+        SnapshotTypeArg::ProcessList => SystemSnapshotType::ProcessList,
+        SnapshotTypeArg::ResourceUsage => SystemSnapshotType::ResourceUsage,
+        SnapshotTypeArg::Test => SystemSnapshotType::Test,
+        SnapshotTypeArg::ServerLogs => SystemSnapshotType::ServerLogs,
+        SnapshotTypeArg::ServerConfig => SystemSnapshotType::ServerConfig,
+        SnapshotTypeArg::All => SystemSnapshotType::All,
+    }
+}
+
 fn consumer(consumer: Option<&ConsumerArg>) -> Result<Consumer, Reply> {
     Ok(match consumer {
         None => Consumer::default(),
         Some(ConsumerArg::Consumer(id)) => Consumer::new(identifier(id)?),
         Some(ConsumerArg::Group(id)) => Consumer::group(identifier(id)?),
+    })
+}
+
+fn checkpoint(agent: &RustAgent, entity: &str, arg: &CheckpointArg) -> Result<Checkpoint, Reply> {
+    agent.checkpoint(entity, arg.message).ok_or_else(|| {
+        Reply::Failure(format!(
+            "the last poll of {entity} has no message {}",
+            arg.message
+        ))
     })
 }
 

@@ -67,3 +67,397 @@ operation = 2
 answer = { error = { code = 0 } }
 issue = "https://github.com/apache/iggy/issues/5414"
 reason = "get_user fails without an Iggy code for a missing user, where Rust returns no user"
+
+[[divergence]]
+sdk = "cpp"
+test = "groups/consumer_group_membership.yaml#A member stores, reads and deletes the offset of its group."
+operation = 5
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A consumer group without a stored offset reads none."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A consumer reads no offset after it deletes the offset."
+operation = 2
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A consumer reads no offset after it deletes the position."
+operation = 3
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A consumer without a stored offset reads none."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A stored offset belongs to its consumer and its partition."
+operation = 1
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "offsets/consumer_offsets.yaml#A stored position reads back as the offset of its message."
+operation = 1
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_consumer_offset fails without an Iggy code for a missing offset, where Rust returns no offset"
+
+[[divergence]]
+sdk = "cpp"
+test = "system/system_calls.yaml#A read of a client that does not exist answers none."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "get_client fails without an Iggy code for a missing client, where Rust returns no client"
+
+[[skip]]
+sdk = "cpp"
+test = "tokens/personal_access_tokens.yaml#A deleted token signs no client in."
+operation = 3
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "The bridge has no sign-in with a token for a connected client"
+
+[[skip]]
+sdk = "cpp"
+test = "tokens/personal_access_tokens.yaml#A new token signs a client in as its user."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5422"
+reason = "The bridge has no sign-in with a token for a connected client"
+
+[[divergence]]
+sdk = "go"
+test = "system/system_calls.yaml#A read of a client that does not exist answers none."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5419"
+reason = "GetClient panics on the empty reply for a missing client, where Rust returns no client"
+
+[[skip]]
+sdk = "java"
+test = "offsets/consumer_offsets.yaml#A consumer reads no offset after it deletes the position."
+operation = 2
+issue = "https://github.com/apache/iggy/issues/5420"
+reason = "The SDK has no public delete of a consumer position"
+
+[[skip]]
+sdk = "java"
+test = "partitions/partitions.yaml#A delete of segments keeps the active segment and its messages."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5420"
+reason = "The SDK has no public delete of segments"
+
+[[divergence]]
+sdk = "java"
+test = "system/system_calls.yaml#A client reads its own info."
+operation = 0
+answer = { result = { user_id = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5420"
+reason = "The client info reads the root user id 0 as no user"
+
+[[divergence]]
+sdk = "java"
+test = "system/system_calls.yaml#A client reads the info of another client by its id."
+operation = 1
+answer = { result = { user_id = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5420"
+reason = "The client info reads the root user id 0 as no user"
+
+[[divergence]]
+sdk = "java"
+test = "system/system_calls.yaml#A read of a client that does not exist answers none."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5420"
+reason = "getClient throws IndexOutOfBoundsException for a missing client, where Rust returns no client"
+
+[[divergence]]
+sdk = "node"
+test = "system/system_calls.yaml#A client reads its own info."
+operation = 0
+answer = { result = { consumer_groups = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5421"
+reason = "The client info has no consumer_groups list"
+
+[[divergence]]
+sdk = "node"
+test = "system/system_calls.yaml#A client reads the info of another client by its id."
+operation = 0
+answer = { result = { consumer_groups = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5421"
+reason = "The client info has no consumer_groups list"
+
+[[divergence]]
+sdk = "node"
+test = "system/system_calls.yaml#A member finds the group that it joined in its own info."
+operation = 1
+answer = { result = { consumer_groups = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5421"
+reason = "The client info has no consumer_groups list"
+
+[[divergence]]
+sdk = "node"
+test = "system/system_calls.yaml#The list of clients holds each connected client."
+operation = 0
+answer = { result = { consumer_groups = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5421"
+reason = "The client info has no consumer_groups list"
+
+[[skip]]
+sdk = "node"
+test = "users/user_crud.yaml#An update without permissions leaves the user with none."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5421"
+reason = "updatePermissions needs permissions, so it cannot remove every permission"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#A client that joins a group becomes its only member and owns every partition."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#A group has no member after its only member leaves."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#A join of a group that does not exist fails."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#A member stores, reads and deletes the offset of its group."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#A topic without groups lists none."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK lists consumer groups only by page"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#The list of the groups of a topic names each group in id order."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK lists consumer groups only by page"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group_membership.yaml#Two members split the partitions, and the one that stays takes both back."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "partitions/partitions.yaml#A create of partitions in a topic that does not exist fails."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_partitions call"
+
+[[skip]]
+sdk = "php"
+test = "partitions/partitions.yaml#A delete of segments keeps the active segment and its messages."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no delete_segments call"
+
+[[skip]]
+sdk = "php"
+test = "partitions/partitions.yaml#A new partition takes messages."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_partitions call"
+
+[[skip]]
+sdk = "php"
+test = "partitions/partitions.yaml#A topic grows by the partitions that a client creates."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_partitions call"
+
+[[skip]]
+sdk = "php"
+test = "partitions/partitions.yaml#A topic shrinks by the partitions that a client deletes from its end."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no delete_partitions call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#A client reads its own info."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_me call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#A client reads the info of another client by its id."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_me call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#A member finds the group that it joined in its own info."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK joins a group only inside consumerGroup() and groupReader()"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#A read of a client that does not exist answers none."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_client call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#A snapshot of the test kind is an archive."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no snapshot call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#The list of clients holds each connected client."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_me call"
+
+[[skip]]
+sdk = "php"
+test = "system/system_calls.yaml#The stats count the resources and the messages of the server."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_stats call"
+
+[[skip]]
+sdk = "php"
+test = "tokens/personal_access_tokens.yaml#A deleted token signs no client in."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_personal_access_token call"
+
+[[skip]]
+sdk = "php"
+test = "tokens/personal_access_tokens.yaml#A new token signs a client in as its user."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_personal_access_token call"
+
+[[skip]]
+sdk = "php"
+test = "tokens/personal_access_tokens.yaml#A second token with the same name fails."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_personal_access_token call"
+
+[[skip]]
+sdk = "php"
+test = "tokens/personal_access_tokens.yaml#A user without tokens lists none."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no get_personal_access_tokens call"
+
+[[skip]]
+sdk = "php"
+test = "tokens/personal_access_tokens.yaml#The token list names each token with its expiry."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no create_personal_access_token call"
+
+[[skip]]
+sdk = "php"
+test = "users/user_crud.yaml#A user reads back the permissions that an update gave it."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no update_permissions call"
+
+[[skip]]
+sdk = "php"
+test = "users/user_crud.yaml#A user signs in with its new password, and the old one fails."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no change_password call"
+
+[[skip]]
+sdk = "php"
+test = "users/user_crud.yaml#A user without the permission to manage users changes its own password."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no change_password call"
+
+[[skip]]
+sdk = "php"
+test = "users/user_crud.yaml#An update without permissions leaves the user with none."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK has no update_permissions call"
+
+[[skip]]
+sdk = "php"
+test = "users/user_crud.yaml#The list of users names each user with its status."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3302"
+reason = "The SDK lists users only by page"
+
+[[skip]]
+sdk = "python"
+test = "tokens/personal_access_tokens.yaml#A deleted token signs no client in."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3893"
+reason = "The SDK has no create_personal_access_token"
+
+[[skip]]
+sdk = "python"
+test = "tokens/personal_access_tokens.yaml#A new token signs a client in as its user."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3893"
+reason = "The SDK has no create_personal_access_token"
+
+[[skip]]
+sdk = "python"
+test = "tokens/personal_access_tokens.yaml#A second token with the same name fails."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3893"
+reason = "The SDK has no create_personal_access_token"
+
+[[skip]]
+sdk = "python"
+test = "tokens/personal_access_tokens.yaml#The token list names each token with its expiry."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/3893"
+reason = "The SDK has no create_personal_access_token"

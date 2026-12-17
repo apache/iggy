@@ -73,6 +73,10 @@ extension Agent {
         case "get_streams":
             try args.finish()
             return .array(try await client.getStreams().map { try $0.canonical() })
+        case "get_streams_page":
+            let query = try args.namedPageQuery()
+            try args.finish()
+            return try await client.getStreamsPage(query).canonical { try $0.canonical() }
         case "create_stream":
             let name: String = try args.required("name")
             let key: HexBytes? = try args.optional("encryption_key_hex")
@@ -100,6 +104,11 @@ extension Agent {
             let streamID: Identifier = try args.required("stream_id")
             try args.finish()
             return .array(try await client.getTopics(streamID: streamID).map { try $0.canonical() })
+        case "get_topics_page":
+            let streamID: Identifier = try args.required("stream_id")
+            let query = try args.namedPageQuery()
+            try args.finish()
+            return try await client.getTopicsPage(streamID: streamID, query: query).canonical { try $0.canonical() }
         case "create_topic":
             let streamID: Identifier = try args.required("stream_id")
             let name: String = try args.required("name")
@@ -126,6 +135,34 @@ extension Agent {
             try args.finish()
             try await client.deleteTopic(streamID: streamID, topicID: topicID)
             return .null
+        case "create_partitions":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionsCount: UInt32 = try args.required("partitions_count")
+            try args.finish()
+            try await client.createPartitions(streamID: streamID, topicID: topicID, count: partitionsCount)
+            return .null
+        case "delete_partitions":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionsCount: UInt32 = try args.required("partitions_count")
+            try args.finish()
+            try await client.deletePartitions(streamID: streamID, topicID: topicID, count: partitionsCount)
+            return .null
+        case "delete_segments":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionID: UInt32 = try args.required("partition_id")
+            let segmentsCount: UInt32 = try args.required("segments_count")
+            try args.finish()
+            try await client.deleteSegments(streamID: streamID, topicID: topicID, partitionID: partitionID, count: segmentsCount)
+            return .null
+        case "get_partitions_page":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let query = try args.pageQuery()
+            try args.finish()
+            return try await client.getPartitionsPage(streamID: streamID, topicID: topicID, query: query).canonical { $0.canonical() }
         case "send_messages":
             let streamID: Identifier = try args.required("stream_id")
             let topicID: Identifier = try args.required("topic_id")
@@ -144,9 +181,12 @@ extension Agent {
             options.maxWait = try milliseconds(args.optional("max_wait_ms"))
             options.minCount = try args.optional("min_count") ?? 1
             try args.finish()
-            return try await client.pollMessages(
-                streamID: streamID, topicID: topicID, partitionID: partitionID, consumer: consumer, strategy: strategy, options: options
-            ).canonical()
+            let polled = try await client.pollMessages(
+                streamID: streamID, topicID: topicID, partitionID: partitionID, consumer: consumer, strategy: strategy, options: options)
+            let result = try polled.canonical()
+            try checkCurrent(test)
+            polls[entity] = polled
+            return result
         case "create_consumer_group":
             let streamID: Identifier = try args.required("stream_id")
             let topicID: Identifier = try args.required("topic_id")
@@ -165,6 +205,73 @@ extension Agent {
             let groupID: Identifier = try args.required("group_id")
             try args.finish()
             try await client.deleteConsumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
+            return .null
+        case "store_consumer_offset":
+            let consumer: Consumer = try args.required("consumer")
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionID: UInt32 = try args.required("partition_id")
+            let offset: UInt64 = try args.required("offset")
+            try args.finish()
+            try await client.storeConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID, offset: offset)
+            return .null
+        case "get_consumer_offset":
+            let consumer: Consumer = try args.required("consumer")
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionID: UInt32 = try args.required("partition_id")
+            try args.finish()
+            return try await client.getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID)?.canonical() ?? .null
+        case "delete_consumer_offset":
+            let consumer: Consumer = try args.required("consumer")
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let partitionID: UInt32 = try args.required("partition_id")
+            try args.finish()
+            try await client.deleteConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID)
+            return .null
+        case "store_consumer_position":
+            let consumer: Consumer = try args.required("consumer")
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let position: CheckpointArgument = try args.required("checkpoint")
+            try args.finish()
+            let checkpoint = try polledCheckpoint(position, of: entity)
+            try await client.storeConsumerPosition(consumer: consumer, streamID: streamID, topicID: topicID, checkpoint: checkpoint)
+            return .null
+        case "delete_consumer_position":
+            let consumer: Consumer = try args.required("consumer")
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let position: CheckpointArgument = try args.required("checkpoint")
+            try args.finish()
+            let checkpoint = try polledCheckpoint(position, of: entity)
+            try await client.deleteConsumerPosition(consumer: consumer, streamID: streamID, topicID: topicID, checkpoint: checkpoint)
+            return .null
+        case "get_consumer_groups":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            try args.finish()
+            return .array(try await client.getConsumerGroups(streamID: streamID, topicID: topicID).map { $0.canonical() })
+        case "get_consumer_groups_page":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let query = try args.namedPageQuery()
+            try args.finish()
+            return try await client.getConsumerGroupsPage(streamID: streamID, topicID: topicID, query: query).canonical { $0.canonical() }
+        case "join_consumer_group":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let groupID: Identifier = try args.required("group_id")
+            try args.finish()
+            try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
+            return .null
+        case "leave_consumer_group":
+            let streamID: Identifier = try args.required("stream_id")
+            let topicID: Identifier = try args.required("topic_id")
+            let groupID: Identifier = try args.required("group_id")
+            try args.finish()
+            try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
             return .null
         case "build_reader":
             let streamID: Identifier = try args.required("stream_id")
@@ -239,6 +346,25 @@ extension Agent {
             let scope: OptionsScope = try args.required("scope")
             try args.finish()
             return .array(try await client.describeOptions(scope: scope).map { $0.canonical() })
+        case "get_me":
+            try args.finish()
+            return try await client.getMe().canonical()
+        case "get_client":
+            let clientID: UInt32 = try args.required("client_id")
+            try args.finish()
+            return try await client.getClient(id: clientID)?.canonical() ?? .null
+        case "get_clients":
+            try args.finish()
+            return .array(try await client.getClients().map { $0.canonical() })
+        case "get_stats":
+            try args.finish()
+            return try await client.getStats().canonical()
+        case "snapshot":
+            let compression: SnapshotCompression = try args.required("compression")
+            let types: [SystemSnapshotType] = try args.required("snapshot_types")
+            try args.finish()
+            let snapshot = try await client.snapshot(compression: compression, types: types)
+            return .object(["payload_hex": .string(hex(snapshot.data))])
         case "create_user":
             let username: String = try args.required("username")
             let password: String = try args.required("password")
@@ -263,6 +389,45 @@ extension Agent {
             try args.finish()
             try await client.deleteUser(userID)
             return .null
+        case "get_users":
+            try args.finish()
+            return .array(try await client.getUsers().map { try $0.canonical() })
+        case "get_users_page":
+            let query = try args.namedPageQuery()
+            try args.finish()
+            return try await client.getUsersPage(query).canonical { try $0.canonical() }
+        case "update_permissions":
+            let userID: Identifier = try args.required("user_id")
+            let permissions: Permissions? = try args.optional("permissions")
+            try args.finish()
+            try await client.updatePermissions(userID, permissions: permissions)
+            return .null
+        case "change_password":
+            let userID: Identifier = try args.required("user_id")
+            let currentPassword: String = try args.required("current_password")
+            let newPassword: String = try args.required("new_password")
+            try args.finish()
+            try await client.changePassword(userID, currentPassword: currentPassword, newPassword: newPassword)
+            return .null
+        case "get_personal_access_tokens":
+            try args.finish()
+            return .array(try await client.getPersonalAccessTokens().map { $0.canonical() })
+        case "create_personal_access_token":
+            let name: String = try args.required("name")
+            let expiry: IggyExpiry = try args.required("expiry")
+            try args.finish()
+            let token = try await client.createPersonalAccessToken(name: name, expiry: expiry)
+            return .object(["token": .string(token.token)])
+        case "delete_personal_access_token":
+            let name: String = try args.required("name")
+            try args.finish()
+            try await client.deletePersonalAccessToken(name: name)
+            return .null
+        case "login_with_personal_access_token":
+            let token: String = try args.required("token")
+            try args.finish()
+            let identity = try await client.login(personalAccessToken: token)
+            return .object(["user_id": JSON(identity.userID)])
         case "get_metadata_changes":
             var query = MetadataChangesQuery(start: try args.required("start"), groups: try args.optional("groups") ?? [])
             query.limit = try args.optional("limit") ?? query.limit
@@ -278,12 +443,17 @@ extension Agent {
                 "name": .string(identity.name), "geo_origin": identity.geoOrigin.map(JSON.string) ?? .null,
                 "cluster_uid": identity.clusterUID.map { .string($0.description) } ?? .null,
             ])
+        case "retire_geo_origin":
+            let origin: String = try args.required("origin")
+            try args.finish()
+            try await client.retireGeoOrigin(origin: origin)
+            return .null
         case "get_cluster_members_page":
-            let page = try args.clusterPage()
+            let page = try args.pageQuery()
             try args.finish()
             return try await client.getClusterMembersPage(query: page).canonical()
         case "get_cluster_operation":
-            let page = try args.clusterPage()
+            let page = try args.pageQuery()
             let selector: ClusterOperationSelector = try args.required("selector")
             try args.finish()
             return try await client.getClusterOperation(selector: selector, query: page).canonical()
@@ -412,6 +582,18 @@ extension Agent {
             return .object(["partition_id": JSON(received.partitionID), "message": try received.message.canonical()])
         }
         throw Fault("no reader or consumer \(entity)")
+    }
+
+    /// The checkpoint of a message of the last poll of a client. A test that
+    /// names no such message is at fault, not the SDK.
+    private func polledCheckpoint(_ position: CheckpointArgument, of entity: String) throws -> Checkpoint {
+        guard let polled = polls[entity] else {
+            throw Fault("\(entity) has no poll_messages answer to take a checkpoint from")
+        }
+        guard let checkpoint = polled.checkpoint(at: Int(position.message)) else {
+            throw Fault("the last poll of \(entity) has no message \(position.message)")
+        }
+        return checkpoint
     }
 }
 

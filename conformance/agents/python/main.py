@@ -30,7 +30,7 @@ from collections.abc import Coroutine
 from importlib.metadata import version
 from typing import Any, TextIO
 
-from apache_iggy import IggyClient, TcpConfig
+from apache_iggy import IggyClient, PolledMessages, TcpConfig
 
 import calls
 from replies import Failure, SdkObject, Unsupported, reply
@@ -64,6 +64,9 @@ class Agent:
         self.clients: dict[str, SdkObject] = {}
         self.readers: dict[str, SdkObject] = {}
         self.consumers: dict[str, SdkObject] = {}
+        # The last poll_messages answer of each client, whose checkpoints the position
+        # methods take.
+        self.polls: dict[str, PolledMessages] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self.requests: set[asyncio.Task] = set()
         # The next calls in flight of each reader and consumer.
@@ -184,6 +187,7 @@ class Agent:
             await self.shut_down(entity, consumer.shutdown())
         if reader is not None:
             await self.shut_down(entity, reader.close())
+        self.polls.pop(entity, None)
         client = self.clients.pop(entity, None)
         if client is not None:
             await self.shut_down(entity, client.shutdown())
@@ -211,6 +215,7 @@ class Agent:
         # first.
         for entity in [*self.consumers, *self.readers, *self.clients]:
             await self.close(entity)
+        self.polls.clear()
 
     @staticmethod
     async def shut_down(entity: str, closing) -> None:

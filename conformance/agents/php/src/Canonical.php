@@ -25,8 +25,10 @@ namespace Iggy\Conformance;
 
 use Iggy\ClusterMetadata;
 use Iggy\ClusterNode;
+use Iggy\ConsumerGroup;
 use Iggy\ConsumerGroupDetails;
 use Iggy\ConsumerGroupMember;
+use Iggy\ConsumerOffsetInfo;
 use Iggy\OptionSpec;
 use Iggy\Partition;
 use Iggy\PolledMessages;
@@ -36,6 +38,7 @@ use Iggy\StreamDetails;
 use Iggy\Topic;
 use Iggy\TopicDetails;
 use Iggy\UserHeader;
+use Iggy\UserInfo;
 use Iggy\UserInfoDetails;
 
 function stream(Stream|StreamDetails $stream): array
@@ -125,13 +128,19 @@ function user_header(UserHeader $header): array
     ];
 }
 
-function consumer_group(ConsumerGroupDetails $group): array
+function consumer_group_summary(ConsumerGroup|ConsumerGroupDetails $group): array
 {
     return [
         'id' => $group->id,
         'name' => $group->name,
         'partitions_count' => $group->partitions_count,
         'members_count' => $group->members_count,
+    ];
+}
+
+function consumer_group(ConsumerGroupDetails $group): array
+{
+    return consumer_group_summary($group) + [
         'members' => array_map(static fn (ConsumerGroupMember $member): array => [
             'id' => $member->id,
             'partitions_count' => $member->partitions_count,
@@ -140,17 +149,38 @@ function consumer_group(ConsumerGroupDetails $group): array
     ];
 }
 
-/** The form has the global permissions only. */
-function user_details(UserInfoDetails $user): array
+function consumer_offset(ConsumerOffsetInfo $offset): array
+{
+    return [
+        'partition_id' => $offset->partition_id,
+        'current_offset' => (string) $offset->current_offset,
+        'stored_offset' => (string) $offset->stored_offset,
+    ];
+}
+
+function user(UserInfo|UserInfoDetails $user): array
 {
     return [
         'id' => $user->id,
         'username' => $user->username,
         'status' => $user->status,
         'created_at' => (string) $user->created_at,
-        'permissions' => $user->permissions === null ? null : ['global' => $user->permissions['global']],
         'options' => options($user),
     ];
+}
+
+/** The form has the global permissions only. */
+function user_details(UserInfoDetails $user): array
+{
+    return user($user) + [
+        'permissions' => $user->permissions === null ? null : ['global' => $user->permissions['global']],
+    ];
+}
+
+/** A page of a list: its items in the form of `$item`, and the cursor text of the next page. */
+function page(object $page, callable $item): array
+{
+    return ['items' => array_map($item, $page->items), 'next' => $page->next];
 }
 
 function cluster_metadata(ClusterMetadata $cluster): array

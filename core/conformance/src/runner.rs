@@ -601,6 +601,10 @@ impl Runner {
     /// Records what a create call left on the server: the identity of a
     /// created stream or user, or the name of one whose create has an unknown
     /// outcome.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per method, so that a new method needs a decision here"
+    )]
     fn note_creation(state: &mut TestState, method: Method, args: &Value, reply: &Reply) {
         let kind = match method {
             Method::CreateStream => CreatedKind::Stream,
@@ -624,6 +628,22 @@ impl Runner {
             | Method::CreateConsumerGroup
             | Method::GetConsumerGroup
             | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
             | Method::BuildReader
             | Method::BuildConsumer
             | Method::ResolveOperation
@@ -631,7 +651,20 @@ impl Runner {
             | Method::SendBinaryRequest
             | Method::SendBinaryRequestToReplica
             | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
             | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
             | Method::UpdateUser
             | Method::DeleteUser
             | Method::GetMetadataChanges
@@ -711,6 +744,22 @@ impl Runner {
             | Method::CreateConsumerGroup
             | Method::GetConsumerGroup
             | Method::DeleteConsumerGroup
+            | Method::StoreConsumerOffset
+            | Method::GetConsumerOffset
+            | Method::DeleteConsumerOffset
+            | Method::StoreConsumerPosition
+            | Method::DeleteConsumerPosition
+            | Method::GetStreamsPage
+            | Method::GetTopicsPage
+            | Method::GetConsumerGroupsPage
+            | Method::GetUsersPage
+            | Method::GetPartitionsPage
+            | Method::CreatePartitions
+            | Method::DeletePartitions
+            | Method::DeleteSegments
+            | Method::GetConsumerGroups
+            | Method::JoinConsumerGroup
+            | Method::LeaveConsumerGroup
             | Method::BuildReader
             | Method::BuildConsumer
             | Method::ResolveOperation
@@ -718,8 +767,21 @@ impl Runner {
             | Method::SendBinaryRequest
             | Method::SendBinaryRequestToReplica
             | Method::DescribeOptions
+            | Method::GetMe
+            | Method::GetClient
+            | Method::GetClients
+            | Method::GetStats
+            | Method::Snapshot
+            | Method::RetireGeoOrigin
             | Method::CreateUser
             | Method::GetUser
+            | Method::GetUsers
+            | Method::UpdatePermissions
+            | Method::ChangePassword
+            | Method::GetPersonalAccessTokens
+            | Method::CreatePersonalAccessToken
+            | Method::DeletePersonalAccessToken
+            | Method::LoginWithPersonalAccessToken
             | Method::UpdateUser
             | Method::GetMetadataChanges
             | Method::GetConnectionInfo

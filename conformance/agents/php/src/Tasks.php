@@ -24,6 +24,7 @@ use Iggy\Consumer;
 use Iggy\MessageIterator;
 use Iggy\PartitionReader;
 use Iggy\PendingPoll;
+use Iggy\PolledMessages;
 
 /**
  * A call that ends later. PHP runs one thing at a time, so the agent asks each such call for its
@@ -60,7 +61,8 @@ abstract class Call
 /** A poll on the runtime of the SDK, which drops the request on a cancel. */
 final class BackgroundPoll extends Call
 {
-    public function __construct(private readonly PendingPoll $pending)
+    /** @param \Closure(PolledMessages): void $keep keeps the SDK result for the checkpoints of later calls */
+    public function __construct(private readonly PendingPoll $pending, private readonly \Closure $keep)
     {
     }
 
@@ -72,8 +74,12 @@ final class BackgroundPoll extends Call
     protected function result(): ?array
     {
         $polled = $this->pending->wait(0);
+        if ($polled === null) {
+            return null;
+        }
+        ($this->keep)($polled);
 
-        return $polled === null ? null : polled_messages($polled);
+        return polled_messages($polled);
     }
 }
 

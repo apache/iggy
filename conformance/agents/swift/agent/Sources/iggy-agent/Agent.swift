@@ -23,6 +23,9 @@ actor Agent {
     var clients: [String: IggyClient] = [:]
     var readers: [String: PartitionReader] = [:]
     var consumers: [String: IggyConsumer] = [:]
+    /// The last `poll_messages` answer of each client, whose messages give
+    /// the checkpoints of the position methods.
+    var polls: [String: PolledMessages] = [:]
     private var tasks: [String: Task<Reply, Never>] = [:]
     /// The number of the test that runs, which each reset raises.
     private var currentTest: UInt64 = 0
@@ -104,6 +107,7 @@ actor Agent {
             task.cancel()
         }
         tasks = [:]
+        polls = [:]
         for entity in Array(readers.keys) + Array(consumers.keys) + Array(clients.keys) {
             do {
                 try await close(entity)
@@ -163,6 +167,7 @@ actor Agent {
             await consumer.shutdown()
         }
         if let client = clients.removeValue(forKey: entity) {
+            polls[entity] = nil
             await client.shutdown()
         }
     }

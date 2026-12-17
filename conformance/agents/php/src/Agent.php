@@ -23,6 +23,7 @@ namespace Iggy\Conformance;
 use Iggy\Client;
 use Iggy\Consumer;
 use Iggy\PartitionReader;
+use Iggy\PolledMessages;
 
 const PROTOCOL_VERSION = 1;
 
@@ -46,6 +47,8 @@ final class Agent
     private array $tasks = [];
     /** @var array<int, Call|Task> the running calls that answer a request, by its id */
     private array $waiting = [];
+    /** @var array<string, PolledMessages> the SDK result of the last poll_messages of each client, by its name */
+    private array $lastPolls = [];
     /** @var list<string> the chunks of a request whose end has not arrived */
     private array $partialLine = [];
 
@@ -196,7 +199,7 @@ final class Agent
         if ($method === 'next' || $method === 'poll_messages') {
             return $this->wait($id, $this->background($entity, $method, $arguments));
         }
-        $result = client_call($this->client($entity), $method, $arguments);
+        $result = client_call($this->client($entity), $method, $arguments, $this->lastPolls[$entity] ?? null);
         if ($result instanceof PartitionReader || $result instanceof Consumer) {
             $this->entities[$saveAs ?? throw new Failure("{$method} needs save_as")] = $result;
             $result = null;
@@ -235,7 +238,12 @@ final class Agent
     private function background(string $entity, string $method, array $arguments): Call
     {
         return match ($method) {
-            'poll_messages' => new BackgroundPoll(start_poll($this->client($entity), $arguments)),
+            'poll_messages' => new BackgroundPoll(
+                start_poll($this->client($entity), $arguments),
+                function (PolledMessages $polled) use ($entity): void {
+                    $this->lastPolls[$entity] = $polled;
+                },
+            ),
             'next' => $this->next($entity, ...$arguments),
             default => throw new Unsupported("the SDK blocks in {$method}, so it cannot run in the background"),
         };
@@ -322,6 +330,7 @@ final class Agent
         }
         $this->tasks = [];
         $this->waiting = [];
+        $this->lastPolls = [];
         // Readers and consumers use the connection of their client, so the clients close last.
         uasort($this->entities, static fn (object $left, object $right): int =>
             ($left instanceof Client) <=> ($right instanceof Client));
