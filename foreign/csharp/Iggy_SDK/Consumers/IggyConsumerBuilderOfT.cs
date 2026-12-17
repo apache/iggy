@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-using Apache.Iggy.Configuration;
-using Apache.Iggy.Factory;
 using Apache.Iggy.IggyClient;
 using Apache.Iggy.Kinds;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -89,18 +87,7 @@ public class IggyConsumerBuilder<T> : IggyConsumerBuilder
 
         if (Config.CreateIggyClient)
         {
-            IggyClient = IggyClientFactory.CreateClient(new IggyClientConfigurator
-            {
-                Protocol = Config.Protocol,
-                BaseAddress = Config.Address,
-                ReceiveBufferSize = Config.ReceiveBufferSize,
-                SendBufferSize = Config.SendBufferSize,
-                ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
-                HeartbeatInterval = Config.HeartbeatInterval,
-                AutoLoginSettings = AutoLogin(),
-                LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
-                MessageEncryptor = _encryptor
-            });
+            IggyClient = CreateClient();
         }
 
         if (Config is not IggyConsumerConfig<T> config)
@@ -117,6 +104,14 @@ public class IggyConsumerBuilder<T> : IggyConsumerBuilder
         }
 
         return consumer;
+    }
+
+    /// <summary>A geo consumer hands over raw messages, so it needs the builder without a type.</summary>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override IggyGeoConsumerBuilder WithShadows()
+    {
+        throw new NotSupportedException(
+            "A geo consumer hands over raw messages. Create it with IggyConsumerBuilder and deserialize the payload.");
     }
 
     /// <summary>

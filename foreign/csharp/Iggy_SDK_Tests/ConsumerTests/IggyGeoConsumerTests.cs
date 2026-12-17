@@ -1,0 +1,586 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+using System.Diagnostics.CodeAnalysis;
+using System.Collections.Concurrent;
+using Apache.Iggy.Consumers;
+using Apache.Iggy.Contracts;
+using Apache.Iggy.Exceptions;
+using Apache.Iggy.IggyClient;
+using Apache.Iggy.Kinds;
+using Apache.Iggy.Vsr;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+
+namespace Apache.Iggy.Tests.ConsumerTests;
+
+/// <summary>A geo consumer reads the topic in its cluster and the shadow topics that its searches find.</summary>
+public sealed class IggyGeoConsumerTests
+{
+    private static readonly TimeSpan Discovery = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan PromptLimit = TimeSpan.FromSeconds(10);
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task given_two_topics_with_messages_when_receiving_should_take_turns()
+    {
+        var catalog = new FakeCatalog { Local = new FakeLog(0, 0, 0), Shadows = { ["dc-b"] = new FakeLog(1, 1, 1) } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2 && catalog.Local.Holds == 1 && catalog.Shadows["dc-b"].Holds == 1);
+        // The topics hold their messages a moment before the consumer knows.
+        await Task.Delay(Discovery, Token);
+
+        var received = await ReceiveAsync(consumer, 6);
+
+        Assert.Equal(["local", "dc-b", "local", "dc-b", "local", "dc-b"], received.Select(m => m.Origin.ToString()));
+        Assert.All(received, message => Assert.Equal(message.Origin.IsShadow, message.PartitionId == 1));
+    }
+
+    [Theory]
+    [InlineData(GeoSources.LocalOnly, "local")]
+    [InlineData(GeoSources.ShadowsOnly, "dc-b")]
+    public async Task given_one_kind_of_source_when_reading_should_open_only_its_topics(GeoSources sources, string origin)
+    {
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = new FakeLog() } };
+        await using var consumer = await StartAsync(catalog, sources);
+
+        await UntilAsync(() => consumer.Origins.Count == 1);
+        await Task.Delay(Discovery * 3, Token);
+
+        Assert.Equal(origin, Assert.Single(consumer.Origins).ToString());
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, "dc-b")]
+    public async Task given_a_topic_that_is_no_geo_topic_of_this_cluster_when_starting_should_refuse_it(bool geo,
+        string? shadowOrigin)
+    {
+        var catalog = new FakeCatalog { IsGeo = geo, ShadowOrigin = shadowOrigin };
+        await using var consumer = Create(catalog);
+
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => consumer.InitAsync(Token));
+
+        Assert.Equal(VsrError.INVALID_CONFIGURATION, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task given_a_shadow_that_appears_and_goes_away_when_reading_should_follow_it()
+    {
+        var shadow = new FakeLog(1);
+        var catalog = new FakeCatalog();
+        await using var consumer = await StartAsync(catalog);
+
+        catalog.Shadows["dc-b"] = shadow;
+        var message = Assert.Single(await ReceiveAsync(consumer, 1));
+        Assert.Equal("dc-b", message.Origin.Name);
+
+        catalog.Shadows.TryRemove("dc-b", out _);
+        await UntilAsync(() => shadow.Shutdowns == 1);
+        Assert.True(Assert.Single(consumer.Origins).IsLocal);
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(
+            () => consumer.CommitAsync(message.Checkpoint, Token));
+        Assert.Equal(VsrError.INVALID_COMMAND, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task given_a_shadow_that_returns_when_its_old_consumer_still_leaves_should_join_after_it()
+    {
+        var old = new FakeLog { ShutdownRelease = new TaskCompletionSource() };
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = old } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+        catalog.Shadows.TryRemove("dc-b", out _);
+        await UntilAsync(() => consumer.Origins.Count == 1);
+
+        catalog.Shadows["dc-b"] = new FakeLog();
+        await Task.Delay(Discovery * 3, Token);
+        Assert.Equal(1, catalog.Opened);
+        old.ShutdownRelease.SetResult();
+
+        await UntilAsync(() => consumer.Origins.Count == 2);
+    }
+
+    [Fact]
+    public async Task given_an_error_that_stops_a_partition_when_receiving_should_end_the_loop_and_name_its_topic()
+    {
+        var shadow = new FakeLog(new ReadException(3, new InvalidOperationException("gone")) { StopsPartition = true }, 3u);
+        await using var consumer = await StartAsync(new FakeCatalog { Shadows = { ["dc-b"] = shadow } });
+
+        var error = await Assert.ThrowsAsync<GeoReadException>(() => ReceiveAsync(consumer, 1));
+        var message = Assert.Single(await ReceiveAsync(consumer, 1));
+
+        Assert.Equal("dc-b", error.Origin?.Name);
+        Assert.Equal("__shadow_dc-b_orders", error.Stream);
+        Assert.Equal(3u, error.ReadError?.PartitionId);
+        Assert.Equal(3u, message.PartitionId);
+    }
+
+    [Fact]
+    public async Task given_an_error_that_the_reader_retries_when_receiving_should_publish_it_and_read_on()
+    {
+        var catalog = new FakeCatalog { Local = new FakeLog(new ReadException(0, new InvalidOperationException("retried")), 0u) };
+        var errors = new ConcurrentQueue<GeoReadException>();
+        await using var consumer = await StartAsync(catalog, errors: errors);
+
+        Assert.Single(await ReceiveAsync(consumer, 1));
+
+        await UntilAsync(() => errors.Count == 1);
+        Assert.True(errors.Single().Origin?.IsLocal);
+    }
+
+    [Fact]
+    public async Task given_a_shadow_that_cannot_open_when_reading_should_report_it_once_and_try_again()
+    {
+        var catalog = new FakeCatalog
+        {
+            Shadows = { ["dc-b"] = new FakeLog(1) },
+            OpenError = new InvalidOperationException("refused")
+        };
+        var errors = new ConcurrentQueue<GeoReadException>();
+        await using var consumer = await StartAsync(catalog, errors: errors);
+        await UntilAsync(() => catalog.Opened >= 3);
+
+        catalog.OpenError = null;
+
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
+        Assert.Equal("dc-b", Assert.Single(errors).Origin?.Name);
+    }
+
+    [Fact]
+    public async Task given_a_listing_that_fails_when_searching_should_report_it_once_and_find_the_shadows_later()
+    {
+        var catalog = new FakeCatalog
+        {
+            Shadows = { ["dc-b"] = new FakeLog(1) },
+            ListError = new InvalidOperationException("refused")
+        };
+        var errors = new ConcurrentQueue<GeoReadException>();
+        await using var consumer = await StartAsync(catalog, errors: errors);
+        await Task.Delay(Discovery * 3, Token);
+
+        catalog.ListError = null;
+
+        Assert.Single(await ReceiveAsync(consumer, 1));
+        Assert.Null(Assert.Single(errors).Origin);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task given_a_shadow_whose_topic_is_gone_when_its_read_fails_should_drop_it_without_an_error(bool stops)
+    {
+        var shadow = new FakeLog();
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = shadow } };
+        var errors = new ConcurrentQueue<GeoReadException>();
+        await using var consumer = await StartAsync(catalog, errors: errors);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+
+        catalog.TopicGone = true;
+        shadow.Push(MissingTopic(stops));
+        await UntilAsync(() => consumer.Origins.Count == 1);
+
+        Assert.Empty(await ReceiveForAsync(consumer, Discovery * 3));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public async Task given_a_missing_error_when_the_shadow_still_holds_its_topic_should_report_it_and_read_on()
+    {
+        var shadow = new FakeLog(MissingTopic(true), 1u);
+        await using var consumer = await StartAsync(new FakeCatalog { Shadows = { ["dc-b"] = shadow } });
+
+        await Assert.ThrowsAsync<GeoReadException>(() => ReceiveAsync(consumer, 1));
+
+        Assert.Single(await ReceiveAsync(consumer, 1));
+    }
+
+    [Fact]
+    public async Task given_a_renamed_topic_when_searching_should_open_the_shadow_under_the_new_name()
+    {
+        var old = new FakeLog();
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = old } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+
+        catalog.Shadows["dc-b"] = new FakeLog(1);
+        catalog.Topic = "invoices";
+
+        Assert.Single(await ReceiveAsync(consumer, 1));
+        Assert.Equal(1, old.Shutdowns);
+    }
+
+    [Fact]
+    public async Task given_a_message_of_a_shadow_when_committing_should_use_the_topic_that_handed_it_over()
+    {
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = new FakeLog(1) } };
+        await using var consumer = await StartAsync(catalog);
+        await using var other = await StartAsync(new FakeCatalog());
+        var checkpoint = Assert.Single(await ReceiveAsync(consumer, 1)).Checkpoint;
+
+        await consumer.CommitAsync(checkpoint, Token);
+        consumer.Mark(checkpoint);
+
+        Assert.Equal((0, 2), (catalog.Local.Commits, catalog.Shadows["dc-b"].Commits));
+        Assert.Throws<IggyInvalidStatusCodeException>(() => other.Mark(checkpoint));
+    }
+
+    [Fact]
+    public async Task given_a_received_message_when_the_loop_advances_should_count_only_that_one()
+    {
+        var catalog = new FakeCatalog { Local = new FakeLog(0, 0) };
+        await using var consumer = await StartAsync(catalog);
+
+        await ReceiveAsync(consumer, 1);
+        Assert.Equal((1, 0), (catalog.Local.Handed, catalog.Local.Counted));
+        await ReceiveAsync(consumer, 1);
+
+        Assert.Equal((2, 1), (catalog.Local.Handed, catalog.Local.Counted));
+    }
+
+    [Fact]
+    public async Task given_a_seek_that_drops_held_messages_when_receiving_should_read_on()
+    {
+        var shadow = new FakeLog(1, 1);
+        await using var consumer = await StartAsync(new FakeCatalog { Shadows = { ["dc-b"] = shadow } });
+        var origin = Assert.Single(await ReceiveAsync(consumer, 1)).Origin;
+
+        await consumer.SeekAsync(origin, 1, PollingStrategy.Offset(0), Token);
+        var next = ReceiveAsync(consumer, 1);
+        await Task.Delay(Discovery, Token);
+        shadow.Push(1u);
+
+        Assert.Single(await next);
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(
+            () => consumer.SeekAsync(GeoOrigin.Shadow("dc-x"), 1, PollingStrategy.Next(), Token));
+        Assert.Equal(VsrError.INVALID_COMMAND, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task given_topics_that_fail_to_shut_down_when_shutting_down_should_return_the_local_error_first()
+    {
+        var local = new FakeLog { ShutdownError = new InvalidOperationException("local failure") };
+        var shadow = new FakeLog { ShutdownError = new InvalidOperationException("shadow failure") };
+        var catalog = new FakeCatalog { Local = local, Shadows = { ["dc-b"] = shadow } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+        var receiving = ReceiveAsync(consumer, 1);
+
+        var error = await Assert.ThrowsAsync<GeoReadException>(() => consumer.ShutdownAsync(Token));
+
+        Assert.True(error.Origin?.IsLocal);
+        Assert.Same(error, await Assert.ThrowsAsync<GeoReadException>(() => consumer.ShutdownAsync(Token)));
+        Assert.Empty(await receiving);
+        Assert.Equal((1, 1, true), (local.Shutdowns, shadow.Shutdowns, catalog.Closed));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => consumer.InitAsync(Token));
+    }
+
+    [Fact]
+    public void given_a_configuration_that_names_no_group_when_building_should_refuse_it()
+    {
+        var client = Mock.Of<IIggyClient>();
+        IggyConsumerBuilder Builder(Consumer consumer)
+        {
+            return IggyConsumerBuilder.Create(client, Identifier.String("orders"), Identifier.String("payments"), consumer);
+        }
+
+        Assert.Throws<InvalidOperationException>(() => Builder(Consumer.New(1)).WithPartitions(0).WithShadows().Build());
+        Assert.Throws<InvalidOperationException>(
+            () => Builder(Consumer.Group(1)).WithConsumerGroup("", false).WithShadows().Build());
+        Assert.Throws<InvalidOperationException>(
+            () => Builder(Consumer.Group("billing")).WithShadows().WithDiscoveryInterval(TimeSpan.Zero).Build());
+        Assert.Throws<InvalidOperationException>(
+            () => Builder(Consumer.Group("billing")).WithShadows().WithSources((GeoSources)7).Build());
+        Assert.Equal("billing", Builder(Consumer.Group("billing")).WithShadows().Build().Name);
+    }
+
+    [Fact]
+    public async Task given_a_client_without_an_assignment_when_starting_should_refuse_it()
+    {
+        await using var consumer = IggyConsumerBuilder.Create(Mock.Of<IIggyClient>(), Identifier.String("orders"),
+            Identifier.String("payments"), Consumer.Group("billing")).WithShadows().Build();
+
+        await Assert.ThrowsAsync<FeatureUnavailableException>(() => consumer.InitAsync(Token));
+    }
+
+    private static ReadException MissingTopic(bool stops)
+    {
+        return new ReadException(0, VsrError.Exception(VsrError.TOPIC_NAME_NOT_FOUND, "missing")) { StopsPartition = stops };
+    }
+
+    private static IggyGeoConsumer Create(FakeCatalog catalog, GeoSources sources = GeoSources.Both)
+    {
+        return new IggyGeoConsumer("billing", sources, Discovery, catalog, NullLoggerFactory.Instance);
+    }
+
+    private static async Task<IggyGeoConsumer> StartAsync(FakeCatalog catalog, GeoSources sources = GeoSources.Both,
+        ConcurrentQueue<GeoReadException>? errors = null)
+    {
+        var consumer = Create(catalog, sources);
+        consumer.SubscribeToErrorEvents(args =>
+        {
+            errors?.Enqueue(args.Error);
+            return Task.CompletedTask;
+        });
+        await consumer.InitAsync(Token);
+        return consumer;
+    }
+
+    private static async Task<List<GeoReceivedMessage>> ReceiveAsync(IggyGeoConsumer consumer, int count)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(PromptLimit);
+        var messages = new List<GeoReceivedMessage>();
+        await foreach (var message in consumer.ReceiveAsync(timeout.Token))
+        {
+            messages.Add(message);
+            if (messages.Count == count)
+            {
+                break;
+            }
+        }
+
+        Assert.False(timeout.IsCancellationRequested, "The messages did not arrive in time.");
+        return messages;
+    }
+
+    private static async Task<List<GeoReceivedMessage>> ReceiveForAsync(IggyGeoConsumer consumer, TimeSpan time)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(time);
+        var messages = new List<GeoReceivedMessage>();
+        await foreach (var message in consumer.ReceiveAsync(timeout.Token))
+        {
+            messages.Add(message);
+        }
+
+        return messages;
+    }
+
+    private static async Task UntilAsync(Func<bool> condition)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(PromptLimit);
+        while (!condition())
+        {
+            await Task.Delay(1, timeout.Token);
+        }
+    }
+
+    /// <summary>The consumer of one topic: its items are partitions of messages, and errors.</summary>
+    private sealed class FakeLog : IGeoLogConsumer
+    {
+        private readonly SemaphoreSlim _arrived = new(0);
+        private readonly object _gate = new();
+        private readonly Queue<object> _items = new();
+
+        internal FakeLog(params object[] items)
+        {
+            foreach (var item in items)
+            {
+                Push(item is int partition ? (uint)partition : item);
+            }
+        }
+
+        internal int Commits { get; private set; }
+        internal int Counted { get; private set; }
+        internal int Handed { get; private set; }
+        internal int Holds { get; private set; }
+        internal int Shutdowns { get; private set; }
+        internal Exception? ShutdownError { get; init; }
+        internal TaskCompletionSource? ShutdownRelease { get; init; }
+
+        public async Task<bool> HoldAsync(CancellationToken token)
+        {
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (_items.TryPeek(out var item))
+                    {
+                        if (item is Exception error)
+                        {
+                            _items.Dequeue();
+                            throw error;
+                        }
+
+                        Holds++;
+                        return true;
+                    }
+                }
+
+                try
+                {
+                    await _arrived.WaitAsync(token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        public bool TryTakeHeld([NotNullWhen(true)] out ReceivedMessage? message)
+        {
+            message = null;
+            lock (_gate)
+            {
+                if (!_items.TryPeek(out var item) || item is not uint partition)
+                {
+                    return false;
+                }
+
+                _items.Dequeue();
+                Handed++;
+                message = new ReceivedMessage
+                {
+                    Message = null!,
+                    CurrentOffset = 0,
+                    PartitionId = partition,
+                    Checkpoint = new Checkpoint(partition, 0, default)
+                };
+                return true;
+            }
+        }
+
+        public void CountProcessed()
+        {
+            Counted = Handed;
+        }
+
+        public Task CommitAsync(Checkpoint checkpoint, CancellationToken token)
+        {
+            Commits++;
+            return Task.CompletedTask;
+        }
+
+        public void Mark(Checkpoint checkpoint)
+        {
+            Commits++;
+        }
+
+        /// <summary>Drops the messages, as a seek of the only partition of a topic does.</summary>
+        public Task SeekAsync(uint partitionId, PollingStrategy start, CancellationToken token)
+        {
+            lock (_gate)
+            {
+                _items.Clear();
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public async Task ShutdownAsync(CancellationToken token)
+        {
+            if (ShutdownRelease is not null)
+            {
+                await ShutdownRelease.Task;
+            }
+
+            Shutdowns++;
+            if (ShutdownError is not null)
+            {
+                throw ShutdownError;
+            }
+        }
+
+        internal void Push(object item)
+        {
+            lock (_gate)
+            {
+                _items.Enqueue(item);
+            }
+
+            _arrived.Release();
+        }
+    }
+
+    /// <summary>Serves the topic payments of the stream orders, and its shadows by the name of their origin.</summary>
+    private sealed class FakeCatalog : IGeoCatalog
+    {
+        private int _opened;
+
+        internal bool Closed { get; private set; }
+        internal bool IsGeo { get; init; } = true;
+        internal Exception? ListError { get; set; }
+        internal FakeLog Local { get; init; } = new();
+        internal int Opened => Volatile.Read(ref _opened);
+        internal Exception? OpenError { get; set; }
+        internal string? ShadowOrigin { get; init; }
+        internal ConcurrentDictionary<string, FakeLog> Shadows { get; } = new();
+        internal string Topic { get; set; } = "payments";
+        internal bool TopicGone { get; set; }
+
+        private GeoTopicNames Names => new("orders", Topic);
+
+        public Task ConnectAsync(CancellationToken token)
+        {
+            return Task.CompletedTask;
+        }
+
+        public Task<LocalGeoTopic> FindLocalAsync(CancellationToken token)
+        {
+            return Task.FromResult(new LocalGeoTopic(Names, ShadowOrigin, IsGeo));
+        }
+
+        public Task<IGeoLogConsumer> OpenLocalAsync(CancellationToken token)
+        {
+            return Task.FromResult<IGeoLogConsumer>(Local);
+        }
+
+        public Task<GeoTopicNames> FindNamesAsync(CancellationToken token)
+        {
+            return Task.FromResult(Names);
+        }
+
+        public Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token)
+        {
+            return ListError is { } error
+                ? Task.FromException<IReadOnlyList<ShadowStream>>(error)
+                : Task.FromResult<IReadOnlyList<ShadowStream>>(
+                [
+                    new ShadowStream("__shadow_dc-z_invoices", "dc-z"),
+                    .. Shadows.Keys.Select(origin => new ShadowStream(StreamOf(origin), origin))
+                ]);
+        }
+
+        public Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token)
+        {
+            return Task.FromResult(!TopicGone && Shadows.Keys.Any(origin => StreamOf(origin) == stream));
+        }
+
+        public Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic)
+        {
+            Interlocked.Increment(ref _opened);
+            return OpenError is { } error
+                ? Task.FromException<IGeoLogConsumer>(error)
+                : Task.FromResult<IGeoLogConsumer>(Shadows.Single(shadow => StreamOf(shadow.Key) == stream).Value);
+        }
+
+        public Task CloseAsync()
+        {
+            Closed = true;
+            return Task.CompletedTask;
+        }
+
+        private static string StreamOf(string origin)
+        {
+            return $"__shadow_{origin}_orders";
+        }
+    }
+}

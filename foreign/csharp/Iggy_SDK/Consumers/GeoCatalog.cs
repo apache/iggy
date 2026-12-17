@@ -1,0 +1,220 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+using System.Diagnostics.CodeAnalysis;
+using Apache.Iggy.Contracts;
+using Apache.Iggy.Enums;
+using Apache.Iggy.Exceptions;
+using Apache.Iggy.IggyClient;
+using Apache.Iggy.Kinds;
+using Apache.Iggy.Vsr;
+using Microsoft.Extensions.Logging;
+
+namespace Apache.Iggy.Consumers;
+
+/// <summary>What a geo consumer needs of the <see cref="IggyConsumer" /> of one topic.</summary>
+internal interface IGeoLogConsumer
+{
+    /// <summary>
+    ///     Waits until the consumer holds a message, and hands nothing over, so the message does not count. False once
+    ///     <paramref name="token" /> is canceled or the consumer shut down. Throws every read error.
+    /// </summary>
+    Task<bool> HoldAsync(CancellationToken token);
+
+    /// <summary>Hands over a held message without a wait. Never runs at the same time as <see cref="HoldAsync" />.</summary>
+    bool TryTakeHeld([NotNullWhen(true)] out ReceivedMessage? message);
+
+    void CountProcessed();
+    Task CommitAsync(Checkpoint checkpoint, CancellationToken token);
+    void Mark(Checkpoint checkpoint);
+    Task SeekAsync(uint partitionId, PollingStrategy start, CancellationToken token);
+    Task ShutdownAsync(CancellationToken token);
+}
+
+/// <summary>Finds and opens the topics of a geo consumer.</summary>
+internal interface IGeoCatalog
+{
+    Task ConnectAsync(CancellationToken token);
+    Task<LocalGeoTopic> FindLocalAsync(CancellationToken token);
+    Task<IGeoLogConsumer> OpenLocalAsync(CancellationToken token);
+
+    /// <summary>The current names of the stream and the topic.</summary>
+    Task<GeoTopicNames> FindNamesAsync(CancellationToken token);
+
+    /// <summary>Every shadow stream that the user may list.</summary>
+    Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token);
+
+    Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token);
+    Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic);
+    Task CloseAsync();
+}
+
+internal readonly record struct GeoTopicNames(string Stream, string Topic);
+
+internal readonly record struct ShadowStream(string Name, string Origin);
+
+/// <summary><paramref name="ShadowOrigin" /> is set when the stream is a shadow stream.</summary>
+internal readonly record struct LocalGeoTopic(GeoTopicNames Names, string? ShadowOrigin, bool IsGeo);
+
+internal sealed class ClientGeoCatalog(
+    IIggyClient client,
+    IggyConsumerConfig config,
+    string group,
+    ILoggerFactory loggerFactory) : IGeoCatalog
+{
+    private readonly ILogger<ClientGeoCatalog> _logger = loggerFactory.CreateLogger<ClientGeoCatalog>();
+    private bool _connected;
+
+    public async Task ConnectAsync(CancellationToken token)
+    {
+        if (client is not IConsumerGroupAssignmentProvider)
+        {
+            throw new FeatureUnavailableException();
+        }
+
+        await client.ConnectAsync(token);
+        if (!string.IsNullOrEmpty(config.Login) && !config.CreateIggyClient)
+        {
+            await client.LoginUserAsync(config.Login, config.Password, token);
+        }
+
+        _connected = true;
+    }
+
+    public async Task<LocalGeoTopic> FindLocalAsync(CancellationToken token)
+    {
+        var stream = await GetStreamAsync(token);
+        var topic = await GetTopicAsync(token);
+        return new LocalGeoTopic(new GeoTopicNames(stream.Name, topic.Name), stream.ShadowOrigin,
+            topic.TopicType == TopicType.Geo);
+    }
+
+    public Task<IGeoLogConsumer> OpenLocalAsync(CancellationToken token)
+    {
+        return OpenAsync(config.StreamId, config.TopicId, config.CreateConsumerGroupIfNotExists, token);
+    }
+
+    public async Task<GeoTopicNames> FindNamesAsync(CancellationToken token)
+    {
+        var stream = config.StreamId.Kind == IdKind.String
+            ? config.StreamId.GetString()
+            : (await GetStreamAsync(token)).Name;
+        var topic = config.TopicId.Kind == IdKind.String
+            ? config.TopicId.GetString()
+            : (await GetTopicAsync(token)).Name;
+        return new GeoTopicNames(stream, topic);
+    }
+
+    public async Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token)
+    {
+        var shadows = new List<ShadowStream>();
+        PageCursor? cursor = null;
+        do
+        {
+            var page = await client.GetStreamsPageAsync(new NamedPageQuery
+            {
+                Page = new PageQuery { Limit = PageQuery.MAX_LIMIT, Cursor = cursor },
+                Name = IggyGeoConsumer.SHADOW_STREAM_PREFIX
+            }, token);
+            foreach (var stream in page.Items)
+            {
+                if (stream.ShadowOrigin is { } origin)
+                {
+                    shadows.Add(new ShadowStream(stream.Name, origin));
+                }
+            }
+
+            cursor = page.Next;
+        } while (cursor is not null);
+
+        return shadows;
+    }
+
+    public async Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token)
+    {
+        return await client.GetTopicByIdAsync(Identifier.String(stream), Identifier.String(topic), token) is not null;
+    }
+
+    /// <summary>
+    ///     An application cannot create the group before the shadow topic appears, so a missing one is created here.
+    ///     A cancel in the middle would leave a member that nobody owns, so nothing cancels it.
+    /// </summary>
+    public Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic)
+    {
+        return OpenAsync(Identifier.String(stream), Identifier.String(topic), true, CancellationToken.None);
+    }
+
+    public async Task CloseAsync()
+    {
+        if (!config.CreateIggyClient)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_connected)
+            {
+                await client.LogoutUserAsync();
+            }
+        }
+        catch (Exception error)
+        {
+            _logger.LogWarning(error, "The geo consumer could not log out its client.");
+        }
+
+        try
+        {
+            client.Dispose();
+        }
+        catch (Exception error)
+        {
+            _logger.LogWarning(error, "The geo consumer could not dispose its client.");
+        }
+    }
+
+    private async Task<IGeoLogConsumer> OpenAsync(Identifier stream, Identifier topic, bool createsGroup,
+        CancellationToken token)
+    {
+        var consumer = new IggyConsumer(client, new IggyConsumerConfig
+        {
+            StreamId = stream,
+            TopicId = topic,
+            Consumer = Consumer.Group(group),
+            ConsumerGroupName = group,
+            CreateConsumerGroupIfNotExists = createsGroup,
+            PollingStrategy = config.PollingStrategy,
+            PollOptions = config.PollOptions,
+            RetryInterval = config.RetryInterval
+        }, loggerFactory);
+        await consumer.InitAsync(token);
+        return consumer;
+    }
+
+    private async Task<StreamResponse> GetStreamAsync(CancellationToken token)
+    {
+        return await client.GetStreamByIdAsync(config.StreamId, token)
+               ?? throw VsrError.Exception(VsrError.STREAM_ID_NOT_FOUND, $"Stream {config.StreamId} was not found.");
+    }
+
+    private async Task<TopicResponse> GetTopicAsync(CancellationToken token)
+    {
+        return await client.GetTopicByIdAsync(config.StreamId, config.TopicId, token)
+               ?? throw VsrError.Exception(VsrError.TOPIC_ID_NOT_FOUND,
+                   $"Topic {config.TopicId} of stream {config.StreamId} was not found.");
+    }
+}

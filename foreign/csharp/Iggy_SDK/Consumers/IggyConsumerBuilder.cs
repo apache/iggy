@@ -245,6 +245,17 @@ public class IggyConsumerBuilder
 
 
     /// <summary>
+    ///     Reads a geo topic and its shadow topics as one consumer. The settings of this builder then apply to the
+    ///     reader of each topic. <see cref="WithConsumerGroup" /> decides only whether the group of the topic in this
+    ///     cluster is created: the consumer always creates a missing group on a shadow topic.
+    /// </summary>
+    /// <returns>A builder of an <see cref="IggyGeoConsumer" />, which takes the settings that only it has.</returns>
+    public virtual IggyGeoConsumerBuilder WithShadows()
+    {
+        return new IggyGeoConsumerBuilder(this);
+    }
+
+    /// <summary>
     ///     Builds and returns an instance of <see cref="IggyConsumer" /> configured with the specified options.
     /// </summary>
     /// <returns>An instance of <see cref="IggyConsumer" /> based on the current builder configuration.</returns>
@@ -255,18 +266,7 @@ public class IggyConsumerBuilder
 
         if (Config.CreateIggyClient)
         {
-            IggyClient = IggyClientFactory.CreateClient(new IggyClientConfigurator
-            {
-                Protocol = Config.Protocol,
-                BaseAddress = Config.Address,
-                ReceiveBufferSize = Config.ReceiveBufferSize,
-                SendBufferSize = Config.SendBufferSize,
-                ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
-                HeartbeatInterval = Config.HeartbeatInterval,
-                AutoLoginSettings = AutoLogin(),
-                LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
-                MessageEncryptor = _encryptor
-            });
+            IggyClient = CreateClient();
         }
 
         var loggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance;
@@ -278,6 +278,50 @@ public class IggyConsumerBuilder
         }
 
         return consumer;
+    }
+
+    internal IggyGeoConsumer BuildGeo(GeoSources sources, TimeSpan discoveryInterval,
+        Func<GeoConsumerErrorEventArgs, Task>? onError)
+    {
+        Validate();
+        if (Config.Consumer.Type != ConsumerType.ConsumerGroup)
+        {
+            throw new InvalidOperationException("Only a consumer group reads a geo topic with its shadow topics.");
+        }
+
+        var name = IggyConsumer.GroupName(Config);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new InvalidOperationException(
+                "A geo consumer joins a group of the same name on each topic, so its group needs a name.");
+        }
+
+        var loggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance;
+        var client = Config.CreateIggyClient ? CreateClient() : IggyClient!;
+        var consumer = new IggyGeoConsumer(name, sources, discoveryInterval,
+            new ClientGeoCatalog(client, Config, name, loggerFactory), loggerFactory);
+        if ((onError ?? OnPollingError) is { } handler)
+        {
+            consumer.SubscribeToErrorEvents(handler);
+        }
+
+        return consumer;
+    }
+
+    private protected IIggyClient CreateClient()
+    {
+        return IggyClientFactory.CreateClient(new IggyClientConfigurator
+        {
+            Protocol = Config.Protocol,
+            BaseAddress = Config.Address,
+            ReceiveBufferSize = Config.ReceiveBufferSize,
+            SendBufferSize = Config.SendBufferSize,
+            ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
+            HeartbeatInterval = Config.HeartbeatInterval,
+            AutoLoginSettings = AutoLogin(),
+            LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
+            MessageEncryptor = _encryptor
+        });
     }
 
     /// <summary>
