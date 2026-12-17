@@ -461,6 +461,7 @@ pub fn service_config(config: &TieredStorageConfig) -> TierServiceConfig {
         speculative_fetch: limits(jobs.speculative_fetches, Some(jobs.speculative_fetch_bytes)),
         delete: limits(jobs.deletes, None),
         housekeeping: limits(jobs.housekeeping, None),
+        peer_copy: limits(jobs.peer_copies, None),
         calls: StoreCallPolicy {
             request_timeout: config.request_timeout.get_duration(),
             progress_timeout,
@@ -736,6 +737,20 @@ mod tests {
         assert_eq!(
             service_config(&TieredStorageConfig::default()),
             TierServiceConfig::default()
+        );
+    }
+
+    #[test]
+    fn given_peer_copies_when_mapping_should_give_the_class_of_peer_copies_that_many_jobs() {
+        let mut config = TieredStorageConfig::default();
+        config.jobs.peer_copies = 32;
+
+        assert_eq!(
+            service_config(&config).peer_copy,
+            ClassLimits {
+                jobs: 32,
+                bytes: None
+            }
         );
     }
 

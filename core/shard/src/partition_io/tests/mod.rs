@@ -872,6 +872,8 @@ mod manifest_publishes;
 
 mod object_deletes;
 
+mod peer_copies;
+
 mod peer_manifest_follows;
 
 mod segment_uploads;

@@ -160,8 +160,9 @@ pub struct StoreWriter {
     pub layout: Option<KeyLayout>,
     /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
-    /// The node's applied frontier, which refuses each put, delete and
-    /// sweep of uploads while the store writes of this node are fenced.
+    /// The node's applied frontier, which refuses each put, copy inside the
+    /// store, delete and sweep of uploads while the store writes of this
+    /// node are fenced.
     /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
@@ -345,6 +346,50 @@ where
                 result => return result,
             }
         }
+    }
+
+    /// [`Self::retried`] that asks `admits` before each attempt, and ends
+    /// with its error.
+    async fn retried_admitted<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        target: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+        call: F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        let refused = Cell::new(false);
+        self.retried_unbounded_while(operation, target, &refused, || async {
+            admits().inspect_err(|_| refused.set(true))?;
+            self.bounded(operation, call()).await
+        })
+        .await
+    }
+
+    /// [`ObjectStore::get_range`] that asks `admits` before each attempt.
+    pub(crate) async fn get_range_admitted(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        self.retried_admitted("GET", key, admits, || {
+            self.provider.get_range(key, range.clone())
+        })
+        .await
+    }
+
+    /// [`ObjectStore::head`] that asks `admits` before each attempt.
+    pub(crate) async fn head_admitted(
+        &self,
+        key: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectMeta, ObjectStoreError> {
+        self.retried_admitted("HEAD", key, admits, || self.provider.head(key))
+            .await
     }
 
     /// One attempt at `call`, which fails as a transport error when it gets
@@ -835,6 +880,8 @@ where
         size: u64,
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
+        // The copy writes `to`, as a put does.
+        let _mutation = self.admit_mutation()?;
         let timeout = self
             .policy
             .request_timeout

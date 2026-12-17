@@ -63,7 +63,7 @@ mod peer_copies;
 pub use peer_copies::{
     CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
     PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
-    SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
+    SERVER_SIDE_COPY_RETRY, ServerSideCopy, StoredPeerCopy, removal_fence,
 };
 pub mod link_holds;
 pub mod link_pulls;
@@ -1895,6 +1895,9 @@ pub enum LifecycleFrame {
         /// The shadow partitions to run a copy pass on.
         targets: Vec<PeerCopyTarget>,
     },
+    /// A copy pass in flight read or stored a version of the copy manifest of
+    /// its shadow partition, which the partition may serve at once.
+    PeerCopyStored(StoredPeerCopy),
     /// The result of a pass that a [`Self::PeerCopyPass`] started, sent by
     /// the task that ran it.
     PeerCopyFinished(Box<FinishedPeerCopy>),
