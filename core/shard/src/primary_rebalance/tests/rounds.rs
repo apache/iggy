@@ -131,6 +131,7 @@ async fn given_a_peer_declining_primaries_when_it_goes_offline_should_restart_th
             peer.live_at = Some(now);
         }
         state.peers[usize::from(SOURCE)].ready_at = Some(now);
+        state.peers[usize::from(TARGET)].ready_at = None;
     }
     shard.bus.now.set(Some(now));
     shard.tick_primary_rebalance().await;
@@ -140,6 +141,7 @@ async fn given_a_peer_declining_primaries_when_it_goes_offline_should_restart_th
     {
         let mut state = shard.primary_rebalance.borrow_mut();
         assert!(!state.eligible[usize::from(TARGET)]);
+        assert!(!shard.failover_pending(&state, consensus, lost));
         let source = &mut state.peers[usize::from(SOURCE)];
         source.live_at = Some(lost);
         source.ready_at = Some(lost);
