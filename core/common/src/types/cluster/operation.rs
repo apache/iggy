@@ -683,7 +683,7 @@ pub enum ClusterOperationBlocker {
     /// Too few members of the named group are available for the step, or
     /// would be once the node stops.
     FailureBudget,
-    /// A move, create or delete holds the group, or the stop scan still needs to finish or receive a current report.
+    /// Another operation holds the group, or the stop scan needs time or a fresh report and names no node.
     GroupBusy,
     /// The metadata voters have not reached the set the operation needs.
     AwaitingMetadataMembership,
@@ -695,7 +695,7 @@ pub enum ClusterOperationBlocker {
     HistoryFull,
     /// The named node still leads partitions or the metadata group.
     PrimaryDuties,
-    /// The named voter is unavailable or its partition copy is out of sync.
+    /// The named voter is unavailable or its partition copy has not been confirmed in sync.
     UnavailableVoter,
     /// Stopping the node would leave the available members of the named group
     /// in one rack.

@@ -905,13 +905,16 @@ impl RestartExecutor for LocalRestartExecutor {
             .observe_cluster(accepted.lifetime, &plan.slots, &plan.source)
             .await
             .map_err(|error| unavailable(error.to_string()))?;
-        if current.slots != accepted.slots
+        if current.activation_level != accepted.activation_level
+            || current.pending_activation != accepted.pending_activation
+            || current.replica_auth != accepted.replica_auth
+            || current.slots != accepted.slots
             || current.groups != accepted.groups
             || current.committed_groups != accepted.committed_groups
             || !current.pending_operations.is_empty()
         {
             return Err(unavailable(
-                "membership, placement or readiness changed since assessment".into(),
+                "release, authentication, membership, placement or readiness changed since assessment".into(),
             ));
         }
         Ok(())
@@ -1494,6 +1497,7 @@ fn backup_capacity(
         }
         device = Some(current);
         volumes.push(VolumeCapacity {
+            filesystem: current,
             slots: BTreeSet::new(),
             volume: root.display().to_string(),
             available: fs2::available_space(root).map_err(|error| RestartError::Io {

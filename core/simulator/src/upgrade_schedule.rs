@@ -791,7 +791,7 @@ impl SoftwarePlan {
 
     fn eligibility(&self) -> Result<(), LinkRefusal> {
         for running in self.running.values() {
-            if let LinkVerdict::Incompatible(reason) = running.link(&self.target, |_| Vec::new()) {
+            if let LinkVerdict::Incompatible(reason) = running.link(&self.target) {
                 return Err(reason);
             }
         }

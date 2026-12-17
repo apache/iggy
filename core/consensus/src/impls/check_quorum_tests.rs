@@ -51,7 +51,7 @@ fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
 }
 
 #[test]
-fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum() {
+fn given_two_voters_when_a_backup_declines_handoff_should_keep_its_copy_confirmed() {
     let consensus = primary(2);
     for _ in 0..3 * WINDOW_TICKS {
         for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
@@ -68,6 +68,34 @@ fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum()
         }
         assert!(consensus.is_acting_primary());
     }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(0b11)
+    );
+}
+
+#[test]
+fn given_an_unavailable_copy_when_a_backup_replies_should_keep_quorum_without_confirming_it() {
+    let consensus = primary(2);
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry {
+                    flags: CommitReplyEntry::COPY_UNAVAILABLE,
+                    ..reply(1, timestamp_monotonic)
+                });
+            }
+        }
+        assert!(consensus.is_acting_primary());
+    }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
 }
 
 #[test]

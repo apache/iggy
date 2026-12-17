@@ -1005,34 +1005,34 @@ async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires the wire 17 edge.10 and edge.11 server builds"]
-async fn given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks()
+#[ignore = "requires the wire 18 edge.10 and edge.11 server builds"]
+async fn given_wire_18_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks()
 {
-    restart_three_voter_cluster(true, Some((10, 17))).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[serial_test::parallel]
-#[ignore = "requires wire 17 edge.4 and wire 18 edge.11 server builds"]
-async fn given_edge_4_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((4, 18))).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[serial_test::parallel]
-#[ignore = "requires wire 17 edge.10 and wire 18 edge.11 server builds"]
-async fn given_edge_10_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks() {
     restart_three_voter_cluster(true, Some((10, 18))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 17 edge.11 and wire 18 edge.11 server builds"]
-async fn given_edge_11_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((11, 18))).await;
+#[ignore = "requires wire 17 edge.4 and wire 19 edge.11 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_11_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 19))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.10 and wire 19 edge.11 server builds"]
+async fn given_edge_10_wire_18_when_restarting_on_edge_11_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((10, 19))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.11 and wire 19 edge.11 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_11_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 19))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1067,6 +1067,8 @@ impl RestartBuild {
             let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(identity["server"], release);
             assert_eq!(identity["replica_wire_revision"], wire);
+            assert_eq!(identity["checkpoint_written"], 9);
+            assert_eq!(identity.get("snapshot_migration").is_some(), wire == 19);
             assert_eq!(
                 identity["protocol_maximum"],
                 if edge == 10 { 0x3005 } else { 0x3006 }
@@ -1117,7 +1119,7 @@ async fn restart_three_voter_cluster(preflight: bool, pair: Option<(u32, u32)>) 
     old_build.assert_distinct(&new_build);
     let pinned = pair.map(|(edge, wire)| {
         (
-            RestartBuild::pin("OLD", &old_build, edge, 17),
+            RestartBuild::pin("OLD", &old_build, edge, if edge == 4 { 17 } else { 18 }),
             RestartBuild::pin("NEW", &new_build, 11, wire),
         )
     });
@@ -1261,7 +1263,7 @@ pub(super) fn assert_storage_preflight(
     build: &ServerBuild,
     node: &integration::harness::ServerHandle,
     slot: usize,
-) {
+) -> String {
     let refused = build.storage_preflight(node, slot, &extra_static_voter());
     let diagnostic = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -1276,10 +1278,9 @@ pub(super) fn assert_storage_preflight(
         "replica {slot}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains(&format!("Replica {slot}, storage marker"))
-    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
 }
 
 #[cfg(target_os = "linux")]

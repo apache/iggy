@@ -18,22 +18,16 @@
 //! Rolls three real voters of the built server through every restart order under the supervisor.
 
 #![cfg(target_os = "linux")]
-#![expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "a test fails loudly on a missing binary or a broken assumption"
-)]
-
 use iggy::prelude::{
     Client, Consumer, Durability, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage,
     MessageClient, Partitioning, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
     StreamDetails, TcpClient, TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails,
     UserClient,
 };
+use integration::harness::{ClusterPortReserver, IpAddrKind, TestServerConfig, cargo_bin_path};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -72,7 +66,7 @@ const TEXT_BUSY: i32 = 26;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service() {
-    let server = server_executable();
+    let server = cargo_bin_path("iggy-server").expect("prebuilt server");
     let mut cluster = Cluster::start(&server).await;
     let target = selected(&server);
     let journal = cluster.root.path().join("journal");
@@ -154,7 +148,7 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_any_stop() {
-    let server = server_executable();
+    let server = cargo_bin_path("iggy-server").expect("prebuilt server");
     let mut cluster = Cluster::start(&server).await;
     let historical = historical_identities()
         .expect("catalog")
@@ -206,6 +200,7 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
 /// Three supervised voters on their own disks.
 struct Cluster {
     _reaper: Reaper,
+    _ports: ClusterPortReserver,
     root: TempDir,
     clients: BTreeMap<NodeSlot, String>,
     control: SdkClusterControl,
@@ -221,7 +216,22 @@ struct Reaper {
 impl Cluster {
     async fn start(server: &Path) -> Self {
         let root = TempDir::new().expect("cluster root");
-        let addresses = reserve_addresses();
+        let config = TestServerConfig::builder()
+            .quic_enabled(false)
+            .websocket_enabled(false)
+            .http_enabled(true)
+            .build();
+        let ports = ClusterPortReserver::reserve(usize::from(VOTERS), IpAddrKind::V4, &config)
+            .expect("cluster ports");
+        let addresses: Vec<_> = ports
+            .all_addresses()
+            .into_iter()
+            .map(|node| NodeAddresses {
+                tcp: node.tcp.expect("TCP"),
+                replica: node.tcp_replica.expect("replica"),
+                http: node.http.expect("HTTP"),
+            })
+            .collect();
         let launches: Vec<SlotLaunch> = (0..VOTERS)
             .map(|slot| launch(root.path(), &addresses, slot, server))
             .collect();
@@ -248,6 +258,7 @@ impl Cluster {
         let supervisor = Supervisor::new(launches.clone()).expect("supervisor");
         let mut cluster = Self {
             _reaper: Reaper { launches },
+            _ports: ports,
             root,
             clients,
             control,
@@ -319,26 +330,6 @@ struct NodeAddresses {
     tcp: SocketAddr,
     replica: SocketAddr,
     http: SocketAddr,
-}
-
-/// Free loopback ports, held together until every one is chosen.
-fn reserve_addresses() -> Vec<NodeAddresses> {
-    let listeners: Vec<TcpListener> = (0..usize::from(VOTERS) * 3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("free port"))
-        .collect();
-    let ports: Vec<SocketAddr> = listeners
-        .iter()
-        .map(|listener| listener.local_addr().expect("port"))
-        .collect();
-    drop(listeners);
-    ports
-        .chunks(3)
-        .map(|chunk| NodeAddresses {
-            tcp: chunk[0],
-            replica: chunk[1],
-            http: chunk[2],
-        })
-        .collect()
 }
 
 /// The launch of `slot` with the cluster roster the integration harness builds.
@@ -582,7 +573,7 @@ async fn expect_messages(cluster: &Cluster, rounds: u32) {
 /// An executable that reports `identity` as its build.
 fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
     let reported = ReportedIdentity {
-        format: 1,
+        format: 2,
         server: identity.key.server.to_string(),
         replica_wire_revision: identity.key.wire.0,
         protocol_minimum: identity.protocol.minimum,
@@ -592,6 +583,10 @@ fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
         snapshot_written: identity.snapshots.written,
         snapshot_activated: identity.snapshots.activated,
         snapshot_migration: identity.snapshots.migration,
+        checkpoint_min_readable: identity.checkpoints.min_readable,
+        checkpoint_written: identity.checkpoints.written,
+        checkpoint_activated: identity.checkpoints.activated,
+        compatible_releases: identity.compatible_releases.clone(),
         activation_level: identity.activation_level.0,
         client_table_magic: identity.client_table_magic.clone(),
         state_manifest_magic: identity.state_manifest_magic.clone(),
@@ -603,23 +598,4 @@ fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
     fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{line}'\n")).expect("script");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
     path
-}
-
-/// The server the workspace built next to this test, as the integration harness finds it.
-fn server_executable() -> PathBuf {
-    if let Some(path) = env::var_os("CARGO_BIN_EXE_iggy-server") {
-        return PathBuf::from(path);
-    }
-    let file_name = format!("iggy-server{}", env::consts::EXE_SUFFIX);
-    let test_binary = env::current_exe().expect("test executable path");
-    test_binary
-        .ancestors()
-        .map(|directory| directory.join(&file_name))
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "no {file_name} next to {}, run cargo build --bin iggy-server first",
-                test_binary.display()
-            )
-        })
 }

@@ -18,6 +18,7 @@
 //! Assess, roll, restart, restore, resume and cancel an in-place upgrade of one supervised Apache Iggy deployment.
 
 use clap::{Args, Parser, Subcommand};
+use iggy_binary_protocol::REPLICA_WIRE_REVISION;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +26,7 @@ use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::time::Duration;
 use strum::IntoEnumIterator;
 use tracing_subscriber::layer::SubscriberExt;
@@ -34,8 +36,10 @@ use upgrade::assessment::{
     Assessment, AssessmentError, AssessmentRequest, Blocker, BlockerKind, BlockerOwner,
     ControlProof, NextAction, Supervision, assess,
 };
-use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
-use upgrade::cluster_control::{ClusterControl, ControlError, SdkClusterControl};
+use upgrade::catalog::{
+    CANDIDATE_SERVER_RELEASE, candidate_identity, compiled_matrix, historical_identities,
+};
+use upgrade::cluster_control::{ClusterControl, ControlError, ControlFailure, SdkClusterControl};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{
@@ -60,6 +64,13 @@ use upgrade::supervisor::{
     LocalExecutor, SelectedExecutable, Supervisor, SupervisorError, digest_file,
 };
 
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} (server {CANDIDATE_SERVER_RELEASE}, replica wire revision {REPLICA_WIRE_REVISION})",
+        env!("CARGO_PKG_VERSION")
+    )
+});
+
 const REFUSED: u8 = 4;
 const HALTED: u8 = 3;
 const DEFAULT_GROWTH_ALLOWANCE: u64 = 1 << 30;
@@ -67,8 +78,8 @@ const DEFAULT_GROWTH_ALLOWANCE: u64 = 1 << 30;
 #[derive(Debug, Parser)]
 #[command(
     name = "iggy-upgrade",
-    version,
-    about,
+    version = VERSION.as_str(),
+    about = "Assess and supervise Apache Iggy upgrades on Linux",
     after_help = "Exit codes: 0 success, 1 failure, 2 usage, 3 halted, 4 refused or cancelled execution."
 )]
 struct Cli {
@@ -431,10 +442,10 @@ async fn assess_target(
                 print(&format!("Assessment digest {digest} was journaled."))?;
             }
         }
-        Err(JournalError::Locked(_)) if arguments.json => {
+        Err(JournalError::Locked { .. }) if arguments.json => {
             eprintln!("The journal is locked. Assessment digest {digest} was not recorded.");
         }
-        Err(JournalError::Locked(_)) => print(&format!(
+        Err(JournalError::Locked { .. }) => print(&format!(
             "Assessment digest {digest}. A running plan holds the journal, so it was not journaled."
         ))?,
         Err(error) => return Err(error.into()),
@@ -811,6 +822,9 @@ fn migration_exit(outcome: Terminal) -> ExitCode {
 }
 
 fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCode, CommandError> {
+    if !arguments.json && arguments.json_version.is_none() {
+        print(&format!("Journal {}", deployment.journal.display()))?;
+    }
     let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
     let rolling = state.open_plan().or_else(|| state.latest_plan());
     let restarts = ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?;
@@ -940,7 +954,7 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     {
         let (_lock, _report) = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
             Ok(journal) => journal,
-            Err(JournalError::Locked(_)) => {
+            Err(JournalError::Locked { .. }) => {
                 print("A coordinated controller is active. Stop it and use restart --cancel.")?;
                 return Ok(ExitCode::from(REFUSED));
             }
@@ -952,7 +966,7 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     }
     let journal = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
         Ok((journal, _)) => journal,
-        Err(JournalError::Locked(directory)) => {
+        Err(JournalError::Locked { directory, .. }) => {
             let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
             let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
             let marker = cancel_marker(plan);
@@ -1049,16 +1063,11 @@ async fn assessed(
             kind: BlockerKind::ArtifactDrift,
             owner: BlockerOwner::Operator,
             subject: error.to_string(),
-            next_action: NextAction::UnifySource,
+            next_action: NextAction::ChooseAnotherRoute,
         });
     }
     for (slot, error) in &survey.missing_evidence {
-        assessment.blockers.push(Blocker {
-            kind: BlockerKind::NoExclusiveControl,
-            owner: BlockerOwner::Operator,
-            subject: format!("{slot} ({error})"),
-            next_action: NextAction::AcquireControl,
-        });
+        assessment.blockers.push(evidence_blocker(*slot, error));
     }
     Ok(Assessed {
         survey,
@@ -1274,6 +1283,23 @@ fn coordinated_report(
     }
 }
 
+fn evidence_blocker(slot: NodeSlot, error: &ControlError) -> Blocker {
+    let (kind, next_action) = if matches!(
+        error,
+        ControlError::Evidence(ControlFailure::Supervisor(..))
+    ) {
+        (BlockerKind::NoExclusiveControl, NextAction::AcquireControl)
+    } else {
+        (BlockerKind::IncompleteObservation, NextAction::ObserveAgain)
+    };
+    Blocker {
+        kind,
+        owner: BlockerOwner::Operator,
+        subject: format!("{slot} ({error})"),
+        next_action,
+    }
+}
+
 fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandError> {
     match progress {
         RollProgress::Completed => {
@@ -1339,10 +1365,78 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use upgrade::ids::Digest;
+    use upgrade::journal::{Absent, PlanPayload};
 
-    #[test]
-    fn given_a_cancelled_migration_when_resuming_should_exit_refused() {
-        assert_eq!(migration_exit(Terminal::Cancelled), ExitCode::from(REFUSED));
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct MigrationFixture(serde_json::Value);
+
+    impl PlanPayload for MigrationFixture {
+        type Effect = Absent;
+        type Selection = Absent;
+    }
+
+    #[tokio::test]
+    async fn given_a_pending_migration_cancellation_when_resuming_should_close_it_and_exit_refused()
+    {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("source.toml");
+        let source = format!(
+            r#"journal="{0}/journal"
+restart_policies_disabled=true
+[cluster]
+username="iggy"
+activation_level=2
+password={{source="environment",variable="TEST_MIGRATION"}}
+[[slots]]
+slot=0
+executable="{0}/server"
+data_directory="{0}/data"
+log_file="{0}/log"
+tcp="127.0.0.1:8090"
+http="http://127.0.0.1:3000"
+"#,
+            root.display()
+        );
+        fs::write(&path, &source).unwrap();
+        let deployment = Deployment::load(&path).unwrap();
+        let digest = Digest::of(source.as_bytes());
+        let plan = MigrationFixture(serde_json::json!({
+            "id": "01".repeat(16),
+            "verification_key": digest,
+            "source": {"uid": 1, "epoch": 1, "voters": {"0": 1}},
+            "target": {"uid": 2, "epoch": 1, "voters": {"0": 2}},
+            "target_journal": root.join("destination"),
+            "keys": {"0": digest},
+            "config": root.join("migration.toml"),
+            "inputs": digest,
+            "source_input": digest,
+            "window": 0
+        }));
+        let (mut journal, _) = ControlJournal::open(&deployment.journal.join("migration")).unwrap();
+        let generation = journal.accept_plan(digest, plan).unwrap();
+        let _sequence = journal
+            .append(JournalEntry::CancelRequested { generation })
+            .unwrap();
+        drop(journal);
+
+        let command = |command| Cli {
+            command,
+            deployment: path.clone(),
+        };
+        assert!(migrate::pending(&deployment).unwrap());
+        assert_eq!(
+            run(command(Command::Status(StatusArguments::default())))
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(migrate::pending(&deployment).unwrap());
+        assert_eq!(
+            run(command(Command::Resume)).await.unwrap(),
+            ExitCode::from(REFUSED)
+        );
+        assert!(!migrate::pending(&deployment).unwrap());
         assert_eq!(migration_exit(Terminal::Completed), ExitCode::SUCCESS);
     }
 
@@ -1560,5 +1654,37 @@ mod restart_tests {
         };
         let (_, backup, rehearsal) = arguments.paths().unwrap();
         assert!(backup.is_absolute() && rehearsal.is_absolute());
+    }
+}
+
+#[cfg(test)]
+mod assessment_tests {
+    use super::*;
+
+    #[test]
+    fn given_missing_evidence_when_reporting_should_distinguish_lease_and_endpoint_failures() {
+        let slot = NodeSlot(2);
+        let lost = ControlError::Evidence(ControlFailure::Supervisor(slot, "lease".into()));
+        let lease_blocker = evidence_blocker(slot, &lost);
+        assert_eq!(lease_blocker.kind, BlockerKind::NoExclusiveControl);
+        assert_eq!(lease_blocker.next_action, NextAction::AcquireControl);
+        for failure in [
+            ControlFailure::MissingGauge(slot, "partitions_awaiting_load"),
+            ControlFailure::WrongProcess(slot, 3, 4),
+            ControlFailure::Http(Some(404), "metrics".into()),
+        ] {
+            let blocker = evidence_blocker(slot, &ControlError::Evidence(failure));
+            assert_eq!(blocker.kind, BlockerKind::IncompleteObservation);
+            assert_eq!(blocker.next_action, NextAction::ObserveAgain);
+        }
+    }
+
+    #[test]
+    fn given_version_when_requested_should_identify_the_server_and_wire_revision() {
+        let output = Cli::try_parse_from(["iggy-upgrade", "--version"])
+            .unwrap_err()
+            .to_string();
+        assert!(output.contains(CANDIDATE_SERVER_RELEASE));
+        assert!(output.contains(&format!("replica wire revision {REPLICA_WIRE_REVISION}")));
     }
 }

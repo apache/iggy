@@ -24,8 +24,13 @@ use iggy_binary_protocol::requests::cluster::{
     ManageClusterResolvedRequest, ReportClusterTransitionRequest, WireClusterAction,
     WireImportStep, WirePlacementStep,
 };
-use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
+};
+use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
+};
 use iggy_binary_protocol::{WireDecode, WireError, WireIdentifier};
 use journal::prepare_journal::PrepareJournal;
 use server_common::sharding::IggyNamespace;
@@ -38,6 +43,7 @@ pub struct UnprovenAssignments {
     namespaces: BTreeMap<IggyNamespace, u64>,
     transitions: Vec<MoveHint>,
     creates: Vec<Creation>,
+    deletes: Vec<(u64, WireIdentifier)>,
     unresolved: Vec<u64>,
 }
 
@@ -103,13 +109,22 @@ impl UnprovenAssignments {
     /// No earlier tentative create advances a slab or partition counter.
     #[must_use]
     pub fn local(mut self, state: &StreamsInner) -> (BTreeMap<IggyNamespace, u64>, Vec<u64>) {
+        // A delete may free a topic slot or shorten the partition tail before a later create.
+        let mut first_delete = BTreeMap::new();
+        for (op, stream) in self.deletes {
+            if let Some(stream) = state.resolve_stream_id(&stream) {
+                let _first = first_delete.entry(stream).or_insert(op);
+            }
+        }
         let mut assigned = BTreeSet::new();
         for hint in self.creates {
             let Some((stream, topic, first)) = hint.scope.base(state) else {
                 self.unresolved.push(hint.op);
                 continue;
             };
-            if !assigned.insert((stream, topic, first)) {
+            if first_delete.get(&stream).is_some_and(|&op| op < hint.op)
+                || !assigned.insert((stream, topic, first))
+            {
                 if !hint.partitions.is_empty() {
                     self.unresolved.push(hint.op);
                 }
@@ -172,6 +187,9 @@ impl UnprovenAssignments {
                     header.operation,
                     Operation::CreateTopicWithAssignments
                         | Operation::CreatePartitionsWithAssignments
+                        | Operation::DeleteStream
+                        | Operation::DeleteTopic
+                        | Operation::DeletePartitions
                         | Operation::ShadowTopic
                         | Operation::ManageClusterResolved
                         | Operation::ReportClusterTransition
@@ -209,31 +227,17 @@ impl UnprovenAssignments {
                 },
                 &create.partitions,
             );
+        } else if header.operation == Operation::DeleteStream {
+            self.deletes
+                .push((op, DeleteStreamRequest::decode_from(body)?.stream_id));
+        } else if header.operation == Operation::DeleteTopic {
+            self.deletes
+                .push((op, DeleteTopicRequest::decode_from(body)?.stream_id));
+        } else if header.operation == Operation::DeletePartitions {
+            self.deletes
+                .push((op, DeletePartitionsRequest::decode_from(body)?.stream_id));
         } else if header.operation == Operation::ShadowTopic {
-            let shadow = ShadowTopicRequest::decode_from(body)?;
-            if let ShadowTopicRequest::AdoptTopic { target, create, .. }
-            | ShadowTopicRequest::RestoreTopic { target, create, .. } = shadow
-            {
-                self.created(
-                    op,
-                    Scope::Fixed {
-                        stream: target.stream_id as usize,
-                        topic: target.topic_id as usize,
-                    },
-                    &create.partitions,
-                );
-            } else if let ShadowTopicRequest::AddPartitions { target, create, .. }
-            | ShadowTopicRequest::RestorePartitions { target, create, .. } = shadow
-            {
-                self.created(
-                    op,
-                    Scope::Grow {
-                        stream: WireIdentifier::numeric(target.stream_id),
-                        topic: WireIdentifier::numeric(target.topic_id),
-                    },
-                    &create.partitions,
-                );
-            }
+            self.shadow(op, ShadowTopicRequest::decode_from(body)?);
         } else if header.operation == Operation::ManageClusterResolved {
             let resolved = ManageClusterResolvedRequest::decode_from(body)?;
             self.management(op, &resolved.request.action);
@@ -278,6 +282,37 @@ impl UnprovenAssignments {
             }
         }
         Ok(())
+    }
+
+    fn shadow(&mut self, op: u64, shadow: ShadowTopicRequest) {
+        if let ShadowTopicRequest::RemoveTopic { target } = shadow {
+            self.deletes
+                .push((op, WireIdentifier::numeric(target.stream_id)));
+        } else if let ShadowTopicRequest::RemoveStream { stream_id, .. } = shadow {
+            self.deletes.push((op, WireIdentifier::numeric(stream_id)));
+        } else if let ShadowTopicRequest::AdoptTopic { target, create, .. }
+        | ShadowTopicRequest::RestoreTopic { target, create, .. } = shadow
+        {
+            self.created(
+                op,
+                Scope::Fixed {
+                    stream: target.stream_id as usize,
+                    topic: target.topic_id as usize,
+                },
+                &create.partitions,
+            );
+        } else if let ShadowTopicRequest::AddPartitions { target, create, .. }
+        | ShadowTopicRequest::RestorePartitions { target, create, .. } = shadow
+        {
+            self.created(
+                op,
+                Scope::Grow {
+                    stream: WireIdentifier::numeric(target.stream_id),
+                    topic: WireIdentifier::numeric(target.topic_id),
+                },
+                &create.partitions,
+            );
+        }
     }
 
     fn management(&mut self, op: u64, action: &WireClusterAction) {
@@ -331,9 +366,74 @@ impl UnprovenAssignments {
 mod tests {
     use super::*;
     use crate::stm::stream::Streams;
+    use iggy_binary_protocol::WireEncode;
     use iggy_binary_protocol::requests::cluster::{WireImportCatalog, WireImportTopic};
     use iggy_binary_protocol::requests::topics::CreateTopicRequest;
     use iggy_binary_protocol::{WireName, WireOptions};
+
+    #[test]
+    fn given_unproven_deletes_when_resolving_creates_should_skip_reused_slots_in_the_same_stream() {
+        let streams = Streams::default();
+        streams.seed_namespace(IggyNamespace::new(1, 2, 4), 99, 0);
+        streams.seed_namespace(IggyNamespace::new(2, 2, 4), 100, 0);
+        let assignment = CreatedPartitionAssignment {
+            partition_id: 0,
+            consensus_group_id: 700,
+            initial_view: 0,
+            members: vec![0],
+        };
+        let mut hints = UnprovenAssignments::default();
+        let topic = |stream| Scope::New {
+            stream: WireIdentifier::numeric(stream),
+        };
+        let growth = |stream| Scope::Grow {
+            stream: WireIdentifier::numeric(stream),
+            topic: WireIdentifier::numeric(2),
+        };
+        hints.created(1, growth(1), std::slice::from_ref(&assignment));
+        hints
+            .record(
+                &PrepareHeader {
+                    op: 2,
+                    operation: Operation::DeleteTopic,
+                    ..Default::default()
+                },
+                &DeleteTopicRequest {
+                    stream_id: WireIdentifier::numeric(1),
+                    topic_id: WireIdentifier::numeric(0),
+                }
+                .to_bytes(),
+            )
+            .unwrap();
+        hints.created(3, topic(1), std::slice::from_ref(&assignment));
+        hints.created(4, topic(2), std::slice::from_ref(&assignment));
+        hints
+            .record(
+                &PrepareHeader {
+                    op: 5,
+                    operation: Operation::DeletePartitions,
+                    ..Default::default()
+                },
+                &DeletePartitionsRequest {
+                    stream_id: WireIdentifier::numeric(2),
+                    topic_id: WireIdentifier::numeric(2),
+                    partitions_count: 1,
+                }
+                .to_bytes(),
+            )
+            .unwrap();
+        hints.created(6, growth(2), &[assignment]);
+        let (namespaces, unresolved) = streams.read(|inner| hints.local(inner));
+        assert_eq!(unresolved, [3, 6]);
+        assert_eq!(
+            namespaces,
+            BTreeMap::from([
+                (IggyNamespace::new(1, 2, 5), 1),
+                (IggyNamespace::new(2, 3, 0), 4)
+            ])
+        );
+    }
+
     #[test]
     fn given_an_unproven_import_topic_when_inspecting_should_keep_its_explicit_namespace() {
         let mut hints = UnprovenAssignments::default();
