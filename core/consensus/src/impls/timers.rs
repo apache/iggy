@@ -1002,13 +1002,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// The tick of [`Self::tick_clock`] at which a tick next has timer work,
     /// provided no frame and no request reaches the group before: the
-    /// earliest timeout deadline, `u64::MAX` when every timeout is stopped.
+    /// earliest timeout deadline, `u64::MAX` for learners or when every timeout is stopped.
     ///
     /// `None` while the next tick can have work that no timeout announces: a
     /// heartbeat that waits for its grid tick, an eager Commit, or an idle
     /// group whose `view` or `commit_min` moved.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<u64> {
+        if self.is_learner() {
+            return Some(u64::MAX);
+        }
         if self.heartbeat_due.get() || self.eager_commit.get() || self.idle_group_moved() {
             return None;
         }

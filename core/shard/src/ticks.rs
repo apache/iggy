@@ -990,8 +990,7 @@ where
                 "admitted partition heartbeat vote"
             );
         }
-        let waiting = (vote_held || history_fenced) && consensus.heartbeat_timed_out();
-        if waiting && !history_fenced {
+        if vote_held && !history_fenced && consensus.heartbeat_timed_out() {
             if inflight_full {
                 sweep.held_by_inflight += 1;
             } else {

@@ -607,6 +607,40 @@ fn learner_copy(
 }
 
 #[compio::test]
+async fn given_a_silent_primary_when_a_learner_waits_for_a_slot_should_sleep_past_its_heartbeat() {
+    const HEARTBEAT_TICKS: u64 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (owner, _sender) = receiver(&bus, &slots, 0, 1);
+    let partitions = owner.plane.partitions();
+    let held = partitions.try_transfer_slot(1).unwrap();
+    let namespace = IggyNamespace::new(0, 0, 3);
+    let mut learner = learner_copy(&bus, namespace);
+    let directory = tempfile::tempdir().unwrap();
+    mark_missing(&mut learner, directory.path()).await;
+    learner
+        .consensus()
+        .set_normal_heartbeat_ticks(HEARTBEAT_TICKS);
+    learner.consensus().init();
+    learner.consensus().advance_commit_max(1);
+    learner.schedule_transfer_rearm(0, 1);
+    let slot = partitions.insert(namespace, learner);
+    for _ in 0..=HEARTBEAT_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    assert!(partitions.sleeper(*slot, owner.ticks() + 1).is_some());
+    drop(held);
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(
+        partitions
+            .peek_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .is_some()
+    );
+}
+
+#[compio::test]
 async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
  {
     let bus = Rc::new(IggyMessageBus::new(0));
