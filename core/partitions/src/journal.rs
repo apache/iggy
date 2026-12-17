@@ -20,10 +20,12 @@ use compio::buf::{IntoInner, IoBuf};
 use compio::io::AsyncReadAtExt;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::IggyError;
 use journal::partition_journal::SegmentReference;
 use journal::{Journal, Storage};
 use server_common::{
     Message,
+    disk_io::{DataFile, DiskIo},
     iobuf::{Frozen, IOV_MAX, Owned},
     send_messages::{
         self, BatchRef, COMMAND_HEADER_SIZE, decode_prepare_batch, decode_prepare_batch_trusted,
@@ -42,15 +44,32 @@ use std::{
 use tracing::warn;
 
 use crate::log::SegmentedLog;
+use crate::placed_read::verify_whole;
 use crate::repair_memory::{
-    JournalBytes, RepairMemoryReservation, RepairRingBudget, RingCharge, RingTicket,
+    JournalBytes, RepairFloor, RepairMemoryReservation, RepairRingBudget, ReplayFloor, RingCharge,
+    RingTicket,
 };
+use crate::rewrite_share::RewriteShare;
 use crate::state_machine::{COMMANDS_RETAINED_BYTES_MAX, COMMANDS_RETAINED_MAX, StateMachineLog};
 use crate::{Fragment, PollFragments, PollQueryResult};
+
+mod floor;
+mod held;
+mod window;
+use window::PollWindow;
 
 const ZERO_LEN: usize = 0;
 const PREPARE_HEADER_SIZE: usize = std::mem::size_of::<PrepareHeader>();
 type JournalBuffer = Frozen<4096>;
+
+/// One partition's poll traffic since the last tick.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PollWindowMetrics {
+    /// Offset polls that started before the first in-memory batch.
+    pub below_floor: u64,
+    /// Bytes selected from the window, including continuations of disk reads.
+    pub served_bytes: u64,
+}
 
 /// Decoded `SendMessages` header fields: what a resident batch adds to the
 /// journal's offset and timestamp indexes and message totals, and what a flush
@@ -160,14 +179,26 @@ impl EvictedHeader {
     /// Whether the body of `next` lies right after this one in the same
     /// segment file.
     const fn followed_by(&self, next: &Self) -> bool {
-        let body_len = (self.header.size as usize).saturating_sub(PREPARE_HEADER_SIZE);
         self.body.segment_start == next.body.segment_start
-            && self.body.position + body_len as u64 == next.body.position
+            && self.body.position + self.body_len() as u64 == next.body.position
+    }
+
+    const fn body_len(&self) -> usize {
+        (self.header.size as usize).saturating_sub(PREPARE_HEADER_SIZE)
     }
 
     /// `prepare`, read back for this entry, if its body is the released one.
-    fn verified(&self, prepare: Owned<4096>) -> io::Result<JournalBuffer> {
-        let batch = decode_prepare_batch(prepare.as_slice()).map_err(|error| {
+    async fn verified(
+        &self,
+        prepare: Owned<4096>,
+        share: Option<&mut RewriteShare>,
+    ) -> io::Result<JournalBuffer> {
+        let batch = if share.is_some() {
+            decode_prepare_batch_trusted(prepare.as_slice())
+        } else {
+            decode_prepare_batch(prepare.as_slice())
+        }
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the body read back fails its checks: {error}"),
@@ -178,6 +209,17 @@ impl EvictedHeader {
                 io::ErrorKind::InvalidData,
                 "another batch sits at the evicted body position",
             ));
+        }
+        // The placed form is checked in full by both decoders.
+        if let Some(share) = share
+            && batch.placement.is_none()
+        {
+            let blob = &prepare.as_slice()[PREPARE_HEADER_SIZE + COMMAND_HEADER_SIZE..];
+            verify_whole(&batch.header, blob, share)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid repair checksum")
+                })?;
         }
         Ok(prepare.into())
     }
@@ -215,17 +257,32 @@ impl EvictedHeader {
 /// the pump can read the bodies while the log changes.
 #[derive(Debug)]
 pub struct ReleasedRead {
+    disk_io: DiskIo,
     released: Vec<EvictedHeader>,
     /// The log file of each segment by its start offset, `None` when the
     /// segment left the log.
     files: Vec<(u64, Option<String>)>,
 }
 
+thread_local! {
+    static DIRECT_REPAIR_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
 impl ReleasedRead {
+    /// Logical bytes read from local segments for repair on this shard since the last sample.
+    #[must_use]
+    pub fn take_direct_bytes() -> u64 {
+        DIRECT_REPAIR_BYTES.take()
+    }
+
     /// A read of `released`, with the log file that `log` names now for
     /// each segment that holds one of them.
     #[must_use]
-    pub fn new<J: Debug + Journal>(log: &SegmentedLog<J>, released: Vec<EvictedHeader>) -> Self {
+    pub fn new<J: Debug + Journal>(
+        log: &SegmentedLog<J>,
+        released: Vec<EvictedHeader>,
+        disk_io: DiskIo,
+    ) -> Self {
         let mut files: Vec<(u64, Option<String>)> = Vec::new();
         for evicted in &released {
             let segment = evicted.body.segment_start;
@@ -233,7 +290,11 @@ impl ReleasedRead {
                 files.push((segment, log.messages_path(segment)));
             }
         }
-        Self { released, files }
+        Self {
+            disk_io,
+            released,
+            files,
+        }
     }
 
     /// Reads the bodies back in op order. Bodies that lie back to back in one
@@ -261,7 +322,7 @@ impl ReleasedRead {
         &self,
         read: &mut VecDeque<(EvictedHeader, JournalBuffer)>,
     ) -> io::Result<()> {
-        let mut file: Option<(u64, compio::fs::File)> = None;
+        let mut file: Option<(u64, DataFile)> = None;
         let runs = self
             .released
             .chunk_by(EvictedHeader::followed_by)
@@ -283,9 +344,13 @@ impl ReleasedRead {
                             io::Error::new(io::ErrorKind::NotFound, "the segment left the log")
                         })?;
                     &slot
-                        .insert((segment, compio::fs::File::open(path).await?))
+                        .insert((segment, DataFile::open(path, self.disk_io).await?))
                         .1
                 }
+            };
+            let DataFile::Buffered(file) = file else {
+                Self::read_direct_run(file, first.body.position, run, read).await?;
+                continue;
             };
             // A vectored file read in compio fills only the initialized bytes of
             // each buffer, so the bodies start zeroed.
@@ -303,7 +368,7 @@ impl ReleasedRead {
                 .read_vectored_exact_at(buffers, first.body.position)
                 .await;
             for (evicted, body) in run.iter().zip(buffers) {
-                match evicted.verified(body.into_inner()) {
+                match evicted.verified(body.into_inner(), None).await {
                     Ok(prepare) => read.push_back((*evicted, prepare)),
                     // Only the released body itself passes the checks, and a
                     // failed read leaves zeros where it stopped, so after a failed
@@ -311,6 +376,42 @@ impl ReleasedRead {
                     Err(error) => return Err(result.err().unwrap_or(error)),
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn read_direct_run(
+        file: &DataFile,
+        position: u64,
+        run: &[EvictedHeader],
+        read: &mut VecDeque<(EvictedHeader, JournalBuffer)>,
+    ) -> io::Result<()> {
+        let length = run.iter().map(EvictedHeader::body_len).sum();
+        let extent = match file.read_range(position, length).await {
+            Ok(bytes) => bytes,
+            // A torn final body must not evict earlier, complete ops.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && run.len() > 1 => {
+                let available = file.length().await?.saturating_sub(position);
+                let prefix = usize::try_from(available).unwrap_or(usize::MAX).min(length);
+                file.read_range(position, prefix).await?
+            }
+            Err(error) => return Err(error),
+        };
+        let mut bytes = extent.as_slice();
+        let mut share = RewriteShare::unpaced();
+        DIRECT_REPAIR_BYTES.set(DIRECT_REPAIR_BYTES.get().saturating_add(bytes.len() as u64));
+        for evicted in run {
+            let (body, rest) = bytes
+                .split_at_checked(evicted.body_len())
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            let mut prepare = Owned::with_capacity(evicted.header.size as usize);
+            prepare.extend_from_slice(bytemuck::bytes_of(&evicted.header));
+            share.took(PREPARE_HEADER_SIZE);
+            share
+                .copy_in_strides(body, |piece| prepare.extend_from_slice(piece))
+                .await;
+            read.push_back((*evicted, evicted.verified(prepare, Some(&mut share)).await?));
+            bytes = rest;
         }
         Ok(())
     }
@@ -815,6 +916,9 @@ where
     /// [`EVICTED_RING_CAPACITY`]; requests older than the ring answer
     /// `RangeEvicted` honestly.
     evicted_ring: UnsafeCell<BTreeMap<u64, RingEntry>>,
+    disk_io: Cell<DiskIo>,
+    /// Only direct-mode partitions need an offset index after a flush.
+    poll_window: RefCell<Option<Box<PollWindow>>>,
     /// Running byte totals of the prepares held by `evicted_ring`.
     evicted_ring_bytes: Cell<RingBytes>,
     /// The ring's entries whose bodies the byte cap released to their
@@ -839,6 +943,8 @@ where
     /// This ring's share of the shard's repair ring budget, once the shard
     /// holds the partition. `repair_tail` holds it too.
     ring_charge: RefCell<Option<Rc<RingCharge>>>,
+    /// What a restart would need, updated by the direct WAL writer.
+    pub(crate) replay_floor: Option<Rc<Cell<ReplayFloor>>>,
     /// Resident entries that are not `SendMessages` (consumer offset stores
     /// and deletes). They carry no segment bytes, so the message-count and
     /// byte flush thresholds never see them, yet the flush is the only
@@ -997,6 +1103,18 @@ impl PartitionJournalMemStorage {
               borrowed shared"
 )]
 impl PartitionJournal<PartitionJournalMemStorage> {
+    pub(crate) const fn disk_io(&self) -> DiskIo {
+        self.disk_io.get()
+    }
+
+    pub(crate) fn set_disk_io(&self, mode: DiskIo) {
+        if self.disk_io.replace(mode) == mode {
+            return;
+        }
+        *self.poll_window.borrow_mut() = (mode == DiskIo::Direct).then(Box::default);
+        self.sync_ring_charge(false);
+    }
+
     /// Drop EVERYTHING this journal holds: resident entries, the
     /// op/offset/timestamp indexes, and the evicted repair ring.
     ///
@@ -1019,17 +1137,26 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.relief_through.set(0);
         self.commands.borrow_mut().clear();
         self.sync_ring_charge(false);
+        self.release_drained_floor();
     }
 
     /// Disable repair retention (single-replica groups: nobody to repair).
     pub fn set_repair_retention(&self, enabled: bool) {
-        self.repair_retention.set(enabled);
+        let previous = self.repair_retention.replace(enabled);
         if !enabled {
             self.clear_evicted();
+        } else if !previous {
+            if let Some(window) = self.poll_window.borrow_mut().as_mut() {
+                window.clear();
+            }
+            self.sync_ring_charge(false);
         }
     }
 
     fn clear_evicted(&self) {
+        if let Some(window) = self.poll_window.borrow_mut().as_mut() {
+            window.clear();
+        }
         self.repair_tail.borrow_mut().invalidate();
         unsafe { &mut *self.evicted_ring.get() }.clear();
         // `clear` keeps the capacity.
@@ -1075,11 +1202,31 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         &self,
         budget: Rc<RepairRingBudget>,
         namespace: IggyNamespace,
-    ) {
+    ) -> Result<(), IggyError> {
+        if self
+            .ring_charge
+            .borrow()
+            .as_ref()
+            .is_some_and(|charge| charge.belongs_to(&budget, namespace))
+        {
+            self.queue_ring_shed();
+            return Ok(());
+        }
         let charge = Rc::new(RingCharge::new(budget, namespace));
+        if !self.reserve_recovered_floor(&charge) {
+            warn!(
+                namespace_raw = namespace.inner(),
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                "deferring mount because the recovered repair floor exceeds the shard share of partition.journal_memory_node_bytes_max"
+            );
+            return Err(IggyError::TransientNotAccepted);
+        }
         self.repair_tail.borrow_mut().ring_charge = Some(Rc::clone(&charge));
         *self.ring_charge.borrow_mut() = Some(charge);
-        self.sync_ring_charge(self.ring_entries() > 1);
+        self.sync_ring_charge(self.has_sheddable_entries());
+        Ok(())
     }
 
     /// Queues the ring for the shard's shed after a pin on its entries ended.
@@ -1101,7 +1248,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// a ring that holds more than its newest entry for the shard.
     fn sync_ring_charge(&self, grew: bool) {
         if let Some(charge) = self.ring_charge.borrow().as_ref() {
-            charge.update(self.journal_bytes(), self.ring_floor_bytes(), grew);
+            charge.update(self.journal_bytes(), self.repair_floor().total(), grew);
         }
     }
 
@@ -1118,17 +1265,43 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     fn ring_charged_bytes(&self) -> usize {
         let headers = unsafe { &*self.evicted_headers.get() };
         charged_bytes(self.evicted_ring_bytes.get(), headers.capacity())
+            + self
+                .poll_window
+                .borrow()
+                .as_deref()
+                .map_or(0, PollWindow::charged_bytes)
+    }
+
+    fn prune_window(&self) {
+        if self.repair_retention.get()
+            && let Some(window) = self.poll_window.borrow_mut().as_mut()
+        {
+            let ring = unsafe { &*self.evicted_ring.get() };
+            let headers = unsafe { &*self.evicted_headers.get() };
+            window.prune(
+                ring.first_key_value().map(|(op, _)| *op),
+                headers.back().map(|entry| entry.header.op),
+            );
+        }
     }
 
     /// The part of the charge that no shed takes: the newest ring entry, and
     /// the command at the commit point.
-    fn ring_floor_bytes(&self) -> usize {
+    fn repair_floor(&self) -> RepairFloor {
         let ring = unsafe { &*self.evicted_ring.get() };
-        let newest = ring
-            .last_key_value()
-            .map_or(0, |(_, entry)| entry.memory_bytes());
+        let newest = ring.last_key_value().map_or(0, |(op, entry)| {
+            entry.memory_bytes()
+                + self
+                    .poll_window
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |window| window.newest_index_bytes(*op))
+        });
         let command = self.commands.borrow().bytes_at(self.relief_through.get());
-        newest.saturating_add(usize::try_from(command).unwrap_or(usize::MAX))
+        RepairFloor {
+            entry: newest,
+            command: usize::try_from(command).unwrap_or(usize::MAX),
+        }
     }
 
     /// A change to the journal that skips [`Self::sync_ring_charge`] leaves
@@ -1137,7 +1310,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     fn debug_assert_ring_charge(&self) {
         debug_assert!(
             self.ring_charge.borrow().as_ref().is_none_or(|charge| {
-                charge.charged() == (self.journal_bytes(), self.ring_floor_bytes())
+                charge.charged() == (self.journal_bytes(), self.repair_floor().total())
             }),
             "the journal changed without a charge sync"
         );
@@ -1215,30 +1388,43 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// `body` names the segment record of a message prepare that the WAL
     /// wrote there. With it, the entry can release its body once it is no
     /// longer the newest.
+    ///
+    /// # Errors
+    /// Refuses a checkpoint whose election evidence would exceed the shard budget.
     pub fn restore_checkpoint_prepare(
         &self,
         op: u64,
         prepare: JournalBuffer,
         body: Option<BodyPosition>,
-    ) {
-        self.mark_committed(op);
+    ) -> Result<(), IggyError> {
+        if !self.reserve_entry_floor(&prepare) {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if is_command(&prepare) {
             {
                 let mut commands = self.commands.borrow_mut();
                 commands.set_retained_from(op);
                 commands.insert(op, prepare);
             }
+            self.mark_committed(op);
             self.sync_ring_charge(false);
-            return;
+            return Ok(());
         }
         let ring = unsafe { &mut *self.evicted_ring.get() };
         debug_assert!(ring.is_empty() && unsafe { &*self.evicted_headers.get() }.is_empty());
         let entry = RingEntry { prepare, body };
+        if self.repair_retention.get()
+            && let Some(window) = self.poll_window.borrow_mut().as_mut()
+        {
+            let _: bool = window.index(op, &entry);
+        }
         let mut bytes = RingBytes::default();
         bytes.add(&entry);
         self.evicted_ring_bytes.set(bytes);
         let _: Option<RingEntry> = ring.insert(op, entry);
+        self.mark_committed(op);
         self.sync_ring_charge(false);
+        Ok(())
     }
 
     /// Release the oldest commands at or below `checkpoint_op` past the
@@ -1265,6 +1451,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         }
         drop(commands);
         self.sync_ring_charge(false);
+        self.release_drained_floor();
         over
     }
 
@@ -1281,6 +1468,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.relief.set(self.relief.get() + added);
         if added > 0 || self.commands_in(from..=op) > 0 {
             self.sync_ring_charge(false);
+            self.release_drained_floor();
         }
     }
 
@@ -1299,6 +1487,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         if released > 0 {
             self.held_run.set((0, 0));
             self.sync_ring_charge(false);
+            self.release_drained_floor();
         }
         released
     }
@@ -1615,6 +1804,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         }
         shrink_headers(headers);
         self.evicted_ring_bytes.set(bytes);
+        self.prune_window();
         self.sync_ring_charge(false);
     }
 
@@ -1622,11 +1812,18 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// are pure memory copies), so a partition borrow held across it cannot span
     /// a scheduler yield. The poll path uses this; the disk tier, which does
     /// await file IO, runs off the borrow on owned descriptors.
-    pub fn get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
+    pub fn get_sync(
+        &self,
+        query: &MessageLookup,
+        byte_budget: usize,
+    ) -> Option<(PollQueryResult<4096>, bool)> {
         let query = *query;
+        if self.disk_io() == DiskIo::Direct {
+            return self.get_window(query, byte_budget);
+        }
         let start_op = self.candidate_start_op(&query)?;
         let result = self.load_polled_batches_from_storage_sync(start_op, query);
-        (!result.0.is_empty()).then_some(result)
+        (!result.0.is_empty()).then_some((result, false))
     }
 
     fn load_polled_batches_from_storage_sync(
@@ -1681,6 +1878,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         };
         self.clear_resident_indexes();
         self.sync_ring_charge(false);
+        self.release_drained_floor();
         entries
     }
 
@@ -1794,36 +1992,63 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                   before `trim_evicted_ring` borrows it again"
     )]
     pub fn evict_prefix_located(&self, count: usize, locate: impl Fn(u64) -> Option<BodyPosition>) {
-        let evicted = if self.out_of_order.get() || self.retains_copy_of_prefix(count) {
+        let out_of_order = self.out_of_order.get();
+        let mut evicted = if out_of_order || self.retains_copy_of_prefix(count) {
             self.rebuild_without_prefix(count)
         } else {
             self.pop_prefix(count)
         };
+        if out_of_order && self.disk_io() == DiskIo::Direct {
+            evicted.sort_by_key(|(op, _)| *op);
+        }
         let landed = !evicted.is_empty();
         if let Some(highest) = evicted.iter().map(|(op, _)| *op).max() {
             self.evicted_through
                 .set(self.evicted_through.get().max(highest));
         }
+        let entries = evicted.into_iter().map(|(op, prepare)| {
+            (
+                op,
+                RingEntry {
+                    prepare,
+                    body: locate(op),
+                },
+            )
+        });
         if !self.repair_retention.get() {
-            self.sync_ring_charge(false);
+            if let Some(window) = self.poll_window.borrow_mut().as_mut() {
+                for (op, entry) in entries {
+                    window.keep_for_poll(
+                        op,
+                        entry,
+                        self.evicted_ring_capacity.get(),
+                        self.evicted_ring_bytes_max.get(),
+                    );
+                }
+            }
+            self.sync_ring_charge(self.has_sheddable_entries());
+            self.release_drained_floor();
             self.relief_landed(landed);
             return;
         }
         let ring = unsafe { &mut *self.evicted_ring.get() };
+        let mut window = self.poll_window.borrow_mut();
         let mut ring_bytes = self.evicted_ring_bytes.get();
-        for (op, prepare) in evicted {
-            let entry = RingEntry {
-                prepare,
-                body: locate(op),
-            };
+        for (op, entry) in entries {
+            if let Some(window) = window.as_mut() {
+                let _: bool = window.index(op, &entry);
+            }
             ring_bytes.add(&entry);
             if let Some(previous) = ring.insert(op, entry) {
                 ring_bytes.remove(&previous);
             }
         }
+        drop(window);
         self.evicted_ring_bytes.set(ring_bytes);
         self.trim_evicted_ring();
-        self.sync_ring_charge(self.ring_entries() > 1);
+        self.prune_window();
+        self.sync_ring_charge(self.has_sheddable_entries());
+        self.release_drained_floor();
         self.relief_landed(landed);
     }
 
@@ -1963,6 +2188,24 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     pub(crate) fn release_ring_bodies(&self, excess: usize, plan_from: Option<u64>) -> RingShed {
         self.debug_assert_ring_charge();
         self.debug_assert_relief();
+        if !self.repair_retention.get() && self.disk_io() == DiskIo::Direct {
+            let (dropped, left) = self
+                .poll_window
+                .borrow_mut()
+                .as_mut()
+                .map_or((0, false), |window| {
+                    (window.shed(excess), window.has_poll_ring())
+                });
+            self.sync_ring_charge(false);
+            if !left && let Some(charge) = self.ring_charge.borrow().as_ref() {
+                charge.bodies_released(false);
+            }
+            return RingShed {
+                released: 0,
+                dropped,
+                left,
+            };
+        }
         let (released, dropped, left, pinned_from) = {
             let mut retained = self.repair_tail.borrow_mut();
             let lease_from = retained.prune();
@@ -1994,6 +2237,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 pinned_from,
             )
         };
+        self.prune_window();
         self.sync_ring_charge(false);
         if !left && let Some(charge) = self.ring_charge.borrow().as_ref() {
             charge.bodies_released(self.has_droppable(pinned_from));
@@ -2035,6 +2279,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             self.evicted_ring_bytes.set(bytes);
             (dropped, pinned_from)
         };
+        self.prune_window();
         self.sync_ring_charge(false);
         let left = self.has_droppable(pinned_from);
         if !left && let Some(charge) = self.ring_charge.borrow().as_ref() {
@@ -2103,6 +2348,15 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let ring = unsafe { &*self.evicted_ring.get() };
         let headers = unsafe { &*self.evicted_headers.get() };
         ring.len() + headers.len()
+    }
+
+    fn has_sheddable_entries(&self) -> bool {
+        self.ring_entries() > 1
+            || self
+                .poll_window
+                .borrow()
+                .as_deref()
+                .is_some_and(PollWindow::has_poll_ring)
     }
 
     /// INVARIANT (length-lock): the header is pushed before `storage.write_at`,
@@ -2223,18 +2477,35 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// every entry made each disk-tier poll pay for every poll since the last
     /// flush.
     pub fn resident_message_entries(&self) -> Vec<JournalBuffer> {
+        self.resident_message_snapshot(None).0
+    }
+
+    pub(crate) fn resident_message_snapshot(
+        &self,
+        poll: Option<(MessageLookup, usize)>,
+    ) -> (Vec<JournalBuffer>, bool) {
         let offset_to_op = unsafe { &*self.offset_to_op.get() };
         let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
         let inner = unsafe { &*self.inner.get() };
-        let mut entries = Vec::with_capacity(offset_to_op.len());
-        for op in offset_to_op.values() {
-            if let Some(&storage_offset) = op_to_storage_offset.get(op)
-                && let Some(entry) = inner.storage.read_at_sync(storage_offset)
-            {
-                entries.push(entry);
-            }
+        let read = |op: &u64| inner.storage.read_at_sync(*op_to_storage_offset.get(op)?);
+        if let Some((query, budget)) = poll {
+            let offset = match query {
+                MessageLookup::Offset { offset, .. } => offset,
+                MessageLookup::Timestamp { first_offset, .. } => first_offset,
+            };
+            let start = offset_to_op
+                .range(..=offset)
+                .next_back()
+                .map_or(offset, |(base, _)| *base);
+            let entries = offset_to_op
+                .range(start..)
+                .take_while(|(base, _)| **base <= query.ceiling())
+                .filter_map(|(_, op)| read(op));
+            return crate::placed_read::PlacedReadPlan::snapshot(query, budget, entries);
         }
-        entries
+        let mut entries = Vec::with_capacity(offset_to_op.len());
+        entries.extend(offset_to_op.values().filter_map(read));
+        (entries, false)
     }
 
     /// Owned, append-ordered clones of every resident entry, control ops
@@ -2273,6 +2544,8 @@ where
             newest_placed_end: Cell::new(0),
             newest_placed_timestamp: Cell::new(0),
             evicted_ring: UnsafeCell::new(BTreeMap::new()),
+            disk_io: Cell::new(DiskIo::Buffered),
+            poll_window: RefCell::default(),
             evicted_ring_bytes: Cell::new(RingBytes::default()),
             evicted_headers: UnsafeCell::new(VecDeque::new()),
             repair_tail: Rc::default(),
@@ -2281,6 +2554,7 @@ where
             evicted_ring_bytes_max: Cell::new(EVICTED_RING_BYTES_MAX),
             repair_retention: Cell::new(true),
             ring_charge: RefCell::new(None),
+            replay_floor: None,
             resident_control_ops: Cell::new(0),
             evicted_through: Cell::new(0),
             relief_through: Cell::new(0),
@@ -2689,6 +2963,12 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
     )]
     async fn append(&self, entry: Self::Entry) -> io::Result<()> {
         self.debug_assert_ring_charge();
+        if !self.reserve_entry_floor(&entry) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "partition repair floor is full",
+            ));
+        }
         self.append_sync(entry);
         Ok(())
     }
@@ -2741,6 +3021,7 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
             self.append_sync(entry);
         }
         self.sync_ring_charge(false);
+        self.release_drained_floor();
         Ok(removed)
     }
 }
@@ -2767,6 +3048,12 @@ pub fn select_batch_slice(
     if remaining == 0 || batch_message_count == 0 {
         return None;
     }
+    // Every record in the batch carries the same broker append time.
+    if let MessageLookup::Timestamp { timestamp, .. } = query
+        && batch.header.base_timestamp < timestamp
+    {
+        return None;
+    }
 
     let mut start = None;
     let mut end = 0usize;
@@ -2789,18 +3076,7 @@ pub fn select_batch_slice(
                 offset: query_offset,
                 ..
             } => offset >= query_offset,
-            MessageLookup::Timestamp {
-                timestamp,
-                first_offset,
-                ..
-            } => {
-                // Match on the broker append time: replies stamp every message
-                // with the flat batch `base_timestamp` (the per-message delta
-                // applies to `origin_timestamp` only), so filtering on the
-                // producer clock would skip the message stamped exactly at the
-                // queried timestamp.
-                offset >= first_offset && batch.header.base_timestamp >= timestamp
-            }
+            MessageLookup::Timestamp { first_offset, .. } => offset >= first_offset,
         };
         if !selected {
             continue;

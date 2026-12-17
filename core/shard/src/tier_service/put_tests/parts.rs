@@ -20,7 +20,7 @@
 use super::*;
 
 /// Parts of 1 MiB, at most three in flight, no deadline.
-fn parts_policy() -> StoreCallPolicy {
+pub(super) fn parts_policy() -> StoreCallPolicy {
     StoreCallPolicy {
         parts: PartsPolicy {
             part_len: MIB as u64,
@@ -31,38 +31,42 @@ fn parts_policy() -> StoreCallPolicy {
     }
 }
 
-fn layout() -> KeyLayout {
+pub(super) fn layout() -> KeyLayout {
     KeyLayout::new("iggy").unwrap()
 }
 
-/// A store over a provider that takes uploads in parts, with `policy`.
-fn parts_store_with(policy: StoreCallPolicy) -> (VirtualBus, Store) {
-    let bus = VirtualBus::default();
-    let provider = ScriptedStore::new(&bus);
+/// A provider that takes uploads in parts.
+pub(super) fn parts_provider(bus: &VirtualBus) -> ScriptedStore {
+    let provider = ScriptedStore::new(bus);
     provider.limits.set(Some(PartsLimits {
         min_part_len: 1,
         max_parts: 32,
     }));
-    let store = TierStore::new(
-        provider,
-        bus.clone(),
-        policy,
-        StoreWriter {
-            replica: 1,
-            shard: 2,
-            layout: Some(layout()),
-            ..StoreWriter::default()
-        },
-    );
+    provider
+}
+
+pub(super) fn parts_writer() -> StoreWriter {
+    StoreWriter {
+        replica: 1,
+        shard: 2,
+        layout: Some(layout()),
+        ..StoreWriter::default()
+    }
+}
+
+/// A store over a provider that takes uploads in parts, with `policy`.
+pub(super) fn parts_store_with(policy: StoreCallPolicy) -> (VirtualBus, Store) {
+    let bus = VirtualBus::default();
+    let store = TierStore::new(parts_provider(&bus), bus.clone(), policy, parts_writer());
     (bus, store)
 }
 
-fn parts_store() -> (VirtualBus, Store) {
+pub(super) fn parts_store() -> (VirtualBus, Store) {
     parts_store_with(parts_policy())
 }
 
 /// `mib` MiB whose every MiB differs, so parts out of order would show.
-fn large(mib: usize) -> Bytes {
+pub(super) fn large(mib: usize) -> Bytes {
     (0..mib * MIB)
         .map(|index| u8::try_from(index / MIB).unwrap_or(u8::MAX) ^ 0x5a)
         .collect::<Vec<u8>>()
@@ -71,13 +75,13 @@ fn large(mib: usize) -> Bytes {
 
 /// What the parts of `store` did: uploads begun, completed, aborted, fallen
 /// back to a whole put, and parts sent.
-fn parts_counted(store: &Store) -> (u64, u64, u64, u64, u64) {
+pub(super) fn parts_counted(store: &Store) -> (u64, u64, u64, u64, u64) {
     store.counters().parts_values()
 }
 
 /// The options of a create-only put of `bytes` that may go up in parts, as
 /// those of the long-term rewrite.
-fn in_parts(bytes: &Bytes) -> PutOptions {
+pub(super) fn in_parts(bytes: &Bytes) -> PutOptions {
     PutOptions {
         parts: PutParts::Allowed,
         ..create_only(bytes)

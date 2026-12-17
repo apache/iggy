@@ -18,6 +18,7 @@
 use super::*;
 use consensus::VsrAction;
 use iggy_binary_protocol::StartViewChangeHeader;
+use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 
 #[compio::test]
 async fn given_wal_lane_published_persisted_runs_when_idle_should_leave_the_tick_retry_set() {
@@ -458,6 +459,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         prefix_len as u64,
         false,
         &Cell::new(false),
+        partition.disk_io(),
     )
     .await
     .unwrap();
@@ -504,6 +506,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         prefix_len as u64,
         false,
         &Cell::new(false),
+        partition.disk_io(),
     )
     .await
     .unwrap();
@@ -1299,16 +1302,30 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
 #[compio::test]
 async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_replicated_prepares()
 {
+    Box::pin(check_released_bodies(DiskIo::Buffered)).await;
+}
+
+#[compio::test]
+async fn given_direct_io_when_repair_reads_released_bodies_should_return_the_replicated_prepares() {
+    Box::pin(check_released_bodies(DiskIo::Direct)).await;
+}
+
+async fn check_released_bodies(disk_io: DiskIo) {
     const RECORDS_PER_SEGMENT: u64 = 2;
     const OPS: u64 = 4;
     const PAYLOAD: [u8; 4096] = [7; 4096];
 
     let root = tempfile::tempdir().unwrap();
+    if disk_io == DiskIo::Direct && !direct_test_supported(root.path()).await {
+        return;
+    }
     let mut config = repair_config();
+    config.disk_io = disk_io;
     config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
     std::fs::create_dir_all(&directory).unwrap();
     let (mut partition, _) = recording_partition_at(1, 3);
+    partition.set_disk_io(disk_io);
     partition.set_partition_dir(directory.to_string_lossy().into_owned());
     partition.runtime_options.durability = iggy_common::Durability::Replicated;
     partition.runtime_options.consumer_offset_durability = iggy_common::Durability::Replicated;
@@ -1359,26 +1376,7 @@ async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_re
     settle_partition_io(&mut partition, &config).await;
     writer.await;
     settle_partition_io(&mut partition, &config).await;
-    let released: Vec<_> = prepares[..prepares.len() - 1]
-        .iter()
-        .map(|prepare| {
-            partition
-                .log
-                .journal()
-                .inner
-                .evicted_header(prepare.header().op)
-                .expect("the byte cap released this body")
-        })
-        .collect();
-    let mut bodies = crate::ReleasedRead::new(&partition.log, released.clone())
-        .read()
-        .await;
-    for (evicted, prepare) in released.iter().zip(&prepares) {
-        let body = bodies
-            .take(evicted)
-            .expect("the read brings every body back");
-        assert_eq!(body.as_slice(), prepare.as_slice());
-    }
+    verify_released_prepares(&partition, &prepares, segment_size).await;
 
     partition
         .remove_sealed_segments_up_to(RECORDS_PER_SEGMENT - 1)
@@ -1392,6 +1390,70 @@ async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_re
         Some(RECORDS_PER_SEGMENT + 1),
         "repair answers RangeEvicted for the ops of the removed segment"
     );
+}
+
+async fn verify_released_prepares(
+    partition: &IggyPartition<RecordingBus>,
+    prepares: &[Message<PrepareHeader>],
+    segment_size: IggyByteSize,
+) {
+    let released: Vec<_> = prepares[..prepares.len() - 1]
+        .iter()
+        .map(|prepare| {
+            partition
+                .log
+                .journal()
+                .inner
+                .evicted_header(prepare.header().op)
+                .expect("the byte cap released this body")
+        })
+        .collect();
+    let _ = crate::ReleasedRead::take_direct_bytes();
+    let mut bodies =
+        crate::ReleasedRead::new(&partition.log, released.clone(), partition.disk_io())
+            .read()
+            .await;
+    let expected_bytes = if partition.disk_io() == DiskIo::Direct {
+        prepares[..released.len()]
+            .iter()
+            .map(|message| message.body().len() as u64)
+            .sum()
+    } else {
+        0
+    };
+    assert_eq!(crate::ReleasedRead::take_direct_bytes(), expected_bytes);
+    assert_eq!(crate::ReleasedRead::take_direct_bytes(), 0);
+    for (evicted, prepare) in released.iter().zip(prepares) {
+        let body = bodies
+            .take(evicted)
+            .expect("the read brings every body back");
+        assert_eq!(body.as_slice(), prepare.as_slice());
+    }
+
+    if partition.disk_io() == DiskIo::Direct {
+        let path = partition.log.messages_path(0).unwrap();
+        let mut options = compio::fs::OpenOptions::new();
+        let _: &mut compio::fs::OpenOptions = options.write(true);
+        let file = DataFile::open_with(path, options, partition.disk_io())
+            .await
+            .unwrap();
+        assert_eq!(file.cached_pages().unwrap(), 0);
+        file.truncate(segment_size.as_bytes_u64() - 1)
+            .await
+            .unwrap();
+        let mut torn =
+            crate::ReleasedRead::new(&partition.log, released.clone(), partition.disk_io())
+                .read()
+                .await;
+        assert_eq!(
+            torn.take(&released[0]).unwrap().as_slice(),
+            prepares[0].as_slice()
+        );
+        assert_eq!(
+            torn.take_failure(&released[1]).unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 }
 
 #[compio::test]

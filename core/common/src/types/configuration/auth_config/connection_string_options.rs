@@ -36,4 +36,14 @@ pub trait ConnectionStringOptions {
     fn parse_options(options: &str) -> Result<Self, IggyError>
     where
         Self: Sized;
+
+    /// Whether the server address can name several nodes of a cluster, separated by commas.
+    /// The client signs in on the first one that answers. The default is `true`.
+    #[must_use]
+    fn accepts_node_list() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
 }

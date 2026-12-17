@@ -170,7 +170,8 @@ pub struct TcpClientBuilder {
 }
 
 impl TcpClientBuilder {
-    /// Sets the server address for the TCP client.
+    /// Sets the server address for the TCP client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -298,7 +299,8 @@ pub struct QuicClientBuilder {
 }
 
 impl QuicClientBuilder {
-    /// Sets the server address for the QUIC client.
+    /// Sets the server address for the QUIC client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -424,7 +426,8 @@ pub struct WebSocketClientBuilder {
 }
 
 impl WebSocketClientBuilder {
-    /// Sets the server address for the WebSocket client.
+    /// Sets the server address for the WebSocket client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -710,5 +713,33 @@ mod tests {
         let value = format!("{connection_string_prefix}{protocol}://{pat}@{server_address}:{port}");
         let client_builder = IggyClientBuilder::from_connection_string(&value);
         assert!(client_builder.is_ok());
+    }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_quic_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_quic()
+            .with_server_address("127.0.0.1:8080, node-2:8080".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_websocket_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_websocket()
+            .with_server_address("127.0.0.1:8092, node-2:8092".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8092"
+        );
     }
 }

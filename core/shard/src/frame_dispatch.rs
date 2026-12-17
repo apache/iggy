@@ -22,6 +22,7 @@ use super::{
     prove_partition_view_log_again,
 };
 
+use crate::metrics::PrepareDelivery;
 use crate::sender_binding;
 use crate::shards_table::ShardsTable;
 use consensus::{Consensus, MetadataHandle};
@@ -446,6 +447,20 @@ where
             prepare, routing.0, routing.1, provenance, &mut None, &mut None,
         ) {
             ParkOutcome::Deliver(prepare) | ParkOutcome::Tombstoned(prepare) => {
+                if routing.0.is_partition()
+                    && let Some(partition) = self
+                        .plane
+                        .inner()
+                        .1
+                        .0
+                        .get_by_ns(&IggyNamespace::from_raw(routing.1))
+                {
+                    self.metrics.record_partition_prepare_received(
+                        PrepareDelivery::Live,
+                        u64::from(prepare.header().size),
+                        partition.holds_prepare(prepare.header()),
+                    );
+                }
                 self.on_replicate(prepare).await;
                 // A follower learns the cluster commit point from the
                 // commit_max piggybacked on each prepare; the Commit

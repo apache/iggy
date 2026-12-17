@@ -619,10 +619,10 @@ impl QuicConfig {
     /// Args:
     ///     `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
     ///     `client_address`: `host:port` to bind the local UDP socket to. Defaults to
-    ///         `127.0.0.1:0`, which binds to any available port. That exact value,
-    ///         passed or defaulted, binds `[::1]:0` instead when `server_address`
-    ///         resolves to IPv6, so the socket in use may not be the address read
-    ///         back here. Any other value binds as given.
+    ///         `127.0.0.1:0`. That exact value, passed or defaulted, binds any
+    ///         address of the server's family and any available port, so the
+    ///         socket in use is not at the address read back here. Any other
+    ///         value binds as given.
     ///     `server_name`: Server name used for the QUIC/TLS handshake. Defaults to
     ///         `localhost`.
     ///     `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.

@@ -35,7 +35,7 @@
 pub use crate::free_space::TransferSlot;
 
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
-use crate::io::PartitionIoQuiescence;
+use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
 use crate::offset_storage::{discard_offset_replacement, stage_offset_replacement};
 use crate::partition_storage::{read_revision_record, write_revision_record};
@@ -49,7 +49,7 @@ use crate::state_machine::{
     SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineError, StateMachineSnapshot,
 };
 use crate::types::OFFSETS_DIR;
-use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
 
@@ -70,8 +70,10 @@ use iggy_binary_protocol::{
 };
 use iggy_common::ConsumerKind;
 
+use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
+use server_common::iobuf::Frozen;
 
 use server_common::send_messages::decode_batch_slice;
 
@@ -1500,6 +1502,8 @@ pub struct PartitionInstallOutcome {
 pub enum PartitionInstallError {
     /// The partition shuts down.
     ShuttingDown,
+    /// The checkpoint cannot fit in the shard's protected journal bytes.
+    RepairFloorFull,
     /// The partition has no directory to install into.
     NoPartitionDir,
     /// The partition has no offset directory for a kind of consumer.
@@ -1640,6 +1644,9 @@ impl fmt::Display for PartitionInstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => write!(f, "partition is shutting down"),
+            Self::RepairFloorFull => {
+                write!(f, "checkpoint exceeds the partition repair floor budget")
+            }
             Self::NoPartitionDir => write!(f, "partition has no on-disk directory"),
             Self::NoOffsetDir { kind } => {
                 write!(f, "partition has no {kind:?} offset directory configured")
@@ -2080,6 +2087,7 @@ pub struct PlannedOffsetWrite {
 }
 
 pub(crate) struct PendingInstall {
+    floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
     commit_op: u64,
     cleared_journal_head: u64,
@@ -2348,42 +2356,28 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
     to: u64,
     hasher: &mut H,
     mut sink: Option<&mut Vec<u8>>,
+    disk_io: DiskIo,
 ) -> std::io::Result<()> {
     if from >= to {
         return Ok(());
     }
-    let file = compio::fs::File::open(path).await?;
+    let file = DataFile::open(path, disk_io).await?;
     let mut position = from;
-    // One buffer for the whole pass; `BufResult` hands it back per read
-    // precisely so the alloc + memset are not paid per chunk. Re-allocated
-    // (not resized) when the tail chunk is shorter: compio reads into a
-    // Vec's CAPACITY, and a shrunken length over the old 1 MiB capacity made
-    // `read_exact_at` demand a full megabyte at EOF.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before the \
-                  `min`; the server builds for 64-bit targets only"
-    )]
-    let mut buf = vec![0u8; OFFER_HASH_CHUNK_LEN.min((to - from) as usize)];
+    let mut window = ReadWindow::default();
     while position < to {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before \
-                      the `min`; the server builds for 64-bit targets only"
-        )]
-        let want = OFFER_HASH_CHUNK_LEN.min((to - position) as usize);
-        if buf.len() != want {
-            buf = vec![0u8; want];
-        }
-        let compio::BufResult(read, returned) = file.read_exact_at(buf, position).await;
-        buf = returned;
-        // The caller's log line shows the error but not where it happened.
-        read.inspect_err(|error| {
-            tracing::debug!(path, position, to, %error, "reading segment bytes failed");
-        })?;
-        hasher.update(&buf);
+        let want = usize::try_from(to - position)
+            .unwrap_or(usize::MAX)
+            .min(OFFER_HASH_CHUNK_LEN);
+        window
+            .read(&file, position, want)
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(path, position, to, %error, "reading segment bytes failed");
+            })?;
+        let bytes = window.as_slice();
+        hasher.update(bytes);
         if let Some(sink) = sink.as_deref_mut() {
-            sink.extend_from_slice(&buf);
+            sink.extend_from_slice(bytes);
         }
         position += want as u64;
     }
@@ -2407,6 +2401,7 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
 pub async fn load_verified_segment_artifact(
     log_path: &str,
     entry: &consensus::StateArtifact,
+    disk_io: DiskIo,
 ) -> Result<Vec<u8>, SegmentLoadError> {
     let mut hasher = StateArtifactHasher::new();
     #[expect(
@@ -2415,9 +2410,16 @@ pub async fn load_verified_segment_artifact(
                   when `entry.len` is at most `chunk_len_max`, a `usize`"
     )]
     let mut bytes = Vec::with_capacity(entry.len as usize);
-    hash_segment_range(log_path, 0, entry.len, &mut hasher, Some(&mut bytes))
-        .await
-        .map_err(SegmentLoadError::classify)?;
+    hash_segment_range(
+        log_path,
+        0,
+        entry.len,
+        &mut hasher,
+        Some(&mut bytes),
+        disk_io,
+    )
+    .await
+    .map_err(SegmentLoadError::classify)?;
     if hasher.finish() != entry.checksum {
         return Err(SegmentLoadError::ChecksumMismatch);
     }
@@ -2435,13 +2437,14 @@ pub async fn load_segment_chunk(
     log_path: &str,
     offset: u64,
     len: usize,
+    disk_io: DiskIo,
 ) -> Result<Vec<u8>, SegmentLoadError> {
-    let file = compio::fs::File::open(log_path)
+    let file = DataFile::open(log_path, disk_io)
         .await
         .map_err(SegmentLoadError::classify)?;
-    let compio::BufResult(result, bytes) = file.read_exact_at(vec![0; len], offset).await;
-    result.map_err(SegmentLoadError::classify)?;
-    Ok(bytes)
+    file.read_vec(offset, len)
+        .await
+        .map_err(SegmentLoadError::classify)
 }
 
 /// Read, hash and walk the first `len` bytes of a local segment file into a
@@ -2454,6 +2457,7 @@ pub(crate) async fn read_segment_prefix(
     len: u64,
     placed: bool,
     cancelled: &Cell<bool>,
+    disk_io: DiskIo,
 ) -> std::io::Result<(Vec<u8>, SeededPrefix)> {
     let capacity = usize::try_from(entry.len).map_err(std::io::Error::other)?;
     let mut bytes = Vec::with_capacity(capacity);
@@ -2470,7 +2474,15 @@ pub(crate) async fn read_segment_prefix(
             break;
         }
         let end = len.min(position.saturating_add(PREFIX_READ_PIECE_LEN));
-        hash_segment_range(log_path, position, end, &mut hasher, Some(&mut bytes)).await?;
+        hash_segment_range(
+            log_path,
+            position,
+            end,
+            &mut hasher,
+            Some(&mut bytes),
+            disk_io,
+        )
+        .await?;
         position = end;
     }
     let mut walk = SegmentWalk::new(entry.frontier, placed);
@@ -2519,6 +2531,7 @@ const fn segment_spill_stopped() -> Result<SpilledSegment, SpillError> {
 }
 
 struct SegmentSpillJob {
+    disk_io: DiskIo,
     /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
@@ -2533,6 +2546,7 @@ impl SegmentSpillJob {
             return Err(SpillError::Cancelled);
         }
         let Self {
+            disk_io,
             placed,
             partition_dir,
             entry,
@@ -2574,7 +2588,7 @@ impl SegmentSpillJob {
         let index_size = index_bytes.len() as u64;
         // Two writes, not a loop: each moves its buffer into compio's
         // owned-buffer API, so a segment-sized payload is never copied.
-        write_staging_file(&log_staging, bytes)
+        write_staging_file(&log_staging, bytes, disk_io)
             .await
             .map_err(|source| SpillError::StagingIo {
                 path: log_staging.clone(),
@@ -2583,7 +2597,7 @@ impl SegmentSpillJob {
         if cancelled.get() {
             return Err(SpillError::Cancelled);
         }
-        write_staging_file(&index_staging, index_bytes)
+        write_staging_file(&index_staging, index_bytes, DiskIo::Buffered)
             .await
             .map_err(|source| SpillError::StagingIo {
                 path: index_staging.clone(),
@@ -2618,6 +2632,7 @@ impl SegmentSpillJob {
 /// A reuse scan that a detached task runs. It holds no partition state, so
 /// the pump runs while it does.
 struct ReuseScanJob {
+    disk_io: DiskIo,
     /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
@@ -2695,24 +2710,19 @@ impl ReuseScanJob {
     ) -> Option<StagedSegmentMeta> {
         if let Some(held) = held
             && let Some(meta) = held
-                .link(&self.partition_dir, entry, self.namespace_raw, self.placed)
+                .link(
+                    &self.partition_dir,
+                    entry,
+                    self.namespace_raw,
+                    self.placed,
+                    self.disk_io,
+                )
                 .await
         {
             return Some(meta);
         }
         let (log_staging, _) = staging_paths(&self.partition_dir, entry.frontier);
-        // Length short-circuit BEFORE reading: length is the first
-        // conjunct of the artifact check anyway, and the common retry
-        // case is precisely an active-segment length mismatch -- no
-        // point reading up to 2 GiB just to discard it.
-        match compio::fs::metadata(&log_staging).await {
-            Ok(metadata) if metadata.len() == entry.len => {}
-            _ => return None,
-        }
-        let bytes = compio::fs::read(&log_staging).await.ok()?;
-        if !verify_state_artifact_yielding(entry, &bytes).await {
-            return None;
-        }
+        let bytes = read_reusable_segment(&log_staging, entry, self.disk_io).await?;
         adopt_staged_segment(&self.partition_dir, entry, &bytes, self.placed)
             .await
             .ok()
@@ -2738,16 +2748,10 @@ impl HeldSegment {
         entry: &consensus::StateArtifact,
         namespace_raw: u64,
         placed: bool,
+        disk_io: DiskIo,
     ) -> Option<StagedSegmentMeta> {
         let log_metadata = compio::fs::metadata(&self.log_path).await.ok()?;
-        // The install opens the log at exactly the manifest length.
-        if log_metadata.len() != entry.len {
-            return None;
-        }
-        let bytes = compio::fs::read(&self.log_path).await.ok()?;
-        if !verify_state_artifact_yielding(entry, &bytes).await {
-            return None;
-        }
+        let bytes = read_reusable_segment(Path::new(&self.log_path), entry, disk_io).await?;
         let (log_staging, _) = staging_paths(partition_dir, entry.frontier);
         if !names_file_of(&log_metadata, &log_staging).await
             && let Err(error) = link_durably(Path::new(&self.log_path), &log_staging).await
@@ -2790,7 +2794,7 @@ async fn adopt_staged_segment(
         .map_err(SpillError::Walk)?;
     let (log_staging, index_staging) = staging_paths(partition_dir, entry.frontier);
     let index_size = index_bytes.len() as u64;
-    write_staging_file(&index_staging, index_bytes)
+    write_staging_file(&index_staging, index_bytes, DiskIo::Buffered)
         .await
         .map_err(|source| SpillError::StagingIo {
             path: index_staging.clone(),
@@ -2873,18 +2877,24 @@ impl fmt::Display for SegmentLoadError {
 
 impl std::error::Error for SegmentLoadError {}
 
-/// [`consensus::verify_state_artifact`] with reactor yields.
-///
-/// The receiver runs this on the pump for a whole artifact (up to a segment),
-/// and a non-yielding hash of that size makes the node quorum-invisible for its
-/// duration and starves the same-core segment cleaner.
-async fn verify_state_artifact_yielding(entry: &consensus::StateArtifact, bytes: &[u8]) -> bool {
-    if bytes.len() as u64 != entry.len {
-        return false;
+/// A staging name can be a hard link to a live log. Verify the same
+/// descriptor we sized, rejecting even a zero pad past the manifest end.
+async fn read_reusable_segment(
+    path: &Path,
+    entry: &consensus::StateArtifact,
+    disk_io: DiskIo,
+) -> Option<Frozen<BLOCK_SIZE>> {
+    let file = DataFile::open(path, disk_io).await.ok()?;
+    if file.length().await.ok()? != entry.len {
+        return None;
     }
+    let bytes = file
+        .read_range(0, usize::try_from(entry.len).ok()?)
+        .await
+        .ok()?;
     let mut hasher = StateArtifactHasher::new();
-    hash_yielding(&mut hasher, [bytes]).await;
-    hasher.finish() == entry.checksum
+    hash_yielding(&mut hasher, [bytes.as_slice()]).await;
+    (hasher.finish() == entry.checksum && file.length().await.ok()? == entry.len).then_some(bytes)
 }
 
 /// A hash the chunked segment readers feed, so one reader serves the transfer
@@ -2980,7 +2990,7 @@ fn retry_checkpoint_bytes(
 /// Write `payload` to a new file at `path`. A staging name can be a hard link
 /// to a live segment that the reuse scan linked. Writing through that name in
 /// place changes the live segment, so the old name goes first.
-async fn write_staging_file(path: &Path, payload: Vec<u8>) -> std::io::Result<()> {
+async fn write_staging_file(path: &Path, payload: Vec<u8>, disk_io: DiskIo) -> std::io::Result<()> {
     let len = payload.len() as u64;
     remove_if_present(path).await?;
     let mut file = compio::fs::OpenOptions::new()
@@ -2994,7 +3004,7 @@ async fn write_staging_file(path: &Path, payload: Vec<u8>) -> std::io::Result<()
     drop(charge);
     result?;
     file.sync_data().await?;
-    Ok(())
+    disk_io.drop_cached(&file).await
 }
 
 async fn remove_if_present(path: &Path) -> std::io::Result<()> {

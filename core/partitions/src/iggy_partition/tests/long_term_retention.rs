@@ -611,6 +611,7 @@ async fn given_long_term_segments_polled_through_a_cache_when_limited_or_gone_sh
         limit: Some(1),
         read_ahead: None,
         left: None,
+        deadline: None,
     };
 
     let first = Box::pin(polled_all(&mut partition)).await;

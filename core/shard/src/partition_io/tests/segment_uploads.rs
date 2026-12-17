@@ -18,7 +18,9 @@
 //! Upload passes on a shard that hosts a tiered primary on disk.
 
 use super::*;
-use crate::upload_pacing::{TokenBucket, UPLOAD_LAG_ALARM, UPLOAD_RETRY_BASE, UPLOAD_RETRY_CAP};
+use crate::upload_pacing::{
+    UPLOAD_BURST_BYTES, UPLOAD_LAG_ALARM, UPLOAD_RATE_MIN, UPLOAD_RETRY_BASE, UPLOAD_RETRY_CAP,
+};
 use crate::{FinishedSegmentUpload, MetadataSubmit};
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyExpiry;
@@ -490,6 +492,8 @@ async fn given_a_cancelled_upload_when_the_next_pass_runs_should_not_make_it_wai
 async fn given_a_replaced_upload_when_the_first_one_fails_late_should_not_touch_the_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(sealed_owner(directory.path())).await;
+    // The uploader does not end a cancelled upload, so its slot stays taken.
+    owner.set_segment_upload_limits(2, u64::MAX);
     let uploader = RecordingUploader::new(Store::Hangs);
     owner.set_segment_uploader(Some(uploader.clone()));
     let now = Instant::now();
@@ -604,47 +608,120 @@ async fn given_a_backlog_that_failed_when_later_segments_seal_should_not_overtak
     assert_eq!(locations(&owner), [SegmentLocation::Local; 3]);
 }
 
+/// The partition that waits first has nothing to upload any more, so the
+/// slot has to reach the one behind it.
 #[compio::test]
-async fn given_an_empty_byte_budget_when_a_pass_runs_should_start_nothing_until_it_refills() {
+async fn given_partitions_that_wait_for_a_slot_when_an_upload_ends_should_start_the_next_without_a_pass()
+ {
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(sealed_owner(directory.path())).await;
     let uploader = RecordingUploader::new(Store::Hangs);
     owner.set_segment_uploader(Some(uploader.clone()));
-    let size = owner
-        .plane
-        .partitions()
-        .get_by_ns(&namespace())
-        .unwrap()
-        .next_segment_upload()
-        .unwrap()
-        .record
-        .size;
-    let emptied_at = Instant::now();
-    // One byte a second, and room for the segment many times over.
-    let mut bucket = TokenBucket::full(1, size * 10, emptied_at);
-    assert!(bucket.try_take(size * 10, emptied_at));
-    owner.upload_pacing.borrow_mut().bucket = bucket;
+    let now = Instant::now();
+    let idle = IggyNamespace::new(0, 0, 1);
+    let partitions = owner.plane.partitions();
+    let idle_revision = partitions.get_by_ns(&idle).unwrap().created_revision();
+    owner.upload_segments_at(namespace(), true, now).await;
+    until(&owner, |_| uploader.started() == [0]).await;
+    let partition = partitions.get_by_ns(&namespace()).unwrap();
+    for (waiting, revision) in [
+        (idle, idle_revision),
+        (namespace(), partition.created_revision()),
+    ] {
+        assert!(
+            !owner
+                .upload_pacing
+                .borrow_mut()
+                .admit(waiting, revision, 1, now)
+        );
+    }
 
     owner
-        .upload_segments_at(namespace(), true, emptied_at)
+        .segment_upload_finished_at(
+            FinishedSegmentUpload {
+                namespace: namespace(),
+                created_revision: partition.created_revision(),
+                attempt: partition.segment_upload_attempt().unwrap(),
+                record: partition.sealed_segment_record(0).unwrap(),
+                outcome: Err(TierJobCancelled),
+            },
+            now,
+        )
         .await;
-    let short = emptied_at + Duration::from_secs(size - 1);
-    owner.upload_segments_at(namespace(), true, short).await;
-    assert_eq!(uploader.started(), [] as [u64; 0]);
-    assert!(!upload_in_flight(&owner));
-    assert!(
-        owner.inbox.try_recv().is_err(),
-        "a refused pass stages no other"
-    );
 
-    let refilled = emptied_at + Duration::from_secs(size);
-    owner.upload_segments_at(namespace(), true, refilled).await;
+    until(&owner, |_| uploader.started() == [0, 0]).await;
+    assert!(owner.inbox.try_recv().is_err(), "no pass was staged");
+}
+
+/// The pass that would ask again never gets into the inbox, so the place in
+/// the queue is all that the sealed segment has.
+#[compio::test]
+async fn given_a_full_inbox_when_timed_passes_are_refused_should_keep_the_partitions_that_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(sealed_owner(directory.path())).await;
+    let uploader = RecordingUploader::new(Store::Hangs);
+    owner.set_segment_uploader(Some(uploader.clone()));
+    let now = Instant::now();
+    owner.upload_segments_at(namespace(), true, now).await;
     until(&owner, |_| uploader.started() == [0]).await;
-    assert_eq!(
-        owner.upload_pacing.borrow_mut().bucket.tokens(refilled),
-        0,
-        "the upload paid for its bytes"
+    let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+    let revision = partition.created_revision();
+    assert!(
+        !owner
+            .upload_pacing
+            .borrow_mut()
+            .admit(namespace(), revision, 1, now)
     );
+    while owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+        .is_ok()
+    {}
+
+    for _ in 0..2 {
+        owner.request_upload_passes(&[(namespace(), revision, 0)], IggyTimestamp::now());
+    }
+    owner
+        .segment_upload_finished_at(
+            FinishedSegmentUpload {
+                namespace: namespace(),
+                created_revision: revision,
+                attempt: partition.segment_upload_attempt().unwrap(),
+                record: partition.sealed_segment_record(0).unwrap(),
+                outcome: Err(TierJobCancelled),
+            },
+            now,
+        )
+        .await;
+
+    until(&owner, |_| uploader.started() == [0, 0]).await;
+}
+
+#[compio::test]
+async fn given_reads_past_the_burst_when_an_upload_asks_the_pace_should_wait_for_their_bytes() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let pace = owner.segment_upload_pace();
+
+    pace.admit(UPLOAD_BURST_BYTES).await;
+    let asked_at = Instant::now();
+    pace.admit(UPLOAD_RATE_MIN / 8).await;
+
+    assert!(asked_at.elapsed() >= Duration::from_millis(100));
+}
+
+#[compio::test]
+async fn given_an_upload_that_gives_up_a_read_when_another_asks_the_pace_should_not_wait_for_it() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let pace = owner.segment_upload_pace();
+    pace.admit(UPLOAD_BURST_BYTES).await;
+
+    drop(pace.admit(UPLOAD_RATE_MIN * 3_600));
+    let next = pace.admit(1);
+
+    compio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .unwrap();
 }
 
 /// A time `lag` after the newest message of the fixture's oldest segment.
@@ -732,12 +809,28 @@ async fn given_a_lag_over_the_alarm_line_when_timed_passes_run_should_hold_the_a
 }
 
 #[compio::test]
+async fn given_a_partition_that_is_behind_when_timed_passes_are_staged_should_put_it_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(sealed_owner(directory.path())).await;
+    let other = IggyNamespace::new(0, 0, 1);
+    assert!(owner.plane.partitions().get_by_ns(&other).is_some());
+
+    owner.request_upload_passes(
+        &[(other, 0, 0), (namespace(), staged_revision(&owner), 0)],
+        after_oldest_segment(&owner, Duration::from_secs(1)),
+    );
+
+    assert_eq!(staged_passes(&owner), [namespace(), other]);
+}
+
+#[compio::test]
 async fn given_a_partition_whose_eviction_waits_when_timed_passes_are_staged_should_put_it_first() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(sealed_owner(directory.path())).await;
     let other = IggyNamespace::new(0, 0, 1);
     assert!(owner.plane.partitions().get_by_ns(&other).is_some());
-    let now = IggyTimestamp::now();
+    // No partition is behind at the time its messages were sent.
+    let now = after_oldest_segment(&owner, Duration::ZERO);
 
     owner.request_upload_passes(
         &[(other, 0, 0), (namespace(), staged_revision(&owner), 0)],
@@ -775,7 +868,7 @@ async fn given_a_partition_that_is_gone_when_timed_passes_are_staged_should_stil
 
     owner.request_upload_passes(
         &[(absent, 0, 0), (namespace(), staged_revision(&owner), 0)],
-        IggyTimestamp::now(),
+        after_oldest_segment(&owner, Duration::ZERO),
     );
 
     assert_eq!(staged_passes(&owner), [absent, namespace()]);

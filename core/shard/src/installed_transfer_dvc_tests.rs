@@ -221,11 +221,16 @@ async fn lagging_after_install(
         },
     );
     partition.log.journal().inner.clear_all();
-    partition.log.journal().inner.restore_checkpoint_prepare(
-        transfer,
-        Owned::<MESSAGE_ALIGN>::copy_from_slice(checkpoint.as_slice()).into(),
-        None,
-    );
+    partition
+        .log
+        .journal()
+        .inner
+        .restore_checkpoint_prepare(
+            transfer,
+            Owned::<MESSAGE_ALIGN>::copy_from_slice(checkpoint.as_slice()).into(),
+            None,
+        )
+        .unwrap();
     partition.consensus().note_journal_mutation();
     partition
         .consensus()

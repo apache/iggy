@@ -206,6 +206,7 @@ fn rootless_cluster(
         data_dir_root,
         seed_root: false,
         repair_ring_bytes_max: None,
+        disk_io: DiskIo::Buffered,
         fenced_bootstrap: false,
     })
 }
@@ -292,6 +293,7 @@ fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_w
         data_dir_root: None,
         seed_root: false,
         repair_ring_bytes_max: None,
+        disk_io: DiskIo::Buffered,
         fenced_bootstrap: false,
     });
     let initialization = start_root_initialization(&mut sim, 0, false);
@@ -320,6 +322,7 @@ fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
             data_dir_root: None,
             seed_root: false,
             repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
             fenced_bootstrap: false,
         });
         for backup in [1, 2] {

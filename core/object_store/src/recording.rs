@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
@@ -68,16 +68,23 @@ pub enum StoreCall {
         /// The key of the new object.
         to: String,
     },
+    /// A compose of objects of the store into one.
+    Compose {
+        /// The keys of the sources, in order.
+        sources: Vec<String>,
+        /// The key of the new object.
+        to: String,
+    },
 }
 
 impl StoreCall {
     /// Whether the call can change the store: a put, conditional or not, a
-    /// delete or a copy.
+    /// delete, a copy or a compose.
     #[must_use]
     pub const fn mutates(&self) -> bool {
         matches!(
             self,
-            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. }
+            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. } | Self::Compose { .. }
         )
     }
 }
@@ -214,6 +221,21 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         self.inner
             .copy_from_admitted(source, from, to, size, admits)
             .await
+    }
+
+    async fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
+        self.calls.push(StoreCall::Compose {
+            sources: sources.iter().map(|source| source.key.clone()).collect(),
+            to: to.to_owned(),
+        });
+        self.inner.compose(sources, to, len, crc32c, admits).await
     }
 }
 

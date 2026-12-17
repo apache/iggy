@@ -23,7 +23,13 @@ use super::linked_append::{hand_over, origin_batch, origin_timestamp, segment_bo
 use super::peer_log::polled;
 use super::*;
 use crate::LinkedGap;
+#[cfg(unix)]
+use crate::repair_memory::{RepairFloor, RepairRingBudget};
+#[cfg(unix)]
+use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use iggy_common::PollingStrategy;
+#[cfg(unix)]
+use server_common::disk_io::DiskIo;
 #[cfg(unix)]
 use std::task::Poll;
 use std::time::Duration;
@@ -1500,7 +1506,7 @@ async fn given_a_cancelled_destructive_install_when_retry_staging_fails_should_c
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum HeldUnlinkPhase {
-    LiveInstall,
+    LiveInstall { reject_retry: bool },
     InstallConvergence,
     RetentionLog,
     RetentionSidecarRetry,
@@ -1509,9 +1515,20 @@ enum HeldUnlinkPhase {
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_an_in_flight_live_unlink_when_install_is_cancelled_should_wait_before_reusing_its_name()
- {
-    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::LiveInstall)).await;
+async fn given_a_cancelled_live_unlink_when_retrying_should_wait_and_reuse_its_repair_floor() {
+    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::LiveInstall {
+        reject_retry: false,
+    }))
+    .await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_live_unlink_when_retry_validation_fails_should_keep_the_old_install() {
+    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::LiveInstall {
+        reject_retry: true,
+    }))
+    .await;
 }
 
 #[cfg(unix)]
@@ -1600,7 +1617,7 @@ async fn reach_held_unlink(
     through: u64,
 ) {
     match phase {
-        HeldUnlinkPhase::LiveInstall | HeldUnlinkPhase::InstallConvergence => {
+        HeldUnlinkPhase::LiveInstall { .. } | HeldUnlinkPhase::InstallConvergence => {
             receiver
                 .install_state_transfer(config, offer.commit_op, staged, &offer.offsets.1)
                 .await
@@ -1613,6 +1630,70 @@ async fn reach_held_unlink(
             receiver.settle_retention_trim().await.unwrap();
         }
     }
+}
+
+#[cfg(unix)]
+fn attach_checkpoint_floor(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    offer: &crate::state_transfer::PartitionStateTransferOffer,
+) {
+    let offsets = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let len = offsets.checkpoint_prepare.len();
+    assert!(len > 0);
+    let floor = RepairFloor::for_prepare(Some(Operation::SendMessages), len, true, 0);
+    // Use direct journal accounting without requiring direct file I/O.
+    receiver.set_disk_io(DiskIo::Direct);
+    receiver
+        .log
+        .journal()
+        .inner
+        .attach_ring_budget(
+            Rc::new(RepairRingBudget::new(floor.total())),
+            receiver.namespace(),
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn reject_invalid_retry(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    offer: &crate::state_transfer::PartitionStateTransferOffer,
+    staged: &[crate::state_transfer::StagedSegmentMeta],
+) {
+    let Some(PendingPartitionTransition::Install(previous)) = &receiver.transition else {
+        panic!("the cancelled install must own its unlink");
+    };
+    let previous = std::ptr::from_ref(previous.as_ref());
+    let rejected = receiver
+        .install_state_transfer_with_chain(
+            config,
+            offer.commit_op,
+            staged.to_vec(),
+            &offer.offsets.1,
+            Some(&[]),
+        )
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(PartitionInstallError::ChainUnreadable)
+    ));
+    assert!(!receiver.inline_install_io_pending());
+    assert!(!Path::new(&config.get_messages_path(1, 1, 0, 0)).exists());
+    assert!(matches!(
+        &receiver.transition,
+        Some(PendingPartitionTransition::Install(install))
+            if std::ptr::eq(install.as_ref(), previous)
+    ));
+    // Another reservation that would fit without the old guard must fail.
+    assert!(matches!(
+        receiver
+            .log
+            .journal()
+            .inner
+            .reserve_install_floor(Operation::SendMessages, 1, None),
+        Err(PartitionInstallError::RepairFloorFull)
+    ));
 }
 
 #[cfg(unix)]
@@ -1636,6 +1717,9 @@ async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
     receiver.io_notifier.borrow_mut().take();
     let expected = offered_segment_bytes(&offer);
     let staged = stage_held_unlink_offer(&mut receiver, &offer, &expected).await;
+    if matches!(phase, HeldUnlinkPhase::LiveInstall { .. }) {
+        attach_checkpoint_floor(&mut receiver, &offer);
+    }
     let log = config.get_messages_path(1, 1, 0, 0);
     let index = config.get_index_path(1, 1, 0, 0);
     assert_ne!(std::fs::read(&log).unwrap(), expected[0]);
@@ -1678,7 +1762,7 @@ async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
         receiver.queue_state_transfer_install(offer.commit_op, staged.clone(), &offer.offsets.1, 0);
     assert!(matches!(
         rejected,
-        Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+        Err(PartitionInstallError::SwapIo { .. })
     ));
 
     if converging {
@@ -1686,6 +1770,10 @@ async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
         std::fs::rename(saved, &log).unwrap();
     }
     let mut retry = Box::pin(async {
+        if matches!(phase, HeldUnlinkPhase::LiveInstall { reject_retry: true }) {
+            let rejection = reject_invalid_retry(&mut receiver, &config, &offer, &staged);
+            Box::pin(rejection).await;
+        }
         let staged = if converging {
             stage_held_unlink_offer(&mut receiver, &offer, &expected).await
         } else {

@@ -660,8 +660,9 @@ async fn given_shared_flag_when_fences_publish_should_raise_it() {
     const METADATA_OP: u64 = 10;
     let config = repair_config();
     let mut partition = test_partition();
-    let published = Rc::new(Cell::new(false));
-    partition.set_fence_published_flag(Rc::clone(&published));
+    let signals = Rc::new(crate::types::CommitSignals::default());
+    partition.set_commit_signals(Rc::clone(&signals));
+    let published = &signals.fence_published;
 
     let installation = next_test_installation(&partition, GROUP_ID, CLIENT_ID);
     partition

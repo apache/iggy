@@ -23,6 +23,7 @@ use super::{
     retry_checkpoint_bytes,
 };
 use crate::IggyPartition;
+use crate::repair_memory::InstallFloor;
 use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
 use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
@@ -119,6 +120,7 @@ where
             offsets_bytes,
             chain_bytes,
             peer,
+            false,
         )?;
         self.cancel_primary_transfer();
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
@@ -402,7 +404,7 @@ where
                 self.cancel_history_maintenance();
                 self.take_over_retention_cleanup();
                 self.invalidate_poll_history();
-                self.log.invalidate_sealed_read_state();
+                self.invalidate_segment_reads();
                 self.segment_checksum_cache.borrow_mut().clear();
                 self.drop_segment_chain();
                 let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
@@ -472,10 +474,13 @@ where
         match persistence.observe_drain(drain) {
             Ok(true) => {
                 if matches!(install.phase, InstallPhase::ResetDraining) {
+                    // The durable replacement owns the install reservation even
+                    // if certification fails before the journal adopts it.
+                    self.log.journal().inner.release_drained_floor();
                     install.phase = InstallPhase::WalCertify;
                 } else {
-                    self.publish_installed_consensus(install);
                     install.phase = InstallPhase::ReclaimRetry;
+                    self.publish_installed_consensus(install);
                 }
             }
             Ok(false) => return crate::PartitionIoStep::Pending,
@@ -501,8 +506,8 @@ where
             install.drain = Some(persistence.begin_drain());
             install.phase = InstallPhase::CertifyDraining;
         } else {
-            self.publish_installed_consensus(install);
             install.phase = InstallPhase::FinalFrontier;
+            self.publish_installed_consensus(install);
         }
     }
 
@@ -788,7 +793,7 @@ where
                 segment_size: self.effective_segment_size(),
                 persisted: self.durability().is_persisted(),
                 preallocate: self.effective_preallocate_segments(config),
-                bodies: self.persistence.is_some(),
+                bodies: self.uses_segment_bodies(),
                 active: cursor + 1 == install.staged.len(),
             })
         };
@@ -1427,16 +1432,25 @@ where
         );
     }
 
-    fn publish_installed_consensus(&mut self, install: &PendingInstall) {
+    fn publish_installed_consensus(&mut self, install: &mut PendingInstall) {
         if self.materialization_missing {
             self.consensus().begin_storage_recovery();
         }
         if !install.offsets_wire.checkpoint_prepare.is_empty() {
-            self.log.journal().inner.restore_checkpoint_prepare(
-                install.commit_op,
-                Owned::<4096>::copy_from_slice(&install.offsets_wire.checkpoint_prepare).into(),
-                None,
-            );
+            if self
+                .log
+                .journal()
+                .inner
+                .restore_checkpoint_prepare(
+                    install.commit_op,
+                    Owned::<4096>::copy_from_slice(&install.offsets_wire.checkpoint_prepare).into(),
+                    None,
+                )
+                .is_err()
+            {
+                self.fail_install(install, PartitionInstallError::RepairFloorFull);
+                return;
+            }
             self.consensus().note_journal_mutation();
         }
         self.recover_install_tail(install, install.commit_op);
@@ -1475,7 +1489,7 @@ where
 
     fn clear_converged_state(&mut self, install: &mut PendingInstall, retry_unlinks: bool) {
         self.invalidate_poll_history();
-        self.log.invalidate_sealed_read_state();
+        self.invalidate_segment_reads();
         if retry_unlinks {
             // Convergence can fail before reaching the remaining live files.
             while self.queue_live_install_removal() {}
@@ -1510,12 +1524,13 @@ where
     }
 
     fn prepare_state_transfer_install(
-        &self,
+        &mut self,
         commit_op: u64,
         mut staged: Vec<StagedSegmentMeta>,
         offsets_bytes: &[u8],
         chain_bytes: Option<&[u8]>,
         peer: u8,
+        reuse_floor: bool,
     ) -> Result<PendingInstall, PartitionInstallError> {
         // ---- check phase: nothing below may mutate live state. Staging
         // writes only sibling files the install can abandon. ----
@@ -1551,7 +1566,7 @@ where
         {
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
-        self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
+        let checkpoint = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
         // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
         // frontier: the partition journal is memory-only and
         // `restore_partition_view` restores view/log_view alone, so `commit_min`
@@ -1604,7 +1619,13 @@ where
         } else {
             Vec::new()
         };
+        // Admit the floor last: nothing fallible may follow a handoff.
+        let floor = match checkpoint {
+            Some((operation, len)) => self.admit_checkpoint_floor(operation, len, reuse_floor)?,
+            None => None,
+        };
         Ok(PendingInstall {
+            floor,
             transfer_slot: None,
             commit_op,
             cleared_journal_head: 0,
@@ -1632,6 +1653,27 @@ where
             failure: None,
             disposition: InstallDisposition::Prepared,
         })
+    }
+
+    fn admit_checkpoint_floor(
+        &mut self,
+        operation: Operation,
+        len: usize,
+        reuse_floor: bool,
+    ) -> Result<Option<InstallFloor>, PartitionInstallError> {
+        // Only the isolated retry has settled the old install's file work.
+        let previous = match &mut self.transition {
+            Some(crate::iggy_partition::PendingPartitionTransition::Install(previous))
+                if reuse_floor =>
+            {
+                Some(&mut previous.floor)
+            }
+            _ => None,
+        };
+        self.log
+            .journal()
+            .inner
+            .reserve_install_floor(operation, len, previous)
     }
 
     /// The install wipes the journal. The primary may have counted this
@@ -1676,7 +1718,7 @@ where
         &self,
         offsets_wire: &ConsumerOffsetsWire,
         commit_op: u64,
-    ) -> Result<(), PartitionInstallError> {
+    ) -> Result<Option<(Operation, usize)>, PartitionInstallError> {
         if !offsets_wire.checkpoint_prepare.is_empty() {
             let prepare = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
                 &offsets_wire.checkpoint_prepare,
@@ -1699,8 +1741,9 @@ where
             {
                 return Err(ConsumerOffsetsWireError::InvalidPrepareChecksum.into());
             }
+            return Ok(Some((header.operation, prepare.as_slice().len())));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The op of the delete that emptied the offer's offset table, `0` for an
@@ -1893,6 +1936,7 @@ where
             offsets_bytes,
             chain_bytes,
             peer,
+            true,
         )?;
         if let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
             &self.transition

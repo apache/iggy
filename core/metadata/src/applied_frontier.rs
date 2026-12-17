@@ -168,7 +168,8 @@ impl AppliedFrontier {
 
     /// Count one object store mutation of this node for as long as the guard
     /// lives. `None` while the store writes of this node are fenced. The
-    /// shards admit each object put, delete and upload sweep through it.
+    /// shards admit each object put, copy inside the store, delete and
+    /// upload sweep through it.
     pub fn try_store_mutation(&self) -> Option<StoreMutation<'_>> {
         self.store_mutations
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
@@ -189,6 +190,14 @@ impl AppliedFrontier {
                 .fetch_and(!STORE_MUTATIONS_FENCED, Ordering::AcqRel)
         };
         before & !STORE_MUTATIONS_FENCED == 0
+    }
+
+    /// Fence or unfence the store writes of this node as its store duties
+    /// do, for the tests of the shards that admit the mutations. True when
+    /// no store mutation was in flight before the call.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn fence_store_mutations_for_tests(&self, fenced: bool) -> bool {
+        self.fence_store_mutations(fenced)
     }
 
     /// Record whether the partitions of this node can read their remote

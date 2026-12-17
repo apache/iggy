@@ -46,10 +46,12 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::BusMessage;
 use partitions::{Fragment, PollFragments};
+use server_common::disk_io::BytePermit;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages;
 use server_common::{MESSAGE_ALIGN, Message, ResponseBacking, ResponseFragments};
 use std::rc::Rc;
+use std::sync::Arc;
 use tracing::warn;
 
 pub fn build_empty_reply(
@@ -351,6 +353,12 @@ where
     shard.plane.metadata().applied_frontier().get()
 }
 
+pub struct PollRecords {
+    pub fragments: PollFragments,
+    /// An empty poll has no fragment to retain the frame's charge.
+    pub empty_permit: Option<Arc<BytePermit>>,
+}
+
 /// Build the `PolledMessages` reply for the wire as a vectored frame: one
 /// buffer holding the reply header and the body head, then the poll
 /// fragments as they are. The record bytes are never copied or gathered;
@@ -364,7 +372,10 @@ pub fn build_polled_messages_reply(
     partition_id: u32,
     current_offset: u64,
     context: PartitionContext,
-    fragments: PollFragments,
+    PollRecords {
+        fragments,
+        empty_permit,
+    }: PollRecords,
     encryptor: Option<&EncryptorKind>,
 ) -> Result<BusMessage, IggyError> {
     let context = PartitionContext {
@@ -373,6 +384,7 @@ pub fn build_polled_messages_reply(
     };
     let client_id = request_header.client;
     let session = request_header.session;
+    let permit = empty_permit.or_else(|| fragments.first().and_then(Fragment::permit).cloned());
     if encryptor.is_some() {
         let body = build_polled_messages_body(
             partition_id,
@@ -382,7 +394,11 @@ pub fn build_polled_messages_reply(
             encryptor,
         )?;
         let reply = build_reply_from_bytes(request_header, client_id, session, commit, &body);
-        return Ok(reply.into_generic().into_frozen().into());
+        let mut frame = reply.into_generic().into_frozen();
+        if let Some(permit) = permit {
+            frame.hold_permit(permit);
+        }
+        return Ok(frame.into());
     }
 
     let mut frames = ResponseFragments::with_capacity(fragments.len() + 1);
@@ -407,7 +423,11 @@ pub fn build_polled_messages_reply(
         }
         .to_le_bytes(),
     );
-    frames.insert(0, head.into());
+    let mut head = Frozen::from(head);
+    if let Some(permit) = permit {
+        head.hold_permit(permit);
+    }
+    frames.insert(0, head);
 
     // Re-checks the header and that the fragments cover `size`.
     Message::<ReplyHeader, ResponseBacking>::try_from(frames)
@@ -671,6 +691,7 @@ mod tests {
     use crate::dispatch::test_support::stored_batch_record;
     use iggy_binary_protocol::{Operation, WireDecode};
     use iggy_common::Aes256GcmEncryptor;
+    use server_common::disk_io::ByteBudget;
     use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, frozen_batch_header};
 
     fn pat_request_header() -> RoutedRequestHeader {
@@ -836,7 +857,10 @@ mod tests {
             POLL_PARTITION_ID,
             POLL_CURRENT_OFFSET,
             PartitionContext::default(),
-            fragments,
+            PollRecords {
+                fragments,
+                empty_permit: None,
+            },
             encryptor,
         )
     }
@@ -935,6 +959,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_direct_poll_holds_its_charge_through_the_last_head_slice() {
+        let budget = ByteBudget::new(MESSAGE_ALIGN as u64);
+        let permit = Arc::new(budget.try_acquire(MESSAGE_ALIGN).unwrap());
+        let reply = build_polled_messages_reply(
+            &poll_request_header(),
+            POLL_COMMIT,
+            POLL_PARTITION_ID,
+            POLL_CURRENT_OFFSET,
+            PartitionContext::default(),
+            PollRecords {
+                fragments: PollFragments::new(),
+                empty_permit: Some(permit),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reply.fragments().len(), 1);
+        let slice = reply.into_contiguous().slice(..1);
+        assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+        drop(slice);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn polled_reply_rejects_a_truncated_record() {
         let record = batch_record(0, 3, &[0xAB; 100]);
         let truncated =
@@ -953,6 +1001,24 @@ mod tests {
             vectored_reply(truncated, None),
             Err(IggyError::InvalidCommand)
         ));
+    }
+
+    #[test]
+    fn direct_poll_charge_survives_decryption_and_websocket_gathering() {
+        let encryptor =
+            EncryptorKind::Aes256Gcm(Aes256GcmEncryptor::new(&[7u8; 32]).expect("valid key"));
+        let budget = ByteBudget::new(MESSAGE_ALIGN as u64);
+        for encryption in [None, Some(&encryptor)] {
+            let mut record = stored_batch_record(encryption);
+            record.hold_permit(Arc::new(budget.try_acquire(MESSAGE_ALIGN).unwrap()));
+            let fragments = PollFragments::from_iter([Fragment::whole(record)]);
+            let reply = vectored_reply(fragments, encryption).unwrap();
+            let gathered = Bytes::from_owner(reply.clone().into_contiguous());
+            drop(reply);
+            assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+            drop(gathered);
+            assert_eq!(budget.used(), 0);
+        }
     }
 
     #[test]

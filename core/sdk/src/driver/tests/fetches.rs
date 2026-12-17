@@ -776,14 +776,11 @@ async fn given_a_stale_alias_route_when_a_zero_context_store_is_refused_should_b
     *f.cluster.route.lock().unwrap() = Some(RECREATED);
     f.cluster
         .script(&endpoint(PRIMARY), FETCH_MESSAGES_CODE, [Answer::Silence]);
-    let fetched = f
-        .driver
-        .fetch_messages(&fetch(
-            [PARTITION_ID],
-            true,
-            &WirePollingStrategy::offset(0),
-        ))
-        .await;
+    let mut request = fetch([PARTITION_ID], true, &WirePollingStrategy::offset(0));
+    // The alias route must stay cached until the store, and a route idle for
+    // longer than its bound is looked up again.
+    request.request_timeout_us = micros(route_cache::ROUTE_IDLE_MAX / 2);
+    let fetched = f.driver.fetch_messages(&request).await;
     let operation_id = f.cluster.received(FETCH_MESSAGES_CODE)[0].header.request;
     assert!(matches!(fetched,
         Err(IggyError::FetchProgressUncertain(operation)) if operation == operation_id));
