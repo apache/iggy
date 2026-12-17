@@ -2717,11 +2717,10 @@ async fn given_a_solo_commit_above_the_wal_when_inspecting_should_refuse_the_gap
     )
     .await
     .err();
-    assert!(
-        matches!(
-            failure,
-            Some(RecoveryError::DisconnectedSoloJournal { op: 1, .. })
-        ),
-        "{failure:?}"
-    );
+    let message = failure
+        .expect("a solo commit beyond the WAL must fail inspection")
+        .to_string();
+    assert!(message.contains("commit_max 1"), "{message}");
+    assert!(message.contains("watermark 0"), "{message}");
+    assert!(!message.contains("refusing boot"), "{message}");
 }

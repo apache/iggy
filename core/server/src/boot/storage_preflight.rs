@@ -16,14 +16,14 @@
 // under the License.
 
 use super::partition_preflight::inspect_partition_copies;
-use super::recovery::RestoredMetadataGroup;
 use super::topology::resolve_tcp_topology;
 use super::{
-    check_recovered_roster, load_boot_config, metadata_recovery_identity, resolve_metadata_group,
-    validate_storage_format,
+    check_recovered_roster, load_boot_config, metadata_recovery_identity, metadata_voters,
+    resolve_metadata_group, validate_storage_format,
 };
 use crate::join::inspect_join_record;
-use crate::server_error::ServerError;
+use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
+use crate::server_error::{PartitionCopy, ServerError};
 use crate::shell::ServerMuxStateMachine;
 use crate::{metadata_bootstrap, storage_identity, tiered_storage};
 use configs::server::ServerConfig;
@@ -40,7 +40,8 @@ use metadata::stm::stream::StreamsInner;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Check the local metadata of a stopped replica and report its observed boundary.
+/// Check a stopped replica's metadata, disk binding, filesystem store claim and
+/// assigned partition copies without modifying storage.
 ///
 /// # Errors
 /// Returns the first invalid local storage prerequisite.
@@ -83,8 +84,11 @@ async fn inspect_stopped_replica(
     .await
     .map_err(ServerError::MetadataRecovery)?;
     check_recovered_roster(&inspection.mux_stm, topology.replica_count)?;
-    let _: Option<RestoredMetadataGroup> =
-        resolve_metadata_group(&topology, &inspection.restore, transition_source.as_ref())?;
+    let voters = metadata_voters(
+        &topology,
+        resolve_metadata_group(&topology, &inspection.restore, transition_source.as_ref())?
+            .as_ref(),
+    );
     inspection.mux_stm.streams().read(|inner| {
         check_disk_binding(
             &inner.cluster,
@@ -127,7 +131,10 @@ async fn inspect_stopped_replica(
         inspection.truncate_from,
         &inspection.unlisted_segments,
     );
-    let partitions = Box::pin(inspect_partition_copies(&config, &topology, streams, disk))
+    let mut dates = StorageDates::read(&config.get_system_path()).await?;
+    dates.incarnation = Some(disk);
+    dates.revision = inspection_revision(dates.revision, voters, inspection.applied_op);
+    let partitions = Box::pin(inspect_partition_copies(&config, &topology, streams, dates))
         .await
         .inspect_err(|_| {
             if !hints.is_empty() {
@@ -146,6 +153,16 @@ async fn inspect_stopped_replica(
         topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
+}
+
+fn inspection_revision(recorded: Option<u64>, voters: Option<u8>, applied: u64) -> Option<u64> {
+    // The reconciler waits for a new proof covering the recovered metadata
+    // before loading copies. A sole voter settles only a pending proof.
+    match voters {
+        None => recorded,
+        Some(1) if recorded != Some(STORAGE_REVISION_PENDING) => recorded,
+        Some(_) => Some(applied),
+    }
 }
 
 fn metadata_report(
@@ -197,11 +214,8 @@ fn unproven_report(hints: UnprovenAssignments, state: &StreamsInner) -> String {
     for (namespace, op) in namespaces {
         let _written = write!(
             report,
-            "\nUnproven WAL op {op} may assign stream {} topic {} partition {} (namespace {}) to this replica. This assignment was not inspected.",
-            namespace.stream_id(),
-            namespace.topic_id(),
-            namespace.partition_id(),
-            namespace.inner()
+            "\nUnproven WAL op {op} may assign {} to this replica. This assignment was not inspected.",
+            PartitionCopy(namespace)
         );
     }
     report
@@ -381,6 +395,17 @@ mod tests {
         target_view: 2,
         confirm_op: 14,
     };
+
+    #[test]
+    fn given_a_stale_disk_revision_when_inspecting_should_follow_the_opening_voters() {
+        assert_eq!(inspection_revision(Some(8), Some(2), 9), Some(9));
+        assert_eq!(inspection_revision(Some(8), Some(1), 9), Some(8));
+        assert_eq!(
+            inspection_revision(Some(STORAGE_REVISION_PENDING), Some(1), 9),
+            Some(9)
+        );
+        assert_eq!(inspection_revision(Some(8), None, 9), Some(8));
+    }
 
     #[test]
     fn given_a_reused_static_slot_when_preflighting_should_require_the_current_disk() {
