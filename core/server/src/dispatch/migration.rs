@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::dispatch::authz::authorize_uid;
+use crate::server_error::AttestationKeyError;
 use crate::shell::{ShellBus, ShellShard};
 use configs::cluster::ClusterMigrationConfig;
 use consensus::MetadataHandle;
@@ -44,7 +45,6 @@ use shard::migration_frame::Attestation;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use thiserror::Error;
 
 const ATTESTATION_KEY_LEN: usize = 32;
 const PRODUCER_PRESENT: u8 = 1;
@@ -52,21 +52,6 @@ const PRODUCER_PRESENT: u8 = 1;
 /// The node's attestation key, read once at boot. Process-global because the
 /// read path carries no server config.
 static ATTESTATION_KEY: OnceLock<[u8; ATTESTATION_KEY_LEN]> = OnceLock::new();
-
-/// Why boot could not load the attestation key.
-#[derive(Debug, Error)]
-pub enum AttestationKeyError {
-    /// The key file could not be read.
-    #[error("cannot read the configured migration attestation key file: {source}")]
-    Read {
-        /// The read failure.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The key file does not hold 64 hex characters.
-    #[error("the migration attestation key file must contain 64 hex characters")]
-    Format,
-}
 
 /// Read the attestation key file named by `config`, once. An empty path
 /// leaves the node unable to attest.

@@ -125,13 +125,14 @@ use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::stm::stream::{PollMetadata, StreamsInner};
-use partitions::{PollingArgs, PollingConsumer};
+use partitions::{Fragment, PollingArgs, PollingConsumer};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use server_common::MESSAGE_ALIGN;
+use server_common::disk_io::BytePermit;
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
 use shard::metrics::LongTermLag;
@@ -1673,6 +1674,7 @@ fn polled_messages_reply(
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1686,6 +1688,8 @@ fn polled_messages_reply(
                     .max(state.shard.plane.metadata().applied_frontier().get()),
                 ..context
             };
+            let permit =
+                empty_permit.or_else(|| fragments.first().and_then(Fragment::permit).cloned());
             let body = build_polled_messages_body(
                 partition_id,
                 current_offset,
@@ -1694,15 +1698,43 @@ fn polled_messages_reply(
                 encryptor.as_deref(),
             )
             .map_err(ReadError::Rejected)?;
-            Ok(
-                Json(PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?)
-                    .into_response(),
+            let Some(permit) = permit else {
+                let messages =
+                    PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?;
+                return Ok(Json(messages).into_response());
+            };
+            let chunks = PolledMessages::json_chunks_from_bytes(body)
+                .map_err(ReadError::Rejected)?
+                .map(move |chunk| {
+                    chunk.map(|json| {
+                        Bytes::from_owner(PollBody {
+                            body: json,
+                            _permit: Arc::clone(&permit),
+                        })
+                    })
+                });
+            Ok((
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(futures::stream::iter(chunks)),
             )
+                .into_response())
         }
         Some(PartitionReadReply::NotFound) => Err(ReadError::NotFound),
         Some(PartitionReadReply::Rejected(error)) => Err(ReadError::Rejected(error)),
         Some(_) => Err(ReadError::Rejected(IggyError::InvalidCommand)),
         None => Err(ReadError::Timeout),
+    }
+}
+
+// Hyper can keep the bytes after it drops the response and its extensions.
+struct PollBody {
+    body: Vec<u8>,
+    _permit: Arc<BytePermit>,
+}
+
+impl AsRef<[u8]> for PollBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -2472,7 +2504,8 @@ pub(in crate::http) async fn create_pat(
         error @ (WriteError::Rejected(_)
         | WriteError::MalformedMember(_)
         | WriteError::Evicted(_)
-        | WriteError::Unavailable) => error,
+        | WriteError::Unavailable
+        | WriteError::PayloadTooLarge) => error,
     })?;
     let reply =
         build_raw_pat_reply(&request_header, committed, raw_token).map_err(WriteError::Rejected)?;
@@ -2785,11 +2818,44 @@ mod tests {
     use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Stream, Topic};
     use serde_json::Value;
+    use server_common::disk_io::ByteBudget;
     use server_common::sharding::IggyNamespace;
 
+    use crate::dispatch::test_support::stored_batch_record;
+    use crate::http::reads::tests::read_state;
     use crate::http::reply::classify_partition_reply;
     use crate::http::wire::build_request_message;
     use crate::reply_frame::build_deny_reply;
+
+    #[compio::test]
+    async fn direct_poll_charge_survives_json_encoding_and_response_drop() {
+        let state = read_state();
+        let budget = ByteBudget::new(MESSAGE_ALIGN as u64);
+        let mut record = stored_batch_record(None);
+        record.hold_permit(Arc::new(budget.try_acquire(MESSAGE_ALIGN).unwrap()));
+        let reply = PartitionReadReply::Poll {
+            context: PartitionContext::default(),
+            empty_permit: None,
+            current_offset: 1,
+            fragments: std::iter::once(Fragment::whole(record)).collect(),
+            encryptor: None,
+            next_offset: None,
+        };
+        let Ok(response) = polled_messages_reply(&state, 3, &PollingStrategy::first(), Some(reply))
+        else {
+            panic!("a valid poll should be encoded");
+        };
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PolledMessages>(&body)
+                .unwrap()
+                .count,
+            2
+        );
+        assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+        drop(body);
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn given_lags_when_sampling_them_should_name_each_by_its_stream_and_topic_and_drop_the_unknown()

@@ -242,6 +242,8 @@ pub(super) async fn expect_messages(
     count: u32,
 ) {
     let deadline = Instant::now() + MOVE_BUDGET;
+    let mut strategy = PollingStrategy::offset(0);
+    let mut received = 0;
     loop {
         let polled = client
             .poll_messages(
@@ -249,33 +251,38 @@ pub(super) async fn expect_messages(
                 topic,
                 partition_id,
                 &Consumer::default(),
-                &PollingStrategy::offset(0),
+                &strategy,
                 PollOptions {
-                    count: count + 1,
+                    count: count - received + 1,
                     ..PollOptions::default()
                 },
             )
             .await;
         if let Ok(polled) = polled
-            && polled.messages.len() >= count as usize
+            && !polled.messages.is_empty()
         {
-            assert_eq!(
-                polled.messages.len(),
-                count as usize,
-                "partition {partition_id} holds more messages than sent"
-            );
-            for (index, message) in polled.messages.iter().enumerate() {
-                assert_eq!(message.header.offset, index as u64);
+            for message in &polled.messages {
+                assert_eq!(message.header.offset, u64::from(received));
                 assert_eq!(
                     message.payload.as_ref(),
-                    format!("{partition_id}-{index}").as_bytes()
+                    format!("{partition_id}-{received}").as_bytes()
                 );
+                received += 1;
             }
-            return;
+            assert!(
+                received <= count && polled.current_offset < u64::from(count),
+                "partition {partition_id} holds more messages than sent"
+            );
+            if received == count {
+                return;
+            }
+            // A byte-limited reply can end before the committed offset.
+            strategy = polled.continuation();
+            continue;
         }
         assert!(
             Instant::now() < deadline,
-            "partition {partition_id} never served its {count} messages"
+            "partition {partition_id} served {received} of {count} messages"
         );
         sleep(POLL_INTERVAL).await;
     }

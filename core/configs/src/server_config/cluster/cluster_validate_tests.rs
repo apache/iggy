@@ -65,6 +65,7 @@ fn cfg(nodes: Vec<ClusterNodeConfig>) -> ClusterConfig {
         auth: ClusterAuthConfig::default(),
         tls: ClusterTlsConfig::default(),
         coordinator: ClusterCoordinatorConfig::default(),
+        overload: ClusterOverloadConfig::default(),
         join: ClusterJoinConfig::default(),
         migration: ClusterMigrationConfig::default(),
     }

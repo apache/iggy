@@ -46,7 +46,8 @@ use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::listener::{MessageHandler, bind, run};
 use message_bus::transports::tls::{
-    REPLICA_ALPN, TlsServerCredentials, install_default_crypto_provider, self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, client_config_builder, default_crypto_provider,
+    install_default_crypto_provider, self_signed_for_loopback, server_config_builder,
 };
 use message_bus::{DirectoryPeer, IggyMessageBus, MessageBus};
 use rustls::RootCertStore;
@@ -194,15 +195,17 @@ async fn given_a_directory_peer_when_using_tls_should_deliver_frames_at_its_admi
     roots
         .add(certificates[0].clone())
         .expect("trust the test certificate");
-    let mut client =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)
-            .expect("server credentials");
+    let mut client = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut server = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .expect("server credentials");
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     server.alpn_protocols.clone_from(&client.alpn_protocols);
     let tls = Rc::new(ReplicaTlsCtx {
@@ -400,14 +403,17 @@ fn mutual_tls(
     key: &TlsServerCredentials,
     pins: Vec<Option<[u8; 32]>>,
 ) -> Rc<ReplicaTlsCtx> {
-    let verifier = WebPkiClientVerifier::builder(Arc::clone(roots))
-        .build()
-        .expect("client verifier");
-    let mut server = rustls::ServerConfig::builder()
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::clone(roots), default_crypto_provider())
+            .build()
+            .expect("client verifier");
+    let mut server = server_config_builder()
+        .expect("server config builder")
         .with_client_cert_verifier(verifier)
         .with_single_cert(key.cert_chain.clone(), key.key_der.clone_key())
         .expect("server credentials");
-    let mut client = rustls::ClientConfig::builder()
+    let mut client = client_config_builder()
+        .expect("client config builder")
         .with_root_certificates(Arc::clone(roots))
         .with_client_auth_cert(key.cert_chain.clone(), key.key_der.clone_key())
         .expect("client credentials");

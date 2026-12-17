@@ -83,10 +83,10 @@ async fn given_stored_and_torn_offsets_when_inspecting_should_load_them_as_boot_
     let groups = config.get_consumer_group_offsets_path(1, 1, 0);
     std::fs::create_dir_all(&consumers).expect("consumers");
     std::fs::create_dir_all(&groups).expect("groups");
-    persist_offset_with_storage(&DiskStorage, &format!("{consumers}/7"), 41, true)
+    persist_offset_with_storage(&DiskStorage::default(), &format!("{consumers}/7"), 41, true)
         .await
         .expect("consumer offset");
-    persist_offset_with_storage(&DiskStorage, &format!("{groups}/3"), 12, true)
+    persist_offset_with_storage(&DiskStorage::default(), &format!("{groups}/3"), 12, true)
         .await
         .expect("group offset");
     std::fs::write(format!("{consumers}/9"), [1, 2, 3]).expect("torn offset");
@@ -133,7 +133,7 @@ async fn given_an_emptied_marker_when_a_stored_offset_survives_should_plan_its_r
     let path = config.get_offsets_path(1, 1, 0);
     let marker = format!("{path}/{EMPTIED_MARKER_FILE}");
     std::fs::create_dir_all(&path).expect("offsets");
-    persist_emptied_marker_with_storage(&DiskStorage, &marker, 71)
+    persist_emptied_marker_with_storage(&DiskStorage::default(), &marker, 71)
         .await
         .expect("marker");
     let empty_storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
@@ -145,7 +145,7 @@ async fn given_an_emptied_marker_when_a_stored_offset_survives_should_plan_its_r
 
     let groups = config.get_consumer_group_offsets_path(1, 1, 0);
     std::fs::create_dir_all(&groups).expect("groups");
-    persist_offset_with_storage(&DiskStorage, &format!("{groups}/2"), 13, true)
+    persist_offset_with_storage(&DiskStorage::default(), &format!("{groups}/2"), 13, true)
         .await
         .expect("group");
     let before = every_file(directory.path());
@@ -260,6 +260,7 @@ fn partitions_config(root: &Path) -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,

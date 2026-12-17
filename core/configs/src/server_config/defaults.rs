@@ -25,7 +25,8 @@
 
 use super::cluster::{
     ClusterAuthConfig, ClusterConfig, ClusterCoordinatorConfig, ClusterJoinConfig,
-    ClusterMigrationConfig, ClusterNodeConfig, ClusterTlsConfig, TransportPorts,
+    ClusterMigrationConfig, ClusterNodeConfig, ClusterOverloadConfig, ClusterTlsConfig,
+    TransportPorts,
 };
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
@@ -166,6 +167,7 @@ impl Default for ClusterConfig {
             auth: ClusterAuthConfig::default(),
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            overload: ClusterOverloadConfig::default(),
             join: ClusterJoinConfig::default(),
             migration: ClusterMigrationConfig::default(),
         }
@@ -296,6 +298,10 @@ impl Default for PartitionConfig {
                 .expect("embedded repair memory capacity is valid"),
             wal_group_commit_delay_micros: u64::try_from(partition.wal_group_commit_delay_micros)
                 .expect("embedded WAL group commit delay is valid"),
+            disk_io: partition
+                .disk_io
+                .parse()
+                .expect("embedded disk I/O mode is valid"),
             validate_checksum: SERVER_CONFIG.partition.validate_checksum,
             prepare_queue_depth: partition.prepare_queue_depth as usize,
             dedup_clients_max: partition.dedup_clients_max as usize,

@@ -34,8 +34,8 @@ Options are key-value pairs sent with `CreateTopic`, and some of them can change
 | `tombstone_grace` | the node's `[geo]` setting | only on a geo topic. Longer than `0` | How long the tombstone and the objects of the deleted topic stay in the object store. |
 | `positions_resume_timeout` | the node's `[geo]` setting | only on a geo topic | How long, after a node starts, the group polls of the topic wait for the positions of the geo peers. |
 | `long_term_rewrite_max_interval` | the node's `[geo]` setting | only on a geo topic. At least 1 s | The longest wait between two rewrites of a partition's committed messages into long-term segments. |
-| `read_cache_size` | the node's `[tiered_storage]` setting | `0`, or at least 512 KiB | Memory that each node keeps for what the topic's reads fetch from the object store, divided across partitions. See [Read cache](#read-cache). |
-| `read_ahead` | the node's `[tiered_storage]` setting | `0`, or at least 128 KiB. At most an eighth of a positive `read_cache_size` the topic sets | The most bytes that readahead fetches from the object store in front of a sequential reader of the topic. See [Read cache](#read-cache). |
+| `read_cache_size` | the node's `[tiered_storage]` setting | `0`, or at least 512 KiB | Per-node cache budget for object store reads and, in direct mode, local segment reads. See [Read cache](#read-cache). |
+| `read_ahead` | the node's `[tiered_storage]` setting | `0`, or at least 128 KiB. At most an eighth of a positive `read_cache_size` the topic sets | Maximum bytes to fetch ahead of a sequential poll from the object store or, in direct mode, local segments. See [Read cache](#read-cache). |
 
 Both retention policies can be active at once. The active segment is **never touched**, and its bytes are excluded from the size limit. A segment whose end offset exceeds the lowest stored consumer or consumer-group offset is retained. With no stored offsets, this barrier is absent. Deletion is done by the server's segment cleaner (`[data_maintenance.messages]`, enabled by default).
 
@@ -68,14 +68,16 @@ Keys absent from the wire request are resolved by the admitting server and store
 
 ## Read cache
 
-A poll of data that a topic keeps in the object store, such as the tiered segments of a topic with `tiered_storage` or the long-term segments of a geo topic, reads it through the read cache of the partition's shard. Each shard has one, sized by the node's `[tiered_storage] read_cache_size`, and it reads ahead of a sequential reader by up to `[tiered_storage] read_ahead`. A topic can override both for itself, with options of the same names:
+Polls use the shard's read cache for data in the object store, including tiered segments and the long-term segments of geo topics. In experimental [direct mode](/docs/server/storage-engine#disk-io), polls also use it for local segments, even on a node without an object store. The two sources share one budget. Buffered local reads use the operating system's page cache.
 
-- `read_cache_size` is divided evenly across the topic's partitions. Each share is a limit on what that partition keeps, drawn from the shard's shared budget, not a reservation: what a quiet partition leaves unused is there for the others, and a partition over its limit evicts its own blocks. A share below 8 blocks of the node's `read_cache_block_size` keeps nothing.
-- `read_ahead` replaces the node's readahead for the topic's readers. A partition reads ahead at most an eighth of its share of `read_cache_size` and an eighth of its shard's read cache.
-- `0` turns either off for the topic: with `read_cache_size` at `0`, its reads go to the store each time and nothing they fetch is kept.
-- Unset, each node applies its own `[tiered_storage]` setting of the same name, and only the shard's budget bounds the topic's partitions.
+By default, each shard has a 64 MiB cache and can read up to 2 MiB ahead of a sequential reader. Each node configures these limits under `[tiered_storage]`. A topic can override them for its own polls.
 
-Both keys work the same on normal and geo topics. A topic without `tiered_storage` accepts them, and they apply once its data is read from the store. An update can change either one, and the next poll reads with the new value, with no restart. Neither can be reset, because the default is each node's own setting and `0` is a value. So no update returns a topic to the node's settings: an update that sets the node's current value fixes it for the topic, with `read_cache_size` divided across its partitions, and the topic does not follow later changes to the node's settings. The fresh objects that a shard uploads for geo topics are held for the polls at the tail whatever a topic sets.
+- The node divides an explicit `read_cache_size` evenly among the topic's partitions. Each share caps the partition's combined use of the shard cache without reserving space. Other partitions can use any spare capacity. A share below 8 blocks of the node's `read_cache_block_size` keeps nothing.
+- `read_ahead` sets how many bytes to fetch ahead of a sequential reader. Each partition reads ahead at most an eighth of the shard cache and an eighth of its own share, if specified.
+- `read_ahead = 0` disables readahead. `read_cache_size = 0` disables both caching and readahead for the topic's reads. Neither setting affects the [memory window](/docs/server/storage-engine#reading-in-direct-mode) or the fresh objects a shard holds for polls at the tail of geo topics.
+- If an option is unset, each node applies its own setting of the same name. Without a topic limit, only the shard's budget bounds the partition.
+
+Both keys work the same on normal and geo topics. Updates apply to the next poll without a restart. Neither key can be reset. Setting an option to the node's current value fixes it for the topic, so it no longer follows changes to the node's setting.
 
 ```bash
 iggy topic create my-stream archive 4 none --set tiered_storage=true --set read_cache_size=64MiB

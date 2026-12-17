@@ -67,6 +67,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::{BoundSession, StreamsFrontend};
+use nix::time::{ClockId, clock_gettime};
 use secrecy::ExposeSecret;
 use server_common::Message;
 use server_common::crypto;
@@ -117,7 +118,8 @@ where
     {
         return Err(LoginRegisterError::InvalidCredentials);
     }
-    shard.plane.metadata().mux_stm.users().read(|users| {
+    let cpu_before = thread_cpu_time();
+    let verified = shard.plane.metadata().mux_stm.users().read(|users| {
         if users.items.is_empty() {
             return Err(LoginRegisterError::Transient(
                 MetadataSubmitError::NotCaughtUp,
@@ -150,7 +152,14 @@ where
             user.id,
             CredentialProof::account(user.created_at.as_micros(), user.access_revision),
         ))
-    })
+    });
+    shard.note_password_check(thread_cpu_time().saturating_sub(cpu_before));
+    verified
+}
+
+/// The CPU time of this thread so far. Zero where the clock is missing.
+fn thread_cpu_time() -> Duration {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map_or(Duration::ZERO, Duration::from)
 }
 
 pub fn verify_pat_credentials<B, MJ, S, SB>(
@@ -1556,6 +1565,21 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn given_a_thread_that_waits_and_works_when_reading_its_cpu_time_should_count_only_the_work() {
+        const WAIT: Duration = Duration::from_millis(50);
+        let before_the_wait = thread_cpu_time();
+        std::thread::sleep(WAIT);
+        let after_the_wait = thread_cpu_time();
+        let hash = crypto::hash_password("password");
+        let after_the_work = thread_cpu_time();
+
+        assert!(crypto::verify_password("password", &hash));
+        let waiting = after_the_wait.saturating_sub(before_the_wait);
+        assert!(waiting < WAIT / 2, "{waiting:?}");
+        assert!(after_the_work > after_the_wait);
+    }
+
+    #[test]
     fn given_uninitialized_root_when_verifying_credentials_should_return_a_retryable_failure() {
         let bus = SpyBus::default();
         let shard = Rc::new(test_shard(&bus, 0, 3, FIRST_BOOT));
@@ -1804,6 +1828,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,
@@ -2493,6 +2518,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,

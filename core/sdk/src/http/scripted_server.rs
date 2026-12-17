@@ -21,7 +21,7 @@
 use crate::http::http_client::HttpClient;
 use crate::prelude::{
     HttpClientConfig, IggyByteSize, IggyError, IggyTimestamp, Partition, PartitionContext,
-    PolledMessages, StreamDetails, TopicDetails,
+    PolledMessages, StreamDetails, Topic, TopicDetails,
 };
 use reqwest::Url;
 use std::collections::BTreeMap;
@@ -44,9 +44,9 @@ const REQUEST_ORIGIN: &str = "http://localhost";
 
 /// One request the client sent.
 #[derive(Debug)]
-pub(super) struct Recorded {
+pub struct Recorded {
     /// For example `POST /streams/1/topics/1/messages HTTP/1.1`.
-    pub(super) line: String,
+    pub line: String,
     pub(super) body: Vec<u8>,
     /// Time since the server started, on the clock of the test runtime.
     pub(super) at: Duration,
@@ -71,7 +71,7 @@ impl Recorded {
     }
 }
 
-pub(super) struct Reply {
+pub struct Reply {
     /// `None` closes the connection without an answer.
     status: Option<u16>,
     body: String,
@@ -110,7 +110,7 @@ impl Reply {
     }
 
     /// A server that never answers the request it read.
-    pub(super) fn stall() -> Self {
+    pub fn stall() -> Self {
         Self {
             stall: true,
             ..Self::hang_up()
@@ -118,7 +118,7 @@ impl Reply {
     }
 
     /// The error body the server renders for `error`.
-    pub(super) fn error(status: u16, error: &IggyError) -> Self {
+    pub fn error(status: u16, error: &IggyError) -> Self {
         Self {
             status: Some(status),
             body: serde_json::json!({
@@ -133,7 +133,7 @@ impl Reply {
         }
     }
 
-    pub(super) fn topic(contexts: &[(u32, PartitionContext)]) -> Self {
+    pub fn topic(contexts: &[(u32, PartitionContext)]) -> Self {
         Self {
             status: Some(200),
             body: topic_details_json(contexts),
@@ -163,14 +163,31 @@ impl Reply {
     }
 
     pub(super) fn stream() -> Self {
+        Self::stream_of(&[])
+    }
+
+    /// A stream whose topics are `names`, with their positions as ids.
+    pub fn stream_of(names: &[String]) -> Self {
+        let topics: Vec<_> = (0..)
+            .zip(names)
+            .map(|(id, name)| Topic {
+                id,
+                created_at: IggyTimestamp::zero(),
+                name: name.clone(),
+                size: IggyByteSize::default(),
+                messages_count: 0,
+                partitions_count: 1,
+                options: BTreeMap::default(),
+            })
+            .collect();
         let stream = StreamDetails {
             id: STREAM_ID,
             created_at: IggyTimestamp::zero(),
             name: "stream".to_owned(),
             size: IggyByteSize::default(),
             messages_count: 0,
-            topics_count: 0,
-            topics: Vec::new(),
+            topics_count: u32::try_from(topics.len()).unwrap(),
+            topics,
             options: BTreeMap::default(),
         };
         Self {
@@ -182,7 +199,7 @@ impl Reply {
     }
 }
 
-pub(super) struct ScriptedServer {
+pub struct ScriptedServer {
     api_url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     arrived: Arc<Notify>,
@@ -190,7 +207,7 @@ pub(super) struct ScriptedServer {
 }
 
 impl ScriptedServer {
-    pub(super) async fn start(replies: Vec<Reply>) -> Self {
+    pub async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -245,12 +262,12 @@ impl ScriptedServer {
 
     /// Waits until the server read a request, or returns at once if it read one since the last
     /// wait.
-    pub(super) async fn request_arrived(&self) {
+    pub async fn request_arrived(&self) {
         self.arrived.notified().await;
     }
 
     /// A client logged in with a token, so every path passes the authentication check.
-    pub(super) fn client(&self) -> HttpClient {
+    pub fn client(&self) -> HttpClient {
         HttpClient::create(Arc::new(HttpClientConfig {
             api_url: self.api_url.clone(),
             jwt: Some("token".to_owned()),
@@ -260,7 +277,7 @@ impl ScriptedServer {
     }
 
     /// Takes the requests recorded so far.
-    pub(super) fn requests(&self) -> Vec<Recorded> {
+    pub fn requests(&self) -> Vec<Recorded> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }

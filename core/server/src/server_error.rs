@@ -41,6 +41,9 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ServerError {
+    /// The streams volume failed the configured I/O mode's startup check.
+    #[error("partition disk I/O probe failed: {0}")]
+    DiskIoProbe(#[source] std::io::Error),
     /// Boot found a data directory in a storage format this build does not take:
     /// the marker file names another format, or files lie there without a marker.
     #[error(
@@ -207,7 +210,7 @@ pub enum ServerError {
     },
     /// The migration attestation key could not be loaded.
     #[error(transparent)]
-    AttestationKey(#[from] crate::dispatch::migration::AttestationKeyError),
+    AttestationKey(#[from] AttestationKeyError),
     /// A partition load could not register the state machines of the partition.
     #[error("cannot register the partition state machines")]
     PartitionStateMachines(#[source] partitions::state_machine::RegistrationError),
@@ -1138,6 +1141,21 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Why boot could not load the attestation key.
+#[derive(Debug, Error)]
+pub enum AttestationKeyError {
+    /// The key file could not be read.
+    #[error("cannot read the configured migration attestation key file: {source}")]
+    Read {
+        /// The read failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The key file does not hold 64 hex characters.
+    #[error("the migration attestation key file must contain 64 hex characters")]
+    Format,
 }
 
 /// A storage format marker as a refusal prints it, `None` for no marker

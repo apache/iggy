@@ -30,7 +30,7 @@ use semver::Version;
 use std::collections::BTreeMap;
 
 /// The server version of this build.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.6";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.11";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -51,7 +51,7 @@ pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").tri
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
     "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
 /// The client protocol change on wire 17 rules out rolling even between two wire-17 builds.
-pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_17_voters_on_edge_5_when_restarting_on_edge_6_should_reopen_all_three_disks";
+pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -117,9 +117,9 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 15, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
-        historical("0.10.1-edge.5", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
         historical(
-            "0.10.1-edge.6",
+            "0.10.1-edge.11",
             17,
             pack_protocol_version(0, 12, 6),
             25,
@@ -140,8 +140,8 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
     let mut steps = vec![coordinated_restart(
-        ReleaseKey::parse("0.10.1-edge.5", 17)?,
-        ReleaseKey::parse("0.10.1-edge.6", 17)?,
+        ReleaseKey::parse("0.10.1-edge.10", 17)?,
+        ReleaseKey::parse("0.10.1-edge.11", 17)?,
         1,
         &[PROTOCOL_RESTART_EVIDENCE],
     )];

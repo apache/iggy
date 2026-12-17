@@ -43,7 +43,8 @@ use message_bus::lifecycle::ShutdownToken;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem, self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, default_crypto_provider, load_ca_pem, load_pem,
+    self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
@@ -415,14 +416,18 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(credential_error)?
     };
 
-    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let provider = default_crypto_provider();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| credential_error(std::io::Error::other(error)))?;
     let builder = if tls.voter_certificate_sha256.is_empty() {
         builder.with_no_client_auth()
     } else {
         let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|error| credential_error(std::io::Error::other(error)))?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|error| credential_error(std::io::Error::other(error)))?;
         builder.with_client_cert_verifier(verifier)
     };
     let mut server = builder

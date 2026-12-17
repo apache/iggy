@@ -18,16 +18,14 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
-const FILE_BLOCK_BYTES: u64 = 512;
+pub(super) const FILE_BLOCK_BYTES: u64 = 512;
 
 /// Read as missing, a frontier that fails to open would make the open
 /// treat the WAL as new.
 #[compio::test]
 async fn given_a_frontier_that_fails_to_open_when_reopening_should_return_that_failure() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     journal.append(prepare(1, 0).into_frozen()).await.unwrap();
     drop(journal);
     let storage = FaultyStorage::default();
@@ -40,9 +38,7 @@ async fn given_a_frontier_that_fails_to_open_when_reopening_should_return_that_f
     };
 
     assert_eq!(error.kind(), INJECTED_FAULT);
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
     assert_eq!(journal.head(), 1);
 }
 
@@ -82,9 +78,7 @@ async fn given_a_dropped_segment_name_that_fails_to_unlink_when_truncating_shoul
     assert_eq!(error.kind(), INJECTED_FAULT);
     assert!(journal.poisoned);
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.head(), 1);
     assert_eq!(
         segment_names(partition.path()),
@@ -122,9 +116,7 @@ async fn given_an_enable_whose_body_move_failed_when_reopening_should_move_the_i
 
     assert_eq!(error.kind(), INJECTED_FAULT);
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     let reference = |position| {
         Some(SegmentReference {
             generation: 0,
@@ -155,9 +147,7 @@ async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
@@ -179,9 +169,7 @@ async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_
     drop(journal);
 
     for _ in 0..2 {
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let journal = open_test_wal(&directory).await.unwrap();
         assert_eq!(journal.head(), 4);
         assert!(journal.contains(prepares[3].header()));
         let recovered = journal.prepares().await.unwrap();
@@ -350,9 +338,7 @@ async fn given_the_first_segment_append_is_buffered_when_reopened_should_keep_it
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
@@ -370,9 +356,7 @@ async fn given_the_first_segment_append_is_buffered_when_reopened_should_keep_it
     drop(journal);
     let written = std::fs::read(data_path(&directory, 0)).unwrap();
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.head(), 1);
     assert!(journal.contains(first.header()));
     assert_eq!(
@@ -393,9 +377,7 @@ async fn given_a_tail_record_with_a_damaged_segment_body_when_reopened_should_cu
     for damage in ["flipped", "shortened"] {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(&directory).await.unwrap();
         journal
             .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
             .await
@@ -420,7 +402,7 @@ async fn given_a_tail_record_with_a_damaged_segment_body_when_reopened_should_cu
         }
         std::fs::write(&log, &bodies).unwrap();
 
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        let mut journal = open_test_wal(&directory)
             .await
             .unwrap_or_else(|error| panic!("{damage}: a cut tail must not refuse: {error}"));
         assert_eq!(journal.head(), 2, "{damage}");
@@ -435,9 +417,7 @@ async fn given_a_tail_record_with_a_damaged_segment_body_when_reopened_should_cu
             .await
             .unwrap();
         drop(journal);
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let journal = open_test_wal(&directory).await.unwrap();
         let recovered = journal.prepares().await.unwrap();
         assert_eq!(recovered[2].as_slice(), replacement.as_slice(), "{damage}");
         assert_eq!(
@@ -467,7 +447,7 @@ async fn given_preallocated_segments_when_recovering_and_replacing_should_keep_r
             &directory,
             42,
             7,
-            DiskStorage,
+            test_storage(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: preallocate,
@@ -498,7 +478,7 @@ async fn given_preallocated_segments_when_recovering_and_replacing_should_keep_r
             &directory,
             42,
             7,
-            DiskStorage,
+            test_storage(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: preallocate,
@@ -561,7 +541,7 @@ async fn given_a_preallocated_segment_when_truncating_its_tail_should_reserve_it
         &partition.path().join("prepares-7"),
         42,
         7,
-        DiskStorage,
+        test_storage(),
         WalOpenOptions {
             capacity: PARTITION_WAL_BYTES_MAX,
             preallocate_segments: true,
@@ -601,7 +581,7 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
             &directory,
             42,
             7,
-            DiskStorage,
+            test_storage(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: true,
@@ -627,6 +607,10 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
                 first_timestamp: 0,
             }
         } else {
+            let generation = journal.state.segment_storage.unwrap().next_generation + 1;
+            let orphan = segment_path(&directory, generation, 5);
+            std::fs::write(&orphan, b"interrupted checkpoint").unwrap();
+            journal.obsolete.push_back(orphan);
             SegmentPosition {
                 start_offset: 6,
                 length: 0,
@@ -664,11 +648,11 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
         let checkpoint_reference = journal.segment_reference(checkpoint.header()).unwrap();
         if !materialized {
             assert!(!partition.path().join("00000000000000000005.log").exists());
+            journal.cleanup_obsolete().await;
+            assert!(checkpoint_reference.path(&directory).exists());
         }
         drop(journal);
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(&directory).await.unwrap();
         assert_eq!(
             journal.prepares().await.unwrap()[0].as_slice(),
             checkpoint.as_slice()
@@ -690,9 +674,7 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
         };
         assert_eq!(journal.segment_checkpoint(), Some(expected));
         drop(journal);
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let journal = open_test_wal(&directory).await.unwrap();
         assert_eq!(journal.segment_checkpoint(), Some(expected));
         assert_eq!(
             journal.prepares().await.unwrap()[0].as_slice(),
@@ -706,9 +688,7 @@ async fn owned_segments_preserve_overlapping_names_for_chain_validation() {
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
         .await
@@ -723,9 +703,7 @@ async fn owned_segments_preserve_overlapping_names_for_chain_validation() {
     let unpublished = partition.path().join("00000000000000000002.log");
     std::fs::write(&overlap, []).unwrap();
     std::fs::write(&unpublished, b"unpublished suffix").unwrap();
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert!(
         overlap.exists(),
         "recovery must preserve the overlap for quarantine"
@@ -992,9 +970,7 @@ async fn owned_segments_migrate_only_unmaterialized_legacy_prepares() {
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     let first = segment_prepare(1, 0, 0, BODY_BYTES);
     let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
     let existing_reference = write_segment(partition.path(), EXISTING_GENERATION, 0, &first).await;
@@ -1029,9 +1005,7 @@ async fn owned_segments_migrate_only_unmaterialized_legacy_prepares() {
             > EXISTING_GENERATION
     );
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.segment_checkpoint(), Some(checkpoint));
     assert_eq!(
         std::fs::metadata(partition.path().join("00000000000000000000.log"))
@@ -1050,9 +1024,7 @@ async fn owned_segments_leave_legacy_inline_batches_below_the_checkpoint_tail() 
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     let first = segment_prepare(1, 0, 0, BODY_BYTES);
     let existing_reference = write_segment(partition.path(), EXISTING_GENERATION, 0, &first).await;
     journal

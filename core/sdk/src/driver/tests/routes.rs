@@ -50,6 +50,122 @@ async fn given_a_metadata_commit_above_a_cached_route_when_sending_should_look_u
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_route_idle_past_its_limit_when_its_primary_moved_should_look_it_up_at_the_metadata_primary_first()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    assert_ne!(metadata_primary, PRIMARY);
+    f.send_messages().await.unwrap();
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    sleep(route_cache::ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+
+    f.send_messages().await.unwrap();
+
+    assert_eq!(
+        endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
+        [endpoint(metadata_primary), endpoint(metadata_primary)]
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [endpoint(PRIMARY), endpoint(MOVED.primary_replica)],
+        "the old primary gets no send after the move"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_metadata_primary_when_an_idle_route_needs_a_lookup_should_ask_the_next_replica()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.send_messages().await.unwrap();
+    let warm_lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len();
+    sleep(route_cache::ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(Answer::Silence, ENDLESS),
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() <= ROUTE_PROGRESS_INTERVAL + Duration::from_millis(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let lookups = endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)[warm_lookups..]);
+    assert_eq!(lookups.len(), 2, "{lookups:?}");
+    assert_eq!(lookups[0], endpoint(metadata_primary));
+    assert_ne!(lookups[1], endpoint(metadata_primary));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_replicas_slower_than_their_share_when_looking_a_route_up_should_wait_for_the_last_one()
+ {
+    let f = Fixture::new().await;
+    f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
+    let answer_the_last = async {
+        eventually("every replica got the lookup", || {
+            f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len() == usize::from(REPLICAS)
+        })
+        .await;
+        sleep(ROUTE_PROGRESS_INTERVAL + Duration::from_secs(1)).await;
+        f.cluster.release_latest(GET_PARTITION_EPOCH_ROUTE_CODE);
+    };
+
+    let (result, ()) = tokio::join!(f.send_messages(), answer_the_last);
+
+    result.unwrap();
+    assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_route_whose_primary_keeps_answering_when_sending_past_the_idle_limit_should_not_look_it_up_again()
+ {
+    const SENDS: usize = 4;
+    let f = Fixture::new().await;
+    let between_sends = route_cache::ROUTE_IDLE_MAX / 2 + Duration::from_millis(1);
+
+    for _ in 0..SENDS {
+        f.send_messages().await.unwrap();
+        sleep(between_sends).await;
+    }
+
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+    assert_eq!(endpoints(&f.sends()), vec![endpoint(PRIMARY); SENDS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idle_route_when_its_primary_keeps_answering_for_another_partition_should_not_look_it_up_again()
+ {
+    const IDLE: u32 = 1;
+    const BUSY: u32 = 2;
+    let f = Fixture::new().await;
+    let send_to = async |partition_id| {
+        let target = RequestTarget::Partition(PartitionTarget {
+            stream_id: &f.stream_id,
+            topic_id: &f.topic_id,
+            partition_id,
+            context: None,
+        });
+        f.call(SEND_MESSAGES_CODE, target).await.unwrap();
+    };
+    send_to(IDLE).await;
+    send_to(BUSY).await;
+    let between_sends = route_cache::ROUTE_IDLE_MAX / 2 + Duration::from_millis(1);
+    for _ in 0..3 {
+        sleep(between_sends).await;
+        send_to(BUSY).await;
+    }
+
+    send_to(IDLE).await;
+
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
+    assert_eq!(endpoints(&f.sends()), vec![endpoint(PRIMARY); 6]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_many_cached_routes_when_an_unrelated_metadata_write_commits_should_look_up_each_route_once_more()
  {
     const TOPICS: u32 = 4;
@@ -371,4 +487,31 @@ async fn given_a_new_primary_not_yet_ready_when_it_confirms_the_same_epoch_shoul
             endpoint(2)
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_roster_read_after_a_namespace_miss_when_looking_a_route_up_should_ask_the_next_replica()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [Answer::Refuse(f.missing_topic())],
+    );
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_CLUSTER_METADATA_CODE,
+        [Answer::Silence],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() <= ROUTE_PROGRESS_INTERVAL + Duration::from_millis(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
 }

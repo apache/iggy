@@ -24,9 +24,81 @@ use super::*;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
 use journal::partition_journal::{PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length};
+use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, iobuf::Owned};
 use tempfile::tempdir;
+
+#[compio::test]
+async fn given_a_cached_segment_without_a_wal_when_opening_direct_should_report_a_new_frontier() {
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await {
+        return;
+    }
+    let path = partition.path().join("00000000000000000000.log");
+    std::fs::write(&path, b"cached").unwrap();
+    let segment = DataFile::open(&path, DiskIo::Buffered).await.unwrap();
+    assert!(segment.cached_pages().unwrap() > 0);
+    drop(segment);
+    let directory = partition.path().join("prepares-7");
+    for existing in [false, true] {
+        let (writer, _) = PartitionPersistence::open_with_storage(
+            &directory,
+            42,
+            7,
+            crate::WalStorage::new(DiskIo::Direct),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer.recovered_frontier(), existing);
+    }
+}
+
+#[compio::test]
+async fn given_cached_partition_logs_when_switching_to_direct_should_recover_then_evict_both() {
+    let partition = tempdir().unwrap();
+    if !direct_test_supported(partition.path()).await {
+        return;
+    }
+    let directory = partition.path().join("prepares-7");
+    let (writer, _) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = command(2, first.header().checksum);
+    write(&writer, &[(&first, false), (&second, false)]).await;
+    drop(writer);
+
+    let paths = [
+        directory.join("prepares-0.wal"),
+        directory
+            .join(STATE_MACHINE_LOG_DIRECTORY)
+            .join("prepares-0.wal"),
+    ];
+    let commands = DataFile::open(&paths[1], DiskIo::Buffered).await.unwrap();
+    assert!(commands.cached_pages().unwrap() > 0);
+    drop(commands);
+    let (writer, recovered) = PartitionPersistence::open_with_storage(
+        &directory,
+        42,
+        7,
+        crate::WalStorage::new(DiskIo::Direct),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ops(&recovered), [1, 2]);
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+    let third = prepare(3, second.header().checksum);
+    let fourth = command(4, third.header().checksum);
+    write(&writer, &[(&third, true), (&fourth, true)]).await;
+    writer.drain().await.unwrap();
+    for path in paths {
+        let file = DataFile::open(&path, DiskIo::Direct).await.unwrap();
+        assert_eq!(file.cached_pages().unwrap(), 0, "{}", path.display());
+    }
+    drop(writer);
+    let (_, recovered) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    assert_eq!(ops(&recovered), [1, 2, 3, 4]);
+}
 
 #[compio::test]
 async fn completion_is_generation_scoped_and_buffered_work_does_not_ack_durability() {
@@ -212,6 +284,47 @@ async fn dirty_file_count_requests_a_checkpoint_below_the_byte_threshold() {
     }
     assert!(persistence.needs_checkpoint());
     assert_eq!(persistence.disk_bytes.get(), 0);
+}
+
+#[compio::test]
+async fn given_queued_appends_when_checkpointing_should_skip_the_suffix_after_the_last_barrier() {
+    let first = prepare(1, 0);
+    let parent = first.header().checksum;
+    for (second, durable) in [
+        (prepare(2, parent), false),
+        (prepare(2, parent), true),
+        (command(2, parent), false),
+    ] {
+        let directory = tempdir().unwrap();
+        let wal = directory.path().join("prepares-7");
+        let (writer, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+        let third = prepare(3, second.header().checksum);
+        let explicit_sync = !durable && second.header().operation != Operation::StateMachineCommand;
+        writer.append(first.clone().into_frozen(), false).unwrap();
+        writer.append(second.into_frozen(), durable).unwrap();
+        if explicit_sync {
+            writer.sync();
+        }
+        writer.append(third.into_frozen(), false).unwrap();
+        let observed = Rc::downgrade(&writer);
+        let barrier = FileSyncBarrier::from_future("index", async move {
+            let writer = observed.upgrade().unwrap();
+            assert_eq!(writer.durable_op(), 2, "the earlier sync must run first");
+            assert_eq!(writer.written_op(), 2, "op 3 belongs in the new WAL");
+            assert!(writer.take_metrics().queued_bytes > 0);
+            Ok(())
+        });
+        writer.checkpoint_files(1, Vec::new(), Vec::new(), vec![barrier]);
+        writer.sync();
+        assert!(writer.start());
+        Rc::clone(&writer).run().await;
+        assert!(writer.is_durable_through(3));
+        drop(writer);
+
+        let (reopened, recovered) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+        assert_eq!(reopened.checkpoint_op(), 1);
+        assert_eq!(ops(&recovered), [1, 2, 3]);
+    }
 }
 
 #[compio::test]
