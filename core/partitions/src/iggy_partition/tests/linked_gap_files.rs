@@ -1725,6 +1725,116 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
 }
 
 #[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_the_acknowledged_offset()
+ {
+    let donor_root = tempfile::tempdir().unwrap();
+    let (donor_config, mut donor) = Box::pin(linked_primary_on_disk(donor_root.path())).await;
+    Box::pin(commit_linked(
+        &mut donor,
+        &donor_config,
+        &[origin_batch(0, 2)],
+    ))
+    .await;
+    let send_prepare = retained_prepare(&donor, 1);
+    let older = Box::pin(serve_offer(&mut donor)).await;
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 1, AckLevel::Quorum);
+    Box::pin(donor.on_request(request, None)).await;
+    let offset_prepare = retained_prepare(&donor, 2);
+    donor.consensus.advance_commit_max(2);
+    Box::pin(settle_partition_io(&mut donor, &donor_config)).await;
+    let latest = Box::pin(serve_offer(&mut donor)).await;
+    assert_eq!((older.commit_op, latest.commit_op), (1, 2));
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&older.offsets.1)
+            .unwrap()
+            .next_offset,
+        ConsumerOffsetsWire::decode(&latest.offsets.1)
+            .unwrap()
+            .next_offset
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    let (mut receiver, _) = recording_partition_at(1, 3);
+    receiver.set_runtime_options(TopicRuntimeOptions {
+        durability: Replicated,
+        consumer_offset_durability: Replicated,
+        ..Default::default()
+    });
+    receiver.set_linked(true);
+    set_offset_dirs_under(&mut receiver, Path::new(&directory));
+    receiver.set_partition_dir(directory.clone());
+    receiver.log.retire_front().unwrap();
+    receiver.install_empty_segment(&config, 0).await.unwrap();
+    Box::pin(receiver.on_replicate(send_prepare)).await;
+    receiver.consensus.advance_commit_max(1);
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    Box::pin(receiver.on_replicate(offset_prepare)).await;
+    let bus = receiver.consensus.message_bus();
+    assert!(bus.sent_to_replicas.borrow().iter().any(|(_, frame)| {
+        bytemuck::checked::try_from_bytes::<PrepareOkHeader>(frame.as_slice())
+            .is_ok_and(|header| header.command == Command::PrepareOk && header.op == 2)
+    }));
+    assert!(receiver.persistence.is_none());
+    assert_eq!(receiver.acknowledged_op.get(), 2);
+    assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(receiver.log.journal().inner.holds_op(2));
+
+    let (obsolete, _) = persist_obsolete_install_offset(&receiver).await;
+    let bytes = offered_segment_bytes(&latest);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
+    receiver
+        .queue_state_transfer_install(latest.commit_op, staged, &latest.offsets.1, 0)
+        .unwrap();
+    Box::pin(cancel_after_offset_unlink(
+        &mut receiver,
+        &config,
+        &obsolete,
+    ))
+    .await;
+    assert!(!receiver.log.journal().inner.holds_op(2));
+    assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(!Path::new(&directory).join(".install-backup").exists());
+
+    let older_bytes = offered_segment_bytes(&older);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &older, &older_bytes)).await;
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        older.commit_op,
+        staged,
+        &older.offsets.1,
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op: 1,
+                held_max: 2
+            })
+        ),
+        "{result:?}"
+    );
+
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
+    Box::pin(receiver.install_state_transfer(&config, latest.commit_op, staged, &latest.offsets.1))
+        .await
+        .unwrap();
+    assert_eq!(receiver.consensus.commit_min(), 2);
+    let offset = receiver
+        .persisted_offset_path(ConsumerKind::Consumer, 7)
+        .unwrap();
+    drop(receiver);
+    assert_eq!(
+        std::fs::read(offset).unwrap(),
+        crate::offset_storage::encode_offset_record(1)
+    );
+}
+
+#[cfg(unix)]
 async fn persist_obsolete_install_offset(
     receiver: &IggyPartition<RecordingBus>,
 ) -> (String, String) {
