@@ -753,11 +753,11 @@ attestation_key_file = ""
 # late the consensus ticks of its message pump run, for example when a CPU quota
 # or a noisy neighbour starves the process. The CPU time of the password checks
 # of clients that sign in does not count. While any shard is overloaded, the
-# node hands off the partition primaries it leads to healthy in-sync replicas,
-# refuses new ones and keeps replicating as a backup. It takes primaries again
-# only after it recovered. The metadata primary does not move, and the HTTP
-# readiness probe still reports the node ready. The metric
-# pump_overloaded is 1 on each overloaded shard.
+# node hands off a partition primary only if the in-sync backups that accept
+# the handoff form a view-change quorum with it. The node stays a backup and
+# takes no new primaries until it recovers. The metadata primary does not
+# move, and the HTTP readiness probe still reports the node ready. The
+# metric pump_overloaded is 1 on each overloaded shard.
 # Older server binaries reject a TOML config containing this section. Remove
 # it before a rollback to one.
 [cluster.overload]

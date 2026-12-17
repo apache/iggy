@@ -229,7 +229,7 @@ pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view
     let mut consensus = VsrConsensus::new(
         CLUSTER,
         0,
-        REPLICAS,
+        shard.partition_consensus.replica_count,
         namespace.inner(),
         Rc::clone(&shard.bus),
         LocalPipeline::new(),

@@ -27,7 +27,8 @@
 //! A node that leaves needs no coordinator: each of its shards hands the
 //! partitions it leads to a member that keeps up, through the same drain, and
 //! the node refuses every probe so that no primary comes back to it. An
-//! overloaded node does the same until it recovers, see [`crate::overload`].
+//! overloaded node requires a view-change quorum including itself before
+//! handing off a partition, see [`crate::overload`].
 
 use crate::commit_batch;
 use crate::{
@@ -1000,6 +1001,8 @@ where
             } => mem::take(handed_off),
             PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
         };
+        // A target can reply before the next tick withdraws our witness vote.
+        self.primary_rebalance.borrow_mut().keep_granted_moves();
         let remaining = self.local_primaries();
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
@@ -2268,7 +2271,7 @@ where
         if !consensus.is_primary() || !consensus_ready(consensus) {
             return;
         }
-        let (target, probe, members) = {
+        let (target, probe, members, eligible) = {
             let mut state = self.primary_rebalance.borrow_mut();
             if state
                 .matching_move(&header, MovePhase::Capture, now)
@@ -2296,13 +2299,18 @@ where
             pending.confirmed = 1_u32 << header.replica;
             pending.phase = MovePhase::Probe;
             pending.since = now;
-            (pending.plan.target, pending.probe, members)
+            (
+                pending.plan.target,
+                pending.probe,
+                members,
+                node_mask(&state.eligible),
+            )
         };
         // A probe the bus refused expires with its move after `PROBE_TIMEOUT`.
         let _: bool = self.send_rebalance(target, probe, &[]).await;
         if quorum_view_change(members.len()) > 2 {
             for &node in members.nodes() {
-                if node != target && node != header.replica {
+                if node != target && node != header.replica && eligible & (1 << node) != 0 {
                     let _: bool = self.send_rebalance(node, probe, &[]).await;
                 }
             }
@@ -2593,7 +2601,12 @@ where
                 remaining.push_front(namespace);
                 continue;
             }
-            let Some(target) = least_given(consensus, candidates & takers, given) else {
+            let confirmed = candidates & takers;
+            // An overloaded primary can still commit with fewer voters than an election needs.
+            if *shedding && confirmed.count_ones() as usize + 1 < consensus.quorum_view_change() {
+                continue;
+            }
+            let Some(target) = least_given(consensus, confirmed, given) else {
                 continue;
             };
             let expires_at = now

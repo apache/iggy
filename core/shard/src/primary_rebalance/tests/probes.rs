@@ -90,6 +90,14 @@ async fn given_four_voters_when_only_the_target_confirms_should_wait_for_a_parti
     assert!(shard.bus.sent.borrow().iter().any(|(node, probe)| {
         *node == WITNESS && probe.kind == PrimaryRebalanceKind::PartitionProbe
     }));
+    assert!(
+        shard
+            .bus
+            .sent
+            .borrow()
+            .iter()
+            .all(|(node, _)| *node != OFFLINE)
+    );
     reply.kind = PrimaryRebalanceKind::PartitionReply;
     reply.replica = TARGET;
     reply.ready = 1;
@@ -119,6 +127,38 @@ async fn given_four_voters_when_only_the_target_confirms_should_wait_for_a_parti
     assert!(
         matches!(*frame, LocalRebalance::Wire(grant) if grant.kind == PrimaryRebalanceKind::PrimaryTransfer && grant.target == TARGET)
     );
+}
+
+#[compio::test]
+async fn given_a_local_witness_when_shutdown_starts_before_the_target_replies_should_cancel_the_move()
+ {
+    const VOTERS: u8 = 4;
+    const COORDINATOR: u8 = 1;
+    const OFFLINE: usize = 3;
+    let (shard, _inbox) =
+        owner_at::<PingPongSuperblock>(None, COORDINATOR, VOTERS, u32::from(COORDINATOR));
+    let target = arm(&shard, MovePhase::Probe);
+    shard.primary_rebalance.borrow_mut().eligible[OFFLINE] = false;
+    let mut witness = target;
+    witness.replica = COORDINATOR;
+    shard.on_primary_rebalance(witness, Vec::new()).await;
+    assert_eq!(
+        shard
+            .primary_rebalance
+            .borrow()
+            .pending
+            .values()
+            .next()
+            .unwrap()
+            .confirmed,
+        (1 << COORDINATOR) | 1,
+        "the source and coordinator have confirmed"
+    );
+
+    shard.begin_primary_handoff();
+    shard.on_primary_rebalance(target, Vec::new()).await;
+    assert!(shard.bus.sent.borrow().is_empty(), "granted after shutdown");
+    assert!(shard.primary_rebalance.borrow().pending.is_empty());
 }
 
 #[compio::test]
