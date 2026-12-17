@@ -447,7 +447,8 @@ class RuntimeSelection(unittest.TestCase):
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
         plan = json.loads(outputs["rust_plan"])
-        self.assertIn("miri", [entry["task"] for entry in plan["checks"]])
+        miri = [entry for entry in plan["checks"] if entry["task"] == "miri"]
+        self.assertEqual([(entry["partition"], entry["partitions"]) for entry in miri], [(1, 2), (2, 2)])
 
     def test_runtime_restore_change_exercises_real_consumers(self):
         outputs = self.select(["scripts/ci/restore-runtime.sh"])
@@ -470,7 +471,14 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
-        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+        self.assert_scaling_partitions(plan)
+
+    def assert_scaling_partitions(self, plan):
+        self.assertEqual(
+            [entry for entry in plan["checks"] if entry["task"] == "test-scaling-compat"],
+            [{"component": "rust-scaling-compat", "task": "test-scaling-compat", "partition": part}
+             for part in ("storage", "upgrade")],
+        )
 
     def test_scaling_compatibility_inputs_select_the_check(self):
         for path in (
@@ -487,7 +495,7 @@ class RuntimeSelection(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 plan = json.loads(self.select([path])["rust_plan"])
-                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+                self.assert_scaling_partitions(plan)
 
     def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
         outputs = self.select(["core/upgrade/src/lib.rs"])
@@ -502,7 +510,7 @@ class RuntimeSelection(unittest.TestCase):
         outputs = self.select(["core/simulator/src/lib.rs"])
         self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
         plan = json.loads(outputs["rust_plan"])
-        self.assertNotIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in plan["checks"]])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")
