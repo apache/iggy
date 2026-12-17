@@ -1015,9 +1015,29 @@ where
 
     /// Persisted commits keep their earned quorum and reply slots in the
     /// pipeline while the checkpoint worker synchronizes this partition's
-    /// materialized files. Replicated commits continue.
-    pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
+    /// materialized files. Replicated commits continue, and so do offset
+    /// stores, see [`passes_checkpoint`].
+    pub(super) fn messages_wait_for_checkpoint(&self) -> bool {
         self.durability().is_persisted() && self.persistence_checkpoint_pending()
+    }
+
+    /// Whether a pending checkpoint holds the running commit, or the op that
+    /// commits next. A view fence proves its window before it commits more, so
+    /// it waits for the checkpoint too.
+    pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
+        if !self.messages_wait_for_checkpoint() {
+            return false;
+        }
+        if let Some(pending) = &self.pending_commit {
+            return pending.materialize || !pending.headers.iter().all(passes_checkpoint);
+        }
+        self.view_fenced()
+            || !self
+                .log
+                .journal()
+                .inner
+                .header_by_op(self.consensus.commit_min() + 1)
+                .is_some_and(|next| passes_checkpoint(&next))
     }
 
     /// A lifecycle fence applies its owner and history state before its commit
@@ -1497,4 +1517,14 @@ where
         }
         self.notify_io();
     }
+}
+
+/// Whether an op commits while a checkpoint is pending under any durability.
+///
+/// A checkpoint drops only the WAL entries through the op it was requested
+/// for, and the next op to commit is above it. The entry of an offset store
+/// thus stays in the WAL, and recovery applies it again over whatever part of
+/// the offset file reached the disk.
+pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
+    header.operation == Operation::StoreConsumerOffset
 }

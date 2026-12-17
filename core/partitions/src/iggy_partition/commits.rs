@@ -19,7 +19,7 @@ use super::{
     CommitPhase, CommitStep, CommittedBatchStats, ConsumerOffsetAction, ConsumerOffsetEffect,
     ConsumerOffsetPlan, IggyPartition, MaterializationStep, PartitionLifecycle, PendingCommit,
     PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, ReliefFlush, committed_reply_body,
-    send_messages_reply_body,
+    persistence_state::passes_checkpoint, send_messages_reply_body,
 };
 use crate::PartitionsConfig;
 use crate::producer_state::StampedBatch;
@@ -609,6 +609,12 @@ where
         {
             headers.truncate(index.max(1));
         }
+        let during_checkpoint = self.messages_wait_for_checkpoint();
+        if during_checkpoint
+            && let Some(index) = headers.iter().position(|header| !passes_checkpoint(header))
+        {
+            headers.truncate(index);
+        }
         let applied_floor = self.consensus.commit_min();
         if self.transition.is_some()
             || self.commit_waits_for_checkpoint()
@@ -644,7 +650,9 @@ where
             self.should_persist_messages(config)
                 || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
         } else {
-            self.control_ops_due(config)
+            // The flush would write the files that the checkpoint syncs. The
+            // first commit after the checkpoint finds it due again.
+            !during_checkpoint && self.control_ops_due(config)
         };
         // Replicated sends defer message materialization to maintenance. A
         // commit run containing offset writes still needs the partition's slot

@@ -22,11 +22,15 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
     const CLIENT: u128 = 42;
     const CONSUMER: u32 = 7;
     let kind = ConsumerKind::Consumer;
-    for delete in [false, true] {
+    for (durability, delete) in [
+        (iggy_common::Durability::Replicated, false),
+        (iggy_common::Durability::Replicated, true),
+        (iggy_common::Durability::Persisted, false),
+        (iggy_common::Durability::Persisted, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let (mut partition, replies, config, parent) =
-            partition_with_committed_send(root.path(), iggy_common::Durability::Replicated, 3)
-                .await;
+            partition_with_committed_send(root.path(), durability, 3).await;
         let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
         let request = if delete {
             let initial = PendingConsumerOffsetCommit::upsert(kind, CONSUMER, 0);
@@ -59,7 +63,7 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         });
         let header = *store.header();
         persistence
-            .append(store.clone().into_frozen(), false)
+            .append(store.clone().into_frozen(), durability.is_persisted())
             .unwrap();
         partition.consensus.with_pipeline_mut(|pipeline| {
             pipeline.push(PipelineEntry::new(header));
@@ -93,6 +97,11 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         partition.start_persistence();
         persistence.drain().await.unwrap();
         assert!(!partition.persistence_checkpoint_pending());
+        assert_eq!(
+            persistence.checkpoint_op(),
+            1,
+            "the WAL must keep the offset op that committed meanwhile"
+        );
         partition.commit_journal(&config).await;
         assert!(partition.fatal().is_none());
         assert_eq!(partition.consensus.commit_min(), header.op);
