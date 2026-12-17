@@ -490,7 +490,13 @@ impl MetadataSnapshot {
         if let Some(version) = peek_format_version(bytes) {
             ensure_readable_format_version(version)?;
         }
-        let snapshot: Self = rmp_serde::from_slice(bytes).map_err(SnapshotError::Deserialize)?;
+        let mut snapshot: Self =
+            rmp_serde::from_slice(bytes).map_err(SnapshotError::Deserialize)?;
+        if let Some(streams) = &mut snapshot.streams
+            && !streams.cluster.migration.is_empty()
+        {
+            streams.cluster.migration.local_cluster = snapshot.change_log.log_id;
+        }
         if snapshot
             .streams
             .as_ref()
@@ -563,6 +569,13 @@ impl MetadataSnapshot {
             streams.validate_ownership_history(self.sequence_number)?;
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;
+            if !streams.cluster.migration.is_empty()
+                && streams.cluster.migration.local_cluster != self.change_log.log_id
+            {
+                return Err(SnapshotError::InvalidState(
+                    "migration belongs to another metadata log",
+                ));
+            }
             streams.cluster.validate()?;
             if streams
                 .cluster

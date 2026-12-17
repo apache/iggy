@@ -2640,6 +2640,15 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     {
         let header = *prepare.header();
         let op = header.op;
+        if header.operation == Operation::ManageClusterResolved {
+            let uid = self
+                .change_log
+                .read(crate::change_log::ChangeLog::log_id)
+                .flatten();
+            if let Err(error) = self.mux_stm.streams().bind_migration_log(uid) {
+                panic!("cannot bind committed metadata log at op={op}: {error}");
+            }
+        }
         let committed = if self.client_table_mutation_allowed(op) {
             apply_committed_prepare(
                 &*self.mux_stm,

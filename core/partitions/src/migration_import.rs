@@ -22,6 +22,7 @@ use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, MAX_TIMESTAMP_DELTA_MICROS,
 };
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
 use iggy_binary_protocol::requests::cluster::{WireStoredOffset, WireStoredOffsets};
 use iggy_common::{ConsumerKind, IggyError, calculate_checksum};
 use journal::superblock::SuperblockStore;
@@ -120,6 +121,18 @@ where
     #[must_use]
     pub fn takes_imported_batches(&self) -> bool {
         self.takes_imports() && !self.refuses_requests() && !self.local_request_must_queue()
+    }
+
+    /// Whether each committed offset table fits in a migration reply.
+    #[must_use]
+    pub fn migration_offsets_fit(&self) -> bool {
+        [
+            ConsumerKind::Consumer,
+            ConsumerKind::ConsumerGroup,
+            ConsumerKind::ExternalGroup,
+        ]
+        .into_iter()
+        .all(|kind| self.durable_consumer_offsets.count(kind) <= MAX_IMPORT_OFFSETS)
     }
 
     /// The offsets of consumers and groups this replica committed.

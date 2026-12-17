@@ -16,6 +16,13 @@
 // under the License.
 
 use super::*;
+use crate::change_log::ChangeLogCapacities;
+use crate::impls::metadata::StreamsFrontend;
+use crate::impls::recovery::{ReplicaIdentity, recover};
+use consensus::{CLIENTS_TABLE_MAX, ClientTable};
+use journal::Journal;
+use journal::prepare_journal::{DEFAULT_SLOT_COUNT, PrepareJournal};
+use tempfile::tempdir;
 
 const TARGET_ROOT: MigrationDigest = [8; MIGRATION_DIGEST_SIZE];
 const EVIDENCE: MigrationDigest = [9; MIGRATION_DIGEST_SIZE];
@@ -73,7 +80,8 @@ fn given_an_opened_import_when_recovering_should_reject_an_altered_authorization
     let open = open_request(&inner, 3, import, EVIDENCE);
     committed(&apply_at(&mut inner, &open, client(op)));
     let streams: Streams = inner.into();
-    let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
     let mut decoded =
         MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
     let migration = &mut decoded.streams.as_mut().expect("streams").cluster.migration;
@@ -178,7 +186,8 @@ fn given_a_pruned_export_when_replaying_its_generation_or_requests_should_refuse
     assert_eq!(inner.cluster.migration, before);
 
     let streams: Streams = inner.clone().into();
-    let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
     let decoded = MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
     let restored = &decoded.streams.as_ref().expect("streams").cluster.migration;
     assert_eq!(restored, &before);
@@ -527,4 +536,130 @@ fn import_groups(inner: &StreamsInner, import: u64) -> BTreeMap<ActivationGroupK
         .expect("import")
         .groups
         .clone()
+}
+
+#[test]
+fn given_two_prepared_imports_when_opening_should_accept_only_the_signed_destination() {
+    let (mut inner, op, import) = closed_import();
+    let op = prepare_and_fence(&mut inner, import, op);
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    for uid in [None, Some(0), Some(LOCAL_CLUSTER + 1), Some(TARGET_CLUSTER)] {
+        let mut other = inner.clone();
+        other.cluster.migration.local_cluster = uid;
+        assert_refused(
+            &apply_at(&mut other, &open, client(op)),
+            ManageClusterResult::ImportSignatureInvalid,
+        );
+        assert_eq!(other.cluster.migration.gate(), MigrationGate::ImportClosed);
+    }
+    committed(&apply_at(&mut inner, &open, client(op)));
+    assert!(reply(&apply_at(&mut inner, &open, client(op + 1))).existing);
+    let mut other = inner.clone();
+    other.cluster.migration.local_cluster = Some(LOCAL_CLUSTER + 1);
+    assert_refused(
+        &apply_at(&mut other, &open, client(op + 1)),
+        ManageClusterResult::RequestMismatch,
+    );
+    let streams: Streams = inner.into();
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).unwrap();
+    for uid in [None, Some(0), Some(LOCAL_CLUSTER + 1), Some(LOCAL_CLUSTER)] {
+        snapshot.snapshot_mut().change_log.log_id = uid;
+        assert_eq!(
+            MetadataSnapshot::decode(&snapshot.encode().unwrap()).is_ok(),
+            uid == Some(LOCAL_CLUSTER)
+        );
+    }
+}
+
+#[test]
+fn given_no_distinct_peer_when_beginning_should_leave_both_clusters_open() {
+    for uid in [None, Some(0), Some(TARGET_CLUSTER)] {
+        for action in [begin_action(1), import_action()] {
+            let (mut inner, op) = activated();
+            inner.cluster.migration.local_cluster = uid;
+            let request = resolved_request(1, inner.cluster.revision, action);
+            assert_refused(
+                &apply_at(&mut inner, &request, client(op)),
+                ManageClusterResult::InvalidCommand,
+            );
+            assert!(inner.cluster.migration.is_empty());
+        }
+    }
+}
+
+#[compio::test]
+async fn given_an_import_in_the_wal_when_replaying_should_open_only_on_the_signed_log() {
+    let (mut inner, import) = activated();
+    inner.items = StampedSlab::default();
+    let requests = [
+        resolved_request(1, inner.cluster.revision, import_action()),
+        resolved_request(
+            2,
+            import,
+            WireClusterAction::PrepareImport {
+                operation_id: import,
+                target_root: TARGET_ROOT,
+            },
+        ),
+        resolved_request(
+            3,
+            import + 1,
+            WireClusterAction::OpenImport {
+                operation_id: import,
+                evidence: EVIDENCE,
+                signature: signed_opening(import, EVIDENCE),
+            },
+        ),
+    ];
+    let users = Users::default();
+    users.ensure_root_user("iggy", "hash");
+    let streams: Streams = inner.into();
+    let mux = MuxStateMachine::new(variadic!(users, streams));
+    let mut snapshot = IggySnapshot::create(&mux, import - 1, 0).unwrap();
+    snapshot.snapshot_mut().client_table = Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+    for (uid, expected) in [
+        (LOCAL_CLUSTER, ImportPhase::Opened),
+        (LOCAL_CLUSTER + 1, ImportPhase::Prepared),
+    ] {
+        let dir = tempdir().unwrap();
+        let metadata = dir.path().join("metadata");
+        std::fs::create_dir(&metadata).unwrap();
+        snapshot.snapshot_mut().change_log.log_id = Some(uid);
+        snapshot
+            .persist(&metadata.join("snapshot.bin"))
+            .await
+            .unwrap();
+        {
+            let journal = PrepareJournal::open(&metadata.join("journal.wal"), import - 1)
+                .await
+                .unwrap();
+            for (op, request) in (import..).zip(&requests) {
+                let entry = prepare(op, Operation::ManageClusterResolved, &request.to_bytes());
+                journal.append(entry).await.unwrap();
+            }
+            journal.storage_ref().fsync().await.unwrap();
+        }
+        let recovered = recover::<MuxStateMachine<variadic!(Users, Streams)>>(
+            dir.path(),
+            ReplicaIdentity {
+                cluster: 1,
+                replica_id: 0,
+                replica_count: 1,
+            },
+            DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.last_applied_op, Some(import + 2));
+        let restored = recovered.mux_stm.streams().read(|state| {
+            (
+                state.cluster.migration.local_cluster,
+                import_phase(state, import),
+            )
+        });
+        assert_eq!(restored, (Some(uid), expected));
+    }
 }

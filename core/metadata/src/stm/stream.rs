@@ -1775,7 +1775,43 @@ collect_handlers! {
         BindClusterNode,
         ReportClusterTransition,
     }
-    internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
+    internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt, BindMigrationLog }
+}
+
+/// The committed metadata log that identifies this cluster during migration.
+#[derive(Debug, Clone)]
+pub struct BindMigrationLogRequest(Option<u128>);
+
+impl StateHandler for BindMigrationLogRequest {
+    type State = StreamsInner;
+    fn apply(&self, state: &mut StreamsInner, _: IggyTimestamp) -> ApplyReply {
+        let migration = &mut state.cluster.migration;
+        migration.local_cluster = if migration.is_empty() || migration.local_cluster == self.0 {
+            self.0
+        } else {
+            None
+        };
+        ApplyReply::default()
+    }
+}
+
+impl Streams {
+    /// Bind migration commands to the log that owns the committed prepare.
+    ///
+    /// # Errors
+    /// Returns an error when this shard cannot write metadata.
+    pub fn bind_migration_log(&self, log_id: Option<u128>) -> Result<(), iggy_common::IggyError> {
+        if self.read(|state| state.cluster.migration.local_cluster == log_id) {
+            return Ok(());
+        }
+        self.inner
+            .try_apply(StreamsCommand::BindMigrationLog(
+                BindMigrationLogRequest(log_id),
+                IggyTimestamp::default(),
+                ApplyContext::default(),
+            ))
+            .map_err(|_| iggy_common::IggyError::InvalidConfiguration)
+    }
 }
 
 /// The retirement debts of one committed `FinalizeSession`. Never decoded from

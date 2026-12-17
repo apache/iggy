@@ -20,7 +20,8 @@ use super::{MigrationEffect as Effect, MigrationIntent, MigrationOutcome as Outc
 use crate::deployment::{Deployment, SlotSettings, read_password_file};
 use crate::ids::{ClusterLifetime, Digest, DiskIncarnation, NodeSlot};
 use crate::migration::export::{
-    ClusterLink, MigrationBinding, PAGE_MESSAGES, TargetUser, UserMapping, export_manifest,
+    ClusterLink, MigrationBinding, PAGE_MESSAGES, TargetUser, TransferError, UserMapping,
+    export_manifest,
 };
 use crate::migration::import::Importer;
 use crate::migration::records::{
@@ -32,13 +33,14 @@ use iggy::prelude::{
     AttestMigration, BeginImport, BeginMigration, Client, ClusterClient, ClusterCommittedRole,
     ClusterIdentity, ClusterMembers, ClusterMigrationDecision, ClusterMigrationPhase as Phase,
     ClusterMigrationStatus, ClusterMutation, ClusterNodeId, ClusterObserverRole,
-    ClusterOperationSelector, ClusterRequestId, ClusterUid, DecideMigration, Identifier,
-    IggyClient, IggyClientBuilder, IggyError, IggyExpiry, MaxTopicSize, MigrationAttestation,
-    MigrationDecision, MigrationDigest, MigrationOpening, OpenImport, PageQuery, PrepareImport,
-    SealMigration, StreamClient, SystemClient, TopicClient, TopicResolvedOptions, UserClient,
+    ClusterOperationKind, ClusterOperationSelector, ClusterRequestId, ClusterUid, DecideMigration,
+    Identifier, IggyClient, IggyClientBuilder, IggyError, IggyExpiry, MaxTopicSize,
+    MigrationAttestation, MigrationDecision, MigrationDigest, MigrationOpening, OpenImport,
+    PageQuery, PrepareImport, SealMigration, StreamClient, SystemClient, TopicClient,
+    TopicResolvedOptions, UserClient,
 };
 use iggy_binary_protocol::requests::cluster::import_catalog::{
-    MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS, MAX_IMPORTED_USERS,
+    MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS,
 };
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 use iggy_common::defaults::{
@@ -47,9 +49,10 @@ use iggy_common::defaults::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
+use zeroize::Zeroizing;
 
 const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE";
 const POLL: Duration = Duration::from_millis(100);
@@ -61,6 +64,8 @@ pub(super) trait World {
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
     }
+    async fn reconcile_capture(&mut self, plan: &Plan, intent: &MigrationIntent)
+    -> Result<Outcome>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
 }
 
@@ -90,6 +95,47 @@ impl World for Deployments<'_> {
             .and_then(|side| side.lock.as_mut())
             .ok_or(MigrationError::Missing)?;
         control::release_target(&self.directory, plan, target)
+    }
+
+    async fn reconcile_capture(
+        &mut self,
+        plan: &Plan,
+        intent: &MigrationIntent,
+    ) -> Result<Outcome> {
+        self.check_source(plan)?;
+        let request = ClusterRequestId::try_from(intent.request.0)?;
+        let client = self.source_client(plan).await?;
+        let operation = match client
+            .get_cluster_operation(
+                ClusterOperationSelector::Request(request),
+                &PageQuery::default(),
+            )
+            .await
+        {
+            Ok(operation) => operation,
+            Err(IggyError::ClusterOperationNotFound) => return Err(MigrationError::Pending),
+            Err(error) => return Err(error.into()),
+        };
+        let status = operation
+            .migration
+            .ok_or(MigrationError::Changed("capture has no migration status"))?;
+        if operation.observation.observer_role != ClusterObserverRole::Primary {
+            return Err(MigrationError::Pending);
+        }
+        if operation.operation_id == 0
+            || operation.request_id != request
+            || operation.kind != ClusterOperationKind::MigrationExport
+            || status.migration_id != plan.plan.id
+            || status.generation != plan.generation.0
+            || u128::from(status.peer_cluster) != plan.plan.target.uid.0
+            || status.phase != Phase::Capturing
+            || status.decision.is_some()
+        {
+            return Err(MigrationError::Changed(
+                "source capture differs from the pending request",
+            ));
+        }
+        Ok(Outcome::Capturing(operation.operation_id))
     }
 
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
@@ -130,6 +176,7 @@ impl World for Deployments<'_> {
             }
             Effect::Seal => {
                 let operation_id = plan.source_operation()?;
+                let exported = self.manifest(plan)?;
                 let client = self.source_client(plan).await?;
                 let _operation = submit(client, request, async |expected_revision| {
                     client
@@ -141,8 +188,7 @@ impl World for Deployments<'_> {
                         .await
                 })
                 .await?;
-                let sealed = phase(client, operation_id, plan, Phase::Sealed).await?;
-                let exported = self.manifest(plan)?;
+                let sealed = wait_for_seal(client, operation_id, plan, &exported).await?;
                 check_partition_count(exported.totals.partitions, sealed.groups_total)?;
                 if sealed.groups_total != sealed.groups_sealed
                     || sealed.receipts_present != sealed.receipts_total
@@ -191,13 +237,15 @@ impl Deployments<'_> {
             migration_id: transfer.id,
             generation: plan.generation.0,
             source_cluster: ClusterUid::from(transfer.source.uid.0),
+            target_cluster: ClusterUid::from(transfer.target.uid.0),
             manifest: manifest.digest.0.into(),
             operation_id,
             target_root: plan.root()?,
             fence_root: record.fence_root()?,
             evidence,
         };
-        let signature = opening.sign(&control::signing_key(&self.directory, transfer)?)?;
+        let seed = control::signing_key(&self.directory, transfer)?;
+        let signature = opening.sign(&seed)?;
         let client = self.target_client(plan).await?;
         let _operation = submit(client, request, async |expected_revision| {
             client
@@ -250,18 +298,38 @@ impl Deployments<'_> {
         let transfer = &plan.plan;
         let target_cluster = ClusterUid::from(transfer.target.uid.0);
         let client = self.source_client(plan).await?;
-        let id = submit(client, request, async |expected_revision| {
-            client
-                .begin_migration(&BeginMigration {
-                    request_id: request,
-                    expected_revision,
-                    migration_id: transfer.id,
-                    generation: plan.generation.0,
-                    target_cluster,
-                })
-                .await
-        })
-        .await?;
+        let page = PageQuery::default();
+        let id = match client
+            .get_cluster_operation(ClusterOperationSelector::Request(request), &page)
+            .await
+        {
+            Ok(operation)
+                if operation.request_id == request
+                    && operation.kind == ClusterOperationKind::MigrationExport =>
+            {
+                operation.operation_id
+            }
+            Ok(_) => {
+                return Err(MigrationError::Changed(
+                    "the capture request belongs to another operation",
+                ));
+            }
+            Err(IggyError::ClusterOperationNotFound) => {
+                let expected_revision = client.get_cluster_members_page(&page).await?.revision;
+                client
+                    .begin_migration(&BeginMigration {
+                        request_id: request,
+                        expected_revision,
+                        migration_id: transfer.id,
+                        generation: plan.generation.0,
+                        target_cluster,
+                    })
+                    .await
+                    .map_err(MigrationError::from_capture)?
+                    .operation_id
+            }
+            Err(error) => return Err(error.into()),
+        };
         let _status = phase(client, id, plan, Phase::Capturing).await?;
         Ok(Outcome::Capturing(id))
     }
@@ -814,7 +882,7 @@ pub(super) async fn certify_voters(
             }
             Err(error) => return Err(error),
         };
-        if plan.plan.keys.get(&slot) != Some(&Digest::of(&key)) {
+        if plan.plan.keys.get(&slot) != Some(&Digest::of(&*key)) {
             let _prior = failures.insert(slot.0, "key differs from the frozen inventory");
             continue;
         }
@@ -850,7 +918,7 @@ pub(super) async fn certify_voters(
     )))
 }
 
-fn read_key(entry: &SlotSettings) -> Result<[u8; 32]> {
+fn read_key(entry: &SlotSettings) -> Result<Zeroizing<[u8; 32]>> {
     let invalid = |reason| MigrationError::Key {
         slot: entry.slot,
         reason,
@@ -859,22 +927,24 @@ fn read_key(entry: &SlotSettings) -> Result<[u8; 32]> {
         .environment
         .get(KEY)
         .ok_or_else(|| invalid("missing IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE"))?;
-    let text = fs::read_to_string(path).map_err(|_| invalid("cannot read key file"))?;
-    let key = text
-        .trim()
-        .parse::<MigrationDigest>()
+    if !Path::new(path).is_absolute() {
+        return Err(invalid("expected an absolute key path"));
+    }
+    let bytes = Zeroizing::new(fs::read(path).map_err(|_| invalid("cannot read key file"))?);
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(bytes.trim_ascii(), key.as_mut())
         .map_err(|_| invalid("expected 64 hexadecimal digits"))?;
-    if key.is_zero() {
+    if *key == [0; 32] {
         return Err(invalid("all-zero key"));
     }
-    Ok(*key.as_bytes())
+    Ok(key)
 }
 
-pub(super) fn keys(source: &Deployment) -> Result<BTreeMap<NodeSlot, [u8; 32]>> {
+pub(super) fn keys(source: &Deployment) -> Result<BTreeMap<NodeSlot, Digest>> {
     let mut keys = BTreeMap::new();
     let mut distinct = BTreeSet::new();
     for slot in &source.slots {
-        let key = read_key(slot)?;
+        let key = Digest::of(&*read_key(slot)?);
         if !distinct.insert(key) {
             return Err(MigrationError::Key {
                 slot: slot.slot,
@@ -926,8 +996,7 @@ impl Settings {
             })
             .collect::<Result<UserMapping>>()?;
         for (index, id) in ids.into_iter().enumerate() {
-            // Each batch validates every slot before installing any of its users.
-            let installed = 1 + index - index % MAX_IMPORTED_USERS;
+            let installed = 1 + index;
             if (id as usize).saturating_sub(installed) > MAX_IMPORT_SLOT_GAP {
                 return Err(MigrationError::InvalidProfile(
                     "target user ids leave too many vacant slots",
@@ -1205,6 +1274,31 @@ async fn submit(
     }
     let revision = client.get_cluster_members_page(&query).await?.revision;
     Ok(action(revision).await?.operation_id)
+}
+
+async fn wait_for_seal(
+    client: &IggyClient,
+    operation_id: u64,
+    plan: &Plan,
+    manifest: &Manifest,
+) -> Result<ClusterMigrationStatus> {
+    let check_offsets = async {
+        sleep(Duration::from_secs(2)).await;
+        let source = ClusterLink::new(client, plan.source_binding()?).await?;
+        for key in manifest.catalog.partitions() {
+            if let Err(
+                error @ TransferError::Client(IggyError::ClusterMigrationUnsupportedProfile),
+            ) = source.read_end(key).await
+            {
+                return Err(MigrationError::Transfer(error));
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = phase(client,operation_id,plan,Phase::Sealed) => result,
+        Err(error @ MigrationError::Transfer(TransferError::Client(IggyError::ClusterMigrationUnsupportedProfile))) = check_offsets => Err(error),
+    }
 }
 
 async fn phase(

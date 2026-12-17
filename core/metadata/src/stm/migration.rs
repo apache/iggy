@@ -382,6 +382,8 @@ pub enum MigrationError {
 /// Bounded history of migrations, the active one and the generation floor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationState {
+    #[serde(skip)]
+    pub(crate) local_cluster: Option<u128>,
     operations: BTreeMap<u64, MigrationOperation>,
     active: Option<u64>,
     completed_or_aborted_generation_floor: u64,
@@ -821,7 +823,7 @@ impl MigrationState {
         if import.phase != ImportPhase::Prepared || !import.fenced() {
             return Err(MigrationError::OutOfOrder);
         }
-        if !operation.verifies_opening(evidence, signature) {
+        if !operation.verifies_opening(self.local_cluster, evidence, signature) {
             return Err(MigrationError::InvalidSignature);
         }
         let MigrationRole::Import(record) = &mut operation.role else {
@@ -842,7 +844,7 @@ impl MigrationState {
             && self.operations.iter().all(|(&operation_id, operation)| {
                 let consistent = operation_id == operation.operation_id
                     && operation.updated_op <= cluster_revision
-                    && operation.is_valid()
+                    && operation.is_valid(self.local_cluster)
                     && operation.request_ids().all(|id| requests.insert(id))
                     && (!operation.holds_gate() || active.replace(operation_id).is_none());
                 if operation.is_finished() || operation.is_granted() {
@@ -972,11 +974,15 @@ impl MigrationOperation {
     }
 
     /// Whether `action` with `request` is the request this operation recorded.
-    pub(crate) fn matches_request(
+    fn matches_request(
         &self,
         request: MigrationRequest,
         action: &WireClusterAction,
+        local_cluster: Option<u128>,
     ) -> bool {
+        if !distinct_clusters(local_cluster, self.peer_cluster) {
+            return false;
+        }
         match (action, &self.role) {
             (
                 WireClusterAction::BeginMigration {
@@ -1042,6 +1048,7 @@ impl MigrationOperation {
             ) => {
                 *operation_id == self.operation_id
                     && import.opened == Some((request, *evidence, (*signature).into()))
+                    && self.verifies_opening(local_cluster, *evidence, (*signature).into())
             }
             (
                 WireClusterAction::AdmitNode(_)
@@ -1123,10 +1130,10 @@ impl MigrationOperation {
             .is_some_and(|export| export.phase == ExportPhase::Granted)
     }
 
-    fn is_valid(&self) -> bool {
-        let identity = self.migration_id != 0
+    fn is_valid(&self, local_cluster: Option<u128>) -> bool {
+        let identity = distinct_clusters(local_cluster, self.peer_cluster)
+            && self.migration_id != 0
             && self.generation != 0
-            && self.peer_cluster != 0
             && self.request.request_id != 0
             && self.operation_id > self.request.expected_revision
             && self.updated_op >= self.operation_id;
@@ -1157,7 +1164,7 @@ impl MigrationOperation {
                             ImportPhase::Opened => {
                                 import.prepared.is_some()
                                     && import.opened.is_some_and(|(_, evidence, signature)| {
-                                        self.verifies_opening(evidence, signature)
+                                        self.verifies_opening(local_cluster, evidence, signature)
                                     })
                                     && import.fenced()
                             }
@@ -1166,8 +1173,13 @@ impl MigrationOperation {
             }
     }
 
-    fn verifies_opening(&self, evidence: MigrationDigest, signature: MigrationSignature) -> bool {
-        let Some(import) = self.import() else {
+    fn verifies_opening(
+        &self,
+        local_cluster: Option<u128>,
+        evidence: MigrationDigest,
+        signature: MigrationSignature,
+    ) -> bool {
+        let (Some(import), Some(target_cluster)) = (self.import(), local_cluster) else {
             return false;
         };
         let (Ok(migration_id), Some((_, target_root))) =
@@ -1179,6 +1191,7 @@ impl MigrationOperation {
             migration_id,
             generation: self.generation,
             source_cluster: self.peer_cluster.into(),
+            target_cluster: target_cluster.into(),
             manifest: import.manifest.into(),
             operation_id: self.operation_id,
             target_root: target_root.into(),
@@ -1258,6 +1271,10 @@ impl MigrationOperation {
     }
 }
 
+fn distinct_clusters(local: Option<u128>, peer: u128) -> bool {
+    peer != 0 && local.is_some_and(|id| id != 0 && id != peer)
+}
+
 impl ClusterState {
     /// Apply a migration action, refuse a request whose identity a migration
     /// holds for another action, or return `None` for any other action.
@@ -1279,7 +1296,11 @@ impl ClusterState {
         };
         if let Some(record) = self.migration.operation_of_request(request.request_id) {
             return Some(
-                if record.matches_request(migration_request, &request.action) {
+                if record.matches_request(
+                    migration_request,
+                    &request.action,
+                    self.migration.local_cluster,
+                ) {
                     self.operation_reply(record.operation_id, true)
                 } else {
                     ApplyReply::err(ManageClusterResult::RequestMismatch)
@@ -1518,7 +1539,7 @@ impl ClusterState {
     ) -> Result<u64, MigrationError> {
         let (migration_id, generation, target_cluster) = identity;
         self.admit_migration(generation, now_us)?;
-        if migration_id == 0 || target_cluster == 0 {
+        if migration_id == 0 || !distinct_clusters(self.migration.local_cluster, target_cluster) {
             return Err(MigrationError::InvalidRequest);
         }
         if let Some(&operation) = streams.lifecycle_intents.keys().next() {
@@ -1597,7 +1618,7 @@ impl ClusterState {
         let (migration_id, generation, source_cluster, manifest, verification_key) = identity;
         self.admit_migration(generation, now_us)?;
         if migration_id == 0
-            || source_cluster == 0
+            || !distinct_clusters(self.migration.local_cluster, source_cluster)
             || manifest == NO_DIGEST
             || verification_key == NO_DIGEST
         {

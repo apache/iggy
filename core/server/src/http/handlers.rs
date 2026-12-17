@@ -951,15 +951,22 @@ pub(in crate::http) async fn attest_cluster_migration(
     request
         .validate()
         .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-    SendWrapper::new(attest_migration_on_owner(
+    let response = SendWrapper::new(attest_migration_on_owner(
         &state.shard,
         identity.user_id,
         request,
     ))
     .await
-    .and_then(MigrationAttestation::try_from)
-    .map(Json)
-    .map_err(ReadError::Rejected)
+    .map_err(ReadError::Rejected)?;
+    authorize_read(
+        &state,
+        &identity,
+        query.consistency,
+        Permissioner::manage_cluster,
+    )?;
+    MigrationAttestation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
 }
 
 /// `GET /clients`: list every connected client across all shards as the same

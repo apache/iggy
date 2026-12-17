@@ -513,7 +513,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             serve_attest_migration(shard, read, attachment, watermark).await;
         }
         IMPORT_PARTITION_CODE => {
-            serve_import_partition(shard, origin, request, user_id, attachment, watermark).await;
+            serve_import_partition(
+                shard, origin, request, user_id, attachment, watermark, reply_cap,
+            )
+            .await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
@@ -1079,7 +1082,10 @@ async fn serve_attest_migration<B, MJ, S, SB>(
         ) {
             (Some(user_id), Ok(attest)) => attest_migration_on_owner(shard, user_id, attest)
                 .await
-                .map(|attestation| attestation.to_bytes()),
+                .and_then(|attestation| {
+                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+                    Ok(attestation.to_bytes())
+                }),
             (None, _) => Err(IggyError::Unauthenticated),
             (Some(_), Err(_)) => Err(IggyError::InvalidCommand),
         },
@@ -1112,6 +1118,7 @@ async fn serve_import_partition<B, MJ, S, SB>(
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
+    reply_cap: usize,
 ) where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1134,9 +1141,13 @@ async fn serve_import_partition<B, MJ, S, SB>(
     )
     .await
     {
-        Ok(()) => import_partition(shard, request)
-            .await
-            .map(|response| response.to_bytes()),
+        Ok(()) => import_partition(shard, request).await.and_then(|response| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+            if !reply_frame_fits(response.encoded_size(), reply_cap) {
+                return Err(IggyError::ReplyTooLarge);
+            }
+            Ok(response.to_bytes())
+        }),
         Err(error) => Err(error),
     }
     .map_err(|error| error.as_code());

@@ -51,7 +51,17 @@ fn given_a_torn_last_record_when_reopening_should_discard_it_and_keep_the_persis
 
     for (index, pair) in boundaries.windows(2).enumerate() {
         let [start, end] = [pair[0], pair[1]];
-        for cut in [start + 1, start + FRAME_HEADER_BYTES, end - 1] {
+        for cut in start + 1..end {
+            let prefix = scan_frames(&bytes[..cut]);
+            assert_eq!(prefix.damaged, None, "record {index} cut at {cut}");
+            assert_eq!(prefix.valid_bytes, start, "record {index} cut at {cut}");
+            if cut != start + 1
+                && cut != start + FRAME_HEADER_BYTES
+                && cut != end - 1
+                && (cut < start + FRAME_HEADER_BYTES || bytes[cut].leading_ones() != 1)
+            {
+                continue;
+            }
             let copy = TempDir::new().expect("copy");
             fs::write(records_path(copy.path(), 0), &bytes[..cut]).expect("tear");
 
@@ -646,7 +656,7 @@ fn write_one_full_plan(directory: &Path) -> (Vec<usize>, Vec<JournalState<String
     };
     mark(&journal);
     let generation = journal
-        .accept_plan(Digest::of(b"plan"), "plan".to_owned())
+        .accept_plan(Digest::of(b"plan"), "płan海🦀".to_owned())
         .expect("plan");
     mark(&journal);
     let steps = [

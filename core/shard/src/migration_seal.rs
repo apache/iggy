@@ -247,6 +247,7 @@ where
             };
             if let Some(receipt) = partition
                 .durable_migration_seal()
+                .filter(|_| partition.migration_offsets_fit())
                 .filter(|receipt| receipt.record.target == target)
             {
                 self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(

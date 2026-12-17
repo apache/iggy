@@ -394,7 +394,7 @@ impl<'c> ClusterLink<'c> {
         Err(last.into())
     }
 
-    pub(super) async fn read_end(&self, key: PartitionKey) -> Result<u64, TransferError> {
+    pub(crate) async fn read_end(&self, key: PartitionKey) -> Result<u64, TransferError> {
         let ImportPartitionResponse::End { next_offset } = self
             .partition_request(key, WireImportPartitionStep::ReadEnd)
             .await?

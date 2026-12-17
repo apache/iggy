@@ -179,6 +179,14 @@ pub trait GatedApply:
     /// Propagates the underlying [`StateMachine::update`] error.
     fn gated_update(&self, prepare: Message<PrepareHeader>) -> Result<ApplyReply, IggyError>;
 
+    /// Bind migration requests to the local metadata log before replay.
+    ///
+    /// # Errors
+    /// Returns an error if the metadata writer is unavailable.
+    fn bind_migration_log(&self, _log_id: Option<u128>) -> Result<(), IggyError> {
+        Ok(())
+    }
+
     /// Records the retirement debt a replayed `FinalizeSession` carried.
     fn record_retirement_debt(&self, debts: &[RetirementDebt], metadata_op: u64);
 
@@ -268,6 +276,10 @@ impl GatedApply for MuxStateMachine<variadic!(Users, Streams)> {
 
     fn gated_update(&self, prepare: Message<PrepareHeader>) -> Result<ApplyReply, IggyError> {
         gated_apply(self, prepare)
+    }
+
+    fn bind_migration_log(&self, log_id: Option<u128>) -> Result<(), IggyError> {
+        self.streams().bind_migration_log(log_id)
     }
 
     fn record_retirement_debt(&self, debts: &[RetirementDebt], metadata_op: u64) {
