@@ -53,7 +53,7 @@ where
     /// already says. Held messages, NOT [`Self::mint_frontier`], which stands a
     /// lease block above them after a reservation-seeded boot and names none of
     /// them.
-    fn advanced_frontier(&self, claim: u64) -> u64 {
+    pub(crate) fn advanced_frontier(&self, claim: u64) -> u64 {
         claim
             .max(self.held_offset_frontier())
             .max(self.durable_offset_frontier.get())

@@ -2120,6 +2120,8 @@ pub(crate) struct PendingInstall {
     retry_checkpoint: Vec<u8>,
     failure: Option<PartitionInstallError>,
     disposition: InstallDisposition,
+    /// The original rollback snapshot exists until its retirement is accepted.
+    backup_ready: bool,
 }
 
 #[derive(Clone, Copy)]

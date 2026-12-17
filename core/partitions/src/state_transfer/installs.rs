@@ -363,7 +363,7 @@ where
 
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
         if let Some(persistence) = &self.persistence {
-            if install.drain.is_none() {
+            if install.drain.is_none() && !install.backup_ready {
                 // Checkpoint syncs may be skipped when the frontier is unchanged.
                 // The backup still needs proof from each original writer.
                 install.synced_files = self.barrier_install_files_locked();
@@ -377,7 +377,11 @@ where
                 .get_or_insert_with(|| persistence.begin_drain());
             match persistence.observe_drain(drain) {
                 Ok(true) => {
-                    install.phase = InstallPhase::Backup;
+                    install.phase = if install.backup_ready {
+                        InstallPhase::Frontier
+                    } else {
+                        InstallPhase::Backup
+                    };
                 }
                 Ok(false) => return crate::PartitionIoStep::Pending,
                 Err(source) => self.fail_install(
@@ -1068,7 +1072,10 @@ where
         match *phase {
             InstallFilePhase::StageOffsets(end) => InstallPhase::StageOffsets(end),
             InstallFilePhase::DiscardOffsets(end) => InstallPhase::DiscardOffsets(end),
-            InstallFilePhase::Backup => InstallPhase::Frontier,
+            InstallFilePhase::Backup => {
+                install.backup_ready = true;
+                InstallPhase::Frontier
+            }
             InstallFilePhase::Sweep => InstallPhase::RenameIndexes(0),
             InstallFilePhase::RenameIndex(cursor) => InstallPhase::RenameIndexes(cursor + 1),
             InstallFilePhase::RenameLog(cursor) => InstallPhase::RenameLogs(cursor + 1),
@@ -1088,7 +1095,10 @@ where
                 }
                 InstallPhase::CommitOffsets(end)
             }
-            InstallFilePhase::FinishBackup => InstallPhase::ClearMissing,
+            InstallFilePhase::FinishBackup => {
+                install.backup_ready = false;
+                InstallPhase::ClearMissing
+            }
             InstallFilePhase::ClearMissing => {
                 self.materialization_missing = false;
                 self.refresh_recovered_log_complete();
@@ -1562,7 +1572,7 @@ where
         offsets_bytes: &[u8],
         chain_bytes: Option<&[u8]>,
         peer: u8,
-        reuse_floor: bool,
+        isolated_retry: bool,
     ) -> Result<PendingInstall, PartitionInstallError> {
         // ---- check phase: nothing below may mutate live state. Staging
         // writes only sibling files the install can abandon. ----
@@ -1580,7 +1590,7 @@ where
                 commit_min,
             });
         }
-        self.check_held_ops(commit_op)?;
+        self.check_held_ops(commit_op, isolated_retry)?;
         let offsets_wire = ConsumerOffsetsWire::decode(offsets_bytes)?;
         offsets_wire.validate_owners(self.created_revision(), commit_op)?;
         self.check_machines_snapshot(offsets_wire.machines.as_ref(), commit_op)
@@ -1621,7 +1631,7 @@ where
         // rewind the counter under data this replica already claimed. The append
         // point is not usable either -- it can stand a lease block high -- but
         // only on a solo group, which never receives an offer.
-        let local_next_offset = self.offset_frontier();
+        let local_next_offset = self.install_rewind_frontier(isolated_retry);
         if local_next_offset > 0 && offsets_wire.next_offset < local_next_offset {
             return Err(PartitionInstallError::OfferRewindsDurableData {
                 offer_next_offset: offsets_wire.next_offset,
@@ -1654,7 +1664,9 @@ where
         let queued_at_micros = self.consensus().message_bus().monotonic_micros();
         // Admit the floor last: nothing fallible may follow a handoff.
         let floor = match checkpoint {
-            Some((operation, len)) => self.admit_checkpoint_floor(operation, len, reuse_floor)?,
+            Some((operation, len)) => {
+                self.admit_checkpoint_floor(operation, len, isolated_retry)?
+            }
             None => None,
         };
         Ok(PendingInstall {
@@ -1687,7 +1699,28 @@ where
             retry_checkpoint,
             failure: None,
             disposition: InstallDisposition::Prepared,
+            backup_ready: false,
         })
+    }
+
+    fn backed_up_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
+        if isolated_retry
+            && let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
+                &self.transition
+            && previous.backup_ready
+        {
+            return Some(previous);
+        }
+        None
+    }
+
+    fn install_rewind_frontier(&self, isolated_retry: bool) -> u64 {
+        // Cancellation can leave the attempted frontier on disk before it
+        // is reflected in either the superblock cache or the live counter.
+        if let Some(previous) = self.backed_up_install_retry(isolated_retry) {
+            return self.advanced_frontier(previous.offsets_wire.next_offset);
+        }
+        self.offset_frontier()
     }
 
     fn admit_checkpoint_floor(
@@ -1719,7 +1752,21 @@ where
     /// writes: while the serving peer builds the offer, repair journals the
     /// committed tail past the op the offer pinned. Without a WAL, protect
     /// the recorded acknowledgement frontier and the known commit instead.
-    fn check_held_ops(&self, commit_op: u64) -> Result<(), PartitionInstallError> {
+    fn check_held_ops(
+        &self,
+        commit_op: u64,
+        isolated_retry: bool,
+    ) -> Result<(), PartitionInstallError> {
+        // The old validation covered every protected op at or below its
+        // offer. It may already have cleared the journal that proved this.
+        if let Some(previous) = self.backed_up_install_retry(isolated_retry)
+            && commit_op < previous.commit_op
+        {
+            return Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op,
+                held_max: previous.commit_op,
+            });
+        }
         let commit_max = self.consensus().commit_max();
         let held_max = self.persistence.as_ref().map_or_else(
             || commit_max.max(self.acknowledged_op.get()),
@@ -1961,6 +2008,17 @@ where
         // A retry must accept the completion in the original transition
         // before replacing it or reusing any of its final names.
         self.settle_inline_install_io().await;
+        if self.persistence.is_some()
+            && self.fatal().is_some()
+            && let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
+                &self.transition
+            && previous.failure.is_some()
+        {
+            return Err(PartitionInstallError::SwapIo {
+                path: previous.partition_dir.clone(),
+                source: std::io::Error::other("failed install requires recovery before retry"),
+            });
+        }
         // Failed cleanup also needs acceptance: the remaining paths transfer
         // to install at the frontier, and a failed trim fences until repair.
         let _settled_retention = self.settle_inline_retention_io().await;
@@ -1978,6 +2036,10 @@ where
         {
             pending.disposition = previous.disposition;
             pending.cleared_journal_head = previous.cleared_journal_head;
+            // Retain the rollback point from before either attempt mutated
+            // live files. A backup already retired by the old install cannot
+            // be reused and the retry must take its own.
+            pending.backup_ready = previous.backup_ready;
             // A rename may have landed before the cancelled install opened
             // that segment. A retry must remove even those untracked names.
             pending.sweep_untracked_logs |=
