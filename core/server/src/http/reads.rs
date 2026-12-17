@@ -1131,6 +1131,7 @@ pub(in crate::http) mod tests {
                         PartitionRead::UnboundPollOnPrimary { metadata, .. } => {
                             PartitionReadReply::Poll {
                                 context: metadata.context(0),
+                                empty_permit: None,
                                 fragments: Vec::new().into(),
                                 current_offset: 0,
                                 encryptor: None,
@@ -1641,6 +1642,7 @@ pub(in crate::http) mod tests {
         let body = match read {
             PartitionRead::UnboundPollOnPrimary { metadata, .. } => PartitionReadReply::Poll {
                 context: metadata.context(0),
+                empty_permit: None,
                 fragments: Vec::new().into(),
                 current_offset: 0,
                 encryptor: None,
@@ -2205,6 +2207,7 @@ pub(in crate::http) mod tests {
                 size_of_messages_required_to_save: IggyByteSize::from(
                     iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
                 ),
+                disk_io: config.partition.disk_io,
                 validate_checksum: config.partition.validate_checksum,
                 segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
                 preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,

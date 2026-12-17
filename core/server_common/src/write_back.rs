@@ -19,7 +19,7 @@ use compio::fs::File;
 use std::ops::Range;
 
 #[cfg(target_os = "linux")]
-pub use linux::{drop_cached, read_ahead, start_write_back};
+pub use linux::{drop_cached, evict_all, read_ahead, start_write_back};
 
 /// Most bytes of one write-back. A longer one holds a core for too long.
 pub const WRITE_BACK_BYTES_MAX: u64 = 1024 * 1024;
@@ -119,16 +119,28 @@ mod linux {
         let Ok(length) = libc::off_t::try_from(range.end - range.start) else {
             return;
         };
-        let operation = FileOperation::new(file.to_shared_fd(), |fd| {
-            opcode::Fadvise::new(fd, length, libc::POSIX_FADV_DONTNEED)
-                .offset(range.start)
-                .build()
-        });
+        let operation = eviction(file, range.start, length);
         compio::runtime::spawn(async move {
             // A hint that fails leaves the pages cached, and nothing depends on it.
             let _: Option<usize> = compio::runtime::submit(operation).await.0.ok();
         })
         .detach();
+    }
+
+    /// A handoff to direct I/O must wait for eviction before it checks residency.
+    pub async fn evict_all(file: &File) -> std::io::Result<()> {
+        compio::runtime::submit(eviction(file, 0, 0))
+            .await
+            .0
+            .map(drop)
+    }
+
+    fn eviction(file: &File, start: u64, length: libc::off_t) -> FileOperation {
+        FileOperation::new(file.to_shared_fd(), |fd| {
+            opcode::Fadvise::new(fd, length, libc::POSIX_FADV_DONTNEED)
+                .offset(start)
+                .build()
+        })
     }
 
     /// Starts reading `range` into the page cache, without waiting for it.

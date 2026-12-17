@@ -29,7 +29,9 @@ use std::str::FromStr;
               the TCP client"
 )]
 pub struct TcpClientConfig {
-    /// The address of the Iggy server.
+    /// The address of the Iggy server, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// Whether to use TLS when connecting to the server.
     pub tls_enabled: bool,

@@ -41,4 +41,6 @@
 !/target/debug/iggy
 !/target/debug/iggy-server
 !/target/debug/iggy-mcp
+!/target/release/iggy
+!/target/release/iggy-server
 /core/web_ui/dist

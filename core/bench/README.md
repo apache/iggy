@@ -41,6 +41,30 @@ iggy-bench --topic-type geo pinned-producer tcp
 iggy-bench --tiered-storage pinned-producer tcp
 ```
 
+### Reading preloaded streams
+
+The low-level pinned consumer (`pc`) reads partition 0 of `topic-1` in each existing bench stream.
+It starts at offset zero and follows each reply's continuation by default.
+If you specify fewer streams than consumers, the consumers share the streams in round-robin order.
+These examples use one preloaded stream and request one message per poll.
+
+```bash
+./target/release/iggy-bench --messages-per-batch 1 --message-batches 1000 \
+  pc -c 1 --start-offset 100 --offset-pattern sequential tcp
+./target/release/iggy-bench --messages-per-batch 1 --message-batches 1000 \
+  pc -c 1 --start-offset 1 --offset-pattern random --seed 42 tcp
+```
+
+Each random consumer reads one message at setup to find the first retained offset and the last committed offset.
+It samples offsets uniformly with replacement from the later of `--start-offset` and the first retained offset
+through the last committed offset. Use `--start-offset 1` to skip a readiness probe at zero. The first consumer
+uses `--seed` (default zero) and each subsequent consumer adds one.
+After warmup, the consumer restarts the same sequence, so the first measured polls can hit data that warmup cached.
+Put `--rate-limit` before `pc` to cap aggregate throughput.
+
+With explicit offset flags, an empty range, a probe-only topic or an empty measured poll after `--max-wait`
+ends the run with `InvalidOffset`. Preload enough messages for a sequential run starting at the chosen offset.
+
 ## Host preparation
 
 Use a dedicated server and a separate load generator where possible. If they share a host, assign disjoint CPU sets and leave CPU capacity for kernel and network work. Match the deployment's CPU topology, storage, replication-group size, and durability policies.

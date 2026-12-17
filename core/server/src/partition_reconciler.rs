@@ -202,7 +202,7 @@ use crate::peer_copy_sweep::PeerCopySweep;
 use crate::peer_manifests::NodePlace;
 use crate::retired_nodes;
 use crate::server_error::ServerError;
-use crate::shadow_topics::peer_log_of;
+use crate::shadow_topics::{attach_peer_log, peer_log_of};
 use crate::shell::{ServerShard, ShellBus, ShellShard};
 
 use crate::upload_sweep::UploadSweep;
@@ -1801,7 +1801,7 @@ async fn reconcile_target(
         return Convergence::Pending;
     }
 
-    build_target(ctx, dates, ns, epoch, now, counters).await
+    Box::pin(build_target(ctx, dates, ns, epoch, now, counters)).await
 }
 
 /// Checks a namespace whose partition is in the map: re-drive the teardown
@@ -2172,19 +2172,17 @@ async fn settle_built(
                 );
                 return Convergence::Converged;
             }
-            if let Some((origin, prefix)) = checked.peer_log
-                && let Err(error) = partition.follow_peer_log(origin, prefix)
-            {
+            if !attach_peer_log(&mut partition, ns, checked.peer_log) {
                 ctx.record_failure(ns, FailureCause::Add, now);
                 ctx.shard.metrics().record_partition_reconcile_failure();
-                error!(
-                    shard = shard_id,
-                    stream_id = ns.stream_id(),
-                    topic_id = ns.topic_id(),
-                    partition_id = ns.partition_id(),
-                    %error,
-                    "a partition of a shadow topic cannot follow its peer's log"
-                );
+                return Convergence::Pending;
+            }
+            if partitions.config().disk_io == server_common::disk_io::DiskIo::Direct
+                && partitions.reserve_mount(ns, &mut partition).is_err()
+            {
+                partitions.await_load(ns);
+                ctx.record_failure(ns, FailureCause::Add, now);
+                ctx.shard.metrics().record_partition_reconcile_failure();
                 return Convergence::Pending;
             }
             ctx.shard.enqueue_reconcile_op(ReconcileOp::InsertOwned {

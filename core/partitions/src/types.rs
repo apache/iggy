@@ -19,8 +19,10 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{
     ConsumerGroupId, ConsumerOffset, IggyByteSize, PollingKind, PollingStrategy, ServerKeyContext,
 };
+use server_common::disk_io::{BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -57,11 +59,19 @@ pub struct FatalCommit {
 #[derive(Debug, Clone)]
 pub struct Fragment<const ALIGN: usize = 4096> {
     source: Frozen<ALIGN>,
-    start: usize,
-    end: usize,
 }
 
 impl<const ALIGN: usize> Fragment<ALIGN> {
+    pub(crate) fn hold_permit(&mut self, permit: Arc<BytePermit>) {
+        self.source.hold_permit(permit);
+    }
+
+    /// Keep a poll's byte charge when the transport rewrites its records.
+    #[must_use]
+    pub const fn permit(&self) -> Option<&Arc<BytePermit>> {
+        self.source.permit()
+    }
+
     #[must_use]
     pub(crate) const fn allocation_bytes(&self) -> usize {
         self.source.allocation_bytes()
@@ -70,12 +80,7 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
     /// A fragment of every byte of `source`.
     #[must_use]
     pub const fn whole(source: Frozen<ALIGN>) -> Self {
-        let end = source.len();
-        Self {
-            source,
-            start: 0,
-            end,
-        }
+        Self { source }
     }
 
     #[must_use]
@@ -83,38 +88,31 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
     ///
     /// Panics if `start > end` or if `end` is past the end of `source`.
     pub fn slice(source: Frozen<ALIGN>, start: usize, end: usize) -> Self {
-        assert!(start <= end);
-        assert!(end <= source.len());
-        Self { source, start, end }
+        Self::whole(source.into_slice(start..end))
     }
 
-    /// The bytes of the range as one buffer: `source` itself when the range
-    /// covers all of it, else a slice that shares its allocation.
+    /// The selected range, sharing the original allocation.
     #[must_use]
     pub fn into_frozen(self) -> Frozen<ALIGN> {
-        if self.start == 0 && self.end == self.source.len() {
-            self.source
-        } else {
-            self.source.slice(self.start..self.end)
-        }
+        self.source
     }
 
     /// The bytes of the range.
     #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.source[self.start..self.end]
+    pub const fn as_slice(&self) -> &[u8] {
+        self.source.as_slice()
     }
 
     /// Bytes in the range.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.end - self.start
+        self.source.len()
     }
 
     /// Whether the range holds no byte.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.start == self.end
+        self.source.is_empty()
     }
 
     /// Whether this fragment refcounts `source`'s allocation (and thus keeps
@@ -274,6 +272,12 @@ pub const REPAIR_RETRY_TICKS: u32 = 100;
 /// dead peer costs one debounce interval, not a view change.
 pub const REPAIR_MAX_STALL_RETRIES: u32 = 3;
 
+/// Doublings of the stall retry interval that silent retries in a row reach.
+///
+/// A peer that served and is up but slow gets fewer requests for the same
+/// window, while a dead peer is rotated away at the undoubled pace.
+pub const REPAIR_RETRY_BACKOFF_SHIFT_MAX: u32 = 3;
+
 /// Committed ops one journal-driven commit walk applies before returning to the
 /// pump.
 ///
@@ -334,6 +338,16 @@ pub struct RepairSession {
     /// the cut window from the held run without waiting out
     /// [`REPAIR_RETRY_TICKS`].
     pub requested_from: Option<u64>,
+}
+
+/// What the commits of a shard's partitions leave for its next tick.
+#[derive(Debug, Default)]
+pub struct CommitSignals {
+    /// A fence published, so the pump wakes the reconciler that reports it to
+    /// metadata.
+    pub fence_published: Cell<bool>,
+    /// Session retirement debts that partitions here paid as primaries.
+    pub retirement_debts_paid: Cell<u64>,
 }
 
 /// How a repair-window commit walk concluded, decided by
@@ -406,6 +420,8 @@ pub struct PartitionsConfig {
     pub messages_required_to_save: u32,
     /// Flush journal to disk when it accumulates this many bytes.
     pub size_of_messages_required_to_save: IggyByteSize,
+    /// One policy for every shard's segment bodies and partition WAL data files.
+    pub disk_io: DiskIo,
     /// Whether a disk poll verifies each batch's `batch_checksum` against the bytes
     /// it just read.
     ///

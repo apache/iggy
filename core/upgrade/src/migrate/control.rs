@@ -505,7 +505,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
             if plan.plan.source_input != source_input {
                 return Err(MigrationError::InputChanged(source_path.to_owned()));
             }
-            drive(&mut journal, &mut world, abort).await?;
+            Box::pin(drive(&mut journal, &mut world, abort)).await?;
             if abort {
                 return terminal(&journal);
             }
@@ -570,7 +570,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
         settings: &settings,
         lock: target_lock,
     });
-    drive(&mut journal, &mut world, false).await?;
+    Box::pin(drive(&mut journal, &mut world, false)).await?;
     terminal(&journal)
 }
 

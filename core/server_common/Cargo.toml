@@ -24,6 +24,7 @@ license = "Apache-2.0"
 publish = false
 
 [features]
+direct-io-tests = []
 # Simulator/test-only, additive: adds the deterministic `crypto::hash_with_fixed_salt`
 # helper so a replayed simulation seed reproduces identical replicated user
 # metadata. `crypto::hash_password` stays OS-random regardless of this feature,
@@ -63,6 +64,7 @@ send_wrapper = { workspace = true, features = ["futures"] }
 serde = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true }
@@ -72,6 +74,7 @@ whichever = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { workspace = true }
+linux-raw-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }

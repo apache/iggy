@@ -60,6 +60,7 @@ use iggy_common::{
 use journal::local_gate::LocalGate;
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::{IggyMessageBus, MessageBus};
+use server_common::disk_io::BytePermit;
 use server_common::poll::{AutoCommitReservation, PollHistoryId};
 use server_common::{
     Message, iobuf::Frozen, send_messages::decode_prepare_batch_trusted, sharding::IggyNamespace,
@@ -277,12 +278,9 @@ where
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
     /// The partition's counters, which also move the topic, stream and node
-    /// totals. [`crate::IggyPartitions::insert`] publishes the offset counter
+    /// totals. [`crate::IggyPartitions::try_insert`] publishes the offset counter
     /// here.
     pub stats: Arc<PartitionStats>,
-    /// Widest batch committed here, the floor for a disk poll's first read.
-    /// See [`Self::widest_committed_batch`].
-    widest_batch_bytes: Cell<u64>,
     /// See [`PollVisibility::committed_bytes`].
     pub(crate) committed_bytes: u64,
     /// The creation time that the server sets when it builds the partition.
@@ -329,6 +327,16 @@ where
     /// drives it from the shared borrow it probes the partition through, so the
     /// in-flight scan the arm budget needs can run without a `&mut` outstanding.
     pub gap_ticks: Cell<u32>,
+    /// The journal head the sweep saw at its last gap-stopped visit, so that
+    /// it can tell in-order delivery from a stopped one.
+    pub gap_journal_head: Cell<Option<u64>>,
+    /// Whether this replica kept up with its commit point lately, which a
+    /// primary move reads before it picks this replica. Boxed, so that a
+    /// partition stays within one size class of the allocator.
+    pub catch_up: Box<CatchUp>,
+    /// The views this replica led, so that the shard can tell a primary it
+    /// handed off from one it lost.
+    pub primary_tenure: PrimaryTenure,
     /// Prepares the backup gap check destroyed since the shard last drained
     /// the count, folded into `partition_prepare_gap_drops_total` there.
     /// Replicated traffic has no client to answer and retransmit skips ops that
@@ -344,6 +352,10 @@ where
     /// the rest of the tick reads the partition through, so a `&mut` here would
     /// buy a second lookup of the same group per tick.
     prepare_gap_drops: Cell<u64>,
+    /// The highest op above the head that the backup gap check dropped.
+    /// While it lies above `commit_min`, the stream skipped an op that this
+    /// replica still lacks.
+    prepare_gap_skipped_op: Cell<u64>,
     prepare_gap_log_after: Cell<u64>,
     /// Fault injection for the harness, armed by
     /// [`Self::inject_commit_failure`]. Behind a feature only the simulator's
@@ -418,9 +430,8 @@ where
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
     pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
-    /// The hole of the proof walk and the highest op held below it when the
-    /// last repair request went out. See [`Self::next_proof_walk_pull`].
-    proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::note_requested_ops`].
+    requested_ops: Cell<repair::RequestedOps>,
     /// See [`Self::take_storage_recovery_exit`].
     storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
@@ -450,9 +461,8 @@ where
     truncated_since_scan: Cell<bool>,
     offset_reservations_scan_state: Option<(u64, u64, u64, Option<u64>)>,
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
-    /// Shared by the partitions of a shard. Set when a fence publishes, so the
-    /// pump wakes the reconciler that reports it to metadata.
-    fence_published: Rc<Cell<bool>>,
+    /// Shared by the partitions of a shard.
+    commit_signals: Rc<crate::types::CommitSignals>,
     consumer_offset_dirs_dirty: [Cell<bool>; ConsumerKind::COUNT],
     /// Latest operation of each kind in the current commit walk. Even a covered
     /// store depends on an earlier unsynced directory entry of its kind.
@@ -537,6 +547,20 @@ where
     /// that opened a session against another peer. Survives the sessions, so
     /// the shard can give up on the ring; cleared by real progress.
     repair_rotations: u32,
+    /// Stall retries of the open repair session in a row that no repaired
+    /// frame followed, counted once its peer served a frame. Cleared by a
+    /// frame and by a new session.
+    repair_silent_retries: u32,
+    /// Whether the peer of the open repair session served a frame that this
+    /// journal took. A peer that never did may be gone, and keeps the base
+    /// retry pace so that its session rotates away as fast as before.
+    repair_peer_served: bool,
+    /// Ticks since the oldest request of the open repair session that no
+    /// repaired frame answered yet, `None` while no request waits.
+    repair_unanswered_ticks: Option<u32>,
+    /// Ticks that the last answered repair request waited for its first
+    /// frame. Survives the sessions, see [`Self::repair_answer_wait_ticks`].
+    repair_answer_ticks: u32,
     /// `commit_min` at the last repair stall round. A walk past it is real
     /// progress, see [`Self::burn_repair_attempt`].
     repair_walked_to: u64,
@@ -652,6 +676,8 @@ pub struct PollCompletion {
     pub context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
     /// Selected message bytes that the owner has authorized for the reply.
     pub fragments: PollFragments,
+    /// Reservation for the frame head when there is no fragment to retain it.
+    pub empty_permit: Option<Arc<BytePermit>>,
     /// Partition message frontier from planning, which may now lag new commits.
     pub current_offset: u64,
     /// Assigned prepare to replicate after releasing the reply. `None` can also
@@ -751,7 +777,9 @@ pub enum PendingPartitionTransition {
         drain: Option<crate::PersistenceDrain>,
     },
     PrimaryTransfer {
-        request: crate::PreparedPrimaryTransfer,
+        request: Box<crate::PreparedPrimaryTransfer>,
+        /// Until when the drain waits for the prepares in the pipeline.
+        pipeline_until: std::time::Instant,
         drain: Option<crate::PersistenceDrain>,
     },
     Truncate {
@@ -1660,8 +1688,19 @@ pub enum BatchRetirement {
 pub enum RetirementDebtStatus {
     /// A committed payment covers the debt.
     Paid,
-    /// The retry slice as `(client_id, session)` when this replica can pay now.
-    Unpaid(Option<Vec<(u128, u64)>>),
+    /// The sessions a payment must consider, when this replica can pay now.
+    Unpaid(Option<RetirementSlice>),
+}
+
+/// The sessions a retirement debt payment considers, as `(client_id, session)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetirementSlice {
+    /// The sessions of the retry slice.
+    pub sessions: Vec<(u128, u64)>,
+    /// The sessions of the requests in this primary's pipeline, which commit
+    /// ahead of a payment admitted now. The automatic commit client is left
+    /// out, as it has no session to retire.
+    pub pending: Vec<(u128, u64)>,
 }
 
 /// What a replica deletes from the object store while it is the primary of
@@ -1922,11 +1961,17 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
         .last()
 }
 
+mod catch_up;
 mod checkpoint_policy;
 mod link_hold;
+mod primary_tenure;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
+
+pub use catch_up::{CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp};
+pub use primary_tenure::{PrimaryTenure, TenureReading};
+pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};

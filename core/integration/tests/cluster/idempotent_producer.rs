@@ -27,6 +27,7 @@ use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
 use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::wire_conversions::identifier_to_wire;
+use integration::harness::disk::collect_comparable_files;
 use integration::harness::{TestBinary, TestHarness};
 use integration::iggy_harness;
 use std::path::{Path, PathBuf};
@@ -471,13 +472,8 @@ fn topic_id() -> Identifier {
 
 /// The header of every batch in the node's segment files.
 fn stored_batches(data_path: &Path) -> Vec<BatchHeader> {
-    let mut segments = Vec::new();
-    collect_files(data_path, &mut segments, &|path| {
-        path.extension().is_some_and(|extension| extension == "log")
-    });
     let mut headers = Vec::new();
-    for segment in segments {
-        let bytes = std::fs::read(&segment).expect("read a segment file");
+    for bytes in collect_comparable_files(data_path, false).into_values() {
         let mut position = 0;
         while let Ok(header) = BatchHeader::decode(&bytes[position..]) {
             position += header.total_size();

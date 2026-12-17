@@ -256,10 +256,17 @@ async fn given_keep_copy_when_a_consumer_follows_the_tail_should_serve_only_what
     let shadow = create_and_follow(&pair).await;
     let client_a = pair.a().root_client().await.expect("a client of dc-a");
     let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    send(&client_a, 0..BATCH).await;
+    // The shadow reads the peer's bucket until its first copy pass ends. The
+    // copy manifest lists a segment before that, the counter does not.
+    wait_for_counter(&http, "geo_peer_copied_segments_total").await;
     let mut read = 0;
     let deadline = Instant::now() + PUBLISH_DEADLINE;
     for batch in 0..ROUNDS {
-        send(&client_a, batch * BATCH..(batch + 1) * BATCH).await;
+        if batch > 0 {
+            send(&client_a, batch * BATCH..(batch + 1) * BATCH).await;
+        }
         // Follow the tail: every poll that serves a message finds it in a
         // segment that the copy manifest of dc-b lists already.
         while read < (batch + 1) * BATCH {
@@ -282,12 +289,11 @@ async fn given_keep_copy_when_a_consumer_follows_the_tail_should_serve_only_what
             sleep(Duration::from_millis(50)).await;
         }
     }
-    let http = HttpClient::login_root(pair.b().harness()).await;
     let exposition = scrape(&http).await;
     assert_eq!(
         counter(&exposition, "geo_peer_copy_exposed_segments_total"),
         0,
-        "every segment was served from the copy"
+        "no segment waited for its copy past the bound"
     );
 }
 
@@ -315,6 +321,9 @@ async fn given_keep_copy_when_copies_keep_failing_should_serve_nothing_until_the
     let client_b = pair.b().root_client().await.expect("a client of dc-b");
     wait_for_shadow_offset(&client_b, shadow).await;
     let committed_at = Instant::now();
+    // The shadow reads the peer's bucket until its first copy pass ends.
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    wait_for_counter(&http, "geo_peer_copy_failures_total").await;
 
     let mut first_served = None;
     let deadline = committed_at + EXPOSE_DEADLINE;
@@ -336,7 +345,6 @@ async fn given_keep_copy_when_copies_keep_failing_should_serve_nothing_until_the
     );
     let read = read_from_offset_zero(&client_b, shadow, MESSAGES).await;
     assert_eq!(read, (0..MESSAGES).map(payload).collect::<Vec<_>>());
-    let http = HttpClient::login_root(pair.b().harness()).await;
     assert!(counter(&scrape(&http).await, "geo_peer_copy_exposed_segments_total") > 0);
 }
 
@@ -385,6 +393,19 @@ fn counter(exposition: &str, name: &str) -> u64 {
         .filter(|line| line.starts_with(&series_prefix) && line.contains("origin=\"dc-a\""))
         .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
         .sum()
+}
+
+/// Wait until `/metrics` of `dc-b` counts anything in the counter `name` of
+/// `dc-a`.
+async fn wait_for_counter(http: &HttpClient, name: &str) {
+    let deadline = Instant::now() + PUBLISH_DEADLINE;
+    while counter(&scrape(http).await, name) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{name} of dc-a stayed at 0 for {PUBLISH_DEADLINE:?}"
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
 }
 
 /// The region of `dc-a` is down while this lives: the cluster stopped and

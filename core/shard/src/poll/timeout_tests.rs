@@ -39,6 +39,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::{AppliedFrontier, IggyMetadata};
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
 use server_common::MESSAGE_ALIGN;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
@@ -149,7 +150,7 @@ async fn given_auto_commit_poll_when_completion_arrives_after_timeout_should_ret
 
     // The reservation survives requester timeout and follows the late result
     // into the completion lane. The owner discards it before admitting progress.
-    completion.complete(delayed_result);
+    completion.complete(delayed_result).await;
     let completion = owner
         .poll_completions
         .try_recv()
@@ -226,7 +227,7 @@ async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject
     let consumer = PollingConsumer::ConsumerGroup(7, 0);
     let bus = PollTestBus::default();
     let mut owner = owner_with_messages(&bus, namespace).await;
-    owner.poll_completions = PollCompletionLane::new(1, owner.metrics());
+    owner.poll_completions = PollCompletionLane::new(1, owner.metrics(), DiskIo::Buffered);
     let (owner_sender, _owner_inbox, _owner_replies) = shard_channel(0, 2, 1);
     owner.attach_senders(vec![owner_sender]);
     let partitions = owner.plane.partitions();
@@ -278,7 +279,7 @@ async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject
 
     // Returning the result transfers its reservation into queue occupancy.
     // A finished read cannot admit a replacement until the owner takes it out.
-    reservation.complete(delayed_result);
+    reservation.complete(delayed_result).await;
     assert_eq!(owner.poll_completion_inbox_len(), 1);
     let (reply, replies) = channel(1);
     owner

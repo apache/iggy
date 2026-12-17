@@ -23,7 +23,9 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use compio::buf::{self, IntoInner};
 use compio::fs::File;
+use compio::io::AsyncReadAtExt;
 use consensus::{StateArtifactHasher, VsrState};
 use futures::{StreamExt, TryStreamExt};
 use iggy_binary_protocol::PrepareHeader;
@@ -33,6 +35,7 @@ use journal::durable_storage::{DiskStorage, DurableStorage};
 use journal::local_gate::OwnedLocalGateGuard;
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use server_common::SegmentStorage;
+use server_common::disk_io::{BLOCK_SIZE, DataFile};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::{Frozen, IOV_MAX};
 use server_common::poll::PollHistoryId;
@@ -58,6 +61,51 @@ const DIRECTORY_ITERATION_SCRATCH_MAX: usize = 1024 * 1024;
 /// How long [`PartitionTeardown::drain`] waits for the partition's I/O and its
 /// WAL writes to settle.
 pub const PARTITION_IO_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reuse the buffered scan allocation across windows. A direct scan retains
+/// only the aligned extent, even for a batch larger than the normal window.
+#[derive(Default)]
+pub struct ReadWindow {
+    buffered: Vec<u8>,
+    direct: Option<Frozen<BLOCK_SIZE>>,
+}
+
+impl ReadWindow {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.direct.as_deref().unwrap_or(&self.buffered)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buffered.clear();
+        self.direct = None;
+    }
+
+    pub(crate) async fn read(
+        &mut self,
+        file: &DataFile,
+        position: u64,
+        length: usize,
+    ) -> std::io::Result<()> {
+        self.clear();
+        match file {
+            DataFile::Buffered(file) => {
+                let mut bytes = std::mem::take(&mut self.buffered);
+                bytes.reserve(length);
+                // compio reads to capacity. Limit the last window to the logical end.
+                let compio::BufResult(result, bytes) = file
+                    .read_exact_at(buf::IoBuf::slice(bytes, ..length), position)
+                    .await;
+                self.buffered = bytes.into_inner();
+                result
+            }
+            DataFile::Direct(_) => {
+                self.buffered = Vec::new();
+                self.direct = Some(file.read_range(position, length).await?);
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Process-unique identity of one partition owner, preserved across its views.
 /// A replacement in the same namespace always has a different identity.
@@ -911,7 +959,9 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 PartitionIoResult::OffsetDirectories(job.execute().await)
             }
             Self::SegmentDirectory(path) => PartitionIoResult::SegmentDirectory(
-                DiskStorage.sync_directory(Path::new(&path)).await,
+                DiskStorage::default()
+                    .sync_directory(Path::new(&path))
+                    .await,
             ),
             Self::IndexSync(writer) => {
                 let outcome = writer.fsync().await;
@@ -955,7 +1005,7 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 known,
                 retained,
             } => PartitionIoResult::OffsetCleanup(
-                remove_offset_files(&DiskStorage, &directory, known, &retained).await,
+                remove_offset_files(&DiskStorage::default(), &directory, known, &retained).await,
             ),
             Self::RetryCheckpoint { path, bytes } => PartitionIoResult::RetryCheckpoint(
                 crate::state_transfer::write_retry_checkpoint(&path, bytes).await,
@@ -1230,7 +1280,7 @@ impl TransferFileJob {
             }
             Self::CommitOffsets(paths) => Self::commit_offsets(paths).await,
             Self::EmptiedMarker { path, emptied_at } => TransferFileResult::Finished(
-                persist_emptied_marker_with_storage(&DiskStorage, &path, emptied_at)
+                persist_emptied_marker_with_storage(&DiskStorage::default(), &path, emptied_at)
                     .await
                     .map_err(|source| {
                         crate::state_transfer::PartitionInstallError::OffsetPersistence {
@@ -1377,6 +1427,13 @@ impl TransferFileJob {
         let outcome = async {
             let open = || async {
                 if bodies {
+                    let actual = compio::fs::metadata(&log_path)
+                        .await
+                        .map_err(|_| IggyError::CannotReadFileMetadata)?
+                        .len();
+                    if actual != meta.size {
+                        return Err(IggyError::SegmentSizeMismatchAtOpen(actual, meta.size));
+                    }
                     SegmentStorage::with_read_only_messages(
                         &log_path,
                         &index_path,
@@ -1482,14 +1539,15 @@ impl TransferFileJob {
         // First, because convergence discards the history the marker
         // describes, and an emptied table must not keep it.
         if let Some(marker) = emptied_marker {
-            persist_emptied_marker_with_storage(&DiskStorage, marker, 0).await?;
+            persist_emptied_marker_with_storage(&DiskStorage::default(), marker, 0).await?;
         }
         for (kind, offset_directory) in offset_directories.into_iter().enumerate() {
             let Some(offset_directory) = offset_directory else {
                 continue;
             };
+            let storage = DiskStorage::default();
             let entries =
-                futures::stream::once(DiskStorage.regular_files(Path::new(&offset_directory)))
+                futures::stream::once(storage.regular_files(Path::new(&offset_directory)))
                     .try_flatten();
             futures::pin_mut!(entries);
             while let Some(entry) = entries.next().await {
@@ -1651,7 +1709,7 @@ impl OffsetIoJob {
             // A lost store file must not leave an older marker claiming the
             // table is empty. Keep marker removal strict before writing it.
             if let Some(marker) = &self.retired_marker {
-                persist_emptied_marker_with_storage(&DiskStorage, marker, 0).await?;
+                persist_emptied_marker_with_storage(&DiskStorage::default(), marker, 0).await?;
             }
             if self.fold_max {
                 read_offset_max(&self.path, self.offset).await
@@ -1722,7 +1780,8 @@ impl OffsetDeleteIoJob {
         // the committed delete. Replay may find the key already absent and
         // cannot be relied on to recreate the marker.
         if let Some((marker, op)) = &self.emptied_marker
-            && let Err(error) = persist_emptied_marker_with_storage(&DiskStorage, marker, *op).await
+            && let Err(error) =
+                persist_emptied_marker_with_storage(&DiskStorage::default(), marker, *op).await
         {
             warn!(%marker, op, %error, "could not persist emptied offset table marker");
         }
@@ -1804,35 +1863,35 @@ mod tests {
         type File = <DiskStorage as DurableStorage>::File;
 
         async fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<Self::File> {
-            DiskStorage.open(path, mode).await
+            DiskStorage::default().open(path, mode).await
         }
 
         async fn create_directories(&self, path: &Path) -> std::io::Result<()> {
-            DiskStorage.create_directories(path).await
+            DiskStorage::default().create_directories(path).await
         }
 
         async fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
-            DiskStorage.sync_directory(path).await
+            DiskStorage::default().sync_directory(path).await
         }
 
         async fn rename(&self, source: &Path, target: &Path) -> std::io::Result<()> {
-            DiskStorage.rename(source, target).await
+            DiskStorage::default().rename(source, target).await
         }
 
         async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
-            DiskStorage.remove_file(path).await
+            DiskStorage::default().remove_file(path).await
         }
 
         async fn hard_link(&self, source: &Path, target: &Path) -> std::io::Result<()> {
-            DiskStorage.hard_link(source, target).await
+            DiskStorage::default().hard_link(source, target).await
         }
 
         async fn exists(&self, path: &Path) -> std::io::Result<bool> {
-            DiskStorage.exists(path).await
+            DiskStorage::default().exists(path).await
         }
 
         async fn entries(&self, path: &Path) -> std::io::Result<Vec<StorageEntry>> {
-            DiskStorage.entries(path).await
+            DiskStorage::default().entries(path).await
         }
 
         fn regular_files(
@@ -1846,7 +1905,7 @@ mod tests {
         }
 
         async fn remove_tree(&self, path: &Path) -> std::io::Result<()> {
-            DiskStorage.remove_tree(path).await
+            DiskStorage::default().remove_tree(path).await
         }
     }
 

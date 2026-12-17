@@ -92,6 +92,8 @@ use crate::user_header::UserHeader;
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
     module
+        // PIE accepts the crate name (iggy_php), but rejects the package name's hyphen.
+        .name(env!("CARGO_CRATE_NAME"))
         .request_startup_function(sensitive_parameters::mark_sensitive_parameters)
         .enumeration::<durability::Durability>()
         .enumeration::<StreamOptionKey>()

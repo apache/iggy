@@ -34,10 +34,10 @@ use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
-    send_non_replicated_deny,
+    send_non_replicated_deny, send_non_replicated_result,
 };
 use crate::dispatch::fetch::fetch_messages;
-use crate::dispatch::import::{ReadEffect, serve_import_partition};
+use crate::dispatch::import::{ReadEffect, import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
 use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
@@ -90,6 +90,7 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -401,7 +402,7 @@ where
 /// state machine, and a park is exactly the case where both moved under it.
 /// The session can also end during the park, so both passes check the
 /// connection's attachment first.
-pub(super) async fn authorize_and_hold_read<B, MJ, S, SB>(
+async fn authorize_and_hold_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     attachment: Option<&SessionAttachment>,
     code: u32,
@@ -1100,6 +1101,54 @@ async fn serve_attest_migration<B, MJ, S, SB>(
             send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         }
     }
+}
+
+/// Answer an `ImportPartition` request: root runs one step of a closed
+/// migration import on the partition this node leads.
+async fn serve_import_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    user_id: Option<u32>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let header = *request.header();
+    let authorize = || {
+        (user_id == Some(DEFAULT_ROOT_USER_ID))
+            .then_some(())
+            .ok_or(IggyError::Unauthorized)
+    };
+    let result = match authorize_and_hold_read(
+        shard,
+        attachment,
+        IMPORT_PARTITION_CODE,
+        watermark,
+        authorize,
+    )
+    .await
+    {
+        Ok(()) => import_partition(shard, request)
+            .await
+            .map(|response| response.to_bytes()),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| error.as_code());
+    send_non_replicated_result(
+        shard,
+        &header,
+        origin,
+        result,
+        FrameChannel::Reply,
+        "import_partition",
+    )
+    .await;
 }
 
 /// Serve a read that no other arm names.

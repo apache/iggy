@@ -42,7 +42,7 @@ const DEFAULT_BACKGROUND_NUM_SHARDS: usize = 1;
 const DEFAULT_BACKGROUND_BATCH_SIZE: usize = 1024 * 1024;
 const DEFAULT_BACKGROUND_BATCH_LENGTH: usize = 1_000;
 const DEFAULT_BACKGROUND_MAX_BUFFER_SIZE: u64 = 32 * 1024 * 1024;
-const DEFAULT_BACKGROUND_MAX_IN_FLIGHT: usize = 1;
+const DEFAULT_BACKGROUND_MAX_IN_FLIGHT: usize = 0;
 
 /// Configuration for a producer that sends from the calling task.
 #[derive(Clone)]
@@ -294,7 +294,7 @@ impl BackgroundProducerConfig {
         batch_length=1000,
         max_buffer_size=33_554_432,
         failure_mode=DefaultBackpressureMode::default(),
-        max_in_flight=1,
+        max_in_flight=0,
         sharding=DefaultProducerSharding::default(),
     ))]
     fn new(
@@ -363,14 +363,14 @@ impl BackgroundProducerConfig {
     }
 
     /// Maximum number of requests written concurrently across all workers.
-    /// A value of zero uses the runtime's maximum semaphore permit count.
+    /// A value of zero, the default, uses the runtime's maximum semaphore permit count.
     #[getter]
     const fn max_in_flight(&self) -> usize {
         self.max_in_flight
     }
 
     /// Strategy used to assign each send to a worker shard.
-    /// Ordered sharding preserves per-destination dispatch order, while balanced
+    /// Ordered sharding preserves the dispatch order of each partition, while balanced
     /// sharding distributes sends round-robin and may reorder them.
     #[getter]
     const fn sharding(&self) -> ProducerSharding {
@@ -834,6 +834,11 @@ fn opaque_stub_default(py: Python<'_>) -> Bound<'_, PyAny> {
 }
 
 async fn shutdown(inner: Arc<RwLock<Option<RustIggyProducer>>>) -> PyResult<()> {
+    // A send that waits for buffer space keeps its read guard until a retried
+    // write gives the space back, so the retries end before the write lock.
+    if let Some(producer) = inner.read().await.as_ref() {
+        producer.end_write_retries();
+    }
     // Exclusive access must span consuming shutdown so another close waits for
     // completion and no send can observe a producer being closed underneath it.
     let mut producer = inner.write().await;
@@ -1334,7 +1339,7 @@ mod tests {
         assert_eq!(background.batch_size(), 1_048_576);
         assert_eq!(background.batch_length(), 1_000);
         assert_eq!(background.max_buffer_size(), 33_554_432);
-        assert_eq!(background.max_in_flight(), 1);
+        assert_eq!(background.max_in_flight(), 0);
         assert_eq!(background.sharding(), ProducerSharding::Ordered);
         assert_eq!(background.failure_mode(), BackpressureMode::block());
     }

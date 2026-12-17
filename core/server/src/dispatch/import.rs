@@ -15,16 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::dispatch::failure::{ClientOrigin, FrameChannel, send_non_replicated_result};
-use crate::dispatch::reads::authorize_and_hold_read;
 use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::MetadataHandle;
-use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::requests::cluster::{
     ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
 };
-use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireEncode, WireIdentifier};
+use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireIdentifier};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
@@ -42,38 +39,6 @@ use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
 use shard::{PartitionRead, PartitionReadReply};
 use std::rc::Rc;
-
-/// Answer an `ImportPartition` request: root runs one step of a closed
-/// migration import on the partition this node leads.
-pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
-    shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    origin: ClientOrigin,
-    request: Message<RoutedRequestHeader>,
-    user_id: Option<u32>,
-    attachment: Option<&SessionAttachment>,
-    watermark: u64,
-) where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    let header = *request.header();
-    let result = import_partition(shard, request, user_id, attachment, watermark)
-        .await
-        .map(|response| response.to_bytes())
-        .map_err(|error| error.as_code());
-    send_non_replicated_result(
-        shard,
-        &header,
-        origin,
-        result,
-        FrameChannel::Reply,
-        "import_partition",
-    )
-    .await;
-}
 
 /// How a partition read affects a migration.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,12 +87,9 @@ impl ReadEffect {
     }
 }
 
-async fn import_partition<B, MJ, S, SB>(
+pub(super) async fn import_partition<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: Message<RoutedRequestHeader>,
-    user_id: Option<u32>,
-    attachment: Option<&SessionAttachment>,
-    watermark: u64,
 ) -> Result<ImportPartitionResponse, IggyError>
 where
     B: ShellBus,
@@ -136,18 +98,6 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    authorize_and_hold_read(
-        shard,
-        attachment,
-        iggy_binary_protocol::codes::IMPORT_PARTITION_CODE,
-        watermark,
-        || {
-            (user_id == Some(DEFAULT_ROOT_USER_ID))
-                .then_some(())
-                .ok_or(IggyError::Unauthorized)
-        },
-    )
-    .await?;
     let (import, namespace) = decode_import(request)?;
     if let Some(response) = shard
         .plane
