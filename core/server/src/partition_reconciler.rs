@@ -577,6 +577,18 @@ impl ReconcilerCtx {
             .set_partitions_awaiting_load(partitions_awaiting_load(self));
     }
 
+    fn record_lookup_failure(&self, ns: IggyNamespace, epoch: u64, now: Instant) {
+        // A retry after ID reuse may find unmarked files from the first incarnation.
+        let _: &mut u64 = self
+            .unbuilt_owned
+            .borrow_mut()
+            .entry(ns)
+            .or_default()
+            .get_or_insert(epoch);
+        self.record_failure(ns, FailureCause::Add, now);
+        self.shard.metrics().record_partition_reconcile_failure();
+    }
+
     /// Record the partitions boot left unbuilt because their segment chain is
     /// gone, with what each asks of the store, so that their first check
     /// reads the store and does not open the partition to learn it again.
@@ -1984,8 +1996,7 @@ async fn build_target(
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
-            ctx.record_failure(ns, FailureCause::Add, now);
-            ctx.shard.metrics().record_partition_reconcile_failure();
+            ctx.record_lookup_failure(ns, epoch, now);
             error!(
                 shard = shard_id,
                 namespace_raw = ns.inner(),
@@ -2082,16 +2093,7 @@ async fn defer_replacement(
         Ok(Some(_)) => return false,
         Ok(None) => tear_down_owned_partition(ctx, ns, counters).await,
         Err(error) => {
-            // A retry can find no marker. Keep the prior incarnation until
-            // the loader can prove the files belong to the replacement.
-            let _: &mut u64 = ctx
-                .unbuilt_owned
-                .borrow_mut()
-                .entry(ns)
-                .or_default()
-                .get_or_insert(previous_revision);
-            ctx.record_failure(ns, FailureCause::Add, Instant::now());
-            ctx.shard.metrics().record_partition_reconcile_failure();
+            ctx.record_lookup_failure(ns, previous_revision, Instant::now());
             error!(namespace_raw = ns.inner(), %error, "Cannot read the partition revision. Deferring the replacement.");
         }
     }

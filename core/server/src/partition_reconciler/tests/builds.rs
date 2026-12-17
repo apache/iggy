@@ -151,7 +151,7 @@ async fn given_existing_copies_when_boot_hits_the_disk_limit_should_drain_loads_
     assert!(ctx.failure_state.borrow().is_empty());
 }
 
-async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, Vec<BootLoad>) {
+async fn recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, IggyNamespace) {
     let config = test_config(tmp);
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-a");
@@ -166,6 +166,11 @@ async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates
     let dates = StorageDates::read(&ctx.config.get_system_path())
         .await
         .unwrap();
+    (ctx, dates, ns)
+}
+
+async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, Vec<BootLoad>) {
+    let (ctx, dates, ns) = recovered_copy(tmp).await;
     let mut loads = Vec::new();
     let mut counters = PassCounters::default();
     let target = committed_target(&ctx, ns).unwrap();
@@ -183,6 +188,53 @@ async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates
     );
     assert_eq!(loads.len(), 1);
     (ctx, dates, loads)
+}
+
+#[compio::test]
+async fn given_a_failed_first_lookup_when_ids_return_should_not_adopt_unmarked_files() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, ns) = recovered_copy(&tmp).await;
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    let parent = Path::new(&directory).parent().unwrap();
+    let saved = tmp.path().join("saved");
+    std::fs::rename(parent, &saved).unwrap();
+    std::fs::write(parent, []).unwrap();
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    let revision = committed_target(&ctx, ns).unwrap().created_revision;
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert_eq!(ctx.unbuilt_owned.borrow().get(&ns), Some(&Some(revision)));
+
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    std::fs::remove_file(parent).unwrap();
+    std::fs::rename(saved, parent).unwrap();
+    ctx.record_success(ns, FailureCause::Add);
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert!(!Path::new(&directory).exists());
 }
 
 #[compio::test]
