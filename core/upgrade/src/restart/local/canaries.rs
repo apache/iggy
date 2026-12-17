@@ -38,7 +38,7 @@ pub(super) struct Observations {
     pub(super) existing: BTreeSet<NodeSlot>,
     pub(super) sample: Ledger,
     bytes: EncodedSize,
-    histories: BTreeMap<NodeSlot, Vec<Boundary>>,
+    histories: Vec<Boundary>,
     clients: BTreeMap<NodeSlot, TcpClient>,
 }
 
@@ -135,13 +135,7 @@ impl Observations {
     fn complete(&self, check: LedgerCheck<'_>) -> Result<usize, Observation> {
         let mut additional = 0;
         for (index, partition) in self.sample.partitions.iter().enumerate() {
-            let count = self
-                .histories
-                .values()
-                .filter_map(|histories| histories.get(index))
-                .map(|cursor| cursor.count)
-                .max()
-                .unwrap_or_default();
+            let count = self.histories[index].count;
             let expected = match check {
                 LedgerCheck::Stable => partition,
                 LedgerCheck::Exact(cutoff) | LedgerCheck::Prefix(cutoff, _) => cutoff
@@ -205,7 +199,7 @@ impl LocalRestartExecutor {
         for endpoint in &self.settings.endpoints {
             if let Err(error) = self.read_from(endpoint, observed, expected).await {
                 let _failed = observed.clients.remove(&endpoint.slot);
-                let _stale = observed.histories.remove(&endpoint.slot);
+                observed.histories.clear();
                 match error {
                     ReadError::Client(error) => {
                         failures.push(format!("{}: {error}", endpoint.slot));
@@ -218,20 +212,19 @@ impl LocalRestartExecutor {
                         return Err(Observation::Fatal(error.to_string()));
                     }
                 }
+            } else {
+                let result = observed.complete(check);
+                if result.is_err() && expected.is_none() {
+                    observed.reset();
+                }
+                return result;
             }
         }
-        if observed.histories.is_empty() {
-            observed.reset();
-            return Err(Observation::Pending(format!(
-                "cannot sample canaries: {}",
-                failures.join(", ")
-            )));
-        }
-        let result = observed.complete(check);
-        if result.is_err() && expected.is_none() {
-            observed.reset();
-        }
-        result
+        observed.reset();
+        Err(Observation::Pending(format!(
+            "cannot sample canaries: {}",
+            failures.join(", ")
+        )))
     }
 
     async fn canary_call<T>(
@@ -271,10 +264,8 @@ impl LocalRestartExecutor {
             }
         };
         let partitions = &mut observed.sample.partitions;
-        let histories = observed
-            .histories
-            .entry(endpoint.slot)
-            .or_insert_with(|| vec![Boundary::default(); partitions.len()]);
+        let histories = &mut observed.histories;
+        histories.resize(partitions.len(), Boundary::default());
         for (index, (partition, cursor)) in partitions.iter_mut().zip(histories).enumerate() {
             let canary = &partition.canary;
             let number = canary.partition;

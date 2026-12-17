@@ -299,9 +299,11 @@ Rehearsal requires the target copies to serve the exact stopped history. On the 
 
 For `restart`, name a build that predates `--build-identity` with `--source-release <server version>/<wire revision>` or `--target-release <server version>/<wire revision>`. Use `--target-configuration` for a different configuration file on the target. Include every object-store root in the backup and specify a `--canary` for each partition to sample.
 
+The effective data path for both builds must resolve to the slot's `data_directory`. The supervisor checks `IGGY_PATH` first, then the configuration file's `path`, relative to the working directory. Rehearsal uses the same configuration file as the live launch, including a discovered `core/server/config.toml`. Both builds must log `server::boot` at `INFO` or more verbosely so the supervisor can verify the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order.
+
 Rehearsal uses private loopback addresses. Before stopping any slot, the supervisor checks both builds for a static roster, HTTP without TLS, no geo peers and a backup for each filesystem store. It refuses stored formation records and unsupported object stores. The supervisor reads launch environment files before setting the private paths and ports. Supply explicit values for variables that use substitutions in those files.
 
-Keep the executable and original configuration for each recovery point. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
+Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
 
 Local copies preserve permissions, ownership, internal relative links and hard links. The supervisor refuses absolute symlinks and relative links that leave the tree, even if they point back to the original directory. Keep the staging plan with any interrupted copy. The supervisor refuses to clean up a temporary directory unless the plan identifies it. Reserve the full logical size of sparse files because the destination can allocate more blocks than the original.
 

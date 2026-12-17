@@ -478,3 +478,24 @@ fn given_a_newer_fence_when_an_older_heartbeat_arrives_should_keep_the_copy_unco
     assert!(progress.recently_serving(11, WINDOW_TICKS));
     assert!(!progress.recently_serving(10 + WINDOW_TICKS, WINDOW_TICKS));
 }
+
+#[test]
+fn given_a_registered_backup_when_it_restarts_should_discard_its_service_reply() {
+    let consensus = primary(3);
+    consensus.set_incarnation(1);
+    let challenge = consensus.peer_challenge(1).unwrap();
+    assert!(consensus.register_peer_incarnation(1, challenge, 2));
+    drop(advance_and_tick(&consensus, PlaneKind::Metadata));
+    consensus.commit_announcements.borrow_mut().replicas[1]
+        .record_service_reply(consensus.now_ticks(), true);
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(3)
+    );
+    let restart_challenge = consensus.peer_challenge(1).unwrap();
+    assert!(consensus.register_peer_incarnation(1, restart_challenge, 3));
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+}

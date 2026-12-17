@@ -320,18 +320,10 @@ impl Streams {
             inner
                 .stats_registry
                 .directory()
-                .retain_chunk(after, limit, |status| {
-                    let namespace = IggyNamespace::from_raw(status.namespace);
+                .retain_chunk(after, limit, |namespace, revision| {
                     inner
-                        .items
-                        .get(namespace.stream_id())
-                        .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                        .and_then(|topic| {
-                            find_partition(&topic.partitions, namespace.partition_id())
-                        })
-                        .is_some_and(|partition| {
-                            partition.created_revision == status.created_revision
-                        })
+                        .committed_partition(IggyNamespace::from_raw(namespace))
+                        .is_some_and(|partition| partition.created_revision == revision)
                 })
         })
     }

@@ -563,6 +563,7 @@ mod completed_roll {
         let roll = RollingPlan {
             lifetime: Some(crate::ids::ClusterLifetime(1)),
             selection_epoch: Some(selection.epoch),
+            id: None,
             source: identity.key.clone(),
             target: SelectedExecutable {
                 path: executable,
