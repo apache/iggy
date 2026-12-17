@@ -282,7 +282,7 @@ fn run(
     known: &[TopicKey],
     incarnations: &mut Incarnations,
 ) -> Result<LinkListing, LinkError> {
-    let known = known.iter().copied().collect();
+    let known = known.iter().map(|key| (*key, CLUSTER)).collect();
     block_on(list(peer, ORIGIN, CLUSTER, &known, incarnations, NOW))
 }
 
@@ -646,7 +646,7 @@ fn given_an_op_that_one_listing_observed_when_listing_again_should_ask_every_rea
         &peer,
         ORIGIN,
         CLUSTER + 1,
-        &BTreeSet::new(),
+        &KnownTopics::new(),
         &mut incarnations,
         NOW,
     ))
@@ -719,6 +719,90 @@ fn given_a_deleted_topic_when_a_lagging_node_lists_it_again_should_not_take_it_b
 
     let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
     assert_eq!(listed, vec![key(1, 1, 41)]);
+}
+
+/// Releases before 0.10.1-edge.10 can list a topic that is newer than the op
+/// they name.
+#[test]
+fn given_a_topic_that_only_a_listing_showed_when_it_is_adopted_should_ask_for_a_committed_op() {
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 20)],
+    );
+    peer.partition_ops.insert((1, 1), 19);
+    let mut incarnations = Incarnations::default();
+    run(&peer, &[], &mut incarnations).unwrap();
+    peer.committed_op.set(25);
+    peer.page_minimums.take();
+
+    for _ in 0..2 {
+        run(&peer, &[key(1, 1, 20)], &mut incarnations).unwrap();
+    }
+
+    assert_eq!(peer.page_minimums.take(), vec![25, 25]);
+    assert_eq!(peer.committed_op_reads.get(), 2);
+}
+
+#[test]
+fn given_a_deleted_shadow_when_a_lagging_node_lists_it_should_stay_gone() {
+    let linked = geo(GeoMode::GeoLink);
+    let live = FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)]);
+    let mut incarnations = Incarnations::default();
+    let known = [key(1, 1, 41)];
+    let deleted = run(&FakePeer::default(), &known, &mut incarnations).unwrap();
+    assert_eq!(deleted.gone, known);
+
+    let listing = run(&live, &known, &mut incarnations).unwrap();
+
+    assert_eq!(listing.gone, known);
+    assert!(listing.topics.is_empty() && listing.unlisted.is_empty());
+}
+
+#[test]
+fn given_a_topic_deleted_and_created_again_many_times_when_listed_should_remember_one_delete() {
+    let linked = geo(GeoMode::GeoLink);
+    let mut incarnations = Incarnations::default();
+    for revision in 41..50 {
+        let known = [key(1, 1, revision)];
+        let listing = run(&FakePeer::default(), &known, &mut incarnations).unwrap();
+        assert_eq!(listing.gone, known);
+        let mut next = topic(1, "a", &linked);
+        next.created_at = 100 * revision;
+        let live = FakePeer::default().with_stream(1, "orders", vec![(next, revision + 1)]);
+        let listing = run(&live, &[], &mut incarnations).unwrap();
+        assert_eq!(listing.topics.len(), 1);
+    }
+
+    assert_eq!(incarnations.deleted, BTreeMap::from([((1, 1), 49)]));
+}
+
+/// An origin recovery restores the topics of the cluster before it one at a
+/// time, with their revisions.
+#[test]
+fn given_a_topic_of_the_cluster_before_when_a_recovery_has_not_restored_it_should_wait_for_it() {
+    const PREDECESSOR: u128 = CLUSTER + 1;
+    let mut incarnations = Incarnations::default();
+    let list_from = |peer: &FakePeer, source, incarnations: &mut Incarnations| {
+        let known = KnownTopics::from([(key(1, 1, 41), source)]);
+        block_on(list(peer, ORIGIN, CLUSTER, &known, incarnations, NOW)).unwrap()
+    };
+
+    let listing = list_from(&FakePeer::default(), PREDECESSOR, &mut incarnations);
+    assert!(listing.gone.is_empty() && listing.unlisted.is_empty());
+    let restored = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
+    );
+    let listing = list_from(&restored, PREDECESSOR, &mut incarnations);
+    assert_eq!(listing.topics.len(), 1);
+
+    let reads = restored.committed_op_reads.get();
+    list_from(&restored, CLUSTER, &mut incarnations);
+    assert_eq!(restored.committed_op_reads.get(), reads + 1);
+    let listing = list_from(&FakePeer::default(), CLUSTER, &mut incarnations);
+    assert_eq!(listing.gone, vec![key(1, 1, 41)]);
 }
 
 #[test]

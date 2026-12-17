@@ -45,6 +45,7 @@ use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::mem;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
@@ -109,7 +110,7 @@ struct Inner {
     /// The node that takes the metadata writes.
     leader: Cell<Option<SocketAddr>>,
     /// The node that the next read with a minimum op asks first, `None` for
-    /// the leader. It outlives a call, because a call can time out before a
+    /// the leader, where [`PeerLink::return_to_leader`] sends it again. It outlives a call, because a call can time out before a
     /// node that lags refuses it.
     bounded_reader: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
@@ -194,12 +195,26 @@ impl PeerLink {
     }
 
     /// A link with the settings of this one that signs in on its own, so it
-    /// shares no session, connection or node state with it.
+    /// shares no session, connection or node state with it. It starts with
+    /// the nodes that this link learned, the connected ones first, because
+    /// the seed addresses may be down.
     ///
     /// # Errors
     /// Returns [`LinkError::Settings`] when no session identity can be drawn.
     pub fn separate(&self) -> Result<Self, LinkError> {
-        Self::with_tls(self.inner.settings.clone(), self.inner.tls.clone())
+        let mut settings = self.inner.settings.clone();
+        let mut nodes = self.nodes();
+        nodes.sort_by_key(|node| (!node.is_connected, !node.is_leader));
+        let seeds = mem::replace(
+            &mut settings.addresses,
+            nodes.iter().map(|node| node.address).collect(),
+        );
+        for seed in seeds {
+            if !settings.addresses.contains(&seed) {
+                settings.addresses.push(seed);
+            }
+        }
+        Self::with_tls(settings, self.inner.tls.clone())
     }
 
     fn with_tls(settings: PeerLinkSettings, tls: Option<TlsContext>) -> Result<Self, LinkError> {
@@ -398,6 +413,16 @@ impl PeerLink {
             .cluster_exchange(code, request, minimum_metadata_op)
             .await?;
         Ok((S::decode_from(payload.bytes())?, source))
+    }
+
+    /// Asks the peer for its roster and sends the next [`Self::call_at`] to
+    /// the leader that it names. Without this, the calls stay on the node
+    /// that answered the last one, even one that lags behind what the leader
+    /// committed since. They stay there when the peer names no leader.
+    pub async fn return_to_leader(&self) {
+        if self.refresh_nodes().await.is_ok() && self.inner.leader.get().is_some() {
+            self.inner.bounded_reader.set(None);
+        }
     }
 
     /// Sends a read of command `code` over the connection of `source` and

@@ -649,6 +649,65 @@ async fn given_a_separate_link_when_connected_should_register_a_session_of_its_o
     assert_eq!(link.session(), Some(session));
 }
 
+/// Two nodes whose roster names `leader`, the first of them the seed.
+async fn cluster_led_by(leader: &Rc<Cell<u8>>) -> [FakePeer; 2] {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = || {
+        let addresses = Rc::clone(&addresses);
+        let leader = Rc::clone(leader);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => {
+                Some(Answer::Payload(roster(&addresses.borrow(), leader.get())))
+            }
+            _ => echo_streams(request),
+        })
+    };
+    let nodes = [start().await, start().await];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    nodes
+}
+
+#[compio::test]
+async fn given_a_learned_leader_when_a_separate_link_connects_should_not_need_the_seed() {
+    let [seed, learned] = cluster_led_by(&Rc::new(Cell::new(1))).await;
+    let link = link_to(&seed);
+    link.connect().await.unwrap();
+    let _: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+
+    let separate = link.separate().unwrap();
+    let tried: Vec<SocketAddr> = separate.nodes().iter().map(|node| node.address).collect();
+    separate.connect().await.unwrap();
+
+    assert_eq!(tried, [learned.address, seed.address]);
+    assert_eq!((seed.connections(), learned.connections()), (1, 2));
+}
+
+#[compio::test]
+async fn given_a_moved_leader_when_returning_to_it_should_leave_the_node_that_answered_last() {
+    let leader = Rc::new(Cell::new(0));
+    let [first, second] = cluster_led_by(&leader).await;
+    let link = link_to(&first);
+    link.connect().await.unwrap();
+    let read = async || {
+        let _: Text = link
+            .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+            .await
+            .unwrap();
+    };
+    read().await;
+    leader.set(1);
+    read().await;
+    assert!(second.with_code(GET_STREAMS_CODE).is_empty());
+
+    link.return_to_leader().await;
+    read().await;
+
+    assert_eq!(first.with_code(GET_STREAMS_CODE).len(), 2);
+    assert_eq!(second.with_code(GET_STREAMS_CODE).len(), 1);
+}
+
 #[compio::test]
 async fn given_a_lost_connection_when_writing_should_report_it_and_not_send_twice() {
     let peer = FakePeer::start(|request| {

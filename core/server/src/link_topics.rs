@@ -83,7 +83,8 @@ pub struct LinkListing {
     pub gone: Vec<TopicKey>,
     /// The incarnations that the caller knew of, that the listing does not
     /// show, and that the peer still has or that the link's user may not
-    /// read: the user lost a grant. They are neither present nor gone.
+    /// read: the user lost a grant. They are neither present nor gone. One
+    /// that came from a cluster before this one is in no list.
     pub unlisted: Vec<TopicKey>,
 }
 
@@ -122,12 +123,14 @@ pub struct Incarnations {
     /// Whether [`Self::observe_committed_op`] ran for this cluster.
     started: bool,
     /// The incarnations whose creation `observed_op` covers, so a read that
-    /// misses one proves that the peer deleted it.
+    /// misses one proves that the peer deleted it. A topic that a listing
+    /// found is not among them: releases before 0.10.1-edge.10 can show one
+    /// whose creation is newer than the op they name.
     covered: BTreeSet<TopicKey>,
-    /// The incarnations that the peer deleted. A miss names no op, so
-    /// `observed_op` can be older than the delete and let a node that lags
-    /// list the topic again.
-    deleted: BTreeSet<TopicKey>,
+    /// The newest incarnation that the peer deleted at each pair of ids. A
+    /// miss names no op, so `observed_op` can be older than the delete and
+    /// let a node that lags list the topic again.
+    deleted: BTreeMap<(u32, u32), u64>,
 }
 
 impl Incarnations {
@@ -142,21 +145,25 @@ impl Incarnations {
     }
 
     /// Ask the peer for an op it committed just now, unless `observed_op`
-    /// already covers each of `known`. Shadow topics of an earlier metadata
-    /// primary, or adopted from the peer's store, can be newer than anything
-    /// this link read.
+    /// already covers each of `known` that came from this cluster. They can
+    /// be newer than anything this link read.
     async fn observe_committed_op(
         &mut self,
         catalog: &impl PeerCatalog,
-        known: &BTreeSet<TopicKey>,
+        known: &KnownTopics,
     ) -> Result<(), LinkError> {
-        if self.started && known.is_subset(&self.covered) {
+        let cluster_uid = self.cluster_uid;
+        let own = known
+            .iter()
+            .filter(|(_, source)| **source == cluster_uid)
+            .map(|(key, _)| *key);
+        if self.started && own.clone().all(|key| self.covered.contains(&key)) {
             return Ok(());
         }
         let committed = catalog.committed_op(self.cluster_uid).await?;
         self.observed_op = self.observed_op.max(committed);
         self.started = true;
-        self.covered.extend(known);
+        self.covered.extend(own);
         self.deleted.clear();
         Ok(())
     }
@@ -183,17 +190,12 @@ impl Incarnations {
         revision: u64,
         read: &mut StreamIncarnations<'a>,
     ) {
-        let key = TopicKey {
-            stream_id: u64::from(stream_id),
-            topic_id: u64::from(topic.id),
-            created_revision: revision,
-        };
         // Revisions only grow, so the node that named an older one lags.
         let is_replaced = self
             .known
             .get(&(stream_id, topic.id))
             .is_some_and(|(_, newest)| *newest > revision);
-        if is_replaced || self.deleted.contains(&key) {
+        if is_replaced || self.is_deleted((stream_id, topic.id), revision) {
             read.unreadable.push(topic.id);
             return;
         }
@@ -203,19 +205,45 @@ impl Incarnations {
         read.found.push((topic, revision));
     }
 
+    /// Whether the peer deleted `revision` of the topic at `ids`. Revisions
+    /// only grow, so a deleted one proves the ones before it deleted too.
+    fn is_deleted(&self, ids: (u32, u32), revision: u64) -> bool {
+        self.deleted
+            .get(&ids)
+            .is_some_and(|deleted| *deleted >= revision)
+    }
+
     /// Record what `listing` proved about the topics of the peer.
-    fn settle(&mut self, known: &BTreeSet<TopicKey>, listing: &LinkListing) {
-        self.covered.retain(|key| known.contains(key));
-        self.covered
-            .extend(listing.topics.iter().map(|object| object.key));
+    fn settle(&mut self, known: &KnownTopics, listing: &LinkListing) {
+        self.covered.retain(|key| known.contains_key(key));
         for key in &listing.gone {
-            let _: bool = self.deleted.insert(*key);
-            self.known.retain(|(stream_id, topic_id), (_, revision)| {
-                (u64::from(*stream_id), u64::from(*topic_id), *revision)
-                    != (key.stream_id, key.topic_id, key.created_revision)
-            });
+            let Some(ids) = wire_ids(key) else {
+                continue;
+            };
+            let deleted = self.deleted.entry(ids).or_default();
+            *deleted = key.created_revision.max(*deleted);
+            if self
+                .known
+                .get(&ids)
+                .is_some_and(|(_, revision)| *revision == key.created_revision)
+            {
+                let _: Option<(u64, u64)> = self.known.remove(&ids);
+            }
         }
     }
+}
+
+/// The incarnations of the shadow topics that committed metadata holds of a
+/// peer's `geo_link` topics, each with the cluster that it came from.
+pub type KnownTopics = BTreeMap<TopicKey, u128>;
+
+/// The stream and topic ids of `key` as a request names them. `None` for ids
+/// that no peer can hold.
+fn wire_ids(key: &TopicKey) -> Option<(u32, u32)> {
+    Some((
+        u32::try_from(key.stream_id).ok()?,
+        u32::try_from(key.topic_id).ok()?,
+    ))
 }
 
 /// The first partition of a topic and the node that answered for it.
@@ -391,10 +419,8 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 }
 
 /// List the `geo_link` topics of the peer `origin` through this shard's
-/// link, once the cluster it reaches proved to be the peer. `known` are the
-/// incarnations of the shadow topics that committed metadata holds of the
-/// peer's `geo_link` topics. `now` stamps the objects, in microseconds since
-/// the Unix epoch.
+/// link, once the cluster it reaches proved to be the peer. `now` stamps the
+/// objects, in microseconds since the Unix epoch.
 ///
 /// # Errors
 /// [`LinkListError`] when the link cannot be used, a read fails, or the link
@@ -403,13 +429,14 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 pub async fn list_peer(
     links: &PeerLinks,
     origin: &str,
-    known: &BTreeSet<TopicKey>,
+    known: &KnownTopics,
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkListError> {
     let verified = links.verified(origin).await?;
+    let link = verified.checked_link();
     let mut listing = list(
-        &verified.checked_link(),
+        &link,
         origin,
         verified.cluster_uid(),
         known,
@@ -418,6 +445,9 @@ pub async fn list_peer(
     )
     .await
     .inspect_err(|error| links.note_failure(origin, error))?;
+    // A backup that lags can meet the minimum op of every later listing and
+    // never show what the leader created since.
+    link.return_to_leader().await;
     if !verified.is_current() {
         return Err(LinkListError::SessionChanged);
     }
@@ -436,7 +466,7 @@ pub async fn list(
     catalog: &impl PeerCatalog,
     origin: &str,
     cluster_uid: u128,
-    known: &BTreeSet<TopicKey>,
+    known: &KnownTopics,
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkError> {
@@ -484,13 +514,22 @@ pub async fn list(
         }
     }
     let listed: BTreeSet<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
-    for key in known.iter().filter(|key| !listed.contains(key)) {
-        let (Ok(stream_id), Ok(topic_id)) =
-            (u32::try_from(key.stream_id), u32::try_from(key.topic_id))
-        else {
+    for (key, source) in known.iter().filter(|(key, _)| !listed.contains(key)) {
+        // A recovery that still runs restores the topics of the cluster before
+        // this one, so they are missing until it is done. They count once
+        // metadata follows this cluster.
+        if *source != cluster_uid {
+            continue;
+        }
+        let Some((stream_id, topic_id)) = wire_ids(key) else {
             listing.gone.push(*key);
             continue;
         };
+        // A node that lags can still list it, which takes no proof back.
+        if incarnations.is_deleted((stream_id, topic_id), key.created_revision) {
+            listing.gone.push(*key);
+            continue;
+        }
         if unreadable.contains(&(stream_id, topic_id)) {
             listing.unlisted.push(*key);
             continue;

@@ -129,7 +129,7 @@ use server_common::sharding::IggyNamespace;
 use shard::peer_links::{PeerLinks, accepts_successor};
 use tracing::{debug, error, info, warn};
 
-use crate::link_topics::{self, Incarnations, LinkListError, LinkListing};
+use crate::link_topics::{self, Incarnations, KnownTopics, LinkListError, LinkListing};
 use crate::shell::{ShellBus, ShellShard};
 
 /// The shortest time between two passes, each of which lists the topic
@@ -570,20 +570,22 @@ fn start_listings<B, MJ, S, SB>(
 }
 
 /// The incarnations of the shadow topics of the `geo_link` topics of
-/// `origin` that the peer still holds as far as committed metadata knows.
-fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> BTreeSet<TopicKey> {
+/// `origin` that the peer still holds as far as committed metadata knows,
+/// each with the cluster that its stream came from.
+fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> KnownTopics {
     shadow_streams_of(inner, origin)
-        .filter_map(|(_, stream)| Some((stream.shadow.as_ref()?.stream_id, stream)))
-        .flat_map(|(peer_stream_id, stream)| {
+        .filter_map(|(_, stream)| Some((stream.shadow.as_ref()?, stream)))
+        .flat_map(|(source, stream)| {
             stream.topics.iter().filter_map(move |(topic_id, topic)| {
                 let shadow = topic
                     .shadow
                     .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())?;
-                Some(TopicKey {
-                    stream_id: peer_stream_id,
+                let key = TopicKey {
+                    stream_id: source.stream_id,
                     topic_id: topic_id as u64,
                     created_revision: shadow.created_revision,
-                })
+                };
+                Some((key, source.cluster_uid))
             })
         })
         .collect()
@@ -603,7 +605,7 @@ struct ListingTask {
 }
 
 impl ListingTask {
-    async fn run(self, known: BTreeSet<TopicKey>, mut incarnations: Incarnations) {
+    async fn run(self, known: KnownTopics, mut incarnations: Incarnations) {
         let listed = link_topics::list_peer(
             &self.links,
             &self.origin,
