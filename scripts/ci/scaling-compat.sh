@@ -30,9 +30,48 @@ revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
 revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
 
+partition=${SCALING_COMPAT_PARTITION:-all}
+case "$partition" in
+  all | storage | upgrade) ;;
+  *)
+    echo "Unknown scaling compatibility partition: $partition" >&2
+    exit 2
+    ;;
+esac
+
+# Both wire 17 and wire 18 have an edge.11 build. Select by both fields
+# and let the restart test verify each binary's protocol ceiling.
+protocol_build() {
+  local release="0.10.1-edge.$1" ref
+  local wire='pub const REPLICA_WIRE_REVISION: u32 = 17;'
+  if grep -Fxq "version = \"$release\"" "$repo/core/server/Cargo.toml" &&
+    grep -Fxq "$wire" "$repo/core/binary_protocol/src/version.rs"; then
+    echo candidate
+    return
+  fi
+  while read -r ref; do
+    if git -C "$repo" show "$ref:core/server/Cargo.toml" | grep -Fx "version = \"$release\"" >/dev/null &&
+      git -C "$repo" show "$ref:core/binary_protocol/src/version.rs" | grep -Fx "$wire" >/dev/null &&
+      git -C "$repo" cat-file -e "$ref:core/server/src/build_identity.rs" 2>/dev/null; then
+      echo "$ref"
+      return
+    fi
+  done < <(git -C "$repo" rev-list --topo-order HEAD)
+  echo "Missing wire 17 source for $release" >&2
+  return 1
+}
+
+protocol_source=""
+protocol_target=""
+if [[ "$partition" != storage ]]; then
+  protocol_source=$(protocol_build 10)
+  protocol_target=$(protocol_build 11)
+fi
+
 cache_key="$(
   {
     rustc -vV
+    printf '%s\n' "$partition" "$protocol_source" "$protocol_target"
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1
 )"
@@ -150,27 +189,6 @@ build_historical() {
   report "Replica wire revision $revision: $version"
 }
 
-# Both wire 17 and wire 18 have an edge.11 build. Select by both fields
-# and let the restart test verify each binary's protocol ceiling.
-protocol_build() {
-  local release="0.10.1-edge.$1" ref
-  local wire='pub const REPLICA_WIRE_REVISION: u32 = 17;'
-  if grep -Fxq "version = \"$release\"" "$repo/core/server/Cargo.toml" &&
-    grep -Fxq "$wire" "$repo/core/binary_protocol/src/version.rs"; then
-    echo candidate
-    return
-  fi
-  while read -r ref; do
-    if git -C "$repo" show "$ref:core/server/Cargo.toml" | grep -Fx "version = \"$release\"" >/dev/null &&
-      git -C "$repo" show "$ref:core/binary_protocol/src/version.rs" | grep -Fx "$wire" >/dev/null; then
-      echo "$ref"
-      return
-    fi
-  done < <(git -C "$repo" rev-list --topo-order --full-history HEAD -- core/server/Cargo.toml core/binary_protocol/src/version.rs)
-  echo "Missing wire 17 source for $release" >&2
-  return 1
-}
-
 report() {
   echo "$1"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -253,7 +271,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -335,38 +353,41 @@ candidate_case() {
   set +m
 }
 
-build_historical 10 "$revision_10"
-build_historical 12 "$revision_12"
-build_historical 13 "$revision_13"
-build_historical 14 "$revision_14"
-build_historical 15 "$revision_15"
-build_historical 16 "$revision_16"
-build_historical 17 "$revision_17"
-use_baseline 10 seed-10
-serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
-test -s "$COMPAT_BASELINE_DATA.json"
-serial_case 'Revision 10 backup readback' "$scratch/10" "$history/10" "$readback"
-serial_case 'Revision 10 to 12 forward readback' "$scratch/12" "$history/12" "$readback"
+if [[ "$partition" != upgrade ]]; then
+  build_historical 10 "$revision_10"
+  build_historical 12 "$revision_12"
+  build_historical 13 "$revision_13"
+  use_baseline 10 seed-10
+  serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
+  test -s "$COMPAT_BASELINE_DATA.json"
+  serial_case 'Revision 10 backup readback' "$scratch/10" "$history/10" "$readback"
+  serial_case 'Revision 10 to 12 forward readback' "$scratch/12" "$history/12" "$readback"
 
-use_baseline 12 seed-12
-serial_case 'Revision 12 seed' "$scratch/12" "$history/12" "$seed"
-test -s "$COMPAT_BASELINE_DATA.json"
-serial_case 'Revision 12 same-build readback' "$scratch/12" "$history/12" "$readback"
-cmp "$scratch/seed-10/storage-format" "$scratch/seed-12/storage-format"
-serial_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$history/10" "$readback" \
-  'recovery snapshot error: snapshot format version 24 is incompatible with this build, which reads version 23'
+  use_baseline 12 seed-12
+  serial_case 'Revision 12 seed' "$scratch/12" "$history/12" "$seed"
+  test -s "$COMPAT_BASELINE_DATA.json"
+  serial_case 'Revision 12 same-build readback' "$scratch/12" "$history/12" "$readback"
+  cmp "$scratch/seed-10/storage-format" "$scratch/seed-12/storage-format"
+  serial_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$history/10" "$readback" \
+    'recovery snapshot error: snapshot format version 24 is incompatible with this build, which reads version 23'
 
-build_historical 8 "$revision_8"
-use_baseline 8 seed-12
-serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
+  build_historical 8 "$revision_8"
+  use_baseline 8 seed-12
+  serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
+fi
 
-protocol_source=$(protocol_build 10)
-protocol_target=$(protocol_build 11)
-for build in "$protocol_source" "$protocol_target"; do
-  if [[ "$build" != candidate ]]; then
-    build_historical 17 "$build" "$build"
-  fi
-done
+if [[ "$partition" != storage ]]; then
+  build_historical 14 "$revision_14"
+  build_historical 15 "$revision_15"
+  build_historical 16 "$revision_16"
+  build_historical 17 "$revision_17"
+  for build in "$protocol_source" "$protocol_target"; do
+    if [[ "$build" != candidate ]]; then
+      build_historical 17 "$build" "$build"
+    fi
+  done
+fi
+
 rm -rf -- "$scratch/history-target"
 candidate_build="$(realpath -m "${CARGO_TARGET_DIR:-$scratch/candidate-target}")"
 candidate_target="$scratch/candidate"
@@ -376,7 +397,9 @@ cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
 # A second path lets the candidate restart onto itself past the distinct-executable check.
 cp "$candidate_target/iggy-server" "$candidate_target/iggy-server-copy"
 build_tests "$repo" "$candidate_build" "$candidate_target/integration"
-build_restart_tests "$repo" "$candidate_build" "$candidate_target/upgrade-restart"
+if [[ "$partition" != storage ]]; then
+  build_restart_tests "$repo" "$candidate_build" "$candidate_target/upgrade-restart"
+fi
 candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
 test -n "$candidate_wire"
@@ -420,84 +443,105 @@ use_chain() {
   done
 }
 
-use_pair 10 12
-candidate_case 'Revision 10 and 12 authenticated replica links' "$links"
-use_pair 10 12
-candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
-use_pair 8 12
-candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
+if [[ "$partition" != upgrade ]]; then
+  use_pair 10 12
+  candidate_case 'Revision 10 and 12 authenticated replica links' "$links"
+  use_pair 10 12
+  candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
+  use_pair 8 12
+  candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
 
-use_baseline 10 seed-10
-use_pair 10 candidate
-candidate_case 'Revision 10 to candidate forward readback' "$readback"
-candidate_case 'Read-only storage preflight' "$preflight"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
-use_pair 8 12
-candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
-use_pair 8 12
-candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
-use_pair 8 12
-candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
-use_pair 10 candidate
-candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
+  use_baseline 10 seed-10
+  use_pair 10 candidate
+  candidate_case 'Revision 10 to candidate forward readback' "$readback"
+  candidate_case 'Read-only storage preflight' "$preflight"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
+  use_pair 8 12
+  candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
+  use_pair 8 12
+  candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
+  use_pair 8 12
+  candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
+  use_pair 10 candidate
+  candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
 
-use_pair 12 candidate
-candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
-  "$stopped_voters"
-use_pair 12 candidate
-candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
-use_pair 12 candidate
-candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
-use_pair 12 12
-candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
-use_pair candidate 12
-candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
+  use_pair 12 candidate
+  candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
+    "$stopped_voters"
+  use_pair 12 candidate
+  candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
+  use_pair 12 candidate
+  candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
+  use_pair 12 12
+  candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
+  use_pair candidate 12
+  candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
 
-use_pair 12 candidate
-candidate_case 'Revision 12 and candidate authenticated replica links' "$links"
+  use_pair 12 candidate
+  candidate_case 'Revision 12 and candidate authenticated replica links' "$links"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
+  use_pair 13 candidate
+  candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
+  wait_for_cases
+  use_pair 13 candidate
+  serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
+    "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
+  use_pair 13 candidate
+  serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
+    "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
+  use_pair 13 candidate
+  for case in \
+    given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
+    given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry \
+    given_an_offline_required_voter_when_the_coordinator_dies_before_dispatch_should_cancel \
+    given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume \
+    given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing \
+    given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry \
+    given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion; do
+    candidate_case "$case" "$activation::$case" active
+  done
+
+  wait_for_cases
+
+  if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
+    echo "Incomplete storage matrix: $passed_cases passed, $refused_cases expected refusals" >&2
+    exit 1
+  fi
+  report 'Storage compatibility passed (38 exact test executions including one expected refusal).'
+fi
+
+if [[ "$partition" == storage ]]; then
+  exit 0
+fi
+
 use_pair 15 candidate
 candidate_case 'Revision 15 and candidate authenticated replica links' "$links"
 use_pair 14 candidate
 candidate_case 'Revision 14 and candidate authenticated replica links' "$links"
-use_pair 13 candidate
-candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
-use_pair 13 candidate
-candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
-use_pair 13 candidate
-candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
-use_pair 13 candidate
-candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
 wait_for_cases
-use_pair 13 candidate
-serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
-  "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
-use_pair 13 candidate
-serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
-  "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
-use_pair 13 candidate
-for case in \
-  given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
-  given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry \
-  given_an_offline_required_voter_when_the_coordinator_dies_before_dispatch_should_cancel \
-  given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume \
-  given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing \
-  given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry \
-  given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion; do
-  candidate_case "$case" "$activation::$case" active
-done
-
-wait_for_cases
-
-if [[ $passed_cases != 39 || $refused_cases != 1 ]]; then
-  echo "Incomplete scaling compatibility matrix: $passed_cases passed, $refused_cases expected refusals" >&2
+expected=2
+if [[ "$partition" == all ]]; then
+  expected=39
+fi
+if [[ $passed_cases != "$expected" ]]; then
+  echo "Incomplete scaling compatibility matrix: $passed_cases of $expected passed" >&2
   exit 1
 fi
-report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
+report 'Revision 14 and 15 authenticated replica-link assignments passed.'
+if [[ "$partition" == all ]]; then
+  report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
+fi
+
 
 select_build OLD "$protocol_source" 17
 select_build NEW "$protocol_target" 17
@@ -510,8 +554,17 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-use_pair 17 candidate
-candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
+for edge in 4 10 11; do
+  case "$edge" in
+    4) select_build OLD 17 ;;
+    10) select_build OLD "$protocol_source" 17 ;;
+    11) select_build OLD "$protocol_target" 17 ;;
+  esac
+  select_build NEW candidate
+  restart="cluster::partition_move_storage::given_edge_${edge}_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks"
+  grep -Fq "$restart" "$repo/core/upgrade/src/catalog.rs"
+  candidate_case "Wire 17 edge.$edge to wire 18 edge.11 stopped restart" "$restart" ignored evidence
+done
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain
@@ -519,8 +572,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 8 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 8 cases passed" >&2
+if [[ $evidence_cases != 10 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 10 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (8 exact test executions: one wire 17 protocol restart, one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
+report 'Upgrade evidence passed (10 exact test executions including the wire 17 protocol change and all three wire 17 builds restarting on wire 18).'

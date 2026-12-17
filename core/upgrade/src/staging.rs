@@ -764,6 +764,41 @@ fn load_progress(
     Ok(Some(copied))
 }
 
+pub(crate) fn remaining_bytes(source: &Path, generation: &Path) -> Result<u64, StagingError> {
+    let source = fs::canonicalize(source).map_err(io_at(source))?;
+    let generation = resolve_generation(generation)?;
+    let paths = Paths::checked(&source, &generation)?;
+    let inventory = scan(&source)?;
+    if generation.try_exists().map_err(io_at(&generation))? {
+        let _published = published(&generation, &paths.manifest, &inventory)?;
+        return Ok(0);
+    }
+    if paths
+        .manifest
+        .try_exists()
+        .map_err(io_at(&paths.manifest))?
+    {
+        check_plan(&paths.plan, &paths.staging, &inventory)?;
+        let (manifest, _) = read_manifest(&paths.manifest)?;
+        if !describes(&manifest, &inventory) {
+            return Err(StagingError::StaleManifest(paths.manifest));
+        }
+        verify_tree(&source, &manifest)?;
+        verify_tree(&paths.staging, &manifest)?;
+        return Ok(0);
+    }
+    let copied = load_progress(&paths, &inventory)?.unwrap_or_default();
+    inventory
+        .entries
+        .iter()
+        .filter(|entry| !copied.contains_key(&entry.path))
+        .try_fold(record_space(&inventory)?, |bytes, entry| {
+            bytes
+                .checked_add(entry.kind.allocated_bytes())
+                .ok_or_else(|| StagingError::ManifestTooLarge(paths.manifest.clone()))
+        })
+}
+
 fn check_capacity(
     request: &StagingRequest,
     inventory: &Inventory,

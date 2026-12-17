@@ -686,7 +686,7 @@ Admission requires `manage_servers` before checking the cluster configuration an
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 
-A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release. Every grant expires within 7 days of its admission, so a full history has room again once its oldest unbound grant expires.
+A bound admission keeps the slot and replica endpoint until evacuation or replacement releases that disk. A delegated object namespace can still reserve a slot after removal. Wait for the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) and use a fresh admission for a new disk.
 
 #### Migration status and requests
 
@@ -747,14 +747,28 @@ reply: [kind:1][result]
 
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
-A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
+A fence returns the same End reply as ReadEnd. An exact resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
 
-For OpenImport, the supervisor verifies the source grant before signing. The destination verifies the Ed25519 signature over the ASCII domain `apache.iggy migration opening v1` without a terminator followed by these fields in wire order.
+If a session expires while the owner processes a write, the server can refuse the reply after the write commits. Sign in again and compare the stored messages or offsets before retrying. Do the same if the reply is lost. A timeout does not establish how many records committed.
+
+Recompute the decision digest with BLAKE3 in derive-key mode and the context `apache.iggy migration decision v1`. Use the source export operation ID and the UID of the destination. For an abort, set the three 32-byte fields after the decision byte to zero.
 
 ```text
-[migration_id:16][generation:8][source_cluster:16][manifest:32]
+[operation_id:8][migration_id:16][generation:8][target_cluster:16]
+[decision:1][evidence:32][final_manifest:32][target_root:32]
+[decision_op:8][decision_checksum:16]
+```
+
+Before signing, confirm the grant with two distinct voters from the original source configuration. Match the voter slots, disks and configuration epoch. Require a nonzero boot identity and verify each reply with that voter's own key. Both replies must match the request challenge and the committed decision, including its operation, checksum and digest.
+
+The Ed25519 signature for OpenImport covers the ASCII domain `apache.iggy migration opening v1` without a terminator. Append the following fields in order. Encode each integer as unsigned and little-endian.
+
+```text
+[migration_id:16][generation:8][source_cluster:16][target_cluster:16][manifest:32]
 [operation_id:8][target_root:32][fence_root:32][evidence:32]
 ```
+
+Use the distinct, nonzero cluster UIDs from GetClusterIdentity (19). The operation ID belongs to the destination import. Here `evidence` is the verified decision digest of the source grant. The OpenImport action still carries only the operation ID, evidence and signature. The destination uses its own committed cluster UID to verify the signature.
 
 Derive the fence root with BLAKE3 context `apache.iggy import fence ends v1`. Sort by packed partition namespace and feed each namespace and its exclusive end as two little-endian 64-bit integers. The packed namespace is `(stream_id << 32) | (topic_id << 20) | partition_id`. Rust signers can use `iggy_binary_protocol::namespace::partition_namespace` and `MigrationOpening::fence_root`.
 
@@ -770,7 +784,8 @@ Migration needs authenticated replica links and release level 2. A source topic 
 | `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
 | `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |
 | `ClusterMigrationProducerState` (15059) | The export or seal cannot preserve producer state. |
-| `ClusterMigrationUnsupportedProfile` (15061) | A source stream or topic falls outside the supported migration profile. |
+| `ClusterMigrationUnsupportedProfile` (15061) | The transfer cannot preserve a stream, topic, user option or offset table. |
+| `ReplyTooLarge` | The full import reply, including the frame header, exceeds the reply limit. The server does not truncate the offset tables. |
 | `ClusterImportNotEmpty` (15062) | The destination has existing state or a previous migration. |
 | `ClusterMigrationReceiptMismatch` (15063) | The manifest or receipt differs from the frozen inventory. |
 | `ClusterImportSignatureInvalid` (15064) | The opening signature does not match the prepared import and grant evidence. |

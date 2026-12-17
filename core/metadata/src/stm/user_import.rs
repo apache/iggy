@@ -100,6 +100,25 @@ pub(crate) fn apply_user_import(
     let resolved = ManageClusterResolvedRequest::decode_from(prepare.body()).ok()?;
     if matches!(
         resolved.request.action,
+        WireClusterAction::BeginMigration { .. }
+    ) {
+        let known = streams.read(|state| {
+            state
+                .cluster
+                .migration
+                .operation_of_request(resolved.request.request_id)
+                .is_some()
+        });
+        return (!known
+            && users.read(|state| state.items.iter().any(|(_, user)| !user.options.is_empty())))
+        .then(|| {
+            Ok(ApplyReply::err(
+                ManageClusterResult::MigrationUnsupportedProfile,
+            ))
+        });
+    }
+    if matches!(
+        resolved.request.action,
         WireClusterAction::BeginImport { .. }
     ) {
         // A replay of an accepted begin can follow its own imported users.
@@ -209,7 +228,9 @@ fn fresh_users(state: &UsersInner, users: &[WireImportUser]) -> Result<Vec<usize
         if state.index.contains_key(username) {
             return Err(ImportRefusal::DuplicateName);
         }
-        if (user_id as usize).saturating_sub(state.items.len()) > MAX_IMPORT_SLOT_GAP {
+        let slot = user_id as usize;
+        let occupied_below = state.items.len() - state.items.iter_from(slot).count() + fresh.len();
+        if slot.saturating_sub(occupied_below) > MAX_IMPORT_SLOT_GAP {
             return Err(ImportRefusal::SparseSlot);
         }
         fresh.push(index);

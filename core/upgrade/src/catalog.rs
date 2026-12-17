@@ -52,6 +52,9 @@ pub const STOPPED_REVISION_10_EVIDENCE: &str =
     "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
 /// The client protocol change on wire 17 rules out rolling even between two wire-17 builds.
 pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks";
+const EDGE_4_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks";
+const EDGE_10_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_10_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks";
+const EDGE_11_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -145,6 +148,23 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         1,
         &[PROTOCOL_RESTART_EVIDENCE],
     )];
+    if candidate_key == ReleaseKey::parse("0.10.1-edge.11", 18)? {
+        for (server, evidence) in [
+            (
+                "0.10.1-edge.4",
+                &[STOPPED_CHAIN_EVIDENCE, EDGE_4_RESTART_EVIDENCE][..],
+            ),
+            ("0.10.1-edge.10", &[EDGE_10_RESTART_EVIDENCE][..]),
+            ("0.10.1-edge.11", &[EDGE_11_RESTART_EVIDENCE][..]),
+        ] {
+            steps.push(coordinated_restart(
+                ReleaseKey::parse(server, 17)?,
+                candidate_key.clone(),
+                1,
+                evidence,
+            ));
+        }
+    }
     for identity in &historical {
         let from = &identity.key;
         let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
@@ -180,7 +200,6 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
-            WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
             _ => continue,
         };
         if *from != candidate_key {

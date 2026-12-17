@@ -392,4 +392,83 @@ mod tests {
         assert_eq!(sample.entries, Vec::new());
         assert_eq!(budget.0, 0);
     }
+
+    #[test]
+    fn given_a_midpage_retry_when_resampling_should_recheck_the_retained_prefix() {
+        let mut observed = Observations::default();
+        observed.sample.partitions.push(partition());
+        observed.bytes.add(&observed.sample).unwrap();
+        let sample = &mut observed.sample.partitions[0];
+        let mut interrupted = Boundary::default();
+        let end = u64::from(POLL_PAGE) + 10;
+        for offset in 0..end {
+            interrupted
+                .observe(entry(offset), sample, None, &mut observed.bytes)
+                .unwrap();
+        }
+        let bytes = observed.bytes.0;
+        let mut rerouted = Boundary::default();
+        for offset in 0..end - 1 {
+            rerouted
+                .observe(entry(offset), sample, None, &mut observed.bytes)
+                .unwrap();
+        }
+        observed.histories.push(rerouted);
+        assert!(matches!(
+            observed.complete(LedgerCheck::Stable),
+            Err(Observation::Pending(_))
+        ));
+        let mut changed = entry(end - 1);
+        changed.digest = Digest::of(b"changed");
+        assert!(matches!(
+            rerouted.observe(
+                changed,
+                &mut observed.sample.partitions[0],
+                None,
+                &mut observed.bytes
+            ),
+            Err(ReadError::HistoryChanged(_))
+        ));
+        rerouted
+            .observe(
+                entry(end - 1),
+                &mut observed.sample.partitions[0],
+                None,
+                &mut observed.bytes,
+            )
+            .unwrap();
+        assert_eq!(observed.bytes.0, bytes);
+        assert_eq!(
+            observed.bytes.0,
+            serde_json::to_vec(&observed.sample).unwrap().len()
+        );
+        observed.histories[0] = rerouted;
+        let cutoff = observed.sample.clone();
+        assert!(matches!(
+            observed.complete(LedgerCheck::Exact(&cutoff)),
+            Ok(0)
+        ));
+        observed.histories[0]
+            .observe(
+                entry(end),
+                &mut observed.sample.partitions[0],
+                Some(&cutoff.partitions[0]),
+                &mut observed.bytes,
+            )
+            .unwrap();
+        assert!(matches!(
+            observed.complete(LedgerCheck::Exact(&cutoff)),
+            Err(Observation::Pending(_))
+        ));
+        assert!(matches!(
+            observed.complete(LedgerCheck::Prefix(&cutoff, &BTreeMap::new())),
+            Ok(1)
+        ));
+        assert_eq!(observed.bytes.0, bytes);
+        assert_eq!(observed.sample, cutoff);
+        observed.reset();
+        assert_eq!(observed.bytes.0, 0);
+        assert_eq!(observed.sample, Ledger::default());
+        assert_eq!(observed.histories.len(), 0);
+    }
 }

@@ -39,6 +39,7 @@ use metadata::permissioner::Permissioner;
 use metadata::stm::migration::{
     AttestingNode, ExportPhase, ImportPhase, MigrationError, MigrationOperation, MigrationRole,
 };
+use secrecy::zeroize::Zeroizing;
 use server_common::Message;
 use shard::MetadataSubmit;
 use shard::migration_frame::Attestation;
@@ -62,11 +63,14 @@ pub fn init_attestation_key(config: &ClusterMigrationConfig) -> Result<(), Attes
     if config.attestation_key_file.is_empty() {
         return Ok(());
     }
-    let text = std::fs::read_to_string(&config.attestation_key_file)
-        .map_err(|source| AttestationKeyError::Read { source })?;
-    let key = parse_key(text.trim()).ok_or(AttestationKeyError::Format)?;
+    let bytes = Zeroizing::new(
+        std::fs::read(&config.attestation_key_file)
+            .map_err(|source| AttestationKeyError::Read { source })?,
+    );
+    let text = std::str::from_utf8(bytes.trim_ascii()).map_err(|_| AttestationKeyError::Format)?;
+    let key = Zeroizing::new(parse_key(text).ok_or(AttestationKeyError::Format)?);
     // A later call keeps the key that the first one set.
-    let _: Option<()> = ATTESTATION_KEY.set(key).ok();
+    let _: Option<()> = ATTESTATION_KEY.set(*key).map_err(Zeroizing::new).ok();
     Ok(())
 }
 
@@ -283,14 +287,9 @@ fn carries_producer(body: &[u8]) -> bool {
 }
 
 fn parse_key(text: &str) -> Option<[u8; ATTESTATION_KEY_LEN]> {
-    if text.len() != 2 * ATTESTATION_KEY_LEN {
-        return None;
-    }
-    let mut key = [0; ATTESTATION_KEY_LEN];
-    for (byte, pair) in key.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(key)
+    let mut key = Zeroizing::new([0; ATTESTATION_KEY_LEN]);
+    hex::decode_to_slice(text, key.as_mut()).ok()?;
+    (*key != [0; ATTESTATION_KEY_LEN]).then_some(*key)
 }
 
 #[cfg(test)]
