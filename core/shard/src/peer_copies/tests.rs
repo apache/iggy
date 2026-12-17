@@ -40,19 +40,21 @@ use futures::executor::block_on;
 use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
-    CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
-    MemoryStore, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError, PartitionManifest,
-    PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle,
-    TierJobRequest, TierScope, TierScopeToken,
+    ComposeSource, CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey,
+    ManifestSegment, MemoryStore, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor,
+    TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
-use super::pass::ProbeAnswer;
+use super::pass::{FromPeer, ProbeAnswer};
 use super::*;
 use crate::tier_service::{
     ClassLimits, ClassLoad, PEER_COPY_CONTROLS, TierService, TierServiceConfig,
 };
+
+mod compose;
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 7,
@@ -158,13 +160,15 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
-/// it answers, and the copy to `slow_copy` lets them run several times, and
-/// with `copies_queue` set each waits a while before it starts. The
-/// copy and the put to `queued` wait for their slot for good, and the copy
-/// to `endless` starts and never ends. With `refused_midway` set, another
-/// copy is refused between two requests of the first one. Each read fails while `unreadable` is
-/// set, and gets no answer while `hung` is. A listing of the segments of the
-/// copy reads them and answers only once `slow_listing` is sent.
+/// it answers, and the copy or join to `slow_copy` lets them run several
+/// times, and with `copies_queue` set each copy waits a while before it
+/// starts. The copy, join and put to `queued` wait for their slot for good,
+/// and the copy to `endless` starts and never ends. With `refused_midway` set,
+/// another copy is refused between two requests of the first one. Each read
+/// fails while `unreadable` is set, and gets no answer while `hung` is. A
+/// listing of the segments of the copy reads them and answers only once
+/// `slow_listing` is sent. It joins objects inside itself only with `joins`
+/// set, and fails each join with `join_error` when that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -199,6 +203,10 @@ struct Bucket {
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
+    joins: Cell<bool>,
+    join_error: Cell<Option<fn() -> ObjectStoreError>>,
+    /// The keys that each join asked for, the sources and then the target.
+    composes: RefCell<Vec<Vec<String>>>,
 }
 
 impl Bucket {
@@ -415,6 +423,54 @@ impl PeerCopyStore for Bucket {
             on_answer(copied.as_ref());
             self.answered(to).await;
             copied
+        }
+        .boxed_local()
+    }
+
+    fn compose<'a>(
+        &'a self,
+        sources: Vec<ComposeSource>,
+        to: &'a str,
+        len: u64,
+        crc32c: u32,
+        admits: &'a PeerAdmits,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        async move {
+            if self.queues(to, token) {
+                return future::pending().await;
+            }
+            admits()?;
+            if self.slow_copy.borrow().as_deref() == Some(to) {
+                for _ in 0..4 {
+                    yield_once().await;
+                }
+            }
+            let mut keys: Vec<String> = sources.iter().map(|source| source.key.clone()).collect();
+            keys.push(to.to_owned());
+            self.composes.borrow_mut().push(keys);
+            if let Some(error) = self.join_error.get() {
+                return Err(error());
+            }
+            if !self.joins.get() {
+                return Err(iggy_object_store::compose_unsupported());
+            }
+            let mut joined = Vec::new();
+            for source in sources {
+                let range = ObjectStore::get_range(&*self.store, &source.key, 0..u64::MAX).await?;
+                joined.extend_from_slice(&range.bytes);
+            }
+            if joined.len() as u64 != len || crc32c::crc32c(&joined) != crc32c {
+                return Err(ObjectStoreError::ChecksumMismatch { key: to.to_owned() });
+            }
+            ObjectStore::put(
+                &*self.store,
+                to,
+                PutBody::from_bytes(joined),
+                &PutOptions::default(),
+            )
+            .await
+            .map(drop)
         }
         .boxed_local()
     }
@@ -2414,10 +2470,10 @@ fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the
 fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
     let probe = CopyProbe::default();
 
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("the first copy probes");
     };
-    let mut waiting = Box::pin(probe.ask(HOUR));
+    let mut waiting = Box::pin(probe.ask(HOUR, FromPeer::Both));
     assert!(
         waiting.as_mut().now_or_never().is_none(),
         "waits for the probe"
@@ -2432,10 +2488,10 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
     );
     drop(waiting);
 
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("nobody probes now");
     };
-    let mut waiting = Box::pin(probe.ask(HOUR));
+    let mut waiting = Box::pin(probe.ask(HOUR, FromPeer::Both));
     assert!(waiting.as_mut().now_or_never().is_none());
     assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
     drop(claim);
@@ -2451,12 +2507,12 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
 #[test]
 fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_only_the_next() {
     let probe = CopyProbe::default();
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("the first copy probes");
     };
-    let mut cancelled = Box::pin(probe.ask(HOUR));
-    let mut next = Box::pin(probe.ask(HOUR));
-    let mut last = Box::pin(probe.ask(HOUR));
+    let mut cancelled = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut next = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut last = Box::pin(probe.ask(HOUR, FromPeer::Both));
     for waiting in [&mut cancelled, &mut next] {
         assert!(waiting.as_mut().now_or_never().is_none());
     }
@@ -2482,7 +2538,10 @@ fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_on
     let Some(ProbeAnswer::Copy(Some(claim))) = last.as_mut().now_or_never() else {
         panic!("the probe goes on down the queue");
     };
-    let mut waiting = [Box::pin(probe.ask(HOUR)), Box::pin(probe.ask(HOUR))];
+    let mut waiting = [
+        Box::pin(probe.ask(HOUR, FromPeer::Both)),
+        Box::pin(probe.ask(HOUR, FromPeer::Both)),
+    ];
     for waiting in &mut waiting {
         assert!(waiting.as_mut().now_or_never().is_none());
     }

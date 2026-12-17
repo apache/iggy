@@ -923,6 +923,9 @@ logs that once. Each shard exports `object_store_parts_uploads_total`,
 `object_store_parts_uploads_aborted_total`, `object_store_parts_fallbacks_total`
 and `object_store_parts_sent_total`.
 
+The merged segments that the node builds from its copy of a geo peer share the
+slots of `jobs.parts_in_flight` for their part copies.
+
 A crash or a cancelled put can leave an upload in parts behind: the parts of an
 S3 multipart upload, which S3 keeps and charges for until it is aborted, or the
 temporary objects of a GCS upload. Shard 0 of the caught-up metadata primary
@@ -1118,8 +1121,12 @@ the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
 peer gives them. Empty, the default, copies every topic. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
-segments and bytes its copies stored (`geo_peer_copied_segments_total`,
-`geo_peer_copied_bytes_total`), the passes that stopped early
+segments its copies stored and the bytes they read from the peer's store
+(`geo_peer_copied_segments_total`, `geo_peer_copied_bytes_total`), the merged
+segments built inside this cluster's store from the copies of their sources
+(`geo_peer_composed_segments_total`, `geo_peer_composed_bytes_total`) and
+those copied from the peer instead (`geo_peer_compose_fallbacks_total`), the
+passes that stopped early
 (`geo_peer_copy_failures_total`), the segments served from the peer because
 they waited 30 seconds for their copy
 (`geo_peer_copy_exposed_segments_total`), the copied

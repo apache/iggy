@@ -545,7 +545,8 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
             | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
-            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
+            | StoreCall::Copy { .. }
+            | StoreCall::Compose { .. }) => panic!("the follower sent {other:?}"),
         }
     }
 }

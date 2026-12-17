@@ -316,6 +316,46 @@ pub fn parse_copy(body: &[u8]) -> Result<Copy, ObjectStoreError> {
     }
 }
 
+/// What an `UploadPartCopy` answer of 200 holds.
+#[derive(Debug)]
+pub enum CopiedPart {
+    /// The store copied the part. `crc32c` is the base64 CRC32C of its
+    /// bytes, `None` when the answer holds none.
+    Copied {
+        etag: String,
+        crc32c: Option<String>,
+    },
+    Failed(ErrorBody),
+}
+
+/// What an `UploadPartCopy` answer of 200 holds, by its root element: a
+/// result with the part's etag, or an error.
+///
+/// # Errors
+/// [`ObjectStoreError::Malformed`] for a body that is neither, an empty one
+/// included.
+pub fn parse_copy_part(body: &[u8]) -> Result<CopiedPart, ObjectStoreError> {
+    match root_name(body)?.as_str() {
+        "CopyPartResult" => {
+            let result: CopyObjectResult = parse(body)?;
+            let etag = unquote_etag(&result.etag);
+            if etag.is_empty() {
+                return Err(ObjectStoreError::Malformed(
+                    "a copied part without an etag".to_owned(),
+                ));
+            }
+            Ok(CopiedPart::Copied {
+                etag: etag.to_owned(),
+                crc32c: result.checksum_crc32c.filter(|crc32c| !crc32c.is_empty()),
+            })
+        }
+        "Error" => Ok(CopiedPart::Failed(parse_error(body))),
+        root => Err(ObjectStoreError::Malformed(format!(
+            "a part copy answered with a {root:?} root"
+        ))),
+    }
+}
+
 /// One page of a `ListMultipartUploads` answer.
 ///
 /// # Errors

@@ -22,7 +22,8 @@ use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
 use crate::peer_copies::{
-    CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget, REMOVAL_MARKER_BODY,
+    ComposeFallback, CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget,
+    REMOVAL_MARKER_BODY,
 };
 use crate::peers::{PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use crate::tier_service::test_store::TestStore;
@@ -403,6 +404,29 @@ async fn given_a_pass_that_copied_a_segment_when_the_node_loses_its_writes_shoul
         !scrape.contains("geo_peer_copy_failures_total{"),
         "{scrape}"
     );
+}
+
+#[compio::test]
+async fn given_a_pass_that_joined_segments_when_the_node_loses_its_writes_should_count_the_joins_and_the_fallbacks()
+ {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+
+    owner.set_peer_copy_writes(false);
+    let mut end = next_end(&owner).await;
+    end.outcome.composed_segments = 2;
+    end.outcome.composed_bytes = 300;
+    end.outcome.compose_fallbacks = vec![ComposeFallback::Sources];
+    owner.on_peer_copy_finished(end);
+
+    let scrape = scrape(&owner);
+    for counted in [
+        "geo_peer_composed_segments_total{origin=\"dc-a\"} 2\n",
+        "geo_peer_composed_bytes_total{origin=\"dc-a\"} 300\n",
+        "geo_peer_compose_fallbacks_total{origin=\"dc-a\",reason=\"sources\"} 1\n",
+    ] {
+        assert!(scrape.contains(counted), "{counted}{scrape}");
+    }
 }
 
 #[compio::test]

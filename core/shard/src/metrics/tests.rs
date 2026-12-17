@@ -512,3 +512,25 @@ fn given_prepares_a_backup_held_already_when_scraping_should_count_them_apart_by
         );
     }
 }
+
+#[test]
+fn given_composed_and_fallen_back_merges_when_scraping_should_count_them_apart_per_peer() {
+    let metrics = ShardMetrics::for_shard();
+    metrics.record_peer_composed("east", 2, 3_000);
+    metrics.record_peer_composed("east", 0, 0);
+    metrics.record_peer_compose_fallback("east", "unsupported");
+    metrics.record_peer_compose_fallback("east", "unsupported");
+    metrics.record_peer_compose_fallback("east", "check");
+    let scrape = metrics.scrape();
+    for series in [
+        "geo_peer_composed_segments_total{origin=\"east\"} 2",
+        "geo_peer_composed_bytes_total{origin=\"east\"} 3000",
+        "geo_peer_compose_fallbacks_total{origin=\"east\",reason=\"unsupported\"} 2",
+        "geo_peer_compose_fallbacks_total{origin=\"east\",reason=\"check\"} 1",
+    ] {
+        assert!(
+            scrape.lines().any(|line| line == series),
+            "{series} is not in the scrape:\n{scrape}"
+        );
+    }
+}

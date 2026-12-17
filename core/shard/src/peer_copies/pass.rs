@@ -38,7 +38,10 @@
 //!    `.log`, and only then listed in a new version. The first copied
 //!    object of an incarnation follows a version that lists nothing, so the
 //!    sweep of removed copies finds the copy by its manifest. A segment that
-//!    overlaps one the copy lists waits until that one is retired.
+//!    overlaps one the copy lists waits until that one is retired. A merged
+//!    segment is listed in one version in the place of the segments that the
+//!    peer merged into it. Only what the partition committed displaces them:
+//!    the merged segment itself, once it is stored, or the trim of it.
 //! 5. An object that waited out the grace, that no listed segment names and
 //!    whose segment is retired is deleted, once the current version is read
 //!    back as the one this pass holds. Another primary may still be passing,
@@ -65,6 +68,14 @@
 //! must hash to it. A copy inside the store reads the peer's bucket outside
 //! the peer's own tier service, so it asks before each request whether the
 //! node still serves the peer, see [`PeerAdmits`].
+//!
+//! A merge of the peer writes the `.log` files of its sources back to back,
+//! so the `.log` of a merged segment whose sources the copy lists is joined
+//! from their copies inside this cluster's store, after its `.index`, which
+//! alone crosses between the regions. The sources are found by their
+//! offsets, and their sizes and CRC32Cs must add up to the merged segment's,
+//! which the store checks again. Where the store cannot join them, the
+//! merged segment is copied from the peer, see [`ComposeFallback`].
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -80,9 +91,10 @@ use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use iggy_object_store::{
-    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, MAX_KEYS_PER_REQUEST,
-    ManifestSegment, ManifestWriter, ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody,
-    SegmentKey, SegmentObject, TierScope, TierScopeToken, copies_unsupported,
+    ComposeSource, CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey,
+    MAX_KEYS_PER_REQUEST, ManifestSegment, ManifestWriter, ObjectPrefix, ObjectStoreError,
+    PartitionManifest, PutBody, SegmentKey, SegmentObject, TierScope, TierScopeToken,
+    compose_unsupported, copies_unsupported,
 };
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -202,6 +214,30 @@ pub trait PeerCopyStore {
         on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>>;
+
+    /// Join the objects of this cluster's store under the keys of `sources`
+    /// into one under `to`, inside the store, if `admits` still says so when
+    /// the join starts, which can be long after it queued. See
+    /// [`iggy_object_store::ObjectStore::compose`].
+    fn compose<'a>(
+        &'a self,
+        sources: Vec<ComposeSource>,
+        to: &'a str,
+        len: u64,
+        crc32c: u32,
+        admits: &'a PeerAdmits,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        let _: (
+            Vec<ComposeSource>,
+            &str,
+            u64,
+            u32,
+            &PeerAdmits,
+            &TierScopeToken,
+        ) = (sources, to, len, crc32c, admits, token);
+        future::ready(Err(compose_unsupported())).boxed_local()
+    }
 }
 
 /// How a pass reads the peer's objects.
@@ -293,6 +329,51 @@ impl CopyFallback {
     }
 }
 
+/// Why a pass copied a merged segment from the peer's store, although the
+/// copy lists segments that the merge made it of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComposeFallback {
+    /// The copy lacks a source: it lists only some of them, or the store
+    /// lost one.
+    Sources,
+    /// The sources do not add up to the size and the CRC32C of the merged
+    /// segment, or the joined object did not.
+    Check,
+    /// The store cannot join these sources, such as a directory, an S3 part
+    /// below its least size, or more sources than one request takes.
+    Unsupported,
+}
+
+impl ComposeFallback {
+    /// The value of the `reason` label of the metrics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sources => "sources",
+            Self::Check => "check",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// The fallback that a failed compose calls for, `None` for a failure
+    /// that a retry can end.
+    #[must_use]
+    pub const fn of(error: &ObjectStoreError) -> Option<Self> {
+        if matches!(error, ObjectStoreError::NotFound { .. }) {
+            return Some(Self::Sources);
+        }
+        if matches!(error, ObjectStoreError::ChecksumMismatch { .. }) {
+            return Some(Self::Check);
+        }
+        match error.class() {
+            ErrorClass::Transient => None,
+            ErrorClass::NotFound | ErrorClass::PreconditionFailed | ErrorClass::Permanent => {
+                Some(Self::Unsupported)
+            }
+        }
+    }
+}
+
 /// How a pass copies the objects of a segment.
 #[derive(Debug, Clone)]
 pub enum ServerSideCopy {
@@ -354,9 +435,14 @@ impl std::fmt::Debug for ServerSide {
 /// per partition. A refusal holds for every pass at once, until its time
 /// runs out. A probe that ends without an answer wakes only the next copy,
 /// which probes in its place.
+///
+/// Only the CRC32C of a `.log` settles the probe. An `.index` that is
+/// copied alone needs none, so it waits only until one object was copied.
 #[derive(Debug, Default)]
 pub struct CopyProbe {
     state: Cell<ProbeState>,
+    /// The store copied an object since it last refused one.
+    copied_one: Cell<bool>,
     waiting: RefCell<VecDeque<oneshot::Sender<()>>>,
 }
 
@@ -417,14 +503,18 @@ impl CopyProbe {
             until: now.saturating_add(micros(retry)),
             fallback,
         });
+        self.copied_one.set(false);
         self.wake_all();
         true
     }
 
-    /// Wait until the store is known to copy, to refuse, or until no other
-    /// copy probes it.
-    pub(super) async fn ask(&self, now: u64) -> ProbeAnswer<'_> {
+    /// Wait until the store is known to copy `objects`, to refuse, or until
+    /// no other copy probes it.
+    pub(super) async fn ask(&self, now: u64, objects: FromPeer) -> ProbeAnswer<'_> {
         loop {
+            if objects == FromPeer::Index && self.copied_one.get() {
+                return ProbeAnswer::Copy(None);
+            }
             match self.state.get() {
                 ProbeState::Copies => return ProbeAnswer::Copy(None),
                 ProbeState::Refused { until, fallback } if now < until => {
@@ -450,6 +540,14 @@ impl CopyProbe {
             self.state.set(ProbeState::Copies);
         }
         self.wake_all();
+    }
+
+    /// Record that the store copied an object that needs no CRC32C.
+    fn copied_unchecked(&self) {
+        let refused = matches!(self.state.get(), ProbeState::Refused { .. });
+        if !refused && !self.copied_one.replace(true) {
+            self.wake_all();
+        }
     }
 
     fn wake_all(&self) {
@@ -574,6 +672,10 @@ struct CopyCounts {
     streamed: BTreeMap<CopyFallback, usize>,
     /// The refusals that were new, by their reason.
     refused: BTreeMap<CopyFallback, usize>,
+    /// The merged segments whose `.log` the store joined, and their bytes.
+    composed_segments: usize,
+    composed_bytes: u64,
+    compose_fallbacks: Vec<ComposeFallback>,
 }
 
 impl PassProgress {
@@ -660,6 +762,13 @@ pub struct CopyPassOutcome {
     /// The refusals of a copy inside the store that this pass met first, by
     /// their reason. Each holds for the passes of the peer for a while.
     pub refused: BTreeMap<CopyFallback, usize>,
+    /// The merged segments whose `.log` the store joined from the copy, and
+    /// their bytes, which `copied_bytes` leaves out.
+    pub composed_segments: usize,
+    pub composed_bytes: u64,
+    /// One for each merged segment of listed ones that the pass copied from
+    /// the peer's store instead.
+    pub compose_fallbacks: Vec<ComposeFallback>,
     /// The keys of `pending` without the ones the pass deleted, which leave
     /// `pending` as it ends.
     queued: HashSet<String>,
@@ -674,6 +783,9 @@ impl CopyPassOutcome {
         self.server_side_bytes = counts.server_side_bytes;
         self.streamed = counts.streamed;
         self.refused = counts.refused;
+        self.composed_segments = counts.composed_segments;
+        self.composed_bytes = counts.composed_bytes;
+        self.compose_fallbacks = counts.compose_fallbacks;
     }
 
     /// Queue `key` for deletion at `now`, once.
@@ -1208,8 +1320,8 @@ impl CopyPass {
         Ok(())
     }
 
-    /// Store a copy manifest without the retired segments, and queue their
-    /// objects.
+    /// Store a copy manifest without the retired segments, but for the
+    /// sources of a committed merge, and queue their objects.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
@@ -1229,6 +1341,7 @@ impl CopyPass {
         let dropped: Vec<ManifestSegment> = unlisted
             .into_iter()
             .filter(|segment| covers(committed, segment.end_offset))
+            .filter(|segment| merged_into(committed, held, segment).is_none())
             .copied()
             .collect();
         if dropped.is_empty() {
@@ -1267,37 +1380,11 @@ impl CopyPass {
     ) -> Result<(), String> {
         let token = &scopes.token();
         let halt = &scopes.halt;
-        let (attempts, first_version) = {
-            let Some(held) = outcome.held.as_ref() else {
-                return Ok(());
-            };
-            let held_segments = &held.manifest.segments;
-            if !held_segments.is_empty()
-                && held.manifest.segments_keyed_by_both_offsets
-                    != self.wanted.segments_keyed_by_both_offsets
-            {
-                return Ok(());
-            }
-            let missing = || {
-                lacking(&self.wanted.segments, held_segments)
-                    .filter(|segment| !overlaps_any(held_segments, segment))
-            };
-            let mut retried: Vec<(u64, &ManifestSegment)> = missing()
-                .filter_map(|segment| {
-                    self.failing
-                        .get(&bounds(segment))
-                        .map(|failed_at| (*failed_at, segment))
-                })
-                .collect();
-            retried.sort_by_key(|(failed_at, segment)| (*failed_at, bounds(segment)));
-            let attempts: Vec<ManifestSegment> = missing()
-                .filter(|segment| !self.failing.contains_key(&bounds(segment)))
-                .chain(retried.into_iter().map(|(_, segment)| segment))
-                .take(self.segments_per_pass)
-                .copied()
-                .collect();
-            (attempts, held.version == 0)
+        let Some(held) = outcome.held.as_ref() else {
+            return Ok(());
         };
+        let first_version = held.version == 0;
+        let attempts = self.attempts(&held.manifest);
         if attempts.is_empty() {
             return Ok(());
         }
@@ -1305,14 +1392,19 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
+        let reach = Reach {
+            own,
+            peer,
+            halt,
+            token,
+            clock,
+        };
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
-            .map(|segment| async move {
+            .map(|attempt| async move {
                 let mut sent = false;
-                let result = self
-                    .copy_segment(own, peer, segment, &mut sent, clock, scopes)
-                    .await;
-                (segment, sent, result)
+                let result = self.copy_attempt(reach, attempt, &mut sent).await;
+                (&attempt.segment, sent, result)
             })
             .collect();
         let mut first_error = None;
@@ -1370,8 +1462,42 @@ impl CopyPass {
         stopped.or(first_error).map_or(Ok(()), Err)
     }
 
+    /// The wanted segments that the pass tries to copy, none of which `held`
+    /// lists: the oldest first, and those that failed before last.
+    fn attempts(&self, held: &PartitionManifest) -> Vec<Attempt> {
+        if !held.segments.is_empty()
+            && held.segments_keyed_by_both_offsets != self.wanted.segments_keyed_by_both_offsets
+        {
+            return Vec::new();
+        }
+        let missing = || {
+            lacking(&self.wanted.segments, &held.segments).filter(|segment| {
+                !overlaps_any(&held.segments, segment) || self.replaces_retired(held, segment)
+            })
+        };
+        let mut retried: Vec<(u64, &ManifestSegment)> = missing()
+            .filter_map(|segment| {
+                self.failing
+                    .get(&bounds(segment))
+                    .map(|failed_at| (*failed_at, segment))
+            })
+            .collect();
+        retried.sort_by_key(|(failed_at, segment)| (*failed_at, bounds(segment)));
+        missing()
+            .filter(|segment| !self.failing.contains_key(&bounds(segment)))
+            .chain(retried.into_iter().map(|(_, segment)| segment))
+            .take(self.segments_per_pass)
+            .map(|segment| Attempt {
+                segment: *segment,
+                merged_from: MergedFrom::of(&held.segments, segment),
+            })
+            .collect()
+    }
+
     /// Store the version of the copy manifest after the held one, which
-    /// lists `copied` too.
+    /// lists `copied` too, each in the place of the listed segments it
+    /// overlaps, which only the sources of a merged one do. Their objects
+    /// are queued.
     async fn list_copied(
         &self,
         own: &dyn PeerCopyStore,
@@ -1382,16 +1508,139 @@ impl CopyPass {
         let Some(held) = outcome.held.as_ref() else {
             return Err("the copy manifest is not held".to_owned());
         };
-        let mut segments: Vec<&ManifestSegment> = held
+        let (replaced, kept): (Vec<&ManifestSegment>, Vec<&ManifestSegment>) = held
             .manifest
             .segments
             .iter()
-            .chain(copied.iter().copied())
+            .partition(|listed| copied.iter().any(|segment| shares_offset(listed, segment)));
+        let replaced_keys: Vec<String> = replaced
+            .iter()
+            .flat_map(|segment| {
+                SegmentObject::ALL.map(|object| self.copy_key(&held.manifest, segment, object))
+            })
             .collect();
+        let mut segments: Vec<&ManifestSegment> =
+            kept.into_iter().chain(copied.iter().copied()).collect();
         segments.sort_by_key(|listed| listed.start_offset);
         let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
         self.store_listing(own, next, copied.len(), outcome, token)
-            .await
+            .await?;
+        for key in replaced_keys {
+            outcome.queue(key, self.now);
+        }
+        Ok(())
+    }
+
+    /// Whether `segment`, which the copy lacks, may be listed in the place
+    /// of the segments of `held` that it overlaps: the committed manifest
+    /// lists it, and the peer merged them all into it.
+    fn replaces_retired(&self, held: &PartitionManifest, segment: &ManifestSegment) -> bool {
+        self.committed.as_ref().is_some_and(|committed| {
+            overlapping(&held.segments, segment)
+                .iter()
+                .all(|listed| merged_into(committed, held, listed) == Some(segment))
+        })
+    }
+
+    /// Copy the segment of `attempt`, and join its `.log` from the copy
+    /// where that lists its sources.
+    async fn copy_attempt(
+        &self,
+        reach: Reach<'_>,
+        attempt: &Attempt,
+        sent: &mut bool,
+    ) -> Result<(), String> {
+        let segment = &attempt.segment;
+        match &attempt.merged_from {
+            MergedFrom::Nothing => {
+                self.copy_segment(reach, segment, FromPeer::Both, sent)
+                    .await
+            }
+            MergedFrom::Sources(sources) => self.copy_merged(reach, segment, sources, sent).await,
+            MergedFrom::Not(fallback) => {
+                tracing::debug!(
+                    to = self.copy_key(&self.wanted, segment, SegmentObject::Log),
+                    reason = fallback.label(),
+                    "a merged segment cannot be joined from the copy; copying it from the peer"
+                );
+                self.copy_unjoined(reach, segment, FromPeer::Both, *fallback, sent)
+                    .await
+            }
+        }
+    }
+
+    /// Copy the `.index` of `segment`, a merged one, from the peer, and join
+    /// its `.log` from the copies of `sources` inside this cluster's store.
+    /// A join that fails for a reason that no retry changes copies the
+    /// `.log` from the peer too. The `.index` comes first, so while the peer
+    /// cannot give it, no pass joins the same `.log` again.
+    async fn copy_merged(
+        &self,
+        reach: Reach<'_>,
+        segment: &ManifestSegment,
+        sources: &[ManifestSegment],
+        sent: &mut bool,
+    ) -> Result<(), String> {
+        let Reach {
+            own, halt, token, ..
+        } = reach;
+        self.copy_segment(reach, segment, FromPeer::Index, sent)
+            .await?;
+        if halt.is_set() {
+            return Err(halted().to_string());
+        }
+        let joined: Vec<ComposeSource> = sources
+            .iter()
+            .map(|source| ComposeSource {
+                key: self.copy_key(&self.wanted, source, SegmentObject::Log),
+                size: source.size,
+                crc32c: source.crc32c,
+            })
+            .collect();
+        let to = self.copy_key(&self.wanted, segment, SegmentObject::Log);
+        let gate = halt.gate(None);
+        let compose = own.compose(
+            joined,
+            &to,
+            segment.size,
+            segment.crc32c,
+            &gate.admits,
+            token,
+        );
+        if let Err(error) = halt.or_start(&gate, compose).await {
+            let fallback = ComposeFallback::of(&error)
+                .ok_or_else(|| format!("joining {to} from the copy failed: {error}"))?;
+            tracing::debug!(
+                %error,
+                to,
+                reason = fallback.label(),
+                "joining a merged segment from the copy failed; copying it from the peer"
+            );
+            return self
+                .copy_unjoined(reach, segment, FromPeer::Log, fallback, sent)
+                .await;
+        }
+        let mut counts = self.progress.counts.borrow_mut();
+        counts.composed_segments += 1;
+        counts.composed_bytes += segment.size;
+        Ok(())
+    }
+
+    /// Copy `objects`, the `.log` among them, of `segment`, a merged one
+    /// that the store did not join because of `fallback`, from the peer, and
+    /// count that once the `.log` is stored.
+    async fn copy_unjoined(
+        &self,
+        reach: Reach<'_>,
+        segment: &ManifestSegment,
+        objects: FromPeer,
+        fallback: ComposeFallback,
+        sent: &mut bool,
+    ) -> Result<(), String> {
+        self.copy_segment(reach, segment, objects, sent).await?;
+        let mut counts = self.progress.counts.borrow_mut();
+        counts.compose_fallbacks.push(fallback);
+        Ok(())
     }
 
     /// Queue both objects of `segment` in the copy for deletion.
@@ -1401,33 +1650,37 @@ impl CopyPass {
         }
     }
 
-    /// Copy the `.index` and then the `.log` of `segment`, until the pass
-    /// halts. `sent` is set once a copy of one of them was sent, so both of its
-    /// keys may hold an object.
+    /// Copy `objects` of `segment` from the peer, until the pass halts. `sent`
+    /// is set once a copy of one of them was sent, so both of its keys may
+    /// hold an object.
     async fn copy_segment(
         &self,
-        own: &dyn PeerCopyStore,
-        peer: &dyn PeerReads,
+        reach: Reach<'_>,
         segment: &ManifestSegment,
+        objects: FromPeer,
         sent: &mut bool,
-        clock: &PassClock,
-        scopes: &PassScopes,
     ) -> Result<(), String> {
-        let halt = &scopes.halt;
-        let index_key = self.peer_key(segment, SegmentObject::Index);
-        // Under the halt, so a read that still queues then is not sent.
-        let index_size = halt
-            .or_wait(peer.size(&index_key, &halt.token()))
-            .await
-            .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
-        let objects = [
-            (SegmentObject::Index, index_size, None),
-            (SegmentObject::Log, segment.size, Some(segment.crc32c)),
-        ];
+        let Reach { peer, halt, .. } = reach;
+        let index = if objects == FromPeer::Log {
+            None
+        } else {
+            let index_key = self.peer_key(segment, SegmentObject::Index);
+            // Under the halt, so a read that still queues then is not sent.
+            let index_size = halt
+                .or_wait(peer.size(&index_key, &halt.token()))
+                .await
+                .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
+            Some((SegmentObject::Index, index_size, None))
+        };
+        let log = (objects != FromPeer::Index).then_some((
+            SegmentObject::Log,
+            segment.size,
+            Some(segment.crc32c),
+        ));
         // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
-        for (segment_object, size, crc32c) in objects {
+        for (segment_object, size, crc32c) in index.into_iter().chain(log) {
             if halt.is_set() {
                 return Err(halted().to_string());
             }
@@ -1441,27 +1694,30 @@ impl CopyPass {
             };
             // A copy that fails may have stored its object.
             *sent = true;
-            self.copy_object(own, peer, &copied_key, &mut claim, clock, scopes)
+            self.copy_object(reach, objects, &copied_key, &mut claim)
                 .await?;
         }
         Ok(())
     }
 
-    /// Copy one object, inside the store while it takes such copies, and
-    /// streamed through this node otherwise. `claim` holds the right to
-    /// probe that an earlier object of the segment took, and keeps it until
-    /// a copy with a CRC32C settles the probe.
+    /// Copy one object of `objects`, inside the store while it takes such
+    /// copies, and streamed through this node otherwise. `claim` holds the
+    /// right to probe that an earlier object of the segment took, and keeps
+    /// it until a copy with a CRC32C settles the probe.
     async fn copy_object<'s>(
         &'s self,
-        own: &dyn PeerCopyStore,
-        peer: &dyn PeerReads,
+        reach: Reach<'_>,
+        objects: FromPeer,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
-        clock: &PassClock,
-        scopes: &PassScopes,
     ) -> Result<(), String> {
-        let halt = &scopes.halt;
-        let token = &scopes.token();
+        let Reach {
+            own,
+            peer,
+            halt,
+            token,
+            clock,
+        } = reach;
         let failed = |error| format!("copying {} failed: {error}", object.from);
         let fallback = match &self.server_side {
             ServerSideCopy::Skip(fallback) => *fallback,
@@ -1469,7 +1725,7 @@ impl CopyPass {
                 let answer = if claim.is_some() {
                     ProbeAnswer::Copy(None)
                 } else {
-                    halt.or_wait(side.probe.ask(clock.now()).map(Ok))
+                    halt.or_wait(side.probe.ask(clock.now(), objects).map(Ok))
                         .await
                         .map_err(failed)?
                 };
@@ -1479,7 +1735,7 @@ impl CopyPass {
                         if claimed.is_some() {
                             *claim = claimed;
                         }
-                        match self.copy_inside(own, side, object, clock, scopes).await? {
+                        match self.copy_inside(reach, side, object).await? {
                             None => {
                                 if object.crc32c.is_some() {
                                     *claim = None;
@@ -1526,14 +1782,17 @@ impl CopyPass {
     /// refused another one for good while this one queued.
     async fn copy_inside(
         &self,
-        own: &dyn PeerCopyStore,
+        reach: Reach<'_>,
         side: &ServerSide,
         object: &CopiedKey<'_>,
-        clock: &PassClock,
-        scopes: &PassScopes,
     ) -> Result<Option<CopyFallback>, String> {
-        let halt = &scopes.halt;
-        let token = &scopes.token();
+        let Reach {
+            own,
+            halt,
+            token,
+            clock,
+            ..
+        } = reach;
         let refused = Rc::new(Cell::new(None));
         let admits = side.admits_unless_refused(clock, &refused);
         let gate = halt.gate(Some(&admits));
@@ -1591,6 +1850,8 @@ impl CopyPass {
                 Some(Ok(())) => {
                     if crc32c.is_some() {
                         probe.copies();
+                    } else {
+                        probe.copied_unchecked();
                     }
                     let mut counts = progress.counts.borrow_mut();
                     counts.bytes += bytes;
@@ -1960,6 +2221,26 @@ fn halted() -> ObjectStoreError {
     ObjectStoreError::Unavailable("the pass stopped".to_owned())
 }
 
+/// The objects of one segment that a pass copies from the peer, the
+/// `.index` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FromPeer {
+    Both,
+    Index,
+    Log,
+}
+
+/// The stores that the copies of one pass write and read, and what stops
+/// them.
+#[derive(Clone, Copy)]
+struct Reach<'a> {
+    own: &'a dyn PeerCopyStore,
+    peer: &'a dyn PeerReads,
+    halt: &'a Halt,
+    token: &'a TierScopeToken,
+    clock: &'a PassClock,
+}
+
 /// One object that a pass copies: its key in the peer's store and in the
 /// copy, its size, and the CRC32C that the peer's manifest gives it.
 struct CopiedKey<'a> {
@@ -1991,6 +2272,96 @@ fn lists(manifest: &PartitionManifest, start_offset: u64, end_offset: Option<u64
 /// Whether `manifest` lists or trimmed offsets up to `offset`.
 fn covers(manifest: &PartitionManifest, offset: u64) -> bool {
     manifest.floor.max(manifest.trim_point) >= Some(offset)
+}
+
+/// A wanted segment that a pass copies.
+struct Attempt {
+    segment: ManifestSegment,
+    merged_from: MergedFrom,
+}
+
+/// What the copy lists of the segments that a merged segment covers.
+enum MergedFrom {
+    /// No listed segment lies within its offsets.
+    Nothing,
+    /// The listed segments that it is made of.
+    Sources(Vec<ManifestSegment>),
+    /// Listed segments lie within its offsets, but it is not made of them
+    /// alone.
+    Not(ComposeFallback),
+}
+
+impl MergedFrom {
+    /// What `held`, in offset order, lists of `merged`: its sources are two or
+    /// more segments that follow each other offset by offset from its first
+    /// offset to its last, whose sizes add up to its own, since a merge writes
+    /// the `.log` of its sources back to back. The store that joins them
+    /// checks their CRC32Cs.
+    fn of(held: &[ManifestSegment], merged: &ManifestSegment) -> Self {
+        let from = held.partition_point(|listed| listed.start_offset < merged.start_offset);
+        let within = held[from..]
+            .iter()
+            .take_while(|listed| listed.end_offset <= merged.end_offset)
+            .count();
+        let inside = &held[from..from + within];
+        let (Some(first_source), Some(last_source)) = (inside.first(), inside.last()) else {
+            return Self::Nothing;
+        };
+        let follow = inside
+            .windows(2)
+            .all(|pair| pair[0].end_offset.checked_add(1) == Some(pair[1].start_offset));
+        if inside.len() < 2
+            || first_source.start_offset != merged.start_offset
+            || last_source.end_offset != merged.end_offset
+            || !follow
+        {
+            return Self::Not(ComposeFallback::Sources);
+        }
+        let joined = inside
+            .iter()
+            .try_fold(0_u64, |size, source| size.checked_add(source.size));
+        if joined != Some(merged.size) {
+            return Self::Not(ComposeFallback::Check);
+        }
+        Self::Sources(inside.to_vec())
+    }
+}
+
+/// The segment of `committed` that the peer merged `segment` into, one that
+/// `held` lists.
+fn merged_into<'a>(
+    committed: &'a PartitionManifest,
+    held: &PartitionManifest,
+    segment: &ManifestSegment,
+) -> Option<&'a ManifestSegment> {
+    // Keyed by the first offset alone, a merged segment and its first source
+    // share their keys.
+    if !held.segments_keyed_by_both_offsets || !committed.segments_keyed_by_both_offsets {
+        return None;
+    }
+    let after = committed
+        .segments
+        .partition_point(|listed| listed.start_offset <= segment.start_offset);
+    committed.segments[..after].last().filter(|merged| {
+        merged.end_offset >= segment.end_offset && bounds(merged) != bounds(segment)
+    })
+}
+
+/// The segments of `listed`, in offset order, that share an offset with
+/// `segment`.
+fn overlapping<'a>(
+    listed: &'a [ManifestSegment],
+    segment: &ManifestSegment,
+) -> &'a [ManifestSegment] {
+    let from = listed.partition_point(|other| other.end_offset < segment.start_offset);
+    let to = listed.partition_point(|other| other.start_offset <= segment.end_offset);
+    &listed[from..to.max(from)]
+}
+
+/// Whether two different segments share an offset.
+fn shares_offset(left: &ManifestSegment, right: &ManifestSegment) -> bool {
+    left != right
+        && left.start_offset.max(right.start_offset) <= left.end_offset.min(right.end_offset)
 }
 
 /// Whether `segment` shares an offset with a segment of `listed`, which is

@@ -446,15 +446,15 @@ async fn shard_with_members_on_partitions(
     partitions_count: u32,
 ) -> (tempfile::TempDir, Rc<TestShard>) {
     let dir = tempfile::tempdir().unwrap();
+    // Opened first, so the future holds no shard by value while it waits.
+    let journal = PrepareJournal::open(&dir.path().join("journal.wal"), 0)
+        .await
+        .unwrap();
     let mut shard = Rc::try_unwrap(super::super::tests::partition_read_shard(1))
         .ok()
         .unwrap();
     let metadata = shard.plane.metadata_mut();
-    metadata.journal = Some(
-        PrepareJournal::open(&dir.path().join("journal.wal"), 0)
-            .await
-            .unwrap(),
-    );
+    metadata.journal = Some(journal);
     metadata.client_table = RefCell::new(ClientTable::new(count));
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.restore_commit_state(SESSION, SESSION);

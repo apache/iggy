@@ -1878,19 +1878,22 @@ handshake_grace = "10 s"
 # at once (see 'second_attempt_after'). They take no slot of 'fresh_uploads',
 # and a slow put that finds none free waits for its first attempt.
 # 'parts_in_flight' are the parts of uploads in parts that run at once (see
-# 'part_size'), over every upload of the shard. An upload with no part in flight
-# sends one even when they are all taken.
+# 'part_size'), over every upload of the shard, and the part copies of the
+# merged segments that the node builds from its copy of a geo peer. An upload or
+# a build with no part in flight sends one even when they are all taken.
 # 'peer_copies' are the jobs of the copies of geo peers with 'keep_copy' that
 # run at once in each tier service of a shard, not in the shard as a whole: in
-# the service of this cluster's store the copies inside the store, and in the
-# service of each peer's store the objects that stream through the node, each
-# with all the reads of it. A copy inside the store holds no byte of the node
-# and keeps its slot until the store answers, so they have slots of their own
-# and never wait behind 'uploads'. A copy that streams through the node puts in
-# 'uploads'. The setting caps jobs, not requests: the small reads and the
-# manifest writes of the copies have a few slots apart, and a slow manifest
-# write can send a second request, which counts in 'second_attempts'. Raise it
-# while geo_peer_copy_behind_segments stays above zero.
+# the service of this cluster's store the copies inside the store and the builds
+# of merged segments from the copy, whose part copies also count in
+# 'parts_in_flight', and in the service of each peer's store the objects that
+# stream through the node, each with all the reads of it. A copy or a build
+# inside the store holds no byte of the node and keeps its slot until the store
+# answers, so they have slots of their own and never wait behind 'uploads'. A
+# copy that streams through the node puts in 'uploads'. The setting caps jobs,
+# not requests: the small reads and the manifest writes of the copies have a few
+# slots apart, and a slow manifest write can send a second request, which counts
+# in 'second_attempts'. Raise it while geo_peer_copy_behind_segments stays above
+# zero.
 #[tiered_storage.jobs]
 #demand_fetches = 16
 #demand_fetch_bytes = "64 MiB"

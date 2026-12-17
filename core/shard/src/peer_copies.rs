@@ -68,9 +68,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobClass,
-    TierJobRequest, TierScopeToken,
+    ComposeSource, CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST,
+    ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor,
+    TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -82,9 +82,9 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, OnCopyAnswer, PassProgress,
-    PassScopes, PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
-    ServerSideCopy,
+    ComposeFallback, CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, OnCopyAnswer,
+    PassProgress, PassScopes, PeerAdmits, PeerCopyStore, PeerReads, PendingDelete,
+    SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -434,9 +434,10 @@ struct StartedCopy {
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
 ///
-/// Copies run in [`TierJobClass::PeerCopy`], the small reads that decide what
-/// a partition serves in [`TierJobClass::PeerCopyControl`], the reads of the
-/// removal markers in [`TierJobClass::PeerCopyMarker`], the listings in
+/// Copies, and the joins of merged segments, run in
+/// [`TierJobClass::PeerCopy`], the small reads that decide what a partition
+/// serves in [`TierJobClass::PeerCopyControl`], the reads of the removal
+/// markers in [`TierJobClass::PeerCopyMarker`], the listings in
 /// [`TierJobClass::PeerCopyListing`], the writes of the manifest versions and
 /// the removal markers in [`TierJobClass::PeerCopyVersion`], and the streamed
 /// puts, whose bytes pass through the node, in [`TierJobClass::Upload`].
@@ -641,6 +642,29 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
                 ObjectStore::copy_from_admitted(&*store, &source, &from, &to, size, &*admits).await;
             on_answer(copied.as_ref());
             copied
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
+        }
+        .boxed_local()
+    }
+
+    fn compose<'a>(
+        &'a self,
+        sources: Vec<ComposeSource>,
+        to: &'a str,
+        len: u64,
+        crc32c: u32,
+        admits: &'a PeerAdmits,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
+        let to = to.to_owned();
+        let admits = Rc::clone(admits);
+        let job = self.executor.submit(request, move |store| async move {
+            admits()?;
+            ObjectStore::compose(&*store, &sources, &to, len, crc32c, &*admits).await
         });
         async move {
             job.await
@@ -1173,14 +1197,24 @@ where
         }
     }
 
-    /// Count what a pass of a copy of `origin` copied inside the store and
-    /// what it streamed, and report the refusals that it met first.
+    /// Count what a pass of a copy of `origin` copied inside the store,
+    /// what it joined from the copy and what it streamed, and report the
+    /// refusals that it met first.
     fn record_server_side_copies(&self, origin: &str, outcome: &CopyPassOutcome) {
         self.metrics.record_peer_server_side_copies(
             origin,
             outcome.server_side_objects,
             outcome.server_side_bytes,
         );
+        self.metrics.record_peer_composed(
+            origin,
+            outcome.composed_segments,
+            outcome.composed_bytes,
+        );
+        for fallback in &outcome.compose_fallbacks {
+            self.metrics
+                .record_peer_compose_fallback(origin, fallback.label());
+        }
         for (fallback, objects) in &outcome.streamed {
             self.metrics
                 .record_peer_copy_fallbacks(origin, fallback.label(), *objects);

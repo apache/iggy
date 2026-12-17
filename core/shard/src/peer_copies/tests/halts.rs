@@ -25,7 +25,7 @@ use crate::tier_service::test_store::TestStore;
 
 /// Poll `future` until it ends, at most as often as a pass whose waits all
 /// end soon needs.
-fn poll_to_end<T>(mut future: LocalBoxFuture<'_, T>) -> Option<T> {
+pub(super) fn poll_to_end<T>(mut future: LocalBoxFuture<'_, T>) -> Option<T> {
     (0..64).find_map(|_| future.as_mut().now_or_never())
 }
 
