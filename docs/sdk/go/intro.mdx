@@ -121,7 +121,7 @@ func main() {
 
 `CreateTopic` accepts `*iggcon.TopicOptions`. A nil value selects server defaults. `CreateStream` accepts `*iggcon.StreamOptions`. `UpdateTopic`, `UpdateStream` and `UpdateUser` accept typed patches. `DescribeOptions` lists the keys and mutability flags.
 
-> Unreleased: if the stream does not exist, `GetStream` returns a nil stream and no error, as the Rust SDK returns `None`. `v0.10.0` returns `ierror.ErrStreamIdNotFound` (1009) instead.
+> Unreleased: if the entity does not exist, `GetStream`, `GetTopic`, `GetConsumerGroup`, `GetUser` and `GetClient` return nil and no error, as the Rust SDK returns `None`. For a missing entity, `v0.10.0` returns `ierror.ErrStreamIdNotFound` (1009), `ierror.ErrTopicIdNotFound` (2010), `ierror.ErrConsumerGroupIdNotFound` (5000) or `ierror.ErrResourceNotFound` (20) instead, and its `GetClient` panics.
 
 ```go
 stream, err := cli.GetStream(ctx, streamID)

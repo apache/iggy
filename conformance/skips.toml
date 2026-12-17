@@ -37,30 +37,6 @@
 # reason = "GetStream returns error 1009 for a missing stream"
 
 [[divergence]]
-sdk = "go"
-test = "topics/topic_crud.yaml#Read a deleted topic."
-operation = 2
-answer = { error = { code = 2010 } }
-issue = "https://github.com/apache/iggy/issues/5413"
-reason = "GetTopic returns ErrTopicIdNotFound (2010) for a missing topic, where Rust returns no topic"
-
-[[divergence]]
-sdk = "go"
-test = "groups/consumer_group.yaml#A lookup of a deleted group finds nothing."
-operation = 1
-answer = { error = { code = 5000 } }
-issue = "https://github.com/apache/iggy/issues/5413"
-reason = "GetConsumerGroup returns ErrConsumerGroupIdNotFound (5000) for a missing group, where Rust returns no group"
-
-[[divergence]]
-sdk = "go"
-test = "users/user_crud.yaml#Read a deleted user."
-operation = 2
-answer = { error = { code = 20 } }
-issue = "https://github.com/apache/iggy/issues/5413"
-reason = "GetUser returns ErrResourceNotFound (20) for a missing user, where Rust returns no user"
-
-[[divergence]]
 sdk = "cpp"
 test = "users/user_crud.yaml#Read a deleted user."
 operation = 2
@@ -152,14 +128,6 @@ test = "tokens/personal_access_tokens.yaml#A token that the server never issued 
 operation = 0
 issue = "https://github.com/apache/iggy/issues/5422"
 reason = "The bridge has no sign-in with a token for a connected client"
-
-[[divergence]]
-sdk = "go"
-test = "system/system_calls.yaml#A read of a client that does not exist answers none."
-operation = 0
-answer = { error = { code = 0 } }
-issue = "https://github.com/apache/iggy/issues/5419"
-reason = "GetClient panics on the empty reply for a missing client, where Rust returns no client"
 
 [[skip]]
 sdk = "java"
