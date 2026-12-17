@@ -203,9 +203,34 @@ public actor IggyConsumer: AsyncSequence {
         guard let received = try await take() else {
             return nil
         }
-        if configuration.pollOptions.autoCommit?.after == .processing {
-            unprocessed = (received.checkpoint, isLastOfBatch)
+        countLater(received)
+        return received
+    }
+
+    /// Waits until the consumer holds a message, and hands nothing over, so
+    /// the message does not count. False once the consumer is shut down.
+    /// Throws what ``next()`` throws.
+    func hold() async throws -> Bool {
+        try await reading.lock()
+        defer { reading.unlock() }
+        return try await fill()
+    }
+
+    /// Hands over a message that ``hold()`` left, without a wait. Never runs
+    /// at the same time as ``hold()`` or ``next()``.
+    func takeHeld() async -> ReceivedMessage? {
+        guard !isShutDown, let held = buffer, bufferIndex < held.messages.count else {
+            return nil
         }
+        if let reader, await !reader.holds(held) {
+            return nil
+        }
+        // A seek can have dropped the batch meanwhile.
+        guard let buffered = buffer, bufferIndex < buffered.messages.count else {
+            return nil
+        }
+        let received = await handOver(buffered)
+        countLater(received)
         return received
     }
 
@@ -326,6 +351,18 @@ public actor IggyConsumer: AsyncSequence {
     private func take() async throws -> ReceivedMessage? {
         try await reading.lock()
         defer { reading.unlock() }
+        while try await fill() {
+            // A seek can have dropped the batch while `fill` looked at it.
+            if let buffered = buffer, bufferIndex < buffered.messages.count {
+                return await handOver(buffered)
+            }
+        }
+        return nil
+    }
+
+    /// Reads the next batch unless the buffer holds a message. False once the
+    /// consumer is shut down. The caller holds ``reading``.
+    private func fill() async throws -> Bool {
         while !isShutDown {
             if let buffered = buffer, bufferIndex < buffered.messages.count {
                 // A seek of its partition can have replaced its generation since
@@ -334,20 +371,28 @@ public actor IggyConsumer: AsyncSequence {
                     buffer = nil
                     continue
                 }
-                return await handOver(buffered)
+                return true
             }
             buffer = nil
             guard let reader else {
                 throw IggyError(.invalidCommand, context: "the consumer is not initialized")
             }
             guard var batch = try await reader.nextBatch(), !isShutDown else {
-                return nil
+                return false
             }
             skipReplayed(&batch)
             buffer = batch
             bufferIndex = 0
         }
-        return nil
+        return false
+    }
+
+    /// Under ``CommitAfter/processing``, `received` counts once the next
+    /// message is asked for.
+    private func countLater(_ received: ReceivedMessage) {
+        if configuration.pollOptions.autoCommit?.after == .processing {
+            unprocessed = (received.checkpoint, isLastOfBatch)
+        }
     }
 
     private func handOver(_ batch: PolledMessages) async -> ReceivedMessage {
@@ -367,7 +412,8 @@ public actor IggyConsumer: AsyncSequence {
         return ReceivedMessage(message: message, currentOffset: batch.currentOffset, partitionID: batch.partitionID, checkpoint: checkpoint)
     }
 
-    private func countUnprocessed() async {
+    /// Counts the message handed over last under ``CommitAfter/processing``.
+    func countUnprocessed() async {
         guard let (checkpoint, endsBatch) = unprocessed, let reader else {
             return
         }
@@ -387,7 +433,7 @@ public actor IggyConsumer: AsyncSequence {
         batch.count = UInt32(batch.messages.count)
     }
 
-    private func waitForStreamAndTopic() async throws {
+    func waitForStreamAndTopic() async throws {
         let retries = configuration.initRetries ?? 0
         var ticker = RetryTicker(interval: configuration.initRetryInterval)
         try await ticker.tick()

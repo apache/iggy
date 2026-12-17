@@ -67,6 +67,36 @@ await consumer.shutdown()
 
 This fragment uses an existing connected client. Commit after processing. Automatic commits use `.auto(.default)`, which counts processing and stores every 10,000 messages or five seconds. `.onRead` stores with the read. Close readers and shut down consumers to finish offset work and leave groups.
 
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `client.geoConsumerGroup` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```swift
+let consumer = try client.geoConsumerGroup(
+    name: "billing", streamID: "orders", topicID: "payments", sources: .both)
+try await consumer.initialize()
+while true {
+    do {
+        guard let received = try await consumer.next() else { break }
+        print("from \(received.origin): \(received.message.payloadString)")
+        try await consumer.commit(received.checkpoint)
+    } catch let error as GeoReadError {
+        // The consumer reads on after an error of one topic.
+        print("read error: \(error)")
+    }
+}
+```
+
+| Parameter | Default | Behavior |
+| --- | --- | --- |
+| `sources` | `.both` | Read the topic in this cluster, its shadow topics, or both |
+| `discoveryInterval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
+| `configuration` | `ConsumerConfiguration()` | Applies to the reader of each topic |
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `createConsumerGroupIfNotExists` decides about the one on the topic in this cluster.
+
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. The consumer refuses a topic in this cluster that is not a geo topic, and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ## Options, metadata and recovery
 
 Creation and updates use `StreamCreateOptions`, `TopicCreateOptions`, `StreamUpdateOptions`, `TopicUpdateOptions` and `UserUpdateOptions`. `EncryptionKey` accepts exactly 32 bytes. The server must have a wrapping key configured. Only fingerprints return in resource details.

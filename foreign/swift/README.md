@@ -548,6 +548,21 @@ After that, `shutdown()` can wait up to 30 seconds for each offset write and loo
 
 Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
 
+### Geo consumer
+
+`geoConsumerGroup` builds an `IggyGeoConsumer`, which reads a [geo topic](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A received message names its `origin`, and a `GeoReadError` the origin and the stream of the topic that failed:
+
+```swift
+let consumer = try client.geoConsumerGroup(name: "billing", streamID: "orders", topicID: "payments")
+try await consumer.initialize()
+for try await received in consumer {
+    print(received.origin, received.message.payloadString)
+    try await consumer.commit(received.checkpoint)
+}
+```
+
+A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` leaves the group of each topic.
+
 ### Raw requests
 
 `sendRawRequest(code:payload:)` sends a command code with an encoded payload and returns the raw reply body. `sendRawRequest(code:payload:replica:)` sends it to one node of a cluster, named by the replica id that cluster metadata returns.
