@@ -202,11 +202,44 @@ async fn given_an_unbuilt_copy_when_ids_return_before_the_first_visit_should_dis
     let mux = &ctx.shard.plane.metadata().mux_stm;
     seed_delete_topic(mux, 3, 0, 0);
     seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    assert_unmarked_copy_discarded(&ctx, dates, ns).await;
+}
+
+#[compio::test]
+async fn given_incremental_changes_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(shard, Rc::new(config));
+    fold_changes(&ctx).await;
+    ctx.finish_round();
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    let ns = IggyNamespace::new(0, 0, 0);
+    std::fs::create_dir_all(ctx.config.get_partition_path(0, 0, 0)).unwrap();
+    seed_topic(mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    seed_delete_topic(mux, 3, 0, 0);
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    assert!(fold_changes(&ctx).await);
+    assert!(ctx.full_round.get().is_none());
+    let dates = StorageDates::read(&ctx.config.get_system_path())
+        .await
+        .unwrap();
+    assert_unmarked_copy_discarded(&ctx, dates, ns).await;
+}
+
+async fn assert_unmarked_copy_discarded(
+    ctx: &ReconcilerCtx,
+    dates: StorageDates,
+    ns: IggyNamespace,
+) {
     let mut loads = Vec::new();
     let mut counters = PassCounters::default();
     assert_eq!(
         Box::pin(reconcile_namespace(
-            &ctx,
+            ctx,
             dates,
             ns,
             &mut counters,

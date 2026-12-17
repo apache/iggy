@@ -576,6 +576,11 @@ impl ReconcilerCtx {
             .set_partitions_awaiting_load(partitions_awaiting_load(self));
     }
 
+    fn unmounted_here(&self, ns: IggyNamespace) -> bool {
+        self.partition_shards.shard_for(&ns) == self.shard.id
+            && !self.shard.plane.partitions().contains(&ns)
+    }
+
     fn record_lookup_failure(&self, ns: IggyNamespace, epoch: u64, now: Instant) {
         // A retry after ID reuse may find unmarked files from the first incarnation.
         let _: &mut u64 = self.unbuilt_owned.borrow_mut().entry(ns).or_insert(epoch);
@@ -1208,11 +1213,19 @@ async fn fold_changes(ctx: &ReconcilerCtx) -> bool {
             ctx.incarnation_deletes
                 .observe(&ctx.shard, &changes, IggyTimestamp::now());
         }
+        let mut unbuilt = ctx.unbuilt_owned.borrow_mut();
         ctx.add_announced(
             changes
                 .iter()
                 .filter(|change| needs_partition_check(change.kind))
-                .map(|change| change.namespace),
+                .map(|change| {
+                    let ns = change.namespace;
+                    // A single batch can delete and recreate the same namespace.
+                    if ctx.unmounted_here(ns) && committed_target(ctx, ns).is_some() {
+                        let _: &mut u64 = unbuilt.entry(ns).or_insert(change.created_revision);
+                    }
+                    ns
+                }),
         );
     } else {
         // The lost changes can name any namespace, so a repair round under way
@@ -1448,7 +1461,6 @@ fn read_committed_targets(
     targets: &mut Vec<IggyNamespace>,
 ) -> Option<TreePosition> {
     let streams = ctx.shard.plane.metadata().mux_stm.streams();
-    let partitions = ctx.shard.plane.partitions();
     let mut unbuilt = ctx.unbuilt_owned.borrow_mut();
     streams.read(|inner| {
         let mut budget = VISITS_PER_YIELD;
@@ -1495,9 +1507,7 @@ fn read_committed_targets(
                     {
                         let ns = IggyNamespace::new(stream.id, topic_id, partition.id);
                         // IDs can be reused between this read and the first disk visit.
-                        if ctx.partition_shards.shard_for(&ns) == ctx.shard.id
-                            && !partitions.contains(&ns)
-                        {
+                        if ctx.unmounted_here(ns) {
                             let _: &mut u64 =
                                 unbuilt.entry(ns).or_insert(partition.created_revision);
                         }
