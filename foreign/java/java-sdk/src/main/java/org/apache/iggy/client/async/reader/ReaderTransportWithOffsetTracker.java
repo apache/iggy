@@ -39,9 +39,8 @@ import java.util.concurrent.ConcurrentMap;
 
 /**
  * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
- * succeeds, before the future of the request completes. A committing read hands over the future of the transport
- * itself, so the reader records its end with {@link #trackRead} before it takes in the reply. Any thread reads the
- * offsets, so each is set before the future that reveals it completes. A cancelled or lost committing read and a write
+ * succeeds, before the future of the request completes. A committing read records its end the same way, before the
+ * reader takes in the reply. Any thread reads the offsets, so each is set before the future that reveals it completes. A cancelled or lost committing read and a write
  * with an unknown outcome record nothing, as in the Rust SDK: the offset of their partitions stays as it was until a
  * later write or read that succeeds. A lookup of the stored offset records nothing either.
  */
@@ -74,45 +73,51 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
             return;
         }
         synchronized (this) {
-            record(
-                    partitionId,
-                    target.value().signum() > 0
-                            ? Optional.of(target.value().subtract(BigInteger.ONE))
-                            : Optional.empty());
+            if (target.value().signum() > 0) {
+                storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+            } else {
+                storedOffsets.remove(partitionId);
+            }
         }
     }
 
-    /**
-     * Tracks the committing read {@code sent} of {@code targets}. The returned future completes with its reply once the
-     * offset that the read stored is recorded: the last offset of each section that returned messages. A read from the
-     * next offset starts after the stored offset, so the server stored exactly that end. The server never moves the
-     * offset back for a read, so a read from an explicit offset keeps a higher known offset. The reader takes in the
-     * reply only through the returned future, so {@link #getStoredOffset} covers each batch it hands over and a later
-     * seek records over it. A cancel of the returned future does not reach {@code sent}, so the reader cancels
-     * {@code sent} itself, and the transport sees the cancel. A cancelled or lost read records nothing, also when the
-     * server stored before it answered the cancel.
-     */
-    CompletableFuture<List<FetchedMessages>> trackRead(
-            Map<Long, PollingStrategy> targets, CompletableFuture<List<FetchedMessages>> sent) {
-        return sent.whenComplete((sections, error) -> {
+    private synchronized void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
+        for (FetchedMessages section : sections) {
+            long partition = section.partitionId();
+            if (section.recoveryOperationId().isEmpty()
+                    && section.status() == FetchedMessages.STATUS_OK
+                    && section.count() > 0) {
+                BigInteger end = section.nextOffset().subtract(BigInteger.ONE);
+                PollingStrategy target = targets.get(partition);
+                if (target != null && target.kind() == PollingKind.Next) {
+                    storedOffsets.put(partition, end);
+                } else {
+                    storedOffsets.merge(partition, end, BigInteger::max);
+                }
+            }
+        }
+    }
+
+    @Override
+    public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
+        return transport.store(partition, offset, context).whenComplete((ignored, error) -> {
             if (error == null) {
-                recordRead(targets, sections);
+                synchronized (this) {
+                    storedOffsets.put(partition, offset);
+                }
             }
         });
     }
 
     @Override
-    public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
-        return transport
-                .store(partition, offset, context)
-                .whenComplete((ignored, error) -> recordWrite(partition, Optional.of(offset), error));
-    }
-
-    @Override
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
-        return transport
-                .delete(partition, context)
-                .whenComplete((ignored, error) -> recordWrite(partition, Optional.empty(), error));
+        return transport.delete(partition, context).whenComplete((ignored, error) -> {
+            if (error == null) {
+                synchronized (this) {
+                    storedOffsets.remove(partition);
+                }
+            }
+        });
     }
 
     @Override
@@ -125,10 +130,37 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return transport.groups(partitions);
     }
 
+    /**
+     * A committing read completes with its reply once the offset that it stored is recorded: the last offset of each
+     * section that returned messages. A read from the next offset starts after the stored offset, so the server stored
+     * exactly that end. The server never moves the offset back for a read, so a read from an explicit offset keeps a
+     * higher known offset. The reader takes in the reply only through the returned future, so {@link #getStoredOffset}
+     * covers each batch it hands over and a later seek records over it. A cancel of the returned future cancels the
+     * read of the transport, so the transport sees the cancel, and that read alone decides whether the cancel won. A
+     * cancelled or lost read records nothing, also when the server stored before it answered the cancel.
+     */
     @Override
     public CompletableFuture<List<FetchedMessages>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options) {
-        return transport.read(targets, count, commit, options);
+        CompletableFuture<List<FetchedMessages>> sent = transport.read(targets, count, commit, options);
+        if (!commit) {
+            return sent;
+        }
+        CompletableFuture<List<FetchedMessages>> recorded = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                return sent.cancel(mayInterruptIfRunning);
+            }
+        };
+        sent.whenComplete((sections, error) -> {
+            if (error == null) {
+                recordRead(targets, sections);
+                recorded.complete(sections);
+            } else {
+                recorded.completeExceptionally(error);
+            }
+        });
+        return recorded;
     }
 
     @Override
@@ -186,38 +218,5 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     @Override
     public Optional<TopicDirectory> directory() {
         return transport.directory();
-    }
-
-    private synchronized void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
-        for (FetchedMessages section : sections) {
-            long partition = section.partitionId();
-            if (section.recoveryOperationId().isEmpty()
-                    && section.status() == FetchedMessages.STATUS_OK
-                    && section.count() > 0) {
-                BigInteger end = section.nextOffset().subtract(BigInteger.ONE);
-                PollingStrategy target = targets.get(partition);
-                if (target != null && target.kind() == PollingKind.Next) {
-                    record(partition, Optional.of(end));
-                } else {
-                    recordAtLeast(partition, end);
-                }
-            }
-        }
-    }
-
-    private synchronized void recordWrite(long partition, Optional<BigInteger> offset, Throwable error) {
-        if (error == null) {
-            record(partition, offset);
-        }
-    }
-
-    // Guarded by this.
-    private void record(long partition, Optional<BigInteger> offset) {
-        offset.ifPresentOrElse(value -> storedOffsets.put(partition, value), () -> storedOffsets.remove(partition));
-    }
-
-    // Guarded by this. A committing read stores at least up to its end, and it never moves the stored offset back.
-    private void recordAtLeast(long partition, BigInteger end) {
-        storedOffsets.merge(partition, end, BigInteger::max);
     }
 }

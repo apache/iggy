@@ -56,15 +56,17 @@ class ReaderTransportWithOffsetTrackerTest {
 
     /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */
     @Test
-    void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() {
-        tracker.trackRead(
-                        FROM_ZERO,
-                        CompletableFuture.completedFuture(List.of(
-                                section(1, 4, 5),
-                                FakeTransport.empty(2, 3),
-                                FakeTransport.refused(3, IggyErrorCode.INVALID_COMMAND.getCode()),
-                                FakeTransport.lost(4, 42))))
-                .join();
+    void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport
+                .nextRead()
+                .answer(
+                        section(1, 4, 5),
+                        FakeTransport.empty(2, 3),
+                        FakeTransport.refused(3, IggyErrorCode.INVALID_COMMAND.getCode()),
+                        FakeTransport.lost(4, 42));
+        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
         assertThat(tracker.getStoredOffset(2L)).isEmpty();
@@ -80,7 +82,7 @@ class ReaderTransportWithOffsetTrackerTest {
         CompletableFuture<List<FetchedMessages>> below =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 5, 6));
-        tracker.trackRead(FROM_ZERO, below).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(99));
         assertThat(transport.offsets).containsEntry(1L, 99L);
@@ -88,7 +90,7 @@ class ReaderTransportWithOffsetTrackerTest {
         CompletableFuture<List<FetchedMessages>> above =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 100, 101));
-        tracker.trackRead(FROM_ZERO, above).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        above.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
     }
@@ -102,7 +104,7 @@ class ReaderTransportWithOffsetTrackerTest {
         CompletableFuture<List<FetchedMessages>> read =
                 tracker.read(FROM_NEXT, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 10, 11));
-        tracker.trackRead(FROM_NEXT, read).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
         assertThat(transport.offsets).containsEntry(1L, 11L);
@@ -131,22 +133,34 @@ class ReaderTransportWithOffsetTrackerTest {
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         Read sent = transport.nextRead();
 
-        read.cancel(false);
+        assertThat(read.cancel(false)).isTrue();
 
         assertThat(sent.reply()).isCancelled();
+        assertThat(read).isCancelled();
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /** A cancel that comes after the reply loses, so the read keeps its record and its reply. */
+    @Test
+    void shouldKeepTheReplyOfACommittingReadCancelledAfterItAnswered() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 4, 5));
+
+        assertThat(read.cancel(false)).isFalse();
+        assertThat(read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).hasSize(1);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     /**
      * The transport keeps a lost read for abandonLost only if it saw the cancel, and the reader abandons one that it
-     * did not keep from the outcome. So the reader cancels the read of the transport and sees its outcome.
+     * did not keep from the outcome. So the reader sees the outcome of the read of the transport.
      */
     @Test
-    void shouldHandTheReadOfTheTransportToTheReader() throws Exception {
+    void shouldHandTheOutcomeOfTheTransportToTheReader() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         Read sent = transport.nextRead();
-        assertThat(read).isSameAs(sent.reply());
 
         sent.reply().completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 42));
 
@@ -200,20 +214,25 @@ class ReaderTransportWithOffsetTrackerTest {
 
     /** A lost read records nothing, and a later read from the next offset records its end. */
     @Test
-    void shouldRecordNothingForALostCommittingReadUntilALaterReadFromNext() {
-        tracker.trackRead(FROM_ZERO, CompletableFuture.completedFuture(List.of(FakeTransport.lost(1, 42))))
-                .join();
-        tracker.trackRead(
-                        FROM_NEXT,
-                        CompletableFuture.failedFuture(
-                                new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 43)))
-                .exceptionally(error -> null)
-                .join();
+    void shouldRecordNothingForALostCommittingReadUntilALaterReadFromNext() throws Exception {
+        CompletableFuture<List<FetchedMessages>> lostSection =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(FakeTransport.lost(1, 42));
+        lostSection.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture<List<FetchedMessages>> lostRead =
+                tracker.read(FROM_NEXT, 10, true, DeferredPollOptions.defaults());
+        transport
+                .nextRead()
+                .reply()
+                .completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 43));
+        assertThat(lostRead).isCompletedExceptionally();
 
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
 
-        tracker.trackRead(FROM_NEXT, CompletableFuture.completedFuture(List.of(section(1, 10, 11))))
-                .join();
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_NEXT, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 10, 11));
+        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
     }
@@ -222,10 +241,10 @@ class ReaderTransportWithOffsetTrackerTest {
     private void cancelReadFromZero() throws InterruptedException {
         CompletableFuture<List<FetchedMessages>> read =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
-        CompletableFuture<List<FetchedMessages>> tracked = tracker.trackRead(FROM_ZERO, read);
-        transport.nextRead();
+        Read sent = transport.nextRead();
 
         assertThat(read.cancel(false)).isTrue();
-        assertThat(tracked).isCompletedExceptionally();
+        assertThat(sent.reply()).isCancelled();
+        assertThat(read).isCompletedExceptionally();
     }
 }

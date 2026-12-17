@@ -402,10 +402,9 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * A {@link #commit}, an automatic store or the close updates the value, and a delete clears it. Under
      * {@code OnRead} a seek also moves it, and each read stores its end, so the value can be ahead of the batches the
-     * application received. The value is tracked locally, so the call sends no request, and it does not follow stores by
-     * other readers. When the reader cannot tell whether a store happened, as after a read that the close cancelled, a
-     * read whose reply was lost or a write with an unknown outcome, the value stays unchanged until a later store or read
-     * of this reader succeeds. The close sends no lookup to settle it.
+     * application received. When the reader cannot tell whether a store happened, as after a read that the close
+     * cancelled, a read whose reply was lost or write with an unknown outcome, the value stays unchanged until a later
+     * write or read of this reader succeeds. The close sends no lookup to settle it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transport.getStoredOffset(partitionId);
@@ -1160,14 +1159,13 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        CompletableFuture<List<FetchedMessages>> recorded = transport.trackRead(prepared, sent);
-        recorded.whenCompleteAsync(
+        sent.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);
                     release(prepared.keySet(), sections, error);
                 },
                 loop);
-        return recorded;
+        return sent;
     }
 
     /**
