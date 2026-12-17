@@ -30,6 +30,43 @@ use tempfile::tempdir;
 use tokio::task::yield_now;
 
 #[tokio::test]
+async fn given_an_unusable_opening_key_when_fenced_should_still_allow_a_certified_abort() {
+    for replacement in [None, Some(vec![1; 31]), Some(vec![2; 32])] {
+        let directory = tempdir().unwrap();
+        let mut journal = accepted(directory.path());
+        let id = journal.state().open_plan().unwrap().plan.id;
+        let path = directory.path().join(format!("{id}.key"));
+        let mut world = Fake {
+            fail: Some(Effect::Fence),
+            ..Fake::default()
+        };
+        assert!(matches!(
+            drive(&mut journal, &mut world, false).await,
+            Err(MigrationError::Pending)
+        ));
+        if let Some(bytes) = replacement {
+            fs::write(&path, bytes).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(matches!(
+            drive(&mut journal, &mut world, false).await,
+            Err(MigrationError::InputChanged(_) | MigrationError::Changed(_))
+        ));
+        assert_eq!(world.grants, Vec::<RequestKey>::new());
+        drop(journal);
+        let (mut reopened, _) = Journal::open(directory.path()).unwrap();
+        let plan = reopened.state().open_plan().unwrap();
+        assert!(matches!(plan.outcomes().last(), Some(Outcome::Fenced(_))));
+        assert!(plan.outstanding_migration().is_none());
+        drive(&mut reopened, &mut world, true).await.unwrap();
+        assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+        assert!(world.decision.is_some_and(|decision| !decision.grant));
+        assert!(world.proof.is_some());
+    }
+}
+
+#[tokio::test]
 async fn given_a_lost_grant_reply_when_resuming_should_reuse_the_request_and_open_once() {
     let directory = tempdir().expect("directory");
     let mut journal = accepted(directory.path());
@@ -54,6 +91,17 @@ async fn given_a_lost_grant_reply_when_resuming_should_reuse_the_request_and_ope
         drive(&mut reopened, &mut world, true).await,
         Err(MigrationError::Order(_))
     ));
+    let id = reopened.state().open_plan().unwrap().plan.id;
+    let path = directory.path().join(format!("{id}.key"));
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+    world.fail = Some(Effect::Attest);
+    assert!(matches!(
+        drive(&mut reopened, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    assert_eq!(world.grants, vec![outstanding, outstanding]);
+    fs::rename(saved, &path).unwrap();
     drive(&mut reopened, &mut world, false)
         .await
         .expect("finish");
@@ -231,6 +279,7 @@ async fn given_a_grant_when_an_old_cancelled_guard_returns_should_still_block_th
         .await
         .expect("cancel");
     transfer.id = MigrationId::generate().expect("id");
+    transfer.verification_key = create_signing_key(journal.directory(), transfer.id).unwrap();
     let _next = journal
         .accept_plan(Digest::of(b"second"), transfer)
         .expect("accept");
@@ -425,9 +474,10 @@ fn accepted(directory: &Path) -> Journal {
             (NodeSlot(2), DiskIncarnation(13)),
         ]),
     };
+    let id = MigrationId::generate().expect("id");
     let plan = Transfer {
-        id: MigrationId::generate().expect("id"),
-        verification_key: [1; 32].into(),
+        id,
+        verification_key: create_signing_key(directory, id).expect("opening key"),
         source: inventory(42),
         target: inventory(44),
         target_journal: directory.parent().unwrap().parent().unwrap().join("target"),
@@ -453,6 +503,7 @@ fn accepted(directory: &Path) -> Journal {
 struct Fake {
     reservations: usize,
     captures: usize,
+    visible_capture: Option<RequestKey>,
     capture_failure: Option<IggyError>,
     fail_release: bool,
     fail: Option<Effect>,
@@ -463,6 +514,19 @@ struct Fake {
 }
 
 impl World for Fake {
+    async fn reconcile_capture(
+        &mut self,
+        _plan: &Plan,
+        intent: &MigrationIntent,
+    ) -> Result<Outcome> {
+        yield_now().await;
+        if self.visible_capture == Some(intent.request) {
+            Ok(Outcome::Capturing(17))
+        } else {
+            Err(MigrationError::Pending)
+        }
+    }
+
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
         if self.fail_release {
             return Err(MigrationError::Pending);
@@ -488,7 +552,7 @@ impl World for Fake {
             Effect::Capture => {
                 self.captures += 1;
                 if let Some(error) = self.capture_failure.take() {
-                    return Err(MigrationError::Client(error));
+                    return Err(MigrationError::from_capture(error));
                 }
                 Outcome::Capturing(17)
             }
@@ -953,7 +1017,7 @@ fn given_user_mappings_when_planning_should_check_file_access_coverage_and_targe
     for candidate in [
         user(0, "writer"),
         user(100_000, "writer"),
-        user(65_538, "writer"),
+        user(65_539, "writer"),
         user(1, "writer"),
         user(2, "original-root"),
         user(2, "ab"),
@@ -965,6 +1029,13 @@ fn given_user_mappings_when_planning_should_check_file_access_coverage_and_targe
             Err(MigrationError::InvalidProfile(_))
         ));
     }
+    let _first = settings
+        .users
+        .insert("source".into(), user(65_537, "original-root"));
+    let _valid = settings
+        .users
+        .insert("second".into(), user(65_538, "writer"));
+    assert!(settings.mapping().is_ok());
     let _second = settings.users.remove("second");
     for invalid in ["", "ab", "multiple\nlines", &"a".repeat(101)] {
         fs::write(&password_file, invalid).unwrap();
@@ -1216,4 +1287,112 @@ async fn given_a_fractional_verification_time_when_retiring_should_wait_for_the_
 fn given_a_whole_second_verification_when_replaying_should_cover_the_truncated_fraction() {
     let outcome = serde_json::from_str::<Outcome>(r#"{"Verified":123}"#).unwrap();
     assert_eq!(outcome, Outcome::Verified(Duration::new(123, 999_999_999)));
+}
+
+#[tokio::test]
+async fn given_an_unsettled_capture_when_aborting_should_only_reconcile_the_original_request() {
+    for refusal in [
+        IggyError::Unauthorized,
+        IggyError::ClusterOperationActive,
+        IggyError::TransientNotCommitted,
+    ] {
+        let directory = tempdir().unwrap();
+        let mut journal = accepted(directory.path());
+        let mut world = Fake {
+            capture_failure: Some(refusal),
+            ..Fake::default()
+        };
+        assert!(drive(&mut journal, &mut world, false).await.is_err());
+        let original = journal
+            .state()
+            .open_plan()
+            .unwrap()
+            .outstanding_migration()
+            .unwrap()
+            .request;
+        for _ in 0..2 {
+            assert!(matches!(
+                drive(&mut journal, &mut world, true).await,
+                Err(MigrationError::Pending)
+            ));
+            assert_eq!(world.captures, 1);
+            let plan = journal.state().open_plan().unwrap();
+            assert!(plan.cancel_requested);
+            assert_eq!(plan.outstanding_migration().unwrap().request, original);
+        }
+        world.visible_capture = Some(original);
+        drive(&mut journal, &mut world, true).await.unwrap();
+        assert_eq!(world.captures, 1);
+        assert!(world.decision.is_some_and(|decision| !decision.grant));
+        assert_eq!(
+            journal.state().latest_plan().unwrap().terminal,
+            Some(Terminal::Cancelled)
+        );
+    }
+}
+
+#[test]
+fn given_source_voter_keys_when_freezing_should_require_explicit_distinct_nonzero_keys() {
+    let directory = tempdir().unwrap();
+    let mut source = deployment(directory.path(), "source");
+    let file = directory.path().join("voter.key");
+    source.slots = vec![voter(1, &file)];
+    for invalid in [
+        "00".repeat(32),
+        "+1".repeat(32),
+        "ab".repeat(31),
+        format!("{}\u{a0}", "ab".repeat(32)),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        assert!(live::keys(&source).is_err());
+    }
+    fs::write(&file, format!("{}\n", "ab".repeat(32))).unwrap();
+    assert_eq!(
+        live::keys(&source).unwrap()[&NodeSlot(1)],
+        Digest::of(&[0xab; 32])
+    );
+    source.slots = vec![voter(1, Path::new("voter.key"))];
+    source.slots[0].working_directory = Some(directory.path().to_owned());
+    assert!(matches!(
+        live::keys(&source),
+        Err(MigrationError::Key {
+            reason: "expected an absolute key path",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn given_conflicting_environment_files_when_checking_migration_should_compare_the_running_settings()
+{
+    let directory = tempdir().unwrap();
+    let mut slot = voter(1, directory.path());
+    slot.data_directory = directory.path().to_owned();
+    slot.working_directory = Some(directory.path().to_owned());
+    let runtime = directory.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(
+        directory.path().join(".env"),
+        "IGGY_ENCRYPTION_ENABLED=true\nIGGY_PARTITION_VALIDATE_CHECKSUM=false\n",
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("current_config.toml"),
+        "[partition]\nvalidate_checksum=true",
+    )
+    .unwrap();
+    slot.environment.extend([
+        ("IGGY_ENCRYPTION_ENABLED".into(), "false".into()),
+        ("IGGY_PARTITION_VALIDATE_CHECKSUM".into(), "true".into()),
+    ]);
+    check_configuration(&slot, live::Side::Source).unwrap();
+    fs::write(
+        runtime.join("current_config.toml"),
+        "[partition]\nvalidate_checksum=false",
+    )
+    .unwrap();
+    assert!(matches!(
+        check_configuration(&slot, live::Side::Source),
+        Err(MigrationError::ChecksumValidation(1))
+    ));
 }

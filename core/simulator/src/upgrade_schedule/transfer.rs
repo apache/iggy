@@ -21,21 +21,24 @@ use consensus::{MetadataHandle, PartitionsHandle};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::options::WireOptions;
 use iggy_binary_protocol::requests::cluster::{
-    ManageClusterRequest, WireClusterAction, WireImportCatalog, WireImportStep, WireImportStream,
-    WireImportTopic, WireMigrationDecision,
+    ManageClusterRequest, ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog,
+    WireImportStep, WireImportStream, WireImportTopic, WireMigrationDecision,
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
-use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WireName};
+use iggy_binary_protocol::{Command, Operation, WireDecode, WireEncode, WireIdentifier, WireName};
 use iggy_common::{ClusterMigrationDecision, MigrationAttestation};
 use iggy_common::{Durability, IggyError, MigrationOpening, PollingStrategy, TopicCreateOptions};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
 use metadata::stm::migration::{
-    AttestingNode, ExportPhase, FrozenGroup, ImportPhase, MigrationOperation,
+    AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MigrationDecision,
+    MigrationOperation,
 };
-use partitions::migration_import::{ImportedMessage, imported_messages};
+use partitions::migration_import::{
+    ImportFenceTarget, ImportedMessage, StoredOffsets, imported_messages,
+};
 use partitions::{PollingArgs, PollingConsumer};
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
@@ -51,11 +54,13 @@ use upgrade::migration::records::{
 };
 
 use super::{
-    COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation,
+    COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation, isolate,
     live_partition_primary, metadata_primary, step_until,
 };
 use crate::disk_incarnation;
 
+const CHALLENGE: [u8; 32] = [31; 32];
+const VOTER_KEYS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
 const MIGRATION: u128 = 0x5EED_0960;
 const OPENING_SEED: [u8; 32] = [37; 32];
 const MANIFEST: Digest = Digest([19; 32]);
@@ -96,6 +101,23 @@ fn given_independent_clusters_when_abort_wins_should_reject_a_delayed_grant() {
     world.assert_authority(true, false);
 }
 
+#[test]
+fn given_a_grant_prepared_without_a_quorum_when_the_view_changes_should_reconcile_the_original_request()
+ {
+    let mut world = Transfer::new(0x5EED_0964);
+    world.copy();
+    world.seal();
+    world.prepare();
+    world.decide_at(Winner::Grant, Election::BeforeQuorum);
+    world.open();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Election {
+    BeforeQuorum,
+    AfterCommit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Winner {
     Grant,
@@ -109,7 +131,7 @@ enum Delivery {
     Seal,
     Grant,
     Abort,
-    Attestation(MigrationAttestationResponse),
+    Attestation(u8, MigrationAttestationResponse),
     Open,
 }
 
@@ -124,6 +146,9 @@ struct Transfer {
     receipts: BTreeMap<u64, Digest>,
     target_progress: ChunkChain,
     proofs: BTreeMap<u8, MigrationAttestationResponse>,
+    frozen: FrozenMetadata,
+    keys: [[u8; 32]; 3],
+    decision: Option<ClusterMigrationDecision>,
     archived_grant: Option<[u8; 32]>,
     opening_request: Option<ManageClusterRequest>,
     trace: Vec<String>,
@@ -158,6 +183,14 @@ impl Transfer {
         target.import_catalog(import);
         let chain = ChunkChain::resume(MANIFEST, KEY, MessageOffset(0), Vec::new());
         Self {
+            frozen: source
+                .operation(export)
+                .export()
+                .expect("export")
+                .metadata
+                .clone(),
+            keys: VOTER_KEYS,
+            decision: None,
             source,
             target,
             namespace,
@@ -245,9 +278,11 @@ impl Transfer {
     fn delay(&mut self) {
         for _ in 0..7 {
             self.target.sim.step();
+            self.check_exclusive_authority();
         }
         for _ in 0..2 {
             self.source.sim.step();
+            self.check_exclusive_authority();
         }
         self.trace.push("target +7, source +2".to_owned());
     }
@@ -319,7 +354,7 @@ impl Transfer {
                 operation_id: self.export,
                 decision: WireMigrationDecision::Abort,
             },
-            Delivery::Chunk(_) | Delivery::Attestation(_) | Delivery::Open => {
+            Delivery::Chunk(_) | Delivery::Attestation(..) | Delivery::Open => {
                 panic!("misdirected event")
             }
         };
@@ -396,11 +431,15 @@ impl Transfer {
                 }
                 true
             }
-            Delivery::Attestation(proof) => {
-                if self.source.attestation(self.export, proof.slot) != proof {
+            Delivery::Attestation(slot, proof) => {
+                if proof.slot != slot
+                    || !self.valid_proof(&proof)
+                    || self.proofs.contains_key(&proof.slot)
+                {
                     return false;
                 }
-                self.proofs.insert(proof.slot, proof).is_none()
+                self.proofs.insert(proof.slot, proof);
+                true
             }
             Delivery::Open => self.deliver_open(lose_reply),
             Delivery::Receipt(..) | Delivery::Seal | Delivery::Grant | Delivery::Abort => {
@@ -418,6 +457,7 @@ impl Transfer {
             migration_id: MIGRATION.try_into().expect("migration"),
             generation: 1,
             source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            target_cluster: self.target.sim.cluster_uid().expect("target UID").into(),
             manifest: MANIFEST.0.into(),
             operation_id: self.import,
             target_root: self.target_progress.last_digest().0.into(),
@@ -464,6 +504,10 @@ impl Transfer {
     }
 
     fn prepare(&mut self) {
+        self.prepare_with_end(2);
+    }
+
+    fn prepare_with_end(&mut self, end: u64) {
         let request = self.target.request_id();
         self.target
             .manage(
@@ -480,14 +524,11 @@ impl Transfer {
             .expect("prepared target");
         let reply = self.target.submit_import(MigrationImportStep::Fence {
             operation_id: self.import,
-            next_offset: 2,
+            next_offset: end,
         });
         assert!(
-            matches!(
-                reply,
-                MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
-                    | MigrationImportReply::End { next_offset: 2 }
-            ),
+            reply == MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
+                || reply == MigrationImportReply::End { next_offset: end },
             "{reply:?}"
         );
         let ready = (0..SETTLE_STEPS).any(|_| {
@@ -501,9 +542,56 @@ impl Transfer {
             "missing fence receipts: {:?}",
             self.target.operation(self.import)
         );
+        self.assert_fences(end);
         self.to_target.push_back(Delivery::Open);
         assert!(!self.deliver_target(false), "no decision");
         self.assert_authority(false, false);
+    }
+
+    fn assert_fences(&self, end: u64) {
+        let operation = self.target.operation(self.import);
+        let group = operation
+            .import()
+            .expect("import")
+            .groups
+            .values()
+            .next()
+            .expect("frozen group");
+        let seal = group.seal.expect("fence identity");
+        assert_eq!(seal.end_offset, end);
+        for node in 0..NODES {
+            let disk = self.target.reopen_disk(node, self.namespace, seal.op);
+            let shard = self.target.sim.replicas[usize::from(node)].partition_shard(self.namespace);
+            let partition = shard
+                .plane
+                .partitions()
+                .peek_by_ns(&self.namespace)
+                .expect("target copy");
+            let expected = ImportFenceTarget {
+                operation_id: self.import,
+                namespace: self.namespace.inner(),
+                incarnation: partition.created_revision(),
+                configuration_epoch: partition.consensus().configuration_epoch(),
+                next_offset: end,
+            };
+            assert!(
+                disk.matches_fence(seal.op, seal.checksum, expected),
+                "voter {node} lacks the committed fence"
+            );
+            assert!(!disk.matches_fence(
+                seal.op,
+                seal.checksum,
+                ImportFenceTarget {
+                    next_offset: end + 1,
+                    ..expected
+                }
+            ));
+            assert!(!disk.matches_fence(seal.op + 1, seal.checksum, expected));
+            let record = partition.durable_import_fence().expect("live fence");
+            assert_eq!(record.target, expected);
+            assert_eq!((record.op, record.checksum), (seal.op, seal.checksum));
+            assert_eq!(partition.migration_end_offset(), end);
+        }
     }
 
     fn grant_action(&self) -> WireClusterAction {
@@ -521,7 +609,7 @@ impl Transfer {
         }
     }
 
-    fn grant_across_view_change(&mut self) -> u8 {
+    fn grant_across_view_change(&mut self, election: Election) -> u8 {
         let request = ManageClusterRequest {
             request_id: self.source.request_id(),
             expected_revision: self.source.streams().cluster_revision(),
@@ -541,17 +629,33 @@ impl Transfer {
                 .replace(|packet| packet.message.header().command == Command::Reply)
                 .is_none()
         );
+        if election == Election::BeforeQuorum {
+            isolate(&mut self.source.sim, primary, true);
+        }
         self.source
             .sim
             .submit_request(client, primary, message.into_generic());
-        self.source.await_export(self.export, ExportPhase::Granted);
+        let digest = match election {
+            Election::BeforeQuorum => {
+                self.await_undecided_grant(primary, &request);
+                isolate(&mut self.source.sim, primary, false);
+                None
+            }
+            Election::AfterCommit => {
+                self.source.await_export(self.export, ExportPhase::Granted);
+                Some(
+                    self.source
+                        .operation(self.export)
+                        .decision_digest()
+                        .expect("committed grant"),
+                )
+            }
+        };
         self.check_exclusive_authority();
-        let digest = self
-            .source
-            .operation(self.export)
-            .decision_digest()
-            .expect("committed grant");
         let lost = self.source.change_view();
+        assert_eq!(lost, primary);
+        self.assert_authority(false, false);
+        assert_eq!(self.target.read_messages(), self.source.read_messages());
         *self.source.sim.network.link_drop_packet_fn(link.0, link.1) = None;
         let retry = self
             .source
@@ -560,22 +664,66 @@ impl Transfer {
         self.source
             .metadata_write("replay lost grant", &retry)
             .expect("the same grant succeeds in the new view");
-        assert_eq!(
-            self.source.operation(self.export).decision_digest(),
-            Some(digest)
-        );
-        self.check_exclusive_authority();
+        self.source.await_export(self.export, ExportPhase::Granted);
+        let committed = self.source.operation(self.export);
+        let decision = committed.export().expect("export").decision.expect("grant");
+        assert_eq!(decision.request.request_id, request.request_id);
+        if let Some(digest) = digest {
+            assert_eq!(committed.decision_digest(), Some(digest));
+        }
+        self.assert_authority(false, false);
         lost
     }
 
+    fn await_undecided_grant(&mut self, primary: u8, request: &ManageClusterRequest) {
+        let index = usize::from(primary);
+        let prepared = (0..SETTLE_STEPS)
+            .find_map(|_| {
+                self.source.sim.step();
+                self.check_exclusive_authority();
+                let journal = &self.source.sim.replicas[index].metadata_journal;
+                let header = journal.last_header()?;
+                if header.operation != Operation::ManageClusterResolved {
+                    return None;
+                }
+                let entry = journal.entry_sync(header.op)?;
+                let resolved = ManageClusterResolvedRequest::decode_from(entry.body()).ok()?;
+                (&resolved.request == request).then_some(header)
+            })
+            .expect("the isolated primary prepared the exact grant");
+        for (node, voter) in self.source.sim.replicas.iter().enumerate() {
+            let consensus = self.source.sim.metadata_consensus(node).expect("voter");
+            assert!(consensus.commit_min() < prepared.op);
+            if node != index {
+                assert!(voter.metadata_journal.entry_sync(prepared.op).is_none());
+            }
+        }
+        self.trace.push(format!(
+            "grant prepared at op {} in view {} on voter {primary}",
+            prepared.op, prepared.view
+        ));
+        assert_eq!(self.source.export_phase(self.export), ExportPhase::Sealed);
+        assert!(
+            self.source
+                .operation(self.export)
+                .decision_digest()
+                .is_none()
+        );
+        self.assert_authority(false, false);
+    }
+
     fn decide(&mut self, winner: Winner) {
+        self.decide_at(winner, Election::AfterCommit);
+    }
+
+    fn decide_at(&mut self, winner: Winner, election: Election) {
         let (first, second, expected) = match winner {
             Winner::Grant => (Delivery::Grant, Delivery::Abort, ExportPhase::Granted),
             Winner::Abort => (Delivery::Abort, Delivery::Grant, ExportPhase::Aborted),
         };
         self.to_source.extend([second, first.clone()]);
         let lost = if winner == Winner::Grant {
-            self.grant_across_view_change()
+            self.grant_across_view_change(election)
         } else {
             self.to_source.push_back(first);
             assert!(self.deliver_source(), "first decision, {:?}", self.trace);
@@ -586,16 +734,17 @@ impl Transfer {
         assert!(!self.deliver_source(), "the decision is immutable");
         assert!(!self.deliver_source(), "the losing decision is refused");
         assert_eq!(self.source.export_phase(self.export), expected);
+        self.freeze_decision(winner);
         for slot in (0..NODES).filter(|slot| *slot != lost) {
             let proof = self.source.attestation(self.export, slot);
-            self.to_target.push_back(Delivery::Attestation(proof));
+            self.to_target.push_back(Delivery::Attestation(slot, proof));
         }
         let duplicate = self.to_target.back().expect("second attestation").clone();
-        let Delivery::Attestation(mut stale) = duplicate.clone() else {
+        let Delivery::Attestation(slot, mut stale) = duplicate.clone() else {
             panic!("no attestation")
         };
         stale.challenge[0] ^= 1;
-        self.to_target.push_back(Delivery::Attestation(stale));
+        self.to_target.push_back(Delivery::Attestation(slot, stale));
         assert!(
             !self.deliver_target(false),
             "a stale challenge cannot count"
@@ -639,18 +788,66 @@ impl Transfer {
         }
     }
 
-    fn certificate(&self, winner: Winner, proofs: &[MigrationAttestationResponse; 2]) -> bool {
+    fn freeze_decision(&mut self, winner: Winner) {
+        let operation = self.source.operation(self.export);
+        assert_eq!(operation.migration_id, MIGRATION);
+        assert_eq!(operation.operation_id, self.export);
+        assert_eq!(operation.generation, 1);
+        assert_eq!(Some(operation.peer_cluster), self.target.sim.cluster_uid());
+        let export = operation.export().expect("source");
+        assert_eq!(export.metadata, self.frozen);
+        let committed = export.decision.expect("committed decision");
+        let expected = match winner {
+            Winner::Grant => MigrationDecision::Grant {
+                evidence: MANIFEST.0,
+                final_manifest: operation.final_manifest().expect("sealed source"),
+                target_root: self.target_progress.last_digest().0,
+            },
+            Winner::Abort => MigrationDecision::Abort,
+        };
+        assert_eq!(committed.decision, expected);
         let decision = ClusterMigrationDecision {
             grant: winner == Winner::Grant,
-            op: proofs[0].decision_op,
-            checksum: proofs[0].decision_checksum,
-            digest: self
-                .source
-                .operation(self.export)
-                .decision_digest()
-                .expect("decision")
-                .into(),
+            op: committed.op,
+            checksum: committed.checksum,
+            digest: operation.decision_digest().expect("decision").into(),
         };
+        assert_eq!(*self.decision.get_or_insert(decision), decision);
+    }
+
+    fn valid_proof(&self, proof: &MigrationAttestationResponse) -> bool {
+        let Some(decision) = self.decision else {
+            return false;
+        };
+        let Some(key) = self.keys.get(usize::from(proof.slot)) else {
+            return false;
+        };
+        self.frozen
+            .voters
+            .iter()
+            .any(|voter| voter.slot == proof.slot && u128::from(voter.disk) == proof.disk)
+            && proof.operation_id == self.export
+            && proof.boot != 0
+            && proof.configuration_epoch == self.frozen.configuration_epoch
+            && proof.challenge == CHALLENGE
+            && proof.decision_op == decision.op
+            && proof.decision_checksum == decision.checksum
+            && proof.decision_digest == *decision.digest.as_bytes()
+            && blake3::keyed_hash(key, &proof.signed_bytes()) == proof.mac
+    }
+
+    fn certificate(&self, winner: Winner, proofs: &[MigrationAttestationResponse; 2]) -> bool {
+        let Some(decision) = self.decision else {
+            return false;
+        };
+        if decision.grant != (winner == Winner::Grant)
+            || !proofs.iter().all(|proof| self.valid_proof(proof))
+            || proofs[0].slot == proofs[1].slot
+            || proofs[0].disk == proofs[1].disk
+            || self.keys[usize::from(proofs[0].slot)] == self.keys[usize::from(proofs[1].slot)]
+        {
+            return false;
+        }
         let step = |step, effect, outcome| MigrationStepState {
             intent: MigrationIntent {
                 generation: PlanGeneration(1),
@@ -701,6 +898,7 @@ impl Transfer {
             migration_id: MIGRATION.try_into().expect("migration"),
             generation: 1,
             source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            target_cluster: self.target.sim.cluster_uid().expect("target UID").into(),
             manifest: MANIFEST.0.into(),
             operation_id: self.import,
             target_root: self.target_progress.last_digest().0.into(),
@@ -731,6 +929,7 @@ impl Transfer {
         let messages = self.source.read_messages();
         for node in 0..NODES {
             self.source.sim.replica_kill(node);
+            self.check_exclusive_authority();
         }
         self.to_target.push_back(Delivery::Open);
         assert!(!self.deliver_target(true), "lost open reply");
@@ -739,6 +938,7 @@ impl Transfer {
             .expect("target opened");
         for node in 0..NODES {
             self.source.sim.replica_restart(node);
+            self.check_exclusive_authority();
         }
         self.source.await_export(self.export, ExportPhase::Granted);
         self.assert_authority(false, true);
@@ -997,10 +1197,12 @@ impl Cluster {
             .mux_stm
             .streams()
             .read(|state| {
-                state
-                    .cluster
-                    .migration
-                    .attest(operation_id, node, [31; 32], &[slot + 1; 32])
+                state.cluster.migration.attest(
+                    operation_id,
+                    node,
+                    CHALLENGE,
+                    &VOTER_KEYS[usize::from(slot)],
+                )
             })
             .expect("a committed decision")
     }
@@ -1187,4 +1389,152 @@ fn given_a_replaced_voter_disk_when_restarting_during_readiness_should_withhold_
             .read(
                 |state| state.cluster.activation.level() == TARGET_RELEASE_LEVEL
             ))));
+}
+
+#[test]
+fn given_archived_voter_proofs_when_a_boot_changes_should_verify_without_contacting_the_source() {
+    let mut world = Transfer::new(0x5EED_0963);
+    world.copy();
+    world.seal();
+    world.prepare();
+    world.to_source.push_back(Delivery::Grant);
+    assert!(world.deliver_source());
+    world
+        .source
+        .await_export(world.export, ExportPhase::Granted);
+    world.freeze_decision(Winner::Grant);
+    let primary = metadata_primary(&world.source.sim).expect("current primary");
+    let pair =
+        [primary, (primary + 1) % NODES].map(|slot| world.source.attestation(world.export, slot));
+    assert_eq!(world.source.change_view(), primary);
+    assert_ne!(
+        world.source.attestation(world.export, primary).boot,
+        pair[0].boot
+    );
+    for node in 0..NODES {
+        world.source.sim.replica_kill(node);
+    }
+    world
+        .to_target
+        .push_back(Delivery::Attestation(pair[1].slot, pair[0]));
+    assert!(
+        !world.deliver_target(false),
+        "unsolicited reply from another voter"
+    );
+    for proof in pair {
+        world
+            .to_target
+            .push_back(Delivery::Attestation(proof.slot, proof));
+        assert!(world.deliver_target(false), "delayed authentic reply");
+    }
+    assert!(world.certificate(Winner::Grant, &pair));
+    assert!(world.certificate(Winner::Grant, &[pair[1], pair[0]]));
+    let mut forged = pair;
+    forged[0].mac[0] ^= 1;
+    assert!(!world.certificate(Winner::Grant, &forged));
+    assert!(!world.certificate(Winner::Abort, &pair));
+    let mut same_key = pair;
+    let key = VOTER_KEYS[usize::from(pair[0].slot)];
+    world.keys[usize::from(pair[1].slot)] = key;
+    same_key[1].mac = *blake3::keyed_hash(&key, &same_key[1].signed_bytes()).as_bytes();
+    assert!(same_key.iter().all(|proof| world.valid_proof(proof)));
+    assert!(!world.certificate(Winner::Grant, &same_key));
+    world.keys = VOTER_KEYS;
+    for field in 0..10 {
+        let mut changed = pair;
+        let reply = &mut changed[0];
+        let key = &VOTER_KEYS[usize::from(reply.slot)];
+        match field {
+            0 => reply.slot = NODES,
+            1 => reply.disk = pair[1].disk,
+            2 => reply.operation_id += 1,
+            3 => reply.boot = 0,
+            4 => reply.configuration_epoch += 1,
+            5 => reply.decision_checksum ^= 1,
+            6 => reply.decision_op += 1,
+            7 => reply.decision_digest[0] ^= 1,
+            8 => reply.challenge[0] ^= 1,
+            _ => {}
+        }
+        let signer = if field == 9 {
+            &VOTER_KEYS[usize::from(pair[1].slot)]
+        } else {
+            key
+        };
+        reply.mac = *blake3::keyed_hash(signer, &reply.signed_bytes()).as_bytes();
+        assert!(!world.certificate(Winner::Grant, &changed), "field {field}");
+    }
+}
+
+#[test]
+fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_each_offset_and_fence()
+ {
+    let mut world = Transfer::new(0x5EED_0968);
+    let offsets = StoredOffsets {
+        consumers: vec![(1, 12)],
+        groups: vec![(2, 23)],
+        external_groups: vec![(3, 97)],
+    };
+    assert_eq!(
+        world
+            .target
+            .submit_import(MigrationImportStep::Offsets(offsets.clone())),
+        MigrationImportReply::Installed { stored: 3 }
+    );
+    world.seal();
+    world.prepare_with_end(41);
+    for node in 0..NODES {
+        world.target.sim.replica_crash(node);
+        world.check_exclusive_authority();
+    }
+    for node in 0..NODES {
+        world
+            .target
+            .sim
+            .replica_restart_losing_unsynced_messages(node);
+        world.check_exclusive_authority();
+    }
+    world
+        .target
+        .await_caught_up(&[], SETTLE_STEPS)
+        .expect("target recovers");
+    world.assert_authority(false, false);
+    world.assert_fences(41);
+    for node in 0..NODES {
+        let shard = world.target.sim.replicas[usize::from(node)].partition_shard(world.namespace);
+        let held = shard
+            .plane
+            .partitions()
+            .peek_by_ns(&world.namespace)
+            .expect("restarted target")
+            .stored_offsets();
+        assert_eq!(held, offsets, "target {node}");
+        assert_eq!(
+            world.target.read_messages_from(node),
+            Vec::<ImportedMessage>::new()
+        );
+    }
+}
+
+#[test]
+fn given_a_fixed_attestation_when_authenticating_should_match_the_keyed_blake3_vector() {
+    let proof = MigrationAttestationResponse {
+        operation_id: 9,
+        slot: 2,
+        disk: 3,
+        boot: 4,
+        decision_op: 5,
+        decision_checksum: 6,
+        configuration_epoch: 7,
+        decision_digest: [8; 32],
+        challenge: CHALLENGE,
+        mac: [
+            199, 2, 228, 221, 238, 131, 163, 85, 241, 210, 169, 188, 26, 173, 153, 22, 200, 45, 46,
+            96, 53, 152, 16, 135, 229, 158, 118, 193, 103, 156, 110, 2,
+        ],
+    };
+    assert_eq!(
+        *blake3::keyed_hash(&VOTER_KEYS[2], &proof.signed_bytes()).as_bytes(),
+        proof.mac
+    );
 }

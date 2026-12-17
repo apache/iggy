@@ -37,6 +37,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const POINTER: &str = "migration.guard";
 const DIRECTORY: &str = "migration";
@@ -75,6 +76,9 @@ pub enum MigrationError {
     /// The cluster refused a request.
     #[error(transparent)]
     Client(#[from] IggyError),
+    /// The source rejected the original begin request before capture.
+    #[error(transparent)]
+    CaptureRejected(IggyError),
     /// A local selector could not be verified.
     #[error(transparent)]
     Selection(#[from] SelectionError),
@@ -648,10 +652,7 @@ async fn begin(
             "the two clusters must have distinct identities and disks",
         ));
     }
-    let keys = live::keys(source)?
-        .into_iter()
-        .map(|(slot, key)| (slot, Digest::of(&key)))
-        .collect();
+    let keys = live::keys(source)?;
     let generation = next_generation(source, journal.state())?;
     let transfer = Transfer {
         id,
@@ -694,24 +695,35 @@ fn next_generation(source: &Deployment, state: &JournalState<Transfer>) -> Resul
 }
 
 fn create_signing_key(directory: &Path, id: MigrationId) -> Result<MigrationDigest> {
-    let mut seed = [0; 32];
-    getrandom::fill(&mut seed).map_err(io::Error::other)?;
+    let mut seed = Zeroizing::new([0; 32]);
+    getrandom::fill(seed.as_mut()).map_err(io::Error::other)?;
     let verification_key = MigrationOpening::verification_key(&seed)?;
     let mut file = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(directory.join(format!("{id}.key")))?;
-    file.write_all(&seed)?;
+    file.write_all(seed.as_ref())?;
     file.sync_all()?;
     File::open(directory)?.sync_all()?;
     Ok(verification_key)
 }
 
-pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<[u8; 32]> {
-    let seed = fs::read(directory.join(format!("{}.key", transfer.id)))?
-        .try_into()
-        .map_err(|_| MigrationError::Changed("the signing key has the wrong length"))?;
+pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<Zeroizing<[u8; 32]>> {
+    let path = directory.join(format!("{}.key", transfer.id));
+    let bytes = Zeroizing::new(fs::read(&path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            MigrationError::InputChanged(path)
+        } else {
+            MigrationError::Io(error)
+        }
+    })?);
+    let seed = Zeroizing::new(
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| MigrationError::Changed("the signing key has the wrong length"))?,
+    );
     if MigrationOpening::verification_key(&seed)? != transfer.verification_key {
         return Err(MigrationError::Changed(
             "the signing key does not match the registered verification key",
@@ -1008,6 +1020,10 @@ pub(super) async fn drive(
             if effect == MigrationEffect::SelectTarget && world.source_only() {
                 return Ok(());
             }
+            if effect == MigrationEffect::Grant {
+                // A durable grant intent rules out abort even if the opening key is lost.
+                drop(signing_key(journal.directory(), &plan.plan)?);
+            }
             let intent = MigrationIntent {
                 generation,
                 step: plan.next_migration_step(),
@@ -1018,31 +1034,24 @@ pub(super) async fn drive(
             intent
         };
         let recorded = journal.state().open_plan().ok_or(MigrationError::Missing)?;
-        let outcome = if recorded.cancel_requested
+        let outcome = if recorded.cancel_requested && intent.effect == MigrationEffect::Capture {
+            world.reconcile_capture(recorded, &intent).await?
+        } else if recorded.cancel_requested
             && intent.effect.is_disruptive()
-            && !matches!(
-                intent.effect,
-                MigrationEffect::Capture | MigrationEffect::Reserve
-            ) {
+            && intent.effect != MigrationEffect::Reserve
+        {
             MigrationOutcome::Withheld
         } else {
             match world.perform(recorded, &intent).await {
-                Err(
-                    error @ MigrationError::Client(
-                        IggyError::InvalidCommand
-                        | IggyError::ClusterHistoryFull
-                        | IggyError::InvalidReplicationFactor
-                        | IggyError::ClusterMigrationProducerState
-                        | IggyError::ClusterMigrationUnsupportedProfile
-                        | IggyError::ClusterOperationFinished,
-                    ),
-                ) if intent.effect == MigrationEffect::Capture => {
+                Err(MigrationError::CaptureRejected(error))
+                    if intent.effect == MigrationEffect::Capture =>
+                {
                     let _sequence = journal.append(JournalEntry::MigrationFinished {
                         generation,
                         step: intent.step,
                         outcome: MigrationOutcome::NotStarted,
                     })?;
-                    return Err(error);
+                    return Err(MigrationError::Client(error));
                 }
                 other => other?,
             }
@@ -1052,6 +1061,24 @@ pub(super) async fn drive(
             step: intent.step,
             outcome,
         })?;
+    }
+}
+
+impl MigrationError {
+    pub(super) const fn from_capture(error: IggyError) -> Self {
+        if matches!(
+            error,
+            IggyError::InvalidCommand
+                | IggyError::ClusterHistoryFull
+                | IggyError::InvalidReplicationFactor
+                | IggyError::ClusterMigrationProducerState
+                | IggyError::ClusterMigrationUnsupportedProfile
+                | IggyError::ClusterOperationFinished
+        ) {
+            Self::CaptureRejected(error)
+        } else {
+            Self::Client(error)
+        }
     }
 }
 

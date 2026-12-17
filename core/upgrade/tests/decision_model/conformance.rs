@@ -55,7 +55,7 @@ fn given_a_decision_trace_when_replaying_should_agree_on_grant_final_and_signer_
         assert!(proof(0).validate_certificate(&history).is_err());
         if decision == Decision::Grant {
             let mut abort = prefix;
-            abort.push(Action::RequestDecision {
+            abort.push(Action::DeliverCompetingDecision {
                 decision: Decision::Abort,
             });
             let applied = scripted(&spec, &abort);
@@ -197,4 +197,21 @@ fn proof(other: u8) -> Outcome {
         .expect("valid attestation")
     };
     Outcome::Certified(Box::new([attestation(0, 1), attestation(other, 2)]))
+}
+
+#[test]
+fn given_pending_or_proven_absent_capture_when_reconciling_should_not_start_another_capture_or_abort()
+ {
+    let mut history = Vec::new();
+    record(&mut history, Effect::Reserve, Outcome::Reserved);
+    record(&mut history, Effect::Capture, Outcome::NotStarted);
+    for outcome in [None, Some(Outcome::NotStarted), Some(Outcome::Capturing(1))] {
+        let captured = matches!(outcome, Some(Outcome::Capturing(_)));
+        history[1].outcome = outcome;
+        assert!(Effect::Capture.admit(&history).is_err());
+        assert_eq!(Effect::Abort.admit(&history).is_ok(), captured);
+        assert!(Effect::SelectSource.admit(&history).is_err());
+        assert!(Effect::SelectTarget.admit(&history).is_err());
+        assert!(Effect::Grant.admit(&history).is_err());
+    }
 }

@@ -31,7 +31,7 @@ use partitions::migration_import::{
     ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, import_batches,
     place_import,
 };
-use partitions::{IggyPartition, LinkedGap, linked_request_in};
+use partitions::{IggyPartition, LinkedAppendError, LinkedGap, linked_request_in};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::Duration;
@@ -206,6 +206,11 @@ where
                         IggyError::HistoryUnavailable,
                     ));
                 }
+                if !partition.migration_offsets_fit() {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::ClusterMigrationUnsupportedProfile,
+                    ));
+                }
                 return Started::Done(if matches!(step, MigrationImportStep::ReadOffsets) {
                     MigrationImportReply::Offsets(partition.stored_offsets())
                 } else {
@@ -275,21 +280,10 @@ where
         let Some(first) = messages.first() else {
             return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
         };
-        let next_offset = {
-            let partitions = self.plane.partitions();
-            let Some(partition) = partitions.get_by_ns(&namespace) else {
-                return Started::Done(MigrationImportReply::Rejected(
-                    IggyError::TransientNotAccepted,
-                ));
-            };
-            // Prepares of an earlier step still in flight: their result decides
-            // where this one goes.
-            if partition.linked_next_offset() != partition.offset_frontier() {
-                return Started::Done(MigrationImportReply::Rejected(
-                    IggyError::TransientNotAccepted,
-                ));
-            }
-            partition.linked_next_offset()
+        let Some(next_offset) = self.settled_import_offset(namespace) else {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::TransientNotAccepted,
+            ));
         };
         let gap = match place_import(first.offset, next_offset) {
             Ok(ImportPlacement::Append(gap)) => gap,
@@ -335,17 +329,25 @@ where
             let Ok(request) =
                 linked_request_in(namespace, created_revision, metadata_op, batch.buffer)
             else {
+                if proposed.is_empty() {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::InvalidCommand,
+                    ));
+                }
                 break;
             };
             let (sender, reply) = consensus::oneshot_channel();
             let batch_gap = if start == 0 { gap } else { LinkedGap::Refuse };
-            if self
+            if let Err(error) = self
                 .plane
                 .partitions()
                 .on_linked_request_with_reply(request, batch_gap, Some(sender))
                 .await
-                .is_err()
             {
+                if proposed.is_empty() {
+                    drop(batches);
+                    return Started::Done(linked_refusal(error, messages));
+                }
                 break;
             }
             start += count as usize;
@@ -385,6 +387,13 @@ where
             Some(Ok(message)) => Err(IggyError::from_code(message.header().status)),
             Some(Err(_)) => Err(IggyError::TransientNotCommitted),
         }
+    }
+
+    fn settled_import_offset(&self, namespace: IggyNamespace) -> Option<u64> {
+        let partitions = self.plane.partitions();
+        let partition = partitions.get_by_ns(&namespace)?;
+        let offset = partition.linked_next_offset();
+        (offset == partition.offset_frontier()).then_some(offset)
     }
 
     async fn propose_offsets(&self, namespace: IggyNamespace, offsets: &StoredOffsets) -> Started {
@@ -458,6 +467,27 @@ where
     }
 }
 
+fn linked_refusal(
+    error: LinkedAppendError,
+    messages: Vec<ImportedMessage>,
+) -> MigrationImportReply {
+    match error {
+        LinkedAppendError::NotLinked => {
+            MigrationImportReply::Rejected(IggyError::ClusterRequestMismatch)
+        }
+        LinkedAppendError::NotLinkedBatch => {
+            MigrationImportReply::Rejected(IggyError::InvalidCommand)
+        }
+        LinkedAppendError::RepeatsOffsets { next_offset, .. } => MigrationImportReply::Resent {
+            next_offset,
+            messages,
+        },
+        LinkedAppendError::SkipsOffsets { .. } => {
+            MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
+        }
+    }
+}
+
 /// The answer to proposed prepares, from the leading ones that committed.
 async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportReply {
     let mut progress = None;
@@ -493,6 +523,39 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_linked_admission_refusal_when_importing_should_preserve_the_recovery_action() {
+        for (error, expected) in [
+            (
+                LinkedAppendError::NotLinked,
+                IggyError::ClusterRequestMismatch,
+            ),
+            (LinkedAppendError::NotLinkedBatch, IggyError::InvalidCommand),
+            (
+                LinkedAppendError::SkipsOffsets {
+                    base_offset: 4,
+                    next_offset: 3,
+                },
+                IggyError::TransientNotAccepted,
+            ),
+        ] {
+            assert_eq!(
+                linked_refusal(error, Vec::new()),
+                MigrationImportReply::Rejected(expected)
+            );
+        }
+        assert!(matches!(
+            linked_refusal(
+                LinkedAppendError::RepeatsOffsets {
+                    base_offset: 2,
+                    next_offset: 4
+                },
+                Vec::new()
+            ),
+            MigrationImportReply::Resent { next_offset: 4, .. }
+        ));
+    }
 
     #[compio::test]
     async fn given_a_lost_prepare_reply_when_importing_should_report_an_uncertain_commit() {

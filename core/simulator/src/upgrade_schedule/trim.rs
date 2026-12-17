@@ -52,9 +52,12 @@ fn given_a_trimmed_partition_when_every_voter_restarts_should_resume_above_the_t
     let namespace = cluster.namespaces[0];
     cluster.trim_prefix(namespace);
     cluster.force_checkpoint();
+    let committed = cluster.committed_positions();
     for node in 0..NODES {
         Fault::PowerLoss.stop(&mut cluster.sim, node);
     }
+    cluster.assert_committed_disks(&committed);
+    cluster.assert_persisted_quorum();
     for node in 0..NODES {
         Fault::restart(&mut cluster.sim, node);
     }
@@ -110,6 +113,7 @@ impl Cluster {
             .get_mut(&namespace)
             .expect("three acknowledged sends")
             .drain(..2);
+        self.ledger.trimmed_before.insert(namespace, 2);
         self.trace(format!("trimmed {namespace:?} through offset 1"));
         self.check_trim(namespace);
     }

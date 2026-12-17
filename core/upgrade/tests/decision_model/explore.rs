@@ -42,7 +42,7 @@ pub enum Situation {
     SourceResumed,
     /// A destination opened and acknowledged its first write.
     DestinationServed,
-    /// A second attempt into the reclaimed destination started after Abort.
+    /// A second attempt into a reprovisioned destination started after Abort.
     RetryReserved,
     /// A second attempt out of the opened destination started after Grant.
     OutboundReserved,
@@ -138,6 +138,20 @@ struct Graph {
     offsets: Vec<usize>,
 }
 
+impl Graph {
+    fn new(root: Rc<World>, flags: u8) -> Self {
+        Self {
+            worlds: vec![root],
+            parents: vec![(ROOT, 0)],
+            depth: vec![0],
+            flags: vec![flags],
+            edges: Vec::new(),
+            faults: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+}
+
 /// Reverse adjacency of one edge subset.
 struct Reverse {
     offsets: Vec<usize>,
@@ -176,29 +190,27 @@ impl<'a> Explorer<'a> {
     pub fn run(&self) -> Report {
         let spec = self.model.spec;
         let root = Rc::new(self.root);
-        let mut graph = Graph {
-            worlds: vec![Rc::clone(&root)],
-            parents: vec![(ROOT, 0)],
-            depth: vec![0],
-            flags: vec![self.classify(&self.root, &mut None, &mut None, 0)],
-            edges: Vec::new(),
-            faults: Vec::new(),
-            offsets: vec![0],
-        };
+        let mut history_violation: Option<(Violation, u32)> = None;
+        let mut promise_violation: Option<(Violation, u32)> = None;
+        let root_flags = self.classify(&root, &mut history_violation, &mut promise_violation, 0);
+        let mut graph = Graph::new(Rc::clone(&root), root_flags);
         let mut seen: StateMap<Rc<World>, u32> = StateMap::default();
         seen.insert(root, 0);
         let mut reached: BTreeMap<Situation, usize> = BTreeMap::new();
         let mut missing: BTreeMap<Prerequisite, usize> = BTreeMap::new();
-        let mut history_violation: Option<(Violation, u32)> = None;
-        let mut promise_violation: Option<(Violation, u32)> = None;
-        let mut incomplete = false;
+        let mut incomplete = self.stopped(history_violation.is_some(), promise_violation.is_some());
         let mut expanded = 0usize;
         let mut cursor = 0;
         while let Some(world) = graph.worlds.get(cursor) {
             let current_index = cursor;
             cursor += 1;
             let current = u32::try_from(current_index).expect("state index fits");
-            self.note_situations(world, current, &mut reached);
+            Self::note_situations(
+                world,
+                current_index,
+                graph.flags[current_index],
+                &mut reached,
+            );
             if graph.flags[current_index] & FINISHED == 0 {
                 *missing.entry(self.model.missing(world)).or_default() += 1;
             }
@@ -284,10 +296,10 @@ impl<'a> Explorer<'a> {
         id: u32,
     ) -> u8 {
         let mut flags = 0;
-        if self.model.succeeded(world) {
+        let found = self.model.violations(world);
+        if found.is_empty() && self.model.succeeded(world) {
             flags |= FINISHED;
         }
-        let found = self.model.violations(world);
         if found.iter().any(|violation| self.halts_at(violation)) {
             flags |= VIOLATING;
         }
@@ -394,15 +406,20 @@ impl<'a> Explorer<'a> {
         (actions, world)
     }
 
-    fn note_situations(&self, world: &World, state: u32, reached: &mut BTreeMap<Situation, usize>) {
+    fn note_situations(
+        world: &World,
+        state: usize,
+        flags: u8,
+        reached: &mut BTreeMap<Situation, usize>,
+    ) {
         for situation in Situation::iter() {
-            if !reached.contains_key(&situation) && self.situation_holds(world, situation) {
-                reached.insert(situation, state as usize);
+            if !reached.contains_key(&situation) && Self::situation_holds(world, situation, flags) {
+                reached.insert(situation, state);
             }
         }
     }
 
-    fn situation_holds(&self, world: &World, situation: Situation) -> bool {
+    fn situation_holds(world: &World, situation: Situation, flags: u8) -> bool {
         let voters = &world.metadata.voters;
         let slot = world.slot();
         match situation {
@@ -467,7 +484,7 @@ impl<'a> Explorer<'a> {
                     && !world.object.source_reference
                     && world.object.destination_reference
             }
-            Situation::Finished => self.model.succeeded(world),
+            Situation::Finished => flags & FINISHED != 0,
         }
     }
 

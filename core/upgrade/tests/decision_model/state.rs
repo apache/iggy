@@ -124,7 +124,7 @@ pub enum Stage {
     Prepared,
     Accepted,
     Opened,
-    Aborted,
+    Reprovisioned,
 }
 
 /// Destination metadata for its current attempt.

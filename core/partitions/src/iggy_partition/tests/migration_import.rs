@@ -22,6 +22,7 @@ use crate::inspection::{builtin_state_machines, recovered_import_end};
 use crate::migration_import::{ImportFenceTarget, StoredOffsets};
 use crate::partition_storage::clamp_consumer_offsets;
 use crate::{LinkedAppendError, LinkedGap};
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
 use iggy_common::PollingStrategy;
 
 #[compio::test]
@@ -316,6 +317,27 @@ async fn given_a_partition_without_an_import_when_the_import_stores_an_offset_sh
         );
     }
     assert_eq!(partition.stored_offsets(), StoredOffsets::default());
+}
+
+#[compio::test]
+async fn given_offset_growth_during_capture_when_sealing_should_refuse_each_oversized_table() {
+    let partition = test_partition();
+    let limit = u32::try_from(MAX_IMPORT_OFFSETS).unwrap();
+    for kind in [
+        ConsumerKind::Consumer,
+        ConsumerKind::ConsumerGroup,
+        ConsumerKind::ExternalGroup,
+    ] {
+        let offsets = &partition.durable_consumer_offsets;
+        offsets.clear();
+        for id in 0..limit {
+            let _created = offsets.record_explicit(kind, id, 7, 7);
+        }
+        assert!(partition.migration_offsets_fit());
+        assert!(offsets.record_explicit(kind, limit, 8, 8));
+        assert!(!partition.migration_offsets_fit(), "{kind:?}");
+        assert_eq!(offsets.count(kind), MAX_IMPORT_OFFSETS + 1);
+    }
 }
 
 fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyPartition<B> {

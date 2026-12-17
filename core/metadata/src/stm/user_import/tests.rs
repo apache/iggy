@@ -381,3 +381,113 @@ fn given_non_root_users_when_starting_an_import_should_leave_the_destination_ope
     );
     assert!(streams.read(|state| state.cluster.migration.is_empty()));
 }
+
+#[test]
+fn given_two_fresh_users_when_importing_together_should_match_sequential_vacancy_checks() {
+    let gap = u32::try_from(MAX_IMPORT_SLOT_GAP).unwrap();
+    for first in [gap, gap + 1, gap + 2] {
+        let together = users();
+        let split = users();
+        let step = [
+            imported(first, "auditor", "hash", UserStatus::Active, None),
+            imported(
+                first + 1,
+                "operator",
+                "hash",
+                UserStatus::Inactive,
+                Some(reader()),
+            ),
+        ];
+        let reply = import(&together, &step);
+        let first_reply = import(&split, &step[..1]);
+        assert_eq!(reply.code, first_reply.code, "first id {first}");
+        if first <= gap + 1 {
+            assert_eq!(reply.code, 0);
+            assert_eq!(reply.changes.len(), 2);
+            assert_eq!(import(&together, &step).changes.len(), 0);
+            assert_eq!(import(&split, &step).changes.len(), 1);
+            assert_eq!(split.read(|inner| inner.items.len()), 3);
+            assert_eq!(split.read(|inner| inner.items.vacant_key()), 1);
+        } else {
+            assert_eq!(reply.code, u32::from(ManageClusterResult::InvalidCommand));
+            assert_eq!(together.read(|inner| inner.items.len()), 1);
+        }
+    }
+}
+
+#[test]
+fn given_sparse_or_duplicate_users_when_importing_should_refuse_the_whole_batch() {
+    let gap = u32::try_from(MAX_IMPORT_SLOT_GAP).unwrap();
+    let users = users();
+    let lower = imported(1, "auditor", "hash", UserStatus::Active, None);
+    for other in [
+        imported(gap + 3, "operator", "hash", UserStatus::Active, None),
+        imported(1, "operator", "hash", UserStatus::Active, None),
+        imported(2, "auditor", "hash", UserStatus::Active, None),
+    ] {
+        let reply = import(&users, &[lower.clone(), other]);
+        assert_eq!(reply.code, u32::from(ManageClusterResult::InvalidCommand));
+        assert_eq!(users.read(|inner| inner.items.len()), 1);
+    }
+    let higher = imported(gap + 1, "operator", "hash", UserStatus::Active, None);
+    assert_eq!(import(&users, std::slice::from_ref(&higher)).code, 0);
+    assert_eq!(import(&users, &[lower, higher]).changes.len(), 1);
+    let far = imported(gap + 4, "finance", "hash", UserStatus::Active, None);
+    assert_eq!(
+        import(&users, &[far]).code,
+        u32::from(ManageClusterResult::InvalidCommand)
+    );
+}
+
+#[test]
+fn given_changed_user_options_when_beginning_export_should_refuse_before_capture() {
+    let streams = Streams::default();
+    let body = ManageClusterResolvedRequest {
+        static_roster: 0b111,
+        request: ManageClusterRequest {
+            request_id: 1,
+            expected_revision: 0,
+            action: WireClusterAction::BeginMigration {
+                migration_id: 1,
+                generation: 1,
+                target_cluster: 2,
+            },
+        },
+    }
+    .to_bytes();
+    let request = prepare(
+        Operation::ManageClusterResolved,
+        DEFAULT_ROOT_USER_ID,
+        &body,
+    );
+    assert!(apply_user_import(&request, &users(), &streams).is_none());
+    for status in [UserStatus::Active, UserStatus::Inactive] {
+        let mut inner = UsersInner::new();
+        let mut user = imported(0, "source", "hash", status, None).user;
+        user.options = TopicCreateOptions {
+            replication_factor: Some(3),
+            ..TopicCreateOptions::default()
+        }
+        .to_wire()
+        .unwrap();
+        assert_eq!(
+            StateHandler::apply(&user, &mut inner, IggyTimestamp::from(1_000)).code,
+            0
+        );
+        assert!(
+            inner
+                .items
+                .iter()
+                .any(|(_, stored)| !stored.options.is_empty())
+        );
+        let users = Users::from(inner);
+        let result = apply_user_import(&request, &users, &streams)
+            .expect("the exporter cannot transfer the stored options")
+            .expect("refusal");
+        assert_eq!(
+            result.code,
+            u32::from(ManageClusterResult::MigrationUnsupportedProfile)
+        );
+        assert!(streams.read(|state| state.cluster.migration.is_empty()));
+    }
+}

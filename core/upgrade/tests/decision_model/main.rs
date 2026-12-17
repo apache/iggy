@@ -1042,3 +1042,139 @@ fn given_an_import_admitted_before_a_write_when_sealing_should_require_another_c
     assert_eq!(world.group(1, 0).progress, 0);
     assert_ne!(world.group(1, 0).content, world.cut(1, 0));
 }
+
+#[test]
+fn given_violations_in_the_root_when_exploring_should_report_both_zero_step_witnesses() {
+    let mut spec = Spec::reference("invalid root");
+    spec.bounds.states_max = 0;
+    for stop in [Stop::Never, Stop::AtHistoryViolation, Stop::AtAnyViolation] {
+        for (history, promise) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut root = World::initial(&spec);
+            root.ledger.breach = history.then_some(Violation::ConflictingDecisions);
+            root.ledger.promise = promise.then_some(Violation::SignedWithoutApplying { voter: 0 });
+            let report = Explorer::from_root(&spec, &root, stop).run();
+            assert_eq!(
+                report
+                    .history_violation
+                    .as_ref()
+                    .map(|(violation, trace)| (*violation, trace.len())),
+                root.ledger.breach.map(|violation| (violation, 0))
+            );
+            assert_eq!(
+                report
+                    .promise_violation
+                    .as_ref()
+                    .map(|(violation, trace)| (*violation, trace.len())),
+                root.ledger.promise.map(|violation| (violation, 0))
+            );
+            assert_eq!(
+                report
+                    .render()
+                    .lines()
+                    .filter(|line| line.contains("violation:") && line.ends_with("after 0 steps"))
+                    .count(),
+                usize::from(history) + usize::from(promise)
+            );
+            let stopped = match stop {
+                Stop::AtAnyViolation => history || promise,
+                Stop::AtHistoryViolation => history,
+                Stop::Never => false,
+            };
+            assert_eq!(report.liveness, !stopped);
+            assert!(report.incomplete || report.pruned == 1);
+            assert_eq!(report.states, 1);
+            assert_eq!(report.transitions, 0);
+        }
+    }
+}
+
+#[test]
+fn given_a_certified_abort_when_the_destination_is_down_should_finish_without_reclaiming_staging() {
+    let mut spec = Spec::reference("isolated abandoned import");
+    spec.dispatch = true;
+    spec.bounds.coordinator_crashes = 1;
+    let decision = Decision::Abort;
+    let mut trace = decision_with_one_signature(decision);
+    let prepare = PREPARED.len() - 1;
+    trace.splice(prepare..prepare, [Action::CrashTarget, Action::StartTarget]);
+    spec.bounds.target_crashes = 2;
+    trace.push(Action::CrashTarget);
+    let model = Model { spec: &spec };
+    let pending = scripted(&spec, &trace);
+    assert!(
+        model
+            .apply(&pending, Action::SelectSource, &mut false)
+            .is_none()
+    );
+    assert!(
+        model
+            .apply(&pending, Action::Cancel { group: 0 }, &mut false)
+            .is_none()
+    );
+    trace.extend([
+        Action::CollectSignature { voter: 1, decision },
+        Action::Archive { decision },
+        Action::CrashCoordinator,
+        Action::TakeOver,
+        Action::Cancel { group: 0 },
+        Action::Cancel { group: 1 },
+        Action::SelectSource,
+        Action::Resume { group: 0 },
+        Action::Resume { group: 1 },
+        Action::Write { deployment: 0 },
+    ]);
+    let finished = scripted(&spec, &trace);
+    assert!(model.succeeded(&finished));
+    assert_eq!(finished.target(1), pending.target(1));
+    assert_eq!(finished.groups[1], pending.groups[1]);
+    let report = Explorer::from_root(&spec, &finished, Stop::Never).run();
+    assert_eq!(report.finish_trace, Some(Vec::new()));
+    assert_safe(&report);
+    let mut invalid = finished;
+    invalid.ledger.breach = Some(Violation::ConflictingDecisions);
+    invalid.ledger.promise = Some(Violation::CertificateBelowQuorum { distinct: 1 });
+    for stop in [Stop::Never, Stop::AtHistoryViolation, Stop::AtAnyViolation] {
+        let bad = Explorer::from_root(&spec, &invalid, stop).run();
+        assert_history(&bad, 0, |violation| {
+            *violation == Violation::ConflictingDecisions
+        });
+        assert_promise(&bad, 0, |violation| {
+            matches!(violation, Violation::CertificateBelowQuorum { distinct: 1 })
+        });
+        assert_eq!(bad.incomplete, stop != Stop::Never);
+        assert_eq!(bad.finish_trace, None);
+        assert_eq!(bad.finished, 0);
+        assert!(!bad.reached(Situation::Finished));
+    }
+    let mut stale = pending;
+    stale.coordinator.archive = Some(decision);
+    stale.record.generation += 1;
+    stale.coordinator.cancelled = [true; 2];
+    assert!(
+        model
+            .apply(&stale, Action::SelectSource, &mut false)
+            .is_none()
+    );
+}
+
+#[test]
+fn given_a_grant_intent_when_resuming_should_never_dispatch_an_operator_abort() {
+    let spec = Spec::reference("durable grant intent");
+    let mut trace = PREPARED.to_vec();
+    trace.push(Action::RequestDecision {
+        decision: Decision::Grant,
+    });
+    let pending = scripted(&spec, &trace);
+    let model = Model { spec: &spec };
+    assert!(
+        model
+            .apply(
+                &pending,
+                Action::RequestDecision {
+                    decision: Decision::Abort
+                },
+                &mut false
+            )
+            .is_none()
+    );
+}

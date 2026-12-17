@@ -37,6 +37,20 @@ fn given_a_configured_slot_when_starting_should_prove_the_process_and_stop_it_gr
         .start(NodeSlot(1), Path::new(SLEEP), expected)
         .expect("start");
     let occupants = supervisor.occupants(NodeSlot(1)).expect("occupants");
+    let launch = supervisor.launch(NodeSlot(1)).unwrap();
+    verify_inherited_lease(launch, &started).unwrap();
+    for stale in [
+        ProcessIdentity {
+            start: StartTicks(started.start.0 + 1),
+            ..started
+        },
+        ProcessIdentity {
+            kernel_boot: KernelBoot(0),
+            ..started
+        },
+    ] {
+        assert!(verify_inherited_lease(launch, &stale).is_err());
+    }
     let report = supervisor
         .stop(&started, Duration::from_secs(10))
         .expect("stop");
@@ -688,4 +702,16 @@ async fn given_a_changed_executable_or_environment_when_verifying_a_stop_should_
             ..
         })
     ));
+}
+
+#[test]
+fn given_proc_comm_when_checking_inaccessible_holders_should_match_exact_kernel_bytes() {
+    let standard = Path::new("/usr/bin/iggy-server");
+    assert!(!server_name(b"iggy\n", standard));
+    assert!(!server_name(b"iggy-server \n", standard));
+    assert!(server_name(b"iggy-server\n", standard));
+    let long = Path::new("12345678901234海");
+    let bytes = long.as_os_str().as_encoded_bytes();
+    assert!(server_name(&bytes[..15], long));
+    assert!(!server_name(&bytes[..14], long));
 }

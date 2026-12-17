@@ -68,7 +68,7 @@ pub enum Prerequisite {
     SourceNotSelected,
     TargetNotSelected,
     ResumeMissing,
-    StagingNotReclaimed,
+    ExternalReprovisioning,
     ProofNotAccepted,
     OpeningMissing,
     GroupNotOpened,
@@ -228,6 +228,11 @@ impl Model<'_> {
     #[must_use]
     pub fn missing(&self, world: &World) -> Prerequisite {
         if attempt_complete(world) {
+            if world.record.selection == Selection::Source
+                && world.target(world.destination()).stage != Stage::Reprovisioned
+            {
+                return Prerequisite::ExternalReprovisioning;
+            }
             return Prerequisite::NextAttemptNotReserved;
         }
         if !world.coordinator.up {
@@ -304,9 +309,11 @@ impl Model<'_> {
                     Prerequisite::TargetNotPrepared
                 }
             }
-            Stage::Idle | Stage::Prepared | Stage::Accepted | Stage::Opened | Stage::Aborted => {
-                Prerequisite::DecisionNotRequested
-            }
+            Stage::Idle
+            | Stage::Prepared
+            | Stage::Accepted
+            | Stage::Opened
+            | Stage::Reprovisioned => Prerequisite::DecisionNotRequested,
         }
     }
 }
@@ -315,8 +322,6 @@ fn missing_after_abort(world: &World) -> Prerequisite {
     let source = world.source();
     if (0..GROUPS).any(|group| world.group(source, group).phase != Phase::Serving) {
         Prerequisite::ResumeMissing
-    } else if world.target(world.destination()).stage != Stage::Aborted {
-        Prerequisite::StagingNotReclaimed
     } else {
         Prerequisite::WriteMissing
     }
@@ -328,7 +333,7 @@ fn missing_after_grant(world: &World) -> Prerequisite {
     match world.target(destination).stage {
         Stage::Prepared => return Prerequisite::ProofNotAccepted,
         Stage::Accepted => return Prerequisite::OpeningMissing,
-        Stage::Idle | Stage::Importing | Stage::Closed | Stage::Opened | Stage::Aborted => {}
+        Stage::Idle | Stage::Importing | Stage::Closed | Stage::Opened | Stage::Reprovisioned => {}
     }
     if (0..GROUPS).any(|group| world.group(destination, group).phase != Phase::Serving) {
         Prerequisite::GroupNotOpened

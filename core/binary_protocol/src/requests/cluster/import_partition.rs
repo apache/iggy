@@ -616,7 +616,9 @@ mod tests {
 
     #[test]
     fn given_the_configured_offset_ceiling_when_reading_all_tables_should_fit_the_reply() {
-        let full: Vec<_> = (0..262_144)
+        const { assert!(13 + 3 * MAX_IMPORT_OFFSETS * OFFSET_SIZE < crate::MAX_RECORD_REPLY_SIZE) }
+        let count = if cfg!(miri) { 4 } else { MAX_IMPORT_OFFSETS };
+        let full: Vec<_> = (0..u32::try_from(count).unwrap())
             .map(|id| WireStoredOffset {
                 id,
                 offset: u64::from(id),
@@ -627,6 +629,7 @@ mod tests {
             groups: full.clone(),
             external_groups: full,
         });
+        assert_eq!(reply.encoded_size(), 13 + 3 * count * OFFSET_SIZE);
         assert!(reply.encoded_size() < crate::MAX_RECORD_REPLY_SIZE);
         assert_eq!(
             ImportPartitionResponse::decode_from(&reply.to_bytes()),
@@ -725,6 +728,52 @@ mod tests {
                 assert!(ImportPartitionRequest::decode_from(&input.to_bytes()).is_err());
                 let reply = ImportPartitionResponse::Offsets(table);
                 assert!(ImportPartitionResponse::decode_from(&reply.to_bytes()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn given_independent_offset_tables_when_decoding_should_enforce_each_limit() {
+        for index in 0..3 {
+            for count in [
+                MAX_IMPORT_OFFSETS - 1,
+                MAX_IMPORT_OFFSETS,
+                MAX_IMPORT_OFFSETS + 1,
+            ] {
+                let mut header = BytesMut::zeroed(index * 4);
+                header.put_u32_le(u32::try_from(count).unwrap());
+                let result = WireStoredOffsets::decode(&header, 0);
+                if count > MAX_IMPORT_OFFSETS {
+                    assert!(matches!(result, Err(WireError::Validation(_))));
+                } else {
+                    assert!(matches!(result, Err(WireError::UnexpectedEof { .. })));
+                }
+            }
+            let limit = if cfg!(miri) { 4 } else { MAX_IMPORT_OFFSETS };
+            for count in [0, limit - 1, limit, limit + 1] {
+                let mut offsets = WireStoredOffsets::default();
+                let table = [
+                    &mut offsets.consumers,
+                    &mut offsets.groups,
+                    &mut offsets.external_groups,
+                ];
+                *table[index] = (0..u32::try_from(count).unwrap())
+                    .map(|id| WireStoredOffset {
+                        id,
+                        offset: u64::from(id),
+                    })
+                    .collect();
+                let mut bytes = BytesMut::new();
+                offsets.encode(&mut bytes);
+                assert_eq!(bytes.len(), 12 + count * OFFSET_SIZE);
+                let decoded = WireStoredOffsets::decode(&bytes, 0);
+                if count > MAX_IMPORT_OFFSETS {
+                    assert!(matches!(decoded, Err(WireError::Validation(_))));
+                } else {
+                    assert_eq!(decoded, Ok((offsets, bytes.len())));
+                }
+                let end = index * 4 + 4 + count * OFFSET_SIZE;
+                assert!(WireStoredOffsets::decode(&bytes[..end - 1], 0).is_err());
             }
         }
     }

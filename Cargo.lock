@@ -10549,6 +10549,7 @@ dependencies = [
 name = "simulator"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "bytes",
  "clap",
@@ -12090,6 +12091,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "getrandom 0.4.4",
+ "hex",
  "iggy",
  "iggy_binary_protocol",
  "iggy_common",
@@ -12106,6 +12108,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

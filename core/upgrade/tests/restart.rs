@@ -24,11 +24,17 @@
     reason = "a test fails loudly on a missing binary or a broken assumption"
 )]
 
+use iggy::binary::BinaryTransport;
 use iggy::prelude::{
     Client, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage, MessageClient,
     Partitioning, StreamClient, StreamCreateOptions, StreamDetails, TcpClient, TcpClientConfig,
     TopicClient, TopicCreateOptions, TopicDetails, UserClient,
 };
+use iggy_binary_protocol::codes::GET_PARTITION_EPOCH_ROUTE_CODE;
+use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
+use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
+use iggy_binary_protocol::{WireDecode, WireEncode};
+use iggy_common::wire_conversions::identifier_to_wire;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -42,7 +48,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep};
 use upgrade::assessment::{
-    Assessment, AssessmentRequest, BlockerKind, ControlProof, Supervision, assess,
+    Assessment, AssessmentRequest, BlockerKind, ControlProof, SlotHealth, Supervision, assess,
 };
 use upgrade::catalog::{compiled_matrix, historical_identities};
 use upgrade::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
@@ -115,6 +121,7 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
             staging::verify_generation(&record.backup.slots[&slot].generation).expect("backup");
         assert_ne!(manifest.entries, Vec::new());
     }
+    verify_adoption(&cluster, &build, &selection, &report).await;
     let rehearsal = cluster.root.path().join("rehearsal");
     assert!(
         fs::read_dir(rehearsal.join(format!("g{}", generation.0)))
@@ -432,11 +439,71 @@ impl Cluster {
             .planned_slots(source, target)
             .expect("slots");
         let lifetime = self.lifetime().await;
-        let observation = controller
-            .executor_mut()
-            .observe(lifetime, &slots, source, target, &self.backup())
-            .await
-            .expect("observation");
+        let deadline = Instant::now() + BOOT_BUDGET;
+        let observation = loop {
+            let result = controller
+                .executor_mut()
+                .observe(lifetime, &slots, source, target, &self.backup())
+                .await;
+            if let Ok(ready) = result.as_ref()
+                && ready
+                    .slots
+                    .iter()
+                    .all(|slot| slot.health == SlotHealth::Ready)
+                && ready
+                    .groups
+                    .iter()
+                    .all(|group| group.voters == group.eligible)
+            {
+                break result.expect("checked observation");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for settled evidence: {result:?}"
+            );
+            sleep(POLL).await;
+        };
+        assert!(
+            observation.committed_groups.len() > 1,
+            "the running cluster has a partition"
+        );
+        let mut omitted = slots.clone();
+        let _dropped = omitted.remove(&NodeSlot(0));
+        assert!(
+            controller
+                .executor_mut()
+                .observe(lifetime, &omitted, source, target, &self.backup())
+                .await
+                .is_err(),
+            "an omitted voter must not disappear from the assessment"
+        );
+        let mut wrong_disk = slots.clone();
+        wrong_disk
+            .get_mut(&NodeSlot(1))
+            .expect("second slot")
+            .root
+            .disk
+            .0 ^= 1;
+        assert!(
+            controller
+                .executor_mut()
+                .observe(lifetime, &wrong_disk, source, target, &self.backup())
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .executor_mut()
+                .observe(
+                    ClusterLifetime(lifetime.0 ^ 1),
+                    &slots,
+                    source,
+                    target,
+                    &self.backup()
+                )
+                .await
+                .is_err()
+        );
         let inputs = AssessmentInputs {
             request: AssessmentRequest {
                 target: target.identity.key.clone(),
@@ -862,4 +929,151 @@ fn server_executable() -> PathBuf {
                 test_binary.display()
             )
         })
+}
+
+async fn verify_adoption(
+    cluster: &Cluster,
+    build: &PinnedBuild,
+    selected: &selection::Selection,
+    report: &RestartReport,
+) {
+    let mut executor = LocalRestartExecutor::new(cluster.settings()).expect("reopen supervisor");
+    let slot = NodeSlot(0);
+    assert_eq!(
+        executor
+            .occupants_for(slot, build, Some(selected))
+            .await
+            .expect("adopt"),
+        vec![report.verified.processes[&slot]]
+    );
+    let mut stale = selected.clone();
+    stale.epoch.0 += 1;
+    assert!(
+        executor
+            .occupants_for(slot, build, Some(&stale))
+            .await
+            .is_err()
+    );
+    let mut wrong = selected.clone();
+    wrong.slots.get_mut(&slot).expect("slot").root.disk.0 ^= 1;
+    assert!(
+        executor
+            .occupants_for(slot, build, Some(&wrong))
+            .await
+            .is_err()
+    );
+    let mut log = cluster.settings();
+    let unrelated = cluster.root.path().join("unrelated.log");
+    let _copied = fs::copy(&log.launches[0].log_file, &unrelated).expect("duplicate old evidence");
+    log.launches[0].log_file = unrelated;
+    let mut stale_log = LocalRestartExecutor::new(log).expect("log change");
+    assert!(
+        stale_log
+            .occupants_for(slot, build, Some(selected))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_split_primaries_when_sampling_multiple_pages_should_keep_both_histories_through_failover()
+ {
+    let build = reported(&server_executable());
+    let cluster = Cluster::start(&build, None);
+    write_round(&cluster, 0, "before").await;
+    let client = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: cluster.endpoints[0].tcp.clone(),
+        ..TcpClientConfig::default()
+    }))
+    .expect("client");
+    client.connect().await.expect("connect");
+    let _identity = client.login_user(ROOT, ROOT).await.expect("login");
+    let stream = Identifier::named(STREAM).expect("stream");
+    let name = "split-primaries";
+    let topic = Identifier::named(name).expect("topic");
+    let options = TopicCreateOptions {
+        partitions_count: Some(6),
+        replication_factor: Some(3),
+        message_expiry: Some(IggyExpiry::NeverExpire),
+        messages_required_to_save: Some(1),
+        ..TopicCreateOptions::default()
+    };
+    let _created = client
+        .create_topic(&stream, name, &options)
+        .await
+        .expect("create");
+    let mut primaries = BTreeMap::new();
+    let deadline = Instant::now() + BOOT_BUDGET;
+    loop {
+        primaries.clear();
+        for partition_id in 0..6 {
+            let request = GetPartitionRouteRequest {
+                stream_id: identifier_to_wire(&stream).expect("stream"),
+                topic_id: identifier_to_wire(&topic).expect("topic"),
+                partition_id,
+            };
+            let reply = client
+                .send_raw_with_response(GET_PARTITION_EPOCH_ROUTE_CODE, request.to_bytes())
+                .await
+                .expect("route");
+            let route = PartitionEpochRouteResponse::decode_from(&reply).expect("route");
+            let _found = primaries.insert(route.primary_replica, partition_id);
+        }
+        if primaries.len() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no split primary routes: {primaries:?}"
+        );
+        sleep(POLL).await;
+    }
+    let mut canaries = Vec::new();
+    for partition in primaries.values().copied().take(2) {
+        let mut messages: Vec<_> = (0..1002)
+            .map(|id| IggyMessage::from_str(&format!("{partition}-{id}")).expect("message"))
+            .collect();
+        let _sent = client
+            .send_messages(
+                &stream,
+                &topic,
+                &Partitioning::partition_id(partition),
+                &mut messages,
+            )
+            .await
+            .expect("send");
+        canaries.push(Canary {
+            stream: STREAM.to_owned(),
+            topic: name.to_owned(),
+            partition,
+        });
+    }
+    let mut executor = LocalRestartExecutor::new(cluster.settings()).expect("executor");
+    let before = executor.sample(&canaries).await.expect("all canaries");
+    assert_eq!(before.partitions.len(), 2);
+    for partition in &before.partitions {
+        assert_eq!(partition.entries.len(), 1002);
+        assert!(
+            partition
+                .entries
+                .iter()
+                .enumerate()
+                .all(|(index, entry)| usize::try_from(entry.offset) == Ok(index))
+        );
+    }
+    assert_ne!(before.partitions[0].entries, before.partitions[1].entries);
+    let primary = NodeSlot(*primaries.keys().next().expect("split primary"));
+    let process = executor.occupants(primary).await.expect("occupant")[0];
+    let _stopped = executor.stop(&process).await.expect("stop one primary");
+    let failover_deadline = Instant::now() + BOOT_BUDGET;
+    loop {
+        match executor.sample(&canaries).await {
+            Ok(after) => {
+                assert_eq!(after, before);
+                break;
+            }
+            Err(error) => assert!(Instant::now() < failover_deadline, "failover: {error}"),
+        }
+        sleep(POLL).await;
+    }
 }

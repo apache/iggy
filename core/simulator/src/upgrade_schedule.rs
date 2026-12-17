@@ -15,12 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use futures::executor::block_on;
-use partitions::PartitionPersistence;
 use server_common::send_messages::decode_prepare_slice;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use bytes::Bytes;
 use consensus::{
@@ -60,6 +57,7 @@ use crate::stale_prepare_commit_tests::{isolate, polled};
 use crate::workload::TransientRejection;
 use crate::{Simulator, setup_reply_is_transient};
 
+mod evidence;
 mod transfer;
 mod trim;
 
@@ -911,6 +909,7 @@ struct Counts {
 /// One acknowledged send: what it carried and where its receipt put it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Receipt {
+    op: u64,
     payload: String,
     offset: u64,
 }
@@ -923,6 +922,7 @@ type OffsetKey = (IggyNamespace, u8, u32);
 struct Ledger {
     /// Acknowledged sends per partition, in receipt offset order.
     sends: BTreeMap<IggyNamespace, Vec<Receipt>>,
+    trimmed_before: BTreeMap<IggyNamespace, u64>,
     /// The durability each partition's topic promises its sends.
     policies: BTreeMap<IggyNamespace, Durability>,
     /// Per partition, the first acknowledged send that no stable storage
@@ -930,6 +930,7 @@ struct Ledger {
     unsynced_from: BTreeMap<IggyNamespace, usize>,
     /// Every acknowledged explicit store per key, in acknowledgment order.
     stores: BTreeMap<OffsetKey, Vec<u64>>,
+    explicit_store_ops: BTreeMap<OffsetKey, u64>,
     /// The last request each partition answered, with its reply body.
     last_request: BTreeMap<IggyNamespace, (Message<RoutedRequestHeader>, Vec<u8>)>,
     /// The next sequence of each partition's producer, and its last batch.
@@ -1055,6 +1056,7 @@ impl Cluster {
 
         let interrupted = (seed == COORDINATED_SWEEP[0] && fault != Fault::ProcessTermination)
             .then(|| cluster.leave_backup_behind());
+        let committed = cluster.committed_positions();
         cluster.write_unsynced_tail(tail);
         if tail == MetadataTail::WrittenBack {
             let primary = metadata_primary(&cluster.sim).expect("tail primary");
@@ -1072,6 +1074,7 @@ impl Cluster {
             cluster.counts.metadata_entries_cut += replica.metadata_journal.entries_lost_to_power();
         }
         cluster.trace(format!("every voter stopped by {fault:?}"));
+        cluster.assert_committed_disks(&committed);
         if fault != Fault::ProcessTermination {
             cluster.assert_persisted_quorum();
         }
@@ -1106,31 +1109,30 @@ impl Cluster {
     fn persisted_copies(&self, namespace: IggyNamespace) -> u32 {
         let receipts = &self.ledger.sends[&namespace];
         let mut covered = 0;
-        for replica in &self.sim.replicas {
-            let incarnation = replica.partition_superblocks.borrow()[&namespace].0;
-            let group = namespace.inner();
-            let directory = PathBuf::from(format!(
-                "/partition-{group}-{incarnation}/prepares-{incarnation}"
-            ));
-            let (_, prepares) = block_on(PartitionPersistence::open_with_storage(
-                &directory,
-                group,
-                incarnation,
-                replica.partition_storage.fork(),
-            ))
-            .expect("reopen the crashed disk before adopting the retained log");
-            let mut expected = receipts.iter();
-            let mut matched = true;
-            for prepare in prepares
+        let floor = self
+            .ledger
+            .trimmed_before
+            .get(&namespace)
+            .copied()
+            .unwrap_or_default();
+        for node in 0..NODES {
+            let disk = self.reopen_disk(node, namespace, 0);
+            let mut expected = receipts
                 .iter()
-                .filter(|entry| entry.header().operation == Operation::SendMessages)
-            {
+                .filter(|receipt| receipt.op > disk.checkpoint);
+            let mut matched = true;
+            for prepare in disk.prepares.iter().filter(|entry| {
+                entry.header().op > disk.checkpoint
+                    && entry.header().operation == Operation::SendMessages
+            }) {
                 let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
                 for message in &batch {
-                    if let Some(receipt) = expected.next() {
+                    let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
+                    if offset >= floor
+                        && let Some(receipt) = expected.next()
+                    {
                         matched &= message.payload == receipt.payload.as_bytes()
-                            && batch.header.base_offset + u64::from(message.header.offset_delta)
-                                == receipt.offset;
+                            && offset == receipt.offset;
                     }
                 }
             }
@@ -1708,17 +1710,20 @@ impl Cluster {
         let down = self.down();
         self.await_caught_up(&down, SETTLE_STEPS)?;
         self.note_owners()?;
-        for node in (0..NODES).filter(|node| !down.contains(node)) {
-            self.check_streams(node)?;
-            self.check_sends(node)?;
-            self.check_offsets(node)?;
-            self.check_owners(node)?;
+        let live: Vec<_> = (0..NODES)
+            .filter(|node| !down.contains(node))
+            .map(|node| (node, self.held_streams(node)))
+            .collect();
+        for (node, _) in &live {
+            self.check_sends(*node)?;
+            self.check_offsets(*node)?;
+            self.check_owners(*node)?;
         }
-        Ok(())
+        self.ledger.check_streams(&live)
     }
 
-    fn check_streams(&mut self, node: u8) -> Result<(), Violation> {
-        let held: BTreeSet<String> = self.sim.replicas[usize::from(node)].shards[0]
+    fn held_streams(&self, node: u8) -> BTreeSet<String> {
+        self.sim.replicas[usize::from(node)].shards[0]
             .plane
             .metadata()
             .mux_stm
@@ -1729,28 +1734,7 @@ impl Cluster {
                     .iter()
                     .map(|(_, stream)| stream.name.to_string())
                     .collect()
-            });
-        if let Some(name) = self.ledger.streams.difference(&held).next() {
-            return Err(Violation::LostStream {
-                node,
-                name: name.clone(),
-            });
-        }
-        let committed: Vec<String> = held
-            .intersection(&self.ledger.maybe_streams)
-            .cloned()
-            .collect();
-        for name in committed {
-            self.ledger.maybe_streams.remove(&name);
-            self.ledger.streams.insert(name);
-        }
-        if let Some(name) = held.difference(&self.ledger.streams).next() {
-            return Err(Violation::UnaccountedStream {
-                node,
-                name: name.clone(),
-            });
-        }
-        Ok(())
+            })
     }
 
     /// Every acknowledged send is held once at its receipt offset. A send no
@@ -1871,7 +1855,11 @@ impl Cluster {
             .sends
             .entry(namespace)
             .or_default()
-            .push(Receipt { payload, offset });
+            .push(Receipt {
+                op: reply.header().op,
+                payload,
+                offset,
+            });
         self.ledger
             .last_request
             .insert(namespace, (request, reply.body().to_vec()));
@@ -1894,7 +1882,11 @@ impl Cluster {
             what: format!("producer batch {payload}"),
             code: reply.header().status,
         })?;
-        let receipt = Receipt { payload, offset };
+        let receipt = Receipt {
+            op: reply.header().op,
+            payload,
+            offset,
+        };
         self.ledger
             .sends
             .entry(namespace)
@@ -1951,6 +1943,9 @@ impl Cluster {
         let rewind = history.last().is_some_and(|last| offset < *last);
         if !(rewind && self.ledger.forget_rewinds) {
             history.push(offset);
+            self.ledger
+                .explicit_store_ops
+                .insert((namespace, kind, consumer), reply.header().op);
         }
         self.ledger
             .last_request
@@ -2607,6 +2602,7 @@ fn check_prefix(
 fn given_reordered_records_when_checking_receipts_should_reject_the_permutation() {
     let receipts: Vec<_> = (0..3)
         .map(|offset| Receipt {
+            op: offset + 1,
             offset,
             payload: offset.to_string(),
         })

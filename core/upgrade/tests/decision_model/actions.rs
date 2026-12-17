@@ -56,6 +56,9 @@ pub enum Action {
     RequestDecision {
         decision: Decision,
     },
+    DeliverCompetingDecision {
+        decision: Decision,
+    },
     Propose {
         voter: usize,
         decision: Decision,
@@ -109,7 +112,7 @@ pub enum Action {
     Resume {
         group: usize,
     },
-    ReclaimStaging,
+    ReprovisionExternally,
     SelectTarget,
     SendProof,
     Accept {
@@ -196,7 +199,14 @@ impl Model<'_> {
             Action::CrashTarget => self.crash_target(&mut next)?,
             Action::StartTarget => self.start_target(&mut next, bounded)?,
             Action::Prepare => self.prepare(&mut next)?,
-            Action::RequestDecision { decision } => request_decision(&mut next, decision)?,
+            Action::RequestDecision { decision } => {
+                require(!other_requested(&next, decision))?;
+                request_decision(&mut next, decision)?;
+            }
+            Action::DeliverCompetingDecision { decision } => {
+                require(other_requested(&next, decision))?;
+                request_decision(&mut next, decision)?;
+            }
             Action::Propose { voter, decision } => propose(&mut next, voter, decision)?,
             Action::Replicate {
                 voter,
@@ -233,7 +243,7 @@ impl Model<'_> {
             Action::Cancel { group } => self.cancel(&mut next, group)?,
             Action::SelectSource => self.select_source(&mut next)?,
             Action::Resume { group } => resume(&mut next, group)?,
-            Action::ReclaimStaging => self.reclaim_staging(&mut next)?,
+            Action::ReprovisionExternally => self.reprovision_externally(&mut next)?,
             Action::SelectTarget => select_target(&mut next)?,
             Action::SendProof => send_proof(&mut next)?,
             Action::Accept { generation } => self.accept(&mut next, generation)?,
@@ -665,6 +675,7 @@ impl Model<'_> {
         require(
             next.coordinator.up
                 && next.record.selection == Selection::Reserved
+                && next.record.generation == next.generation
                 && next
                     .coordinator
                     .cancelled
@@ -676,13 +687,18 @@ impl Model<'_> {
         Some(())
     }
 
-    fn reclaim_staging(&self, next: &mut World) -> Option<()> {
+    fn reprovision_externally(&self, next: &mut World) -> Option<()> {
         let generation = next.generation;
         let destination = next.destination();
         let stage = next.target(destination).stage;
         require(
             next.coordinator.up
                 && self.abort_evidence(next)
+                && ((!self.guarded(Guard::AbortNeedsProof) && next.coordinator.inferred_abort)
+                    || (next.generation < self.spec.generations
+                        && next.record.selection == Selection::Source
+                        && next.ledger.committed[next.slot()] == Some(Decision::Abort)
+                        && attempt_complete(next)))
                 && matches!(stage, Stage::Importing | Stage::Closed | Stage::Prepared),
         )?;
         for group in 0..GROUPS {
@@ -692,9 +708,9 @@ impl Model<'_> {
             staging.in_flight = None;
             staging.progress = 0;
             staging.floor = generation;
-            staging.disposition = Disposition::Aborted;
+            staging.disposition = Disposition::Undecided;
         }
-        next.target_mut(destination).stage = Stage::Aborted;
+        next.target_mut(destination).stage = Stage::Reprovisioned;
         if next.ledger.committed[next.slot()] == Some(Decision::Grant) {
             let _ = next
                 .ledger
@@ -737,7 +753,7 @@ impl Model<'_> {
                     next.group_mut(destination, group).content = cut;
                 }
             }
-            Stage::Idle | Stage::Importing | Stage::Closed | Stage::Aborted => return None,
+            Stage::Idle | Stage::Importing | Stage::Closed | Stage::Reprovisioned => return None,
         }
         Some(())
     }
@@ -870,8 +886,7 @@ impl Model<'_> {
         Some(())
     }
 
-    /// The next attempt follows the outcome of the first: a retry into the
-    /// reclaimed destination after Abort, an outbound move after Grant.
+    /// Retry after external reprovisioning on Abort or move out of the opened destination after Grant.
     fn reserve(&self, next: &mut World) -> Option<()> {
         require(
             next.generation < self.spec.generations
@@ -879,6 +894,7 @@ impl Model<'_> {
                 && attempt_complete(next),
         )?;
         let (source, destination) = if next.record.selection == Selection::Source {
+            require(next.target(next.destination()).stage == Stage::Reprovisioned)?;
             (ORIGINAL, FIRST_DESTINATION)
         } else {
             (FIRST_DESTINATION, SECOND_DESTINATION)
@@ -954,6 +970,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::StartTarget
         | Action::Prepare
         | Action::RequestDecision { .. }
+        | Action::DeliverCompetingDecision { .. }
         | Action::Propose { .. }
         | Action::SyncVoter { .. }
         | Action::Replicate { .. }
@@ -967,7 +984,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::Cancel { .. }
         | Action::SelectSource
         | Action::Resume { .. }
-        | Action::ReclaimStaging
+        | Action::ReprovisionExternally
         | Action::SelectTarget
         | Action::SendProof
         | Action::Accept { .. }
@@ -982,9 +999,8 @@ pub fn is_fault(world: &World, action: Action) -> bool {
     }
 }
 
-/// The attempt reached its terminal state: the source serves again after
-/// Abort with the destination staging reclaimed, or the destination serves
-/// after Grant with the source retired, even if clients have not written yet.
+/// After Abort the source serves writes with destination staging isolated.
+/// After Grant the destination serves with the source retired, even if clients have not written yet.
 #[must_use]
 pub fn attempt_complete(world: &World) -> bool {
     let source = world.source();
@@ -996,7 +1012,6 @@ pub fn attempt_complete(world: &World) -> bool {
     match world.record.selection {
         Selection::Source => {
             written == Some(source)
-                && world.target(destination).stage == Stage::Aborted
                 && (0..GROUPS).all(|group| world.group(source, group).phase == Phase::Serving)
         }
         Selection::Target => {
@@ -1047,7 +1062,7 @@ fn candidates(world: &World) -> Vec<Action> {
         Action::LateAbort,
         Action::ConcludeOnTimeout,
         Action::SelectSource,
-        Action::ReclaimStaging,
+        Action::ReprovisionExternally,
         Action::SelectTarget,
         Action::SendProof,
         Action::Open,
@@ -1086,7 +1101,11 @@ fn candidates(world: &World) -> Vec<Action> {
         actions.push(Action::Write { deployment });
     }
     for decision in Decision::iter() {
-        actions.push(Action::RequestDecision { decision });
+        actions.push(if other_requested(world, decision) {
+            Action::DeliverCompetingDecision { decision }
+        } else {
+            Action::RequestDecision { decision }
+        });
         actions.push(Action::Archive { decision });
     }
     voter_actions(world, &mut actions);
@@ -1199,6 +1218,16 @@ fn stop_target(next: &mut World) {
     for group in 0..GROUPS {
         next.group_mut(destination, group).in_flight = None;
     }
+}
+
+const fn other_requested(world: &World, decision: Decision) -> bool {
+    world.requested(
+        world.generation,
+        match decision {
+            Decision::Abort => Decision::Grant,
+            Decision::Grant => Decision::Abort,
+        },
+    )
 }
 
 fn request_decision(next: &mut World, decision: Decision) -> Option<()> {

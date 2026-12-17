@@ -1,7 +1,11 @@
 ---
-title: Upgrading from 0.9 to 0.10
-description: "Prepare a fresh data directory, matching clients and updated configuration for Apache Iggy 0.10.0."
+title: Upgrading Apache Iggy
+description: "Plan a server upgrade, inspect stopped replicas and protect the data you need for recovery."
 ---
+
+For an existing 0.10 cluster, start with [Release compatibility](#release-compatibility). To add, remove or replace a node within the same cluster, follow [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster). To move data to a different cluster, see [Move to an independent cluster](#move-to-an-independent-cluster).
+
+## Upgrade from 0.9 to 0.10
 
 Apache Iggy 0.10.0 changes the wire protocol, data directory format and public SDK APIs. Upgrade the server and clients together.
 
@@ -82,6 +86,10 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 
 ## Release compatibility
 
+Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker and snapshot formats. The highest activation level that a binary supports can differ from the level the cluster completed.
+
+A coordinated restart qualifies a specific source and target in that order. It does not establish that the builds can run together or that the old build can read new writes. Keep a backup of the whole cluster at one recovery point.
+
 Run the same server build on every node unless one stable release explicitly lists the other in its compiled compatibility table. The table currently lists no pairs. Edge builds can have the same version string and different replica wire revisions. An identity mismatch produces `incompatible_build`.
 
 The startup log entry `replica handshake identity` reports `release`, `client_protocol`, `replica_wire_revision`, `storage_format` and `compatible_releases`. The last field lists the other releases this build declares compatible.
@@ -150,6 +158,8 @@ Starting with server 0.10.1-edge.10 on replica wire revision 17, run `iggy-serve
 
 Preflight checks the copies assigned by the local committed metadata. It skips learner copies staged by an open move until they join the committed replica set. The last prepare can describe a new or moved copy without showing whether the cluster committed the change. Compare the reported unproven operations and possible uninspected namespaces with the inventory taken before the stop. A successful local scan does not establish that every voter can recover.
 
+Preflight leaves the stopped files unchanged. A partial write at the end of the log can be repairable. If a valid entry follows the damaged bytes, keep the files intact and investigate the corruption. Do not truncate the log yourself.
+
 `Repairable by boot` lists changes the node can make locally, such as removing a stale offset marker or clamping a consumer offset beyond the recovered end. `Awaiting history` names a copy that needs a peer. Confirm that another copy has trusted history before restarting. If every replica needs a donor, waiting for state transfer cannot recover the partition.
 
 A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root may be a link to another volume. Preflight accepts hard links between log files. It refuses symbolic links and special files inside partition directories.
@@ -216,7 +226,19 @@ Check the [storage preflight scope](#storage-preflight) for the target release.
 
 Revision 18 adds the replicated records that move a cluster's data to an independent cluster. These include new `ManageCluster` actions, cluster transitions, a partition seal command and the node-local `AttestMigration` read. It keeps the maximum client protocol at 0.12.6 and still accepts clients from 0.12.3. A client that negotiated an older protocol cannot read a migration operation.
 
+At activation level 1, `iggy-upgrade` supports a direct coordinated restart to 0.10.1-edge.11 on revision 18 from these revision 17 builds.
+
+| Source version on revision 17 | Maximum client protocol |
+| --- | --- |
+| 0.10.1-edge.4 | 0.12.5 |
+| 0.10.1-edge.10 | 0.12.5 |
+| 0.10.1-edge.11 | 0.12.6 |
+
+The direct restart from 0.10.1-edge.10 does not require the intermediate revision 17 build of 0.10.1-edge.11. Complete the restart before activating level 2 for migration.
+
 Revision 18 writes metadata snapshot format 27 once the cluster holds a migration record and keeps writing formats 25 and 26 until then. Revision 17 reads formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
+
+**Check existing development imports before restarting.** Earlier development builds signed `OpenImport` without the destination cluster UID. This build rejects those signatures during replay and refuses snapshots that contain them. If a destination already opened with an earlier signature, keep it on its original build. Never resume writes on a source that granted the export.
 
 Revisions 17 and 18 refuse each other's replica links. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together. Run `iggy-server --storage-preflight` from the revision 18 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 18 build and verify reads and writes before resuming traffic. `iggy-upgrade restart` runs these steps for a deployment it supervises, see [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
 
@@ -273,11 +295,15 @@ The supervisor checks visible working directories, executables and open files in
 | `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request and grace period before forced termination. Defaults to 60000 and 30000 ms. |
 | `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
 
+Before closing a maintenance window, the supervisor checks that the expected process returned on the assigned disk and caught up with metadata. A change of metadata primary requires a fresh observation. Before the roll finishes, every slot must report zero partitions waiting to load, recovering or holding an untrusted log. If the primary, membership or readiness changes during the final checks, let the cluster settle and run `resume` to repeat them.
+
 If another controller holds the journal, `cancel` leaves a request for the current plan generation. Check `status` to confirm cancellation. A later `resume` also reads the request if the original controller exited. When `assess --json` cannot record its digest because the journal is locked, it writes a warning to standard error.
+
+A cancellation stops new shutdown requests. A server that still answers can already be shutting down. If the journal records a pending stop, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
 
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 
-If the restarted process exits before the window closes, resume with the original disk available so the supervisor can start the selected executable again. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
 
 Use the cause and next action printed by `status` to decide how to recover.
 
@@ -303,7 +329,7 @@ A successful command exits with 0. A command failure returns 1, argument errors 
 | `stage --source <dir> --into <dir>` | Copies a stopped tree byte for byte into a new generation directory with a manifest. |
 | `select` | Reconciles every slot's selector with the journal. With `--check --slot N --executable <path>` it only answers whether a service manager may start that executable now. |
 | `restore --backup <dir>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the restored cutoff for each selected canary and a lower bound on observed losses. Unobserved writes can also be lost. |
-| `migrate --config <path>`, `migrate --abort` | Start a transfer to an independent destination or abort before dispatching a grant. Run both commands against the source deployment. |
+| `migrate --config <path>`, `migrate --abort` | Start a transfer to an independent destination or abort before recording a grant request. Run both commands against the source deployment. |
 | `retire` | Verify the destination after the recovery window, stop the source voters and archive their disks. |
 | `status [--json] [--json-version 2]` | Show the latest rolling, coordinated and migration plans. Plain `--json` returns the rolling or coordinated plan, both under their respective keys, or `null` if neither exists. Add `--json-version 2` for separate `rolling`, `coordinated` and `migration` fields with `null` for a missing plan. |
 | `resume`, `cancel` | Continue an unfinished plan or cancel a rolling or coordinated plan where that is still legal. Use `migrate --abort` for transfers. |
@@ -312,11 +338,15 @@ Pass `--json` to `assess` or `status` for machine-readable output. By default a 
 
 After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
 
-Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build with identical executable digests, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
+Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog permits rolling restarts only for the same build with identical executable digests. Check the exact release pair and activation level before planning a coordinated restart.
 
 ### Coordinated recovery
 
 Finish membership changes, pause clients and prevent reconnects before starting a coordinated restart. Keep them paused through verification. Downtime includes backup, rehearsal on the source and target, preflight and startup. Reserve room for the copies with `--reserve` and allow for per-slot growth with `--growth-allowance`, both in bytes.
+
+List every voter and learner in the deployment. Each slot needs one running process on the expected disk. Give the supervisor access to the full catalog, partition routes and statistics. The supervisor reads membership from the metadata primary and compares two inventories of the partitions. It asks the assigned replicas for each partition's route. If reports disagree about a partition or its primary, wait for the cluster to settle before retrying.
+
+For a declared historical build in the catalog through replica wire revision 16, the supervisor can use local disk and process identities if every member is a voter and all disk IDs are unbound. It logs a warning. A learner, a partially bound roster or a newer build requires bound disk IDs. Keep each original data directory on its assigned slot.
 
 Select each canary partition once. The serialized canary ledger is limited to 8 MiB. If it is larger, choose smaller partitions before restarting. A restore keeps the original cutoff even if a later sample exceeds this limit or a canary is no longer readable. The report explains why the number of discarded messages is unknown.
 
@@ -324,11 +354,17 @@ Rehearsal requires the target copies to serve the exact stopped history. On the 
 
 For `restart`, name a build that predates `--build-identity` with `--source-release <server version>/<wire revision>` or `--target-release <server version>/<wire revision>`. Use `--target-configuration` for a different configuration file on the target. Include every object-store root in the backup and specify a `--canary` for each partition to sample.
 
-The effective data path for both builds must resolve to the slot's `data_directory`. The supervisor checks `IGGY_PATH` first, then the configuration file's `path`, relative to the working directory. Rehearsal uses the same configuration file as the live launch, including a discovered `core/server/config.toml`. Both builds must log `server::boot` at `INFO` or more verbosely so the supervisor can verify the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order.
+The effective data path for both builds must resolve to the slot's `data_directory`. An explicit slot value takes precedence over the environment file. If the slot omits `IGGY_PATH`, the supervisor supplies `data_directory` before reading that file. Resolve relative paths from the slot's working directory.
 
-Rehearsal uses private loopback addresses. Before stopping any slot, the supervisor checks both builds for a static roster, HTTP without TLS, no geo peers and a backup for each filesystem store. It refuses stored formation records and unsupported object stores. The supervisor reads launch environment files before setting the private paths and ports. Supply explicit values for variables that use substitutions in those files.
+Rehearsal uses the same configuration file as the live launch, including a discovered `core/server/config.toml`. Both builds must log `server::boot` at `INFO` or more verbosely so the supervisor can verify the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order.
+
+Rehearsal runs copies on private loopback addresses with telemetry disabled. The live configuration stays unchanged. Both builds need a static roster, plain HTTP and TCP, no geo peers and a backup for each filesystem store. The supervisor refuses stored formation records and unsupported object stores.
+
+Use `IGGY_ENV_PATH` to select an environment file or let the supervisor discover `.env`. If a key appears twice in that file, the first value applies. Resolve substitutions before rehearsal. Declare `IGGY_CONFIG_PATH` in the slot if you use it.
 
 Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
+
+Keep other processes out of the replica directories and filesystem stores. Check the combined space for all copies on each filesystem. Count the reserve once per filesystem. A plan can run out of space if another process uses the space before the copy starts.
 
 Local copies preserve permissions, ownership, internal relative links and hard links. The supervisor refuses absolute symlinks and relative links that leave the tree, even if they point back to the original directory. Keep the staging plan with any interrupted copy. The supervisor refuses to clean up a temporary directory unless the plan identifies it. Reserve the full logical size of sparse files because the destination can allocate more blocks than the original.
 
@@ -338,7 +374,11 @@ Restore swaps directories by renaming them within the parent filesystem. A data 
 
 Disable automatic restarts and keep all slot paths unchanged until the restart or restore finishes. Use the same settings on resume. Once the supervisor records its first stop or directory swap intent, the restore can only resume. It cannot be cancelled even if no process was running at the start. The supervisor checks for new occupants before replacing a data directory.
 
-After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue a restart with `restart --resume` and a restore with `restore --resume`. Keep superseded directories until the restored cluster has been verified.
+After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue a restart with `restart --resume` and a restore with `restore --resume`. Keep superseded directories until you verify the restored cluster. If a different directory appears at a restore path, preserve both copies. Resolve the conflict before you resume. A matching installation can survive an interrupted rename.
+
+If you cancel a restart while a stop is pending, the supervisor waits for the original process to exit. It sends no new stop signal after cancellation. A confirmed exit allows recovery under the original selection. If the outcome stays uncertain, preserve the journal and resolve the pending stop before you resume.
+
+The supervisor checks the deployment before recording the first stop. If that check fails, you can cancel without stopping a voter. If the journal already shows a pending stop, cancellation waits for proof that the original process exited. A failed check after recovery cannot rule out an earlier shutdown request.
 
 A cancellation retains the backup directory. If no recovery record exists, inspect the reported generation directory after the plan ends and remove abandoned copies only after confirming the source is serving.
 
@@ -350,13 +390,19 @@ After a successful switch, update the deployment file and any service unit to na
 
 Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 18 at activation level 2 and use authenticated replica links between three voters. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
+Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
+
 The source can have local partitions with three replicas and persisted durability for both messages and consumer offsets. Set `enabled = false` under `[encryption]` on both deployments. The supervisor rejects server-side encryption, tiered storage, geo replication and topics with a finite size or message expiry. Keep retention disabled throughout the transfer so neither cluster can trim the copied prefix.
+
+Enable `partition.validate_checksum` on every source voter. Keep the saved launch settings consistent with the running configuration. The supervisor cannot transfer stored user options. If any account has them, the source refuses capture.
 
 Producer continuity is unsupported. Drain idempotent producers before starting. Existing producer state can prevent a seal. Stop connectors and gateways and arrange the client switch separately. Allow room for the entire retained history, new writes during the copy, the manifests and the journal.
 
-Give each source voter its own random 32-byte attestation key in a file containing 64 hexadecimal characters. Restrict access to the voter and supervisor. In that voter's `[[slots]]` table set `environment = { IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE = "/etc/iggy/voter-0.key" }`, using a different absolute path for each voter. Start the server with the same setting. It reads the key once at startup. Set `replica_auth = true` and `activation_level = 2` under `[cluster]` in both deployment files.
+Give each source voter its own nonzero, random 32-byte attestation key in a file containing 64 hexadecimal characters. Restrict access to the voter and supervisor. In that voter's `[[slots]]` table set `environment = { IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE = "/etc/iggy/voter-0.key" }`, using a different absolute path for each voter.
 
-Create a migration file with the destination deployment, the recovery window in seconds and one mapping per source username. Give each user a distinct nonzero ID and a unique target username of 3 to 50 bytes. Map the source root to a separate account and leave the destination bootstrap username free. Tokens and sessions do not move.
+Specify the absolute path in the slot even if the server reads it from TOML or an environment file. The server reads the key once at startup. Keep the original key files for recovery. Set `replica_auth = true` and `activation_level = 2` under `[cluster]` in both deployment files.
+
+Create a migration file with the destination deployment, the recovery window in seconds and one mapping per source username. Give each user a distinct nonzero ID and a unique target username of 3 to 50 bytes. Map the source root to a separate account and leave the destination bootstrap username free. Follow the [user ID and offset limits](/docs/sdk/cluster-membership#import-a-cluster). Tokens and sessions do not move.
 
 Give each target user a new password of 3 to 100 bytes in an owner-only file. Use one line with an optional trailing newline. The supervisor checks the user mappings and files before it accepts the plan.
 
@@ -375,6 +421,8 @@ Run `iggy-upgrade --deployment /etc/iggy-upgrade/source.toml migrate --config /e
 
 The supervisor reserves both deployments before capture. It creates a private signing key for this transfer in the migration journal directory and registers the public key when the destination closes. Restrict that directory to the supervisor and keep the key available for recovery.
 
+Before recording a grant request, the supervisor checks that the private key still matches the registered public key. If that check fails, restore the original key and run `resume`, or use `migrate --abort` while the journal still has no grant request.
+
 A crash while accepting a plan can leave a private `<migration-id>.key` file before the journal records the plan. Keep it until you have checked the journal. Removing a key for an accepted transfer can prevent the destination from opening.
 
 The source freezes catalog changes and continues to accept ordinary sends during the initial copy. If writes arrive faster than the copy can catch up, the supervisor leaves the source writable. The destination stays closed.
@@ -389,17 +437,31 @@ Once the journal records the final manifest, the supervisor can prepare and fenc
 
 Use `status` with the source deployment to inspect the journal. After an interruption use `resume` with that same deployment. A lost grant reply leaves the decision unknown. Resume reconciles the recorded request.
 
-Before dispatching a grant, `migrate --abort` requests an abort and waits for the source to unseal. Abort uses the source deployment and its journal even if the destination is unavailable. A verified abort releases the deployment reservations. Keep the abandoned destination isolated and reprovision it empty before another transfer.
+### Recover an interrupted transfer
+
+Use the source deployment and its journal for recovery. Keep the destination isolated while the decision is unknown. A timeout, a missing operation or an authorization error cannot prove that capture never started.
+
+| Last known state | Action |
+| --- | --- |
+| Capture request pending | Use `migrate --abort` to look up the original request without starting a new export. If the result stays uncertain, preserve both reservations and restore access to the source. |
+| Capture, copy or seal in progress | Use `resume` to continue. To stop before the journal records the grant request, use `migrate --abort`. The destination can be offline. |
+| Abort committed | Wait for the source to unseal. The supervisor needs two verified voter replies to select the source. Keep the abandoned destination isolated and provision an empty destination before another attempt. |
+| Grant request recorded or grant committed | Use `resume` to reconcile the original request and finish the transfer. The supervisor refuses an abort from this point. |
+| Destination opened | Wait for verification before directing clients to the destination. Never return writes to the source. |
+
+The supervisor releases both reservations after it proves that capture never started or verifies the abort. There is no destination abort.
 
 A restore is refused on both sides while the reservation is unresolved. Use `migrate --abort` for a migration and `cancel` for a rolling upgrade. While a transfer is open, `select --check` can admit a voter on its original disk for recovery. The selector checks still apply.
 
 After a grant the source stays sealed, including after retirement. Its guard blocks rolling upgrades, coordinated restarts, selection, restore and another migration.
 
-The supervisor verifies matching attestations from two distinct source voters and records the certificate before selecting and opening the destination. The destination accepts only a signed opening for its migration ID, generation, source, manifest, operation, prepared root, partition ends and verified grant digest.
+For a grant, the supervisor verifies two source voters' replies with their distinct keys and archives the certificate before selecting the destination. It signs the opening with Ed25519. The signature covers both cluster UIDs, the migration ID, generation, manifest, destination operation, prepared root, partition ends and verified grant digest.
 
-If the certificate is missing, recover two source voters with their original disks and attestation keys. A lost key or an invalid reply on the third voter does not prevent verification. An archived certificate permits forward recovery without the source. Never start a restored source after a grant.
+If the certificate is missing, recover two source voters with their original disks and attestation keys. A lost key or an invalid reply on the third voter does not prevent verification. An archived certificate permits forward recovery without the source. If the destination still needs to open, you also need the original private signing key. A replacement key cannot sign for that import. Never start a restored source after a grant.
 
 Once `status` shows the verified destination, reconnect clients there and check the cluster identity, group assignments and next offsets. The verified destination records its own release and can be supervised independently of the source journal.
+
+### Retire the source
 
 Keep the source through the recovery window. Run `retire` with the source deployment after that window. The destination can change its voter set or replace disks. Keep the destination endpoints current so the supervisor can check its cluster identity, opened operation, target root and grant evidence. Retire the source before retiring its destination in a chain of transfers.
 

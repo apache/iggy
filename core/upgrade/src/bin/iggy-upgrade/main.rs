@@ -362,6 +362,7 @@ impl CommandError {
             | MigrationError::Transfer(_)
             | MigrationError::Record(_)
             | MigrationError::Client(_)
+            | MigrationError::CaptureRejected(_)
             | MigrationError::Selection(_)
             | MigrationError::Supervisor(_)
             | MigrationError::Io(_)

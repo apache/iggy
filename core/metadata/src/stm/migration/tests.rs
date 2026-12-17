@@ -46,6 +46,7 @@ mod import_phases;
 const MIGRATION_ID: u128 = 0x11;
 const SIGNING_SEED: [u8; 32] = [13; 32];
 const TARGET_CLUSTER: u128 = 0x33;
+const LOCAL_CLUSTER: u128 = 0x44;
 const SEAL_CHECKSUM: u128 = 0x5ea1;
 const PREPARE_HEADER_SIZE: usize = size_of::<PrepareHeader>();
 const CHALLENGE: MigrationDigest = [9; MIGRATION_DIGEST_SIZE];
@@ -387,7 +388,8 @@ fn given_partial_seal_receipts_when_recovering_should_count_each_group_once() {
     }
     assert_eq!(phase(&inner, export), ExportPhase::Sealing);
     let snapshot = rmp_serde::to_vec(&inner.cluster.migration).expect("snapshot");
-    let restored = rmp_serde::from_slice::<MigrationState>(&snapshot).expect("restore");
+    let mut restored = rmp_serde::from_slice::<MigrationState>(&snapshot).expect("restore");
+    restored.local_cluster = Some(LOCAL_CLUSTER);
     assert_eq!(restored, inner.cluster.migration);
     inner.cluster.migration = restored;
     op = seal_every_group(&mut inner, export, op);
@@ -713,7 +715,8 @@ fn given_migration_state_when_snapshotting_should_stamp_format_27_and_round_trip
     assert_eq!(begin(&mut inner, 1, 1, op), op);
     let expected = inner.cluster.migration.clone();
     let streams: Streams = inner.into();
-    let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
     assert_eq!(
         snapshot.snapshot().version,
         MIGRATION_SNAPSHOT_FORMAT_VERSION
@@ -876,6 +879,7 @@ fn activated() -> (StreamsInner, u64) {
 }
 
 fn persisted(mut inner: StreamsInner) -> StreamsInner {
+    inner.cluster.migration.local_cluster = Some(LOCAL_CLUSTER);
     let topic = &mut inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0];
     topic.resolved.runtime.durability = Durability::Persisted;
     topic.resolved.runtime.consumer_offset_durability = Durability::Persisted;
@@ -902,6 +906,7 @@ fn opening(operation_id: u64, evidence: MigrationDigest) -> MigrationOpening {
         migration_id: MigrationId::try_from(MIGRATION_ID).expect("migration"),
         generation: 1,
         source_cluster: TARGET_CLUSTER.into(),
+        target_cluster: LOCAL_CLUSTER.into(),
         manifest: [4; MIGRATION_DIGEST_SIZE].into(),
         operation_id,
         target_root: [8; MIGRATION_DIGEST_SIZE].into(),
@@ -1091,6 +1096,9 @@ fn prepare(op: u64, operation: Operation, body: &[u8]) -> Message<PrepareHeader>
         header.command = Command::Prepare;
         header.operation = operation;
         header.op = op;
+        header.commit = op.saturating_sub(1);
+        header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
+        header.checksum_body = u128::from(iggy_common::calculate_checksum(body));
         header.size = u32::try_from(total).expect("size");
     }
     buffer.as_mut_slice()[PREPARE_HEADER_SIZE..].copy_from_slice(body);
@@ -1129,7 +1137,8 @@ fn given_producer_history_when_reporting_a_frozen_copy_should_name_it_after_snap
     assert_eq!(inner.cluster.revision, op + 3);
     assert!(inner.cluster.validate().is_ok());
     let streams: Streams = inner.clone().into();
-    let snapshot = IggySnapshot::create(&streams, op + 4, 0).expect("snapshot");
+    let mut snapshot = IggySnapshot::create(&streams, op + 4, 0).expect("snapshot");
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
     let decoded = MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
     assert_eq!(decoded.version, MIGRATION_SNAPSHOT_FORMAT_VERSION);
     let state = decoded.streams.expect("streams").cluster.migration;

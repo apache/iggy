@@ -247,6 +247,7 @@ async fn prepare_and_open(
         migration_id: manifest.identity.migration,
         generation: manifest.identity.generation.0,
         source_cluster: manifest.identity.source_cluster.0.into(),
+        target_cluster: manifest.identity.target_cluster.0.into(),
         manifest: manifest.digest.0.into(),
         operation_id: import_operation,
         target_root: root.0.into(),

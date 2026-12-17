@@ -22,6 +22,11 @@ fn given_a_key_file_when_parsing_should_require_64_hex_characters() {
     assert_eq!(parse_key(&"07".repeat(32)), Some([7; ATTESTATION_KEY_LEN]));
     assert_eq!(parse_key(&"07".repeat(31)), None);
     assert_eq!(parse_key(&"zz".repeat(32)), None);
+    assert_eq!(parse_key(&"00".repeat(32)), None);
+    assert_eq!(parse_key(&"+1".repeat(32)), None);
+    assert_eq!(parse_key(&"01".repeat(33)), None);
+    assert_eq!(parse_key(&"é".repeat(32)), None);
+    assert_eq!(parse_key(&" 1".repeat(32)), None);
 }
 
 #[test]
