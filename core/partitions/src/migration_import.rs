@@ -22,9 +22,7 @@ use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_binary_protocol::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, MAX_TIMESTAMP_DELTA_MICROS,
 };
-use iggy_binary_protocol::requests::cluster::{
-    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
-};
+use iggy_binary_protocol::requests::cluster::{WireStoredOffset, WireStoredOffsets};
 use iggy_common::{ConsumerKind, IggyError, calculate_checksum};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -35,6 +33,7 @@ use server_common::{MESSAGE_ALIGN, Message};
 
 pub(crate) use fence::{ImportFence, mark_import_resumption};
 pub use fence::{ImportFenceRecord, ImportFenceTarget, MIGRATION_IMPORT_FENCE};
+pub use iggy_binary_protocol::requests::cluster::WireImportedMessage as ImportedMessage;
 
 mod fence;
 
@@ -51,23 +50,6 @@ pub struct StoredOffsets {
     pub groups: Vec<(u32, u64)>,
     /// External positions keyed by group id in their own offset space.
     pub external_groups: Vec<(u32, u64)>,
-}
-
-/// One message of another cluster's partition, as a read of it returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportedMessage {
-    /// The offset the source assigned.
-    pub offset: u64,
-    /// The message id the source stored, including zero.
-    pub id: u128,
-    /// The time the source stored the message's batch, in microseconds.
-    pub timestamp: u64,
-    /// The time the producer created the message, in microseconds.
-    pub origin_timestamp: u64,
-    /// The user headers in wire encoding, empty when the message has none.
-    pub user_headers: Bytes,
-    /// The message body.
-    pub payload: Bytes,
 }
 
 /// Why imported messages do not make stored batches.
@@ -157,7 +139,7 @@ where
 
     /// The request that stores `offset` for the consumer or group
     /// `consumer_id` as the import does, without a group owner. Only a
-    /// partition that [`Self::takes_imports`] admits it.
+    /// partition that [`Self::takes_imports`] admits it. Returns `None` if the exact position is durable.
     ///
     /// # Errors
     /// [`IggyError::InvalidConfiguration`] when the namespace does not fit a
@@ -168,35 +150,24 @@ where
         kind: ConsumerKind,
         consumer_id: u32,
         offset: u64,
-    ) -> Result<Message<RoutedRequestHeader>, IggyError> {
+    ) -> Result<Option<Message<RoutedRequestHeader>>, IggyError> {
         if self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true) {
             return Err(IggyError::TransientNotAccepted);
         }
-        if self
-            .committed_offset(kind, consumer_id)
-            .is_some_and(|held| held != offset)
-        {
-            return Err(IggyError::ClusterRequestMismatch);
+        if let Some(held) = self.committed_offset(kind, consumer_id) {
+            return if held == offset {
+                Ok(None)
+            } else {
+                Err(IggyError::ClusterRequestMismatch)
+            };
         }
-        Ok(self
-            .build_poll_auto_commit_request(kind, consumer_id, offset)?
-            .transmute_header(|mut header, stamped: &mut RoutedRequestHeader| {
-                header.owner_generation = IMPORTED_OFFSET_GENERATION;
-                *stamped = header;
-            }))
-    }
-}
-
-impl From<WireImportedMessage> for ImportedMessage {
-    fn from(message: WireImportedMessage) -> Self {
-        Self {
-            offset: message.offset,
-            id: message.id,
-            timestamp: message.timestamp,
-            origin_timestamp: message.origin_timestamp,
-            user_headers: message.user_headers,
-            payload: message.payload,
-        }
+        Ok(Some(
+            self.build_poll_auto_commit_request(kind, consumer_id, offset)?
+                .transmute_header(|mut header, stamped: &mut RoutedRequestHeader| {
+                    header.owner_generation = IMPORTED_OFFSET_GENERATION;
+                    *stamped = header;
+                }),
+        ))
     }
 }
 

@@ -34,10 +34,12 @@ use crate::stm::user::Users;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
 use iggy_common::{
-    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError, variadic,
+    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError,
+    TopicCreateOptions, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;
+use std::sync::Arc;
 
 mod import_phases;
 
@@ -436,6 +438,45 @@ fn given_an_export_when_the_catalog_lacks_the_transfer_profile_should_refuse_to_
         ManageClusterResult::MigrationUnsupportedProfile,
     );
     assert!(inner.cluster.migration.is_empty());
+}
+
+#[test]
+fn given_an_empty_topic_with_one_replica_when_exporting_should_refuse_before_freezing() {
+    let (mut inner, op) = activated();
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
+    topic.partitions.clear();
+    topic.options = TopicCreateOptions {
+        replication_factor: Some(1),
+        durability: Durability::Persisted,
+        consumer_offset_durability: Durability::Persisted,
+        ..TopicCreateOptions::default()
+    }
+    .to_option_map()
+    .unwrap();
+    let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+    assert_refused(
+        &apply_at(&mut inner, &request, client(op)),
+        ManageClusterResult::InvalidReplicationFactor,
+    );
+    assert!(inner.cluster.migration.is_empty());
+}
+
+#[test]
+fn given_a_sparse_stream_when_exporting_should_apply_the_destination_slot_limit() {
+    for gap in [MAX_IMPORT_SLOT_GAP, MAX_IMPORT_SLOT_GAP + 1] {
+        let (mut inner, op) = activated();
+        let mut stream = inner.items.remove(0, WITHOUT_OP);
+        Arc::make_mut(&mut stream).id = gap;
+        assert!(inner.items.insert_at(gap, stream, WITHOUT_OP));
+        let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+        let result = apply_at(&mut inner, &request, client(op));
+        if gap == MAX_IMPORT_SLOT_GAP {
+            assert_eq!(result.code, 0);
+        } else {
+            assert_refused(&result, ManageClusterResult::MigrationUnsupportedProfile);
+            assert!(inner.cluster.migration.is_empty());
+        }
+    }
 }
 
 #[test]

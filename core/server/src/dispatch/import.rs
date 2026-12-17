@@ -140,10 +140,6 @@ where
         }
         WireImportPartitionStep::ReadGroupCounter => Err(IggyError::ClusterRequestMismatch),
         WireImportPartitionStep::Messages(messages) => {
-            let messages = messages
-                .into_iter()
-                .map(ImportedMessage::from)
-                .collect::<Vec<_>>();
             import_messages(shard, namespace, messages).await
         }
         WireImportPartitionStep::Offsets(offsets) => {
@@ -308,8 +304,7 @@ where
     };
     let held = messages.partition_point(|message| message.offset < next_offset);
     let resent = &messages[..held];
-    let stored = committed_messages(shard, namespace, resent).await?;
-    verify_resent(&stored, resent, next_offset).map_err(|_| IggyError::ClusterRequestMismatch)?;
+    verify_committed_messages(shard, namespace, resent, next_offset).await?;
     if held == messages.len() {
         return Ok(ImportPartitionResponse::Appended {
             next_offset,
@@ -337,12 +332,13 @@ where
     }
 }
 
-/// The committed messages of the log at the offsets of `resent`.
-async fn committed_messages<B, MJ, S, SB>(
+/// Check the resent prefix against one poll reply at a time.
+async fn verify_committed_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
-    resent: &[ImportedMessage],
-) -> Result<Vec<ImportedMessage>, IggyError>
+    mut resent: &[ImportedMessage],
+    next_offset: u64,
+) -> Result<(), IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -350,13 +346,9 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let (Some(first), Some(last)) = (resent.first(), resent.last()) else {
-        return Ok(Vec::new());
-    };
-    let mut stored = Vec::with_capacity(resent.len());
-    let mut offset = first.offset;
-    while offset <= last.offset {
-        let count = u32::try_from(last.offset - offset + 1).unwrap_or(u32::MAX);
+    while let Some(first) = resent.first() {
+        let offset = first.offset;
+        let count = u32::try_from(resent.len()).map_err(|_| IggyError::InvalidCommand)?;
         let reply = shard
             .partition_read(
                 namespace,
@@ -382,16 +374,25 @@ where
             bytes.extend_from_slice(fragment.as_slice());
         }
         let read = imported_messages(&bytes.into())?;
-        let Some(read_last) = read.last() else {
-            break;
-        };
-        offset = read_last.offset + 1;
-        stored.extend(
-            read.into_iter()
-                .filter(|message| message.offset <= last.offset),
-        );
+        let verified = verify_page(&read, resent, next_offset)?;
+        resent = &resent[verified..];
     }
-    Ok(stored)
+    Ok(())
+}
+
+fn verify_page(
+    stored: &[ImportedMessage],
+    resent: &[ImportedMessage],
+    next_offset: u64,
+) -> Result<usize, IggyError> {
+    let last = stored.last().ok_or(IggyError::ClusterRequestMismatch)?;
+    let count = resent.partition_point(|message| message.offset <= last.offset);
+    if count == 0 {
+        return Err(IggyError::ClusterRequestMismatch);
+    }
+    verify_resent(stored, &resent[..count], next_offset)
+        .map_err(|_| IggyError::ClusterRequestMismatch)?;
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -411,5 +412,24 @@ mod tests {
             assert!(!ReadEffect::poll(true).refused_by(MigrationGate::CatalogFrozen, id));
             assert!(!ReadEffect::poll(true).refused_by(MigrationGate::Open, id));
         }
+    }
+
+    #[test]
+    fn given_a_resent_range_when_polling_should_validate_only_the_overlapping_prefix() {
+        let message = |offset| ImportedMessage {
+            offset,
+            id: 1,
+            timestamp: 2,
+            origin_timestamp: 3,
+            user_headers: Bytes::new(),
+            payload: Bytes::from_static(b"record"),
+        };
+        let page = [message(7), message(8), message(9)];
+        let mut resent = [message(8), message(9), message(10)];
+        assert_eq!(verify_page(&page, &resent, 11).unwrap(), 2);
+        assert!(verify_page(&page, &resent[2..], 11).is_err());
+        assert!(verify_page(&[], &resent, 11).is_err());
+        resent[0].payload = Bytes::new();
+        assert!(verify_page(&page, &resent, 11).is_err());
     }
 }

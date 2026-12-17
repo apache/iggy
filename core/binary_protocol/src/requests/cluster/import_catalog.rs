@@ -430,6 +430,11 @@ fn decode_users(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
         }
         let size = read_u32_le(buf, offset + 4)? as usize;
         let user = CreateUserRequest::decode_from(read_bytes(buf, offset + 8, size)?)?;
+        if !user.options.is_empty() {
+            return Err(WireError::Validation(
+                "imported user options must be empty".into(),
+            ));
+        }
         offset += 8 + size;
         users.push(WireImportUser { user_id, user });
     }
@@ -443,6 +448,7 @@ fn decode_users(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
 mod tests {
     use super::*;
     use crate::primitives::permissions::{WireGlobalPermissions, WirePermissions};
+    use crate::primitives::user_headers::encode_user_headers;
     use crate::requests::cluster::{
         ManageClusterRequest, ManageClusterResolvedRequest, WireClusterAction,
     };
@@ -477,6 +483,18 @@ mod tests {
                 Ok(resolved)
             );
         }
+    }
+
+    #[test]
+    fn given_imported_user_options_when_decoding_should_reject_the_step() {
+        let mut catalog = steps().pop().unwrap();
+        let WireImportStep::Users(step) = &mut catalog.step else {
+            panic!("expected users");
+        };
+        let mut encoded = BytesMut::new();
+        encode_user_headers(&[(2, b"key", 2, b"value")], &mut encoded);
+        step.users[0].user.options = WireOptions::from_bytes(encoded.freeze()).unwrap();
+        assert!(WireImportCatalog::decode_from(&catalog.to_bytes()).is_err());
     }
 
     #[test]

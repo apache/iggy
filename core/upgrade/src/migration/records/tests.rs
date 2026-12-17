@@ -716,3 +716,54 @@ fn given_a_chunk_above_the_frame_limit_when_constructing_should_refuse_it_before
         Err(RecordError::RecordTooLong { .. })
     ));
 }
+
+#[test]
+fn given_reversed_public_offsets_when_building_a_manifest_should_refuse_before_counting() {
+    let reversed = RetainedRange::Messages(OffsetInterval {
+        first: MessageOffset(42),
+        last: MessageOffset(40),
+    });
+    let expected = RecordError::ReversedInterval {
+        first: 42,
+        last: 40,
+    };
+    assert_eq!(
+        Manifest::new(identity(), catalog(), descriptors(reversed)),
+        Err(expected.clone())
+    );
+    let mut existing = manifest();
+    existing.partitions[0].retained = reversed;
+    assert_eq!(existing.validate(), Err(expected));
+}
+
+#[test]
+fn given_an_incomplete_or_extended_frame_when_reading_the_kind_should_refuse_it() {
+    let mut bytes = manifest().encode();
+    for length in [3, FRAME_PREFIX_BYTES - 1, bytes.len() - 1] {
+        assert!(matches!(
+            record_kind(&bytes[..length]),
+            Err(RecordError::Truncated { .. })
+        ));
+    }
+    bytes.push(0);
+    assert_eq!(
+        record_kind(&bytes),
+        Err(RecordError::TrailingBytes { remaining: 1 })
+    );
+}
+
+#[test]
+fn given_a_manifest_body_at_the_limit_when_checking_size_should_include_the_frame_and_digest() {
+    let manifest = manifest();
+    let mut body = Encoder::new();
+    manifest.encode_body(&mut body);
+    let overhead = manifest.encode().len() - body.into_bytes().len();
+    let limit = MAX_RECORD_BYTES - overhead;
+    assert_eq!(Manifest::check_size(limit), Ok(()));
+    assert_eq!(
+        Manifest::check_size(limit + 1),
+        Err(RecordError::RecordTooLong {
+            length: MAX_RECORD_BYTES + 1
+        })
+    );
+}

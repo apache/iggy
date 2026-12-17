@@ -102,6 +102,8 @@ pub struct MemberView {
 pub struct MembersView {
     /// The membership revision.
     pub revision: MembershipRevision,
+    /// Epoch of the committed metadata configuration.
+    pub configuration_epoch: u64,
     /// The node that answered.
     pub observer: NodeSlot,
     /// Whether the answer came from the metadata primary.
@@ -571,7 +573,9 @@ impl SdkClusterControl {
             let page = self
                 .bounded(session.get_cluster_members_page(&next))
                 .await?;
-            if page.revision != first.revision {
+            if page.revision != first.revision
+                || page.observation.configuration_epoch != first.observation.configuration_epoch
+            {
                 return Err(ControlError::Uncertain(ControlFailure::MembershipChanged));
             }
             first.members.items.extend(page.members.items);
@@ -908,6 +912,7 @@ impl From<&ClusterMembers> for MembersView {
     fn from(members: &ClusterMembers) -> Self {
         Self {
             revision: MembershipRevision(members.revision),
+            configuration_epoch: members.observation.configuration_epoch,
             observer: NodeSlot(members.observation.observer.get()),
             primary: members.observation.observer_role == ClusterObserverRole::Primary,
             metadata_view: members.observation.metadata_view,

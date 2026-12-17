@@ -241,12 +241,10 @@ impl<B: BinaryClient> ClusterClient for B {
         request: &AttestMigration,
     ) -> Result<MigrationAttestation, IggyError> {
         fail_if_not_authenticated(self).await?;
+        let wire = AttestMigrationRequest::from(request);
+        wire.validate().map_err(|_| IggyError::InvalidCommand)?;
         let response = self
-            .send_raw_to_replica(
-                ATTEST_MIGRATION_CODE,
-                AttestMigrationRequest::from(request).to_bytes(),
-                u8::from(node_id),
-            )
+            .send_raw_to_replica(ATTEST_MIGRATION_CODE, wire.to_bytes(), u8::from(node_id))
             .await?;
         read_attestation(&response, node_id, request)
     }

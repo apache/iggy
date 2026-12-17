@@ -32,7 +32,7 @@ use crate::ids::{Digest, MessageOffset};
 use crate::migration::canonical::Encoder;
 use crate::migration::records::{
     Catalog, ChunkMessage, ConsumerOffset, GroupOffset, OffsetInterval, PartitionKey, RecordError,
-    RetainedRange,
+    RetainedRange, encode_key,
 };
 
 const ROOT_DOMAIN: &[u8] = b"iggy.migration.root.v1";
@@ -308,12 +308,6 @@ fn encode_catalog(encoder: &mut Encoder, catalog: &Catalog) {
             encoder.blob(permissions);
         });
     }
-}
-
-fn encode_key(encoder: &mut Encoder, key: PartitionKey) {
-    encoder.u32(key.stream.0);
-    encoder.u32(key.topic.0);
-    encoder.u32(key.partition.0);
 }
 
 #[cfg(test)]

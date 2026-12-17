@@ -758,16 +758,9 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns [`JournalError::Locked`] when another executor holds the
     /// journal, and the damage or conflict found otherwise.
     pub fn open(directory: &Path) -> Result<(Self, OpenReport), JournalError> {
-        let missing: Vec<_> = directory
-            .ancestors()
-            .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
-            .collect();
         fs::create_dir_all(directory).map_err(io_at(directory))?;
-        for path in missing.into_iter().rev() {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+        let absolute = fs::canonicalize(directory).map_err(io_at(directory))?;
+        for parent in absolute.ancestors().skip(1) {
             sync_directory(parent)?;
         }
         let lock_path = directory.join(LOCK_FILE);
@@ -1111,9 +1104,11 @@ impl<P: PlanPayload> JournalState<P> {
                 plan,
             } => self.accept(*generation, *digest, plan),
             JournalEntry::StepIntended(intent) => {
-                let ended = self.ended_boots.clone();
-                self.open_plan_mut(intent.generation)?
-                    .intend(intent, &ended)
+                let ended = intent
+                    .target
+                    .boot
+                    .is_some_and(|boot| self.ended_boots.contains(&(intent.target.slot, boot)));
+                self.open_plan_mut(intent.generation)?.intend(intent, ended)
             }
             JournalEntry::StepFinished {
                 generation,
@@ -1330,11 +1325,7 @@ impl<P: PlanPayload> PlanState<P> {
         )
     }
 
-    fn intend(
-        &mut self,
-        intent: &StepIntent<P::Effect>,
-        ended: &BTreeSet<(NodeSlot, BootIdentity)>,
-    ) -> Result<(), Conflict> {
+    fn intend(&mut self, intent: &StepIntent<P::Effect>, ended: bool) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
         }
@@ -1373,7 +1364,7 @@ impl<P: PlanPayload> PlanState<P> {
         }
         if intent.effect == IntendedEffect::StopProcess {
             let boot = intent.target.boot.ok_or(Conflict::StopWithoutBoot)?;
-            if ended.contains(&(intent.target.slot, boot)) {
+            if ended {
                 return Err(Conflict::EndedBoot {
                     slot: intent.target.slot,
                     boot: boot.0,
@@ -1604,13 +1595,8 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         .map_err(io_at(&checkpoint_path))?
     {
         let bytes = fs::read(&checkpoint_path).map_err(io_at(&checkpoint_path))?;
-        let frames = scan_frames(&bytes);
-        let [payload] = frames.payloads.as_slice() else {
-            return Err(JournalError::CorruptCheckpoint(checkpoint_path));
-        };
-        if frames.damaged.is_some() || frames.valid_bytes != bytes.len() {
-            return Err(JournalError::CorruptCheckpoint(checkpoint_path));
-        }
+        let payload = single_frame(&bytes)
+            .ok_or_else(|| JournalError::CorruptCheckpoint(checkpoint_path.clone()))?;
         let checkpoint: Checkpoint<P> = serde_json::from_slice(payload)?;
         if checkpoint.format != JOURNAL_FORMAT {
             return Err(JournalError::Format {

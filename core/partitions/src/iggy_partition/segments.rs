@@ -818,7 +818,7 @@ where
     }
 
     pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
-        if self.log.segments().len() < 2 {
+        if self.migration_seal().is_some() || self.log.segments().len() < 2 {
             self.maintenance.retention = None;
             return false;
         }
@@ -850,6 +850,10 @@ where
     }
 
     pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        if self.migration_seal().is_some() {
+            self.maintenance.retention = None;
+            return None;
+        }
         let (segment, storage) = self.log.retire_front()?;
         self.log
             .journal()

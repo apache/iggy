@@ -586,3 +586,106 @@ fn given_changed_launch_arguments_or_a_missing_disk_when_starting_should_refuse_
         ))
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_no_declared_path_when_starting_should_pin_the_disk_and_recover_its_identity() {
+    let root = TempDir::new().unwrap();
+    let mut launch = launch(root.path(), 1);
+    launch.environment.clear();
+    let expected = format!("IGGY_PATH={}", launch.data_directory.display());
+    let mut supervisor = Supervisor::new([launch.clone()]).unwrap();
+    let running = supervisor
+        .start(
+            launch.slot,
+            &launch.executable,
+            digest_file(&launch.executable).unwrap(),
+        )
+        .unwrap();
+    let vars = fs::read(proc_path(running.pid, "environ")).unwrap();
+    let occupants = Supervisor::new([launch]).unwrap().occupants(running.slot);
+    let _stop = supervisor.stop(&running, Duration::from_secs(5)).unwrap();
+    assert!(
+        vars.split(|byte| *byte == 0)
+            .any(|entry| entry == expected.as_bytes())
+    );
+    assert_eq!(occupants.unwrap(), [running]);
+}
+
+#[test]
+fn given_implicit_launch_files_when_digesting_should_detect_effective_nonsecret_changes() {
+    let root = TempDir::new().unwrap();
+    let launch = launch(root.path(), 1);
+    let digest = || Supervisor::launch_digest(&launch).unwrap();
+    let original = digest();
+    let directory = root.path().join("core/server");
+    fs::create_dir_all(&directory).unwrap();
+    let config = directory.join("config.toml");
+    fs::write(&config, "path='one'").unwrap();
+    let configured = digest();
+    assert_ne!(original, configured);
+    fs::write(&config, "path='two'").unwrap();
+    assert_ne!(configured, digest());
+    let file = root.path().join(".env");
+    fs::write(
+        &file,
+        "IGGY_TIERED_STORAGE_PATH=/data\nIGGY_ROOT_PASSWORD=before",
+    )
+    .unwrap();
+    let first = digest();
+    fs::write(
+        &file,
+        "IGGY_TIERED_STORAGE_PATH=/data\nIGGY_ROOT_PASSWORD=after\nIGGY_PATH=ignored",
+    )
+    .unwrap();
+    assert_eq!(first, digest());
+    fs::write(&file, "IGGY_TIERED_STORAGE_PATH=/other").unwrap();
+    assert_ne!(first, digest());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn given_a_changed_executable_or_environment_when_verifying_a_stop_should_refuse_drift() {
+    let root = TempDir::new().unwrap();
+    let mut launch = launch(root.path(), 1);
+    let slot = launch.slot;
+    let _old = launch
+        .environment
+        .insert("IGGY_ENV_PATH".to_owned(), "launch.env".to_owned());
+    let file = launch.working_directory.join("launch.env");
+    fs::write(&file, "IGGY_TIERED_STORAGE_PATH=/data").unwrap();
+    let supervisor = Supervisor::new([launch]).unwrap();
+    let configuration = supervisor.configuration_digest(slot).unwrap();
+    let executor = LocalExecutor::new(
+        supervisor,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    );
+    let path = root.path().join("target");
+    fs::write(&path, "selected").unwrap();
+    let selected = SelectedExecutable {
+        digest: digest_file(&path).unwrap(),
+        path,
+        identity: candidate_identity().unwrap(),
+    };
+    executor
+        .verify_launch(slot, &selected, configuration)
+        .await
+        .unwrap();
+    fs::write(&file, "IGGY_TIERED_STORAGE_PATH=/other").unwrap();
+    assert!(matches!(
+        executor.verify_launch(slot, &selected, configuration).await,
+        Err(ExecutorError::Refused {
+            kind: ExecutorRefusal::Unavailable,
+            ..
+        })
+    ));
+    fs::write(&selected.path, "changed").unwrap();
+    assert!(matches!(
+        executor.verify_launch(slot, &selected, configuration).await,
+        Err(ExecutorError::Refused {
+            kind: ExecutorRefusal::ExecutableChanged,
+            ..
+        })
+    ));
+}

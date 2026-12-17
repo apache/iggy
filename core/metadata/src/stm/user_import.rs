@@ -32,8 +32,9 @@ use iggy_binary_protocol::requests::cluster::{
 };
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode};
 use iggy_common::defaults::{DEFAULT_ROOT_USER_ID, MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH};
-use iggy_common::wire_conversions::resource_options_from_wire;
-use iggy_common::{IggyError, IggyTimestamp, Permissions, PersonalAccessToken, UserId, UserStatus};
+use iggy_common::{
+    IggyError, IggyTimestamp, Permissions, PersonalAccessToken, ResourceOptions, UserId, UserStatus,
+};
 use server_common::Message;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -195,7 +196,7 @@ fn fresh_users(state: &UsersInner, users: &[WireImportUser]) -> Result<Vec<usize
         if !(MIN_USERNAME_LENGTH..=MAX_USERNAME_LENGTH).contains(&username.len())
             || UserStatus::from_code(imported.user.status).is_err()
             || imported.user.password.is_empty()
-            || resource_options_from_wire(&imported.user.options, true).is_err()
+            || !imported.user.options.is_empty()
         {
             return Err(ImportRefusal::Malformed);
         }
@@ -242,7 +243,6 @@ fn install_user(
     let id = user_id as usize;
     let request = &imported.user;
     let username: Arc<str> = Arc::from(request.username.as_str());
-    let options = resource_options_from_wire(&request.options, true).ok()?;
     let user = User {
         id: user_id,
         username: Arc::clone(&username),
@@ -254,7 +254,7 @@ fn install_user(
             .permissions
             .clone()
             .map(|permissions| Arc::new(Permissions::from(permissions))),
-        options,
+        options: ResourceOptions::new(),
     };
     if !state.items.insert_at(id, user) {
         return None;

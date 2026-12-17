@@ -155,6 +155,19 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
         .await
         .expect("the untouched process needs no supervisor boot log");
 
+    let file = cluster.root.path().join(".env");
+    fs::write(&file, "IGGY_TIERED_STORAGE_PATH=/other").expect("change store path");
+    let drifted = controller.restore_plan(&backup, record.clone(), 0);
+    assert!(
+        matches!(
+            drifted,
+            Err(upgrade::restart::RestartError::InvalidPlan(
+                "the original launch configuration changed"
+            ))
+        ),
+        "{drifted:?}"
+    );
+    fs::remove_file(file).expect("restore environment");
     let mut settings = cluster.settings();
     settings.restart_policies_disabled = false;
     let refused = LocalRestartExecutor::new(settings)
