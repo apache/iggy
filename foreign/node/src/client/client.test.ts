@@ -213,6 +213,46 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('emits end only after a replacement provider client has closed too', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const original = await client.clientProvider();
+    const replacement = new CommandResponseStream(clientConfig(server.server));
+    try {
+      await client.system.ping();
+      client.clientProvider = async () => replacement;
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      const socket = replacement.getReadStream() as Socket;
+      const destroyReplacement = replacement.destroy.bind(replacement);
+      replacement.destroy = () => { setTimeout(destroyReplacement, 25); };
+      let replacementClosedAtEnd: boolean | undefined;
+      client.on('end', () => { replacementClosedAtEnd = socket.destroyed; });
+      await client.destroy();
+      assert.equal(replacementClosedAtEnd, true);
+    } finally {
+      original.destroy();
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('announces the dial before a synchronous lookup failure', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    config.options = { host: 'bootstrap.example.test', port: (server.server.address() as AddressInfo).port,
+      family: 4, lookup: () => { throw new Error('lookup unavailable'); } };
+    const client = new Client(config);
+    const events = record(client);
+    try {
+      await assert.rejects(client.system.ping());
+      await nextTick();
+      assert.deepEqual(events, ['connecting', 'error']);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+  });
+
   it('shares a reentrant shutdown and closes the provider when a raw reset listener throws', async () => {
     const server = await startServer();
     const config = clientConfig(server.server);

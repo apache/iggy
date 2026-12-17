@@ -121,6 +121,8 @@ export class IggyConnection extends EventEmitter {
   socket!: Socket;
   connected = false;
   ending = false;
+  /** Set when the connection was destroyed before it failed, so that its dial was never announced. */
+  private cancelled = false;
   failure?: unknown;
   readonly closed: Promise<void>;
   private close!: () => void;
@@ -159,6 +161,11 @@ export class IggyConnection extends EventEmitter {
   private async dial(signal?: AbortSignal): Promise<this> {
     try {
       signal?.throwIfAborted();
+      // Queued first, so that a failure while creating the transport follows it.
+      process.nextTick(() => {
+        if (!this.cancelled)
+          this.emit('connecting');
+      });
       let socket: Socket;
       this.creatingTransport = true;
       try {
@@ -167,10 +174,6 @@ export class IggyConnection extends EventEmitter {
         this.creatingTransport = false;
       }
       this.socket = socket;
-      process.nextTick(() => {
-        if (!this.ending && !this.failed)
-          this.emit('connecting');
-      });
       const ready = this.config.transport === 'TLS' ? 'secureConnect' : 'connect';
       socket.on('data', (data) => this.onData(data));
       socket.on('error', (error) => this.fail(this.connected ? new ConnectionClosedError(error) : error));
@@ -383,6 +386,7 @@ export class IggyConnection extends EventEmitter {
   }
 
   _destroy(): void {
+    this.cancelled ||= !this.failed;
     this.ending = true;
     this.fail(new Error('connection destroyed'));
   }

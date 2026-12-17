@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { EventEmitter } from 'node:events';
 import type { RawClient, ClientConfig, ClientConfigOrString, ClientEventMap } from './client.type.js';
 import { CommandResponseStream, getRawClient } from './client.socket.js';
 import { CommandAPI } from '../wire/command-set.js';
@@ -24,6 +25,8 @@ import { normalizeClientConfig } from './client.config.js';
 export class Client extends CommandAPI {
   readonly _config: ClientConfig;
   private readonly events: CommandResponseStream;
+  /** Holds the public `end` listeners, which run once every client that `destroy()` closes has closed. */
+  private readonly ends = new EventEmitter();
   private readonly eventListeners = new WeakMap<object, object>();
   private readonly destroyPromise: Promise<void>;
   private resolveDestroy!: () => void;
@@ -44,20 +47,23 @@ export class Client extends CommandAPI {
 
   /** Registers a listener for a connection lifecycle event. */
   on<E extends keyof ClientEventMap>(event: E, listener: (this: this, ...args: ClientEventMap[E]) => void): this {
-    this.events.on(event === 'error' ? 'connectionError' : event, this.bindListener(listener));
+    const [emitter, name] = this.route(event);
+    emitter.on(name, this.bindListener(listener));
     return this;
   }
 
   /** Registers a listener for the next occurrence only. */
   once<E extends keyof ClientEventMap>(event: E, listener: (this: this, ...args: ClientEventMap[E]) => void): this {
-    this.events.once(event === 'error' ? 'connectionError' : event, this.bindListener(listener));
+    const [emitter, name] = this.route(event);
+    emitter.once(name, this.bindListener(listener));
     return this;
   }
 
   /** Removes a listener registered with `on` or `once`. */
   off<E extends keyof ClientEventMap>(event: E, listener: (...args: ClientEventMap[E]) => void): this {
     const bound = this.eventListeners.get(listener);
-    if (bound) this.events.off(event === 'error' ? 'connectionError' : event, bound as typeof listener);
+    const [emitter, name] = this.route(event);
+    if (bound) emitter.off(name, bound as typeof listener);
     return this;
   }
 
@@ -72,9 +78,27 @@ export class Client extends CommandAPI {
     this.destroying = true;
     try { this.events.destroy(); }
     catch (error) { this.rejectDestroy(error); }
-    void Promise.all([this.events.ended, this.destroyProvidedClient()])
-      .then(this.resolveDestroy, this.rejectDestroy);
+    void Promise.all([this.events.ended, this.destroyProvidedClient()]).then(
+      () => this.finishDestroy(this.resolveDestroy),
+      (error) => this.finishDestroy(() => this.rejectDestroy(error))
+    );
     return this.destroyPromise;
+  }
+
+  private finishDestroy(settle: () => void): void {
+    // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+    process.nextTick(() => {
+      try {
+        this.ends.emit('end');
+      } finally {
+        settle();
+      }
+    });
+  }
+
+  private route(event: keyof ClientEventMap): [EventEmitter, string] {
+    if (event === 'end') return [this.ends, event];
+    return [this.events, event === 'error' ? 'connectionError' : event];
   }
 
   private async destroyProvidedClient(): Promise<void> {
