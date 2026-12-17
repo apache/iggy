@@ -108,6 +108,10 @@ struct Inner {
     nodes: RefCell<Vec<Rc<Node>>>,
     /// The node that takes the metadata writes.
     leader: Cell<Option<SocketAddr>>,
+    /// The node that the next read with a minimum op asks first, `None` for
+    /// the leader. It outlives a call, because a call can time out before a
+    /// node that lags refuses it.
+    bounded_reader: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
     /// The host names of the last roster that the settings give no address
     /// for.
@@ -149,6 +153,20 @@ pub struct PeerNode {
     pub(crate) is_connected: bool,
 }
 
+/// The node that answered a call, over the connection that carried the reply.
+/// A later call to it sees metadata at least as new as that reply did.
+#[derive(Clone)]
+pub struct ReplySource {
+    node: Rc<Node>,
+    connection: Rc<Connection>,
+}
+
+impl PartialEq for ReplySource {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.connection, &other.connection)
+    }
+}
+
 /// The partition a partition request goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionTarget {
@@ -172,6 +190,19 @@ impl PeerLink {
     pub fn new(settings: PeerLinkSettings) -> Result<Self, LinkError> {
         settings.validate()?;
         let tls = settings.tls.as_ref().map(TlsContext::new).transpose()?;
+        Self::with_tls(settings, tls)
+    }
+
+    /// A link with the settings of this one that signs in on its own, so it
+    /// shares no session, connection or node state with it.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::Settings`] when no session identity can be drawn.
+    pub fn separate(&self) -> Result<Self, LinkError> {
+        Self::with_tls(self.inner.settings.clone(), self.inner.tls.clone())
+    }
+
+    fn with_tls(settings: PeerLinkSettings, tls: Option<TlsContext>) -> Result<Self, LinkError> {
         let nodes = settings
             .addresses
             .iter()
@@ -184,6 +215,7 @@ impl PeerLink {
                 session: Rc::new(RefCell::new(Session::new()?)),
                 nodes: RefCell::new(nodes),
                 leader: Cell::new(None),
+                bounded_reader: Cell::new(None),
                 nodes_known: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 roster: Cell::new(RosterKind::Unknown),
@@ -325,7 +357,7 @@ impl PeerLink {
         code: u32,
         request: &R,
     ) -> Result<S, LinkError> {
-        let payload = self.cluster_exchange(code, request, 0).await?;
+        let (payload, _) = self.cluster_exchange(code, request, 0).await?;
         Ok(S::decode_from(payload.bytes())?)
     }
 
@@ -334,8 +366,9 @@ impl PeerLink {
     ///
     /// Replies to reads do not raise what the link asks of later reads, so a
     /// read that must not fall behind an earlier one names the op that the
-    /// earlier reply carried. Every attempt carries it, and each retry asks
-    /// the next node, since one that lags refuses the read.
+    /// earlier reply carried. Every attempt carries it. A node that lags
+    /// refuses the read, so a failed attempt moves this read and the later
+    /// ones to the next node.
     ///
     /// # Errors
     /// As [`Self::call`].
@@ -345,8 +378,49 @@ impl PeerLink {
         request: &R,
         minimum_metadata_op: u64,
     ) -> Result<S, LinkError> {
-        let payload = self
+        self.call_at_with_source(code, request, minimum_metadata_op)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`Self::call_at`] with the node that answered, for
+    /// [`Self::call_source`].
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn call_at_with_source<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        request: &R,
+        minimum_metadata_op: u64,
+    ) -> Result<(S, ReplySource), LinkError> {
+        let (payload, source) = self
             .cluster_exchange(code, request, minimum_metadata_op)
+            .await?;
+        Ok((S::decode_from(payload.bytes())?, source))
+    }
+
+    /// Sends a read of command `code` over the connection of `source` and
+    /// decodes the reply as `S`. The call does not retry.
+    ///
+    /// # Errors
+    /// Returns [`LinkError::ConnectionLost`] when that connection ended,
+    /// after which the node can have restarted with older metadata, else the
+    /// error of the request.
+    pub async fn call_source<R: WireEncode, S: WireDecode>(
+        &self,
+        source: &ReplySource,
+        code: u32,
+        request: &R,
+    ) -> Result<S, LinkError> {
+        let payload = self
+            .request_on(
+                (&source.node, &source.connection),
+                code,
+                self.read_context(),
+                (request, None),
+                self.deadline(),
+            )
             .await?;
         Ok(S::decode_from(payload.bytes())?)
     }
@@ -652,7 +726,7 @@ impl PeerLink {
         code: u32,
         request: &R,
         minimum_metadata_op: u64,
-    ) -> Result<Payload, LinkError> {
+    ) -> Result<(Payload, ReplySource), LinkError> {
         let replicated = operation_for_code(code) != Operation::NonReplicated;
         let _lane = if replicated {
             Some(self.inner.metadata_lane.lock().await)
@@ -666,11 +740,7 @@ impl PeerLink {
         let mut refused = None;
         loop {
             let node = if minimum_metadata_op > 0 {
-                let nodes = self.nodes_leader_first();
-                nodes
-                    .get(attempt % nodes.len().max(1))
-                    .cloned()
-                    .ok_or(LinkError::Unreachable)?
+                self.bounded_read_node()?
             } else {
                 self.cluster_node(attempt, refused)?
             };
@@ -683,18 +753,36 @@ impl PeerLink {
                     ..seen
                 }
             };
-            let error = match self
-                .node_request(&node, code, context, (request, write.as_ref()), deadline)
-                .await
-            {
-                Ok(payload) => {
+            let answer = match self.connection(&node).await {
+                Ok(connection) => self
+                    .request_on(
+                        (&node, &connection),
+                        code,
+                        context,
+                        (request, write.as_ref()),
+                        deadline,
+                    )
+                    .await
+                    .map(|payload| (payload, connection)),
+                Err(error) => Err(error),
+            };
+            let error = match answer {
+                Ok((payload, connection)) => {
                     if replicated {
                         self.inner.leader.set(Some(node.address));
                     }
-                    return Ok(payload);
+                    if minimum_metadata_op > 0 {
+                        self.inner.bounded_reader.set(Some(node.address));
+                    }
+                    return Ok((payload, ReplySource { node, connection }));
                 }
                 Err(error) => error,
             };
+            if minimum_metadata_op > 0
+                && (error.is_retryable() || matches!(error, LinkError::Timeout))
+            {
+                self.pass_over_bounded_reader(&node);
+            }
             if matches!(error, LinkError::NotPrimary) {
                 self.leader_moved(&node, deadline).await;
             }
@@ -703,8 +791,6 @@ impl PeerLink {
                 LinkError::NotPrimary | LinkError::Unreachable | LinkError::ConnectionLost
             ) {
                 refused = Some(node.address);
-                attempt += 1;
-            } else if minimum_metadata_op > 0 && matches!(error, LinkError::Transient(_)) {
                 attempt += 1;
             }
             if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {
@@ -1410,6 +1496,27 @@ impl PeerLink {
             .or_else(|| nodes.get(attempt % nodes.len().max(1)))
             .cloned()
             .ok_or(LinkError::Unreachable)
+    }
+
+    fn bounded_read_node(&self) -> Result<Rc<Node>, LinkError> {
+        let nodes = self.inner.nodes.borrow();
+        let find =
+            |address: Option<SocketAddr>| nodes.iter().find(|node| address == Some(node.address));
+        find(self.inner.bounded_reader.get())
+            .or_else(|| find(self.inner.leader.get()))
+            .or_else(|| nodes.first())
+            .cloned()
+            .ok_or(LinkError::Unreachable)
+    }
+
+    /// Makes the next read with a minimum op ask the node after `failed`.
+    fn pass_over_bounded_reader(&self, failed: &Node) {
+        let nodes = self.inner.nodes.borrow();
+        let next = nodes
+            .iter()
+            .position(|node| node.address == failed.address)
+            .and_then(|position| nodes.get((position + 1) % nodes.len()));
+        self.inner.bounded_reader.set(next.map(|node| node.address));
     }
 
     fn nodes_leader_first(&self) -> Vec<Rc<Node>> {

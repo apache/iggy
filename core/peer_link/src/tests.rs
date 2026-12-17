@@ -580,6 +580,76 @@ async fn given_a_minimum_op_when_nodes_fail_or_lag_should_name_it_to_each_until_
 }
 
 #[compio::test]
+async fn given_a_node_that_refuses_later_than_the_timeout_when_called_again_should_ask_the_next() {
+    let lagging =
+        FakePeer::start(|request| (request.code == GET_STREAMS_CODE).then_some(Answer::Silent))
+            .await;
+    let current = FakePeer::start(echo_streams).await;
+    let link = PeerLink::new(settings(vec![lagging.address, current.address])).unwrap();
+
+    let first = link
+        .call_at::<_, Text>(GET_STREAMS_CODE, &text("ask"), 12)
+        .await;
+    let second: Text = link
+        .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+    let _: Text = link
+        .call_at(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+
+    assert!(matches!(first, Err(LinkError::Timeout)));
+    assert_eq!(second, text("streams"));
+    assert_eq!(lagging.with_code(GET_STREAMS_CODE).len(), 1);
+    assert_eq!(current.with_code(GET_STREAMS_CODE).len(), 2);
+}
+
+#[compio::test]
+async fn given_the_source_of_a_reply_when_its_connection_ends_should_not_ask_the_node_again() {
+    let peer = FakePeer::start(|request| match request.payload.as_slice() {
+        b"close" => Some(Answer::Close),
+        _ => echo_streams(request),
+    })
+    .await;
+    let link = link_to(&peer);
+    let (_, source) = link
+        .call_at_with_source::<_, Text>(GET_STREAMS_CODE, &text("ask"), 12)
+        .await
+        .unwrap();
+
+    let again: Text = link
+        .call_source(&source, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+    let closed = link
+        .call_source::<_, Text>(&source, GET_STREAMS_CODE, &text("close"))
+        .await;
+    let after = link
+        .call_source::<_, Text>(&source, GET_STREAMS_CODE, &text("ask"))
+        .await;
+
+    assert_eq!(again, text("streams"));
+    assert!(matches!(closed, Err(LinkError::ConnectionLost)));
+    assert!(matches!(after, Err(LinkError::ConnectionLost)));
+    assert_eq!(peer.connections(), 1);
+}
+
+#[compio::test]
+async fn given_a_separate_link_when_connected_should_register_a_session_of_its_own() {
+    let peer = FakePeer::start(|_| None).await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let session = link.session().unwrap();
+
+    let separate = link.separate().unwrap();
+    separate.connect().await.unwrap();
+
+    assert!(separate.session().unwrap().registered_op() > session.registered_op());
+    assert_eq!(link.session(), Some(session));
+}
+
+#[compio::test]
 async fn given_a_lost_connection_when_writing_should_report_it_and_not_send_twice() {
     let peer = FakePeer::start(|request| {
         (request.header.operation == Operation::CreateStream).then_some(Answer::Close)

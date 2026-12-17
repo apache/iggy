@@ -42,14 +42,20 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::LocalBoxFuture;
-use iggy_binary_protocol::codes::{GET_PARTITIONS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE};
+use iggy_binary_protocol::codes::{
+    GET_CLUSTER_IDENTITY_CODE, GET_PARTITIONS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
+    LOGOUT_USER_CODE,
+};
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageCursor, WirePageQuery};
 use iggy_binary_protocol::requests::partitions::GetPartitionsRequest;
 use iggy_binary_protocol::requests::streams::get_stream::GetStreamRequest;
 use iggy_binary_protocol::requests::streams::get_streams::GetStreamsRequest;
+use iggy_binary_protocol::requests::system::get_cluster_identity::GetClusterIdentityRequest;
+use iggy_binary_protocol::requests::users::logout_user::LogoutUserRequest;
 use iggy_binary_protocol::responses::page::PageResponse;
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
 use iggy_binary_protocol::{WireDecode, WireError, WireIdentifier};
 use iggy_common::wire_conversions::resource_options_from_wire_split;
@@ -58,8 +64,9 @@ use iggy_common::{
 };
 use iggy_object_store::{TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicState};
 use metadata::stm::shadow::is_shadow_stream_name;
-use peer_link::{LinkError, PeerLink};
+use peer_link::{LinkError, PeerLink, ReplySource};
 use shard::peer_links::{LinkUnusable, PeerLinks};
+use tracing::debug;
 
 /// What one listing of a peer over its link found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,9 +93,19 @@ pub enum LinkListError {
     #[error(transparent)]
     Unusable(#[from] LinkUnusable),
     #[error(transparent)]
-    Link(#[from] LinkError),
+    Link(LinkError),
     #[error("the link started another session during the listing")]
     SessionChanged,
+}
+
+impl From<LinkError> for LinkListError {
+    fn from(error: LinkError) -> Self {
+        if matches!(error, LinkError::SessionChanged) {
+            Self::SessionChanged
+        } else {
+            Self::Link(error)
+        }
+    }
 }
 
 /// What the listings of one cluster learned that the next listing builds on.
@@ -98,10 +115,19 @@ pub struct Incarnations {
     /// The incarnation of each topic by its ids, with the creation time it
     /// was read at. A topic created again has another creation time.
     known: BTreeMap<(u32, u32), (u64, u64)>,
-    /// The newest metadata op that a partition was read at. Every later read
-    /// asks for at least that op, so a node that lags cannot answer with the
-    /// topics of before.
+    /// The newest metadata op that the peer is known to have committed. Every
+    /// later read asks for at least that op, so a node that lags cannot answer
+    /// with the topics of before.
     observed_op: u64,
+    /// Whether [`Self::observe_committed_op`] ran for this cluster.
+    started: bool,
+    /// The incarnations whose creation `observed_op` covers, so a read that
+    /// misses one proves that the peer deleted it.
+    covered: BTreeSet<TopicKey>,
+    /// The incarnations that the peer deleted. A miss names no op, so
+    /// `observed_op` can be older than the delete and let a node that lags
+    /// list the topic again.
+    deleted: BTreeSet<TopicKey>,
 }
 
 impl Incarnations {
@@ -115,16 +141,36 @@ impl Incarnations {
         }
     }
 
-    async fn first_partition(
+    /// Ask the peer for an op it committed just now, unless `observed_op`
+    /// already covers each of `known`. Shadow topics of an earlier metadata
+    /// primary, or adopted from the peer's store, can be newer than anything
+    /// this link read.
+    async fn observe_committed_op(
         &mut self,
         catalog: &impl PeerCatalog,
+        known: &BTreeSet<TopicKey>,
+    ) -> Result<(), LinkError> {
+        if self.started && known.is_subset(&self.covered) {
+            return Ok(());
+        }
+        let committed = catalog.committed_op(self.cluster_uid).await?;
+        self.observed_op = self.observed_op.max(committed);
+        self.started = true;
+        self.covered.extend(known);
+        self.deleted.clear();
+        Ok(())
+    }
+
+    async fn first_partition<C: PeerCatalog>(
+        &mut self,
+        catalog: &C,
         stream_id: u32,
         topic_id: u32,
-    ) -> Result<Option<PartitionResponse>, LinkError> {
+    ) -> Result<Option<FirstPartition<C::Source>>, LinkError> {
         let first = catalog
             .first_partition(stream_id, topic_id, self.observed_op)
             .await?;
-        if let Some(first) = &first {
+        if let Some((first, _)) = &first {
             self.observed_op = self.observed_op.max(first.context.metadata_op);
         }
         Ok(first)
@@ -137,16 +183,57 @@ impl Incarnations {
         revision: u64,
         read: &mut StreamIncarnations<'a>,
     ) {
+        let key = TopicKey {
+            stream_id: u64::from(stream_id),
+            topic_id: u64::from(topic.id),
+            created_revision: revision,
+        };
+        // Revisions only grow, so the node that named an older one lags.
+        let is_replaced = self
+            .known
+            .get(&(stream_id, topic.id))
+            .is_some_and(|(_, newest)| *newest > revision);
+        if is_replaced || self.deleted.contains(&key) {
+            read.unreadable.push(topic.id);
+            return;
+        }
         let _: Option<(u64, u64)> = self
             .known
             .insert((stream_id, topic.id), (topic.created_at, revision));
         read.found.push((topic, revision));
     }
+
+    /// Record what `listing` proved about the topics of the peer.
+    fn settle(&mut self, known: &BTreeSet<TopicKey>, listing: &LinkListing) {
+        self.covered.retain(|key| known.contains(key));
+        self.covered
+            .extend(listing.topics.iter().map(|object| object.key));
+        for key in &listing.gone {
+            let _: bool = self.deleted.insert(*key);
+            self.known.retain(|(stream_id, topic_id), (_, revision)| {
+                (u64::from(*stream_id), u64::from(*topic_id), *revision)
+                    != (key.stream_id, key.topic_id, key.created_revision)
+            });
+        }
+    }
 }
+
+/// The first partition of a topic and the node that answered for it.
+type FirstPartition<S> = (PartitionResponse, S);
+
+/// A topic as `GetStream` listed it, with its incarnation.
+type ListedTopic<'a> = (&'a TopicResponse, u64);
 
 /// The reads a listing makes of the peer, each from metadata no older than
 /// its `minimum_metadata_op`.
 pub trait PeerCatalog {
+    /// The node that answered a read, as it was then.
+    type Source: PartialEq;
+
+    /// A metadata op that the peer, the cluster `cluster_uid`, committed
+    /// after this call started.
+    fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>>;
+
     fn streams(
         &self,
         cursor: Option<WirePageCursor>,
@@ -160,17 +247,50 @@ pub trait PeerCatalog {
         minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>>;
 
-    /// The first partition of a topic. `None` when the peer has no such
-    /// stream or topic, or the topic has no partition.
+    /// [`Self::stream`] from the node that gave an earlier answer, which must
+    /// not have restarted since.
+    fn stream_from<'a>(
+        &'a self,
+        source: &'a Self::Source,
+        stream_id: u32,
+    ) -> LocalBoxFuture<'a, Result<Option<GetStreamResponse>, LinkError>>;
+
+    /// The first partition of a topic, with the node that answered. `None`
+    /// when the peer has no such stream or topic, or the topic has no
+    /// partition.
     fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>>;
+    ) -> LocalBoxFuture<'_, Result<Option<FirstPartition<Self::Source>>, LinkError>>;
 }
 
 impl PeerCatalog for PeerLink {
+    type Source = ReplySource;
+
+    /// Registering a session commits an op, which a session that the link
+    /// holds for long does not. So this signs in once more, on the side.
+    fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>> {
+        Box::pin(async move {
+            let link = self.separate()?;
+            link.connect().await?;
+            let session = link.session().ok_or(LinkError::ConnectionLost)?;
+            let link = link.bound_to(session);
+            let identity: Result<ClusterIdentityResponse, LinkError> = link
+                .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
+                .await;
+            if let Err(error) = link.send(LOGOUT_USER_CODE, &LogoutUserRequest).await {
+                debug!(%error, "a session on the peer stays until the peer expires it");
+            }
+            if identity?.cluster_uid == Some(cluster_uid) {
+                Ok(session.registered_op())
+            } else {
+                Err(LinkError::SessionChanged)
+            }
+        })
+    }
+
     fn streams(
         &self,
         cursor: Option<WirePageCursor>,
@@ -208,12 +328,27 @@ impl PeerCatalog for PeerLink {
         })
     }
 
+    fn stream_from<'a>(
+        &'a self,
+        source: &'a ReplySource,
+        stream_id: u32,
+    ) -> LocalBoxFuture<'a, Result<Option<GetStreamResponse>, LinkError>> {
+        Box::pin(async move {
+            let request = GetStreamRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+            };
+            self.call_source::<_, Maybe<GetStreamResponse>>(source, GET_STREAM_CODE, &request)
+                .await
+                .map(|found| found.0)
+        })
+    }
+
     fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>> {
+    ) -> LocalBoxFuture<'_, Result<Option<FirstPartition<ReplySource>>, LinkError>> {
         let request = GetPartitionsRequest {
             stream_id: WireIdentifier::numeric(stream_id),
             topic_id: WireIdentifier::numeric(topic_id),
@@ -224,14 +359,16 @@ impl PeerCatalog for PeerLink {
         };
         Box::pin(async move {
             match self
-                .call_at::<_, PageResponse<PartitionResponse>>(
+                .call_at_with_source::<_, PageResponse<PartitionResponse>>(
                     GET_PARTITIONS_CODE,
                     &request,
                     minimum_metadata_op,
                 )
                 .await
             {
-                Ok(page) => Ok(page.items.into_iter().next()),
+                Ok((page, source)) => {
+                    Ok(page.items.into_iter().next().map(|first| (first, source)))
+                }
                 Err(LinkError::Rejected(
                     IggyError::StreamIdNotFound(_) | IggyError::TopicIdNotFound(..),
                 )) => Ok(None),
@@ -272,7 +409,7 @@ pub async fn list_peer(
 ) -> Result<LinkListing, LinkListError> {
     let verified = links.verified(origin).await?;
     let mut listing = list(
-        verified.link(),
+        &verified.checked_link(),
         origin,
         verified.cluster_uid(),
         known,
@@ -308,6 +445,7 @@ pub async fn list(
         ..LinkListing::default()
     };
     incarnations.enter(cluster_uid);
+    incarnations.observe_committed_op(catalog, known).await?;
     let mut seen_topics = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
     let mut cursor = None;
@@ -320,6 +458,10 @@ pub async fn list(
             let Some(details) = catalog.stream(stream.id, incarnations.observed_op).await? else {
                 continue;
             };
+            // The id can belong to another stream since the page was read.
+            if is_shadow_stream_name(details.stream.name.as_str()) {
+                continue;
+            }
             let read = read_incarnations(catalog, incarnations, &details).await?;
             unreadable.extend(
                 read.unreadable
@@ -362,7 +504,7 @@ pub async fn list(
             .first_partition(catalog, stream_id, topic_id)
             .await
         {
-            Ok(Some(first)) if first.context.incarnation == key.created_revision => {
+            Ok(Some((first, _))) if first.context.incarnation == key.created_revision => {
                 listing.unlisted.push(*key);
             }
             Ok(_) => listing.gone.push(*key),
@@ -370,6 +512,7 @@ pub async fn list(
             Err(error) => return Err(error),
         }
     }
+    incarnations.settle(known, &listing);
     Ok(listing)
 }
 
@@ -378,7 +521,7 @@ pub async fn list(
 /// partition yet is in neither list.
 #[derive(Default)]
 struct StreamIncarnations<'a> {
-    found: Vec<(&'a TopicResponse, u64)>,
+    found: Vec<ListedTopic<'a>>,
     /// The ids of the topics whose reads the peer refused, or answered from
     /// metadata that does not hold the topic. They say nothing until the next
     /// listing.
@@ -394,15 +537,18 @@ struct StreamIncarnations<'a> {
 /// topic and its partitions alike, so equal times prove that it does not. A
 /// later partition is that of a topic created again, or of one created empty
 /// that grew since, and only reading the stream once more tells them apart.
-/// One such read settles all of them.
-async fn read_incarnations<'a>(
-    catalog: &impl PeerCatalog,
+/// That read goes to the node that gave the partition: releases before
+/// 0.10.1-edge.10 can name an op older than the partition, so the op alone
+/// does not keep out a node that still holds the topic of before. One such
+/// read settles all the partitions of a node.
+async fn read_incarnations<'a, C: PeerCatalog>(
+    catalog: &C,
     incarnations: &mut Incarnations,
     stream: &'a GetStreamResponse,
 ) -> Result<StreamIncarnations<'a>, LinkError> {
     let stream_id = stream.stream.id;
     let mut read = StreamIncarnations::default();
-    let mut unconfirmed = Vec::new();
+    let mut unconfirmed: Vec<(C::Source, Vec<ListedTopic<'a>>)> = Vec::new();
     for topic in &stream.topics {
         if topic.partitions_count == 0 || geo_link_options(topic).is_none() {
             continue;
@@ -413,7 +559,7 @@ async fn read_incarnations<'a>(
             read.found.push((topic, *revision));
             continue;
         }
-        let first = match incarnations
+        let (first, source) = match incarnations
             .first_partition(catalog, stream_id, topic.id)
             .await
         {
@@ -428,31 +574,30 @@ async fn read_incarnations<'a>(
         match first.created_at.cmp(&topic.created_at) {
             Ordering::Less => read.unreadable.push(topic.id),
             Ordering::Equal => incarnations.keep(stream_id, topic, revision, &mut read),
-            Ordering::Greater => unconfirmed.push((topic, revision)),
+            Ordering::Greater => match unconfirmed.iter_mut().find(|(asked, _)| *asked == source) {
+                Some((_, topics)) => topics.push((topic, revision)),
+                None => unconfirmed.push((source, vec![(topic, revision)])),
+            },
         }
     }
-    if unconfirmed.is_empty() {
-        return Ok(read);
-    }
-    // From metadata at least as new as each partition, a topic that is still
-    // there was there when its partition was read.
-    let current: BTreeMap<u32, u64> =
-        match catalog.stream(stream_id, incarnations.observed_op).await {
+    for (source, topics) in unconfirmed {
+        let current: BTreeMap<u32, u64> = match catalog.stream_from(&source, stream_id).await {
             Ok(found) => found
                 .into_iter()
                 .flat_map(|found| found.topics)
                 .map(|topic| (topic.id, topic.created_at))
                 .collect(),
-            Err(LinkError::Rejected(_)) => {
+            Err(LinkError::Rejected(_) | LinkError::Transient(_) | LinkError::ConnectionLost) => {
                 read.unreadable
-                    .extend(unconfirmed.iter().map(|(topic, _)| topic.id));
-                return Ok(read);
+                    .extend(topics.iter().map(|(topic, _)| topic.id));
+                continue;
             }
             Err(error) => return Err(error),
         };
-    for (topic, revision) in unconfirmed {
-        if current.get(&topic.id) == Some(&topic.created_at) {
-            incarnations.keep(stream_id, topic, revision, &mut read);
+        for (topic, revision) in topics {
+            if current.get(&topic.id) == Some(&topic.created_at) {
+                incarnations.keep(stream_id, topic, revision, &mut read);
+            }
         }
     }
     Ok(read)
