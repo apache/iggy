@@ -32,9 +32,9 @@ use crate::protocol::{
 };
 use crate::sync::Unpoisoned;
 use iggy::prelude::{
-    Client, ClientWrapper, HttpClient, HttpClientConfig, Identifier, IggyClient, IggyConsumer,
-    IggyError, PartitionReader, QuicClient, QuicClientConfig, StreamClient, TcpClient,
-    TcpClientConfig, UserClient, WebSocketClient, WebSocketClientConfig,
+    Checkpoint, Client, ClientWrapper, HttpClient, HttpClientConfig, Identifier, IggyClient,
+    IggyConsumer, IggyError, PartitionReader, PolledMessages, QuicClient, QuicClientConfig,
+    StreamClient, TcpClient, TcpClientConfig, UserClient, WebSocketClient, WebSocketClientConfig,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -163,6 +163,9 @@ struct State {
     clients: SyncMutex<HashMap<String, Arc<IggyClient>>>,
     readers: SyncMutex<HashMap<String, Arc<Mutex<PartitionReader>>>>,
     consumers: SyncMutex<HashMap<String, Arc<Mutex<IggyConsumer>>>>,
+    /// The last `poll_messages` answer of each client, whose checkpoints the
+    /// position methods take.
+    polls: SyncMutex<HashMap<String, PolledMessages>>,
     /// The tasks that no `await` or `cancel` took yet.
     tasks: SyncMutex<HashMap<String, TaskHandle>>,
     /// Every task, also one that an `await` waits for, so a reset cancels it.
@@ -283,6 +286,20 @@ impl RustAgent {
             .insert(entity, Arc::new(Mutex::new(reader)));
     }
 
+    fn keep_poll(&self, entity: &str, polled: PolledMessages) {
+        let _previous = self.state.polls.locked().insert(entity.to_owned(), polled);
+    }
+
+    /// The checkpoint of message `message` of the last poll of `entity`.
+    fn checkpoint(&self, entity: &str, message: u32) -> Option<Checkpoint> {
+        let index = usize::try_from(message).ok()?;
+        self.state
+            .polls
+            .locked()
+            .get(entity)
+            .and_then(|polled| polled.checkpoint_at(index))
+    }
+
     fn consumer(&self, entity: &str) -> Option<Arc<Mutex<IggyConsumer>>> {
         self.state.consumers.locked().get(entity).cloned()
     }
@@ -301,6 +318,7 @@ impl RustAgent {
     )]
     async fn close(&self, entity: &str) {
         drop(self.state.readers.locked().remove(entity));
+        drop(self.state.polls.locked().remove(entity));
         let consumer = self.state.consumers.locked().remove(entity);
         if let Some(consumer) = consumer {
             shut_down(entity, &consumer).await;
@@ -366,6 +384,7 @@ impl RustAgent {
             task.abort();
         }
         self.state.readers.locked().clear();
+        self.state.polls.locked().clear();
         let consumers: Vec<(String, Arc<Mutex<IggyConsumer>>)> =
             self.state.consumers.locked().drain().collect();
         for (entity, consumer) in consumers {

@@ -21,7 +21,7 @@ that the agent does not know fails the call instead of being ignored."""
 
 from typing import Any
 
-from apache_iggy import PollOptions, StreamOptions, TopicOptions
+from apache_iggy import PolledMessages, PollOptions, StreamOptions, TopicOptions
 
 import args
 import canonical
@@ -48,6 +48,12 @@ async def call(
     if method == "build_consumer":
         agent.consumers[save_as] = SdkObject(await build_consumer(client, **arguments))
         return None
+    if method == "poll_messages":
+        polled = await poll_messages(client, **arguments)
+        agent.polls[entity] = polled
+        return canonical.polled(polled)
+    if method in POSITIONS:
+        return await POSITIONS[method](client, agent.polls.get(entity), **arguments)
     if method in cluster.MUTATIONS:
         return await cluster.mutate(client, method, **arguments)
     if method not in METHODS:
@@ -87,7 +93,7 @@ async def ping(client: SdkObject):
 
 async def login_user(client: SdkObject, *, username, password):
     identity = await client.login_user(username, password)
-    return {"user_id": identity.user_id}
+    return canonical.identity(identity)
 
 
 async def logout_user(client: SdkObject):
@@ -101,6 +107,25 @@ async def get_stream(client: SdkObject, *, stream_id):
 
 async def get_streams(client: SdkObject):
     return [canonical.stream(stream) for stream in await client.get_streams()]
+
+
+async def get_streams_page(
+    client: SdkObject,
+    *,
+    order="id",
+    descending=False,
+    limit=None,
+    cursor=None,
+    name=None,
+):
+    page = await client.get_streams_page(
+        order=args.page_order(order),
+        descending=descending,
+        limit=limit,
+        cursor=cursor,
+        name=name,
+    )
+    return canonical.page(page, canonical.stream)
 
 
 async def create_stream(client: SdkObject, *, name, encryption_key_hex=None):
@@ -127,6 +152,27 @@ async def get_topic(client: SdkObject, *, stream_id, topic_id):
 
 async def get_topics(client: SdkObject, *, stream_id):
     return [canonical.topic(topic) for topic in await client.get_topics(stream_id)]
+
+
+async def get_topics_page(
+    client: SdkObject,
+    *,
+    stream_id,
+    order="id",
+    descending=False,
+    limit=None,
+    cursor=None,
+    name=None,
+):
+    page = await client.get_topics_page(
+        stream_id,
+        order=args.page_order(order),
+        descending=descending,
+        limit=limit,
+        cursor=cursor,
+        name=name,
+    )
+    return canonical.page(page, canonical.topic)
 
 
 async def create_topic(
@@ -177,6 +223,45 @@ async def delete_topic(client: SdkObject, *, stream_id, topic_id):
     await client.delete_topic(stream_id, topic_id)
 
 
+async def create_partitions(
+    client: SdkObject, *, stream_id, topic_id, partitions_count
+):
+    await client.create_partitions(stream_id, topic_id, partitions_count)
+
+
+async def delete_partitions(
+    client: SdkObject, *, stream_id, topic_id, partitions_count
+):
+    await client.delete_partitions(stream_id, topic_id, partitions_count)
+
+
+async def delete_segments(
+    client: SdkObject, *, stream_id, topic_id, partition_id, segments_count
+):
+    await client.delete_segments(stream_id, topic_id, partition_id, segments_count)
+
+
+async def get_partitions_page(
+    client: SdkObject,
+    *,
+    stream_id,
+    topic_id,
+    order="id",
+    descending=False,
+    limit=None,
+    cursor=None,
+):
+    page = await client.get_partitions_page(
+        stream_id,
+        topic_id,
+        order=args.page_order(order),
+        descending=descending,
+        limit=limit,
+        cursor=cursor,
+    )
+    return canonical.page(page, canonical.partition)
+
+
 async def send_messages(
     client: SdkObject, *, stream_id, topic_id, partitioning, messages
 ):
@@ -206,7 +291,7 @@ async def poll_messages(
     }
     if min_count is not None:
         options["min_count"] = min_count
-    polled = await client.poll_messages(
+    return await client.poll_messages(
         stream_id,
         topic_id,
         partition_id=partition_id,
@@ -214,7 +299,6 @@ async def poll_messages(
         polling_strategy=args.strategy(strategy),
         options=PollOptions(**options),
     )
-    return canonical.polled(polled)
 
 
 async def create_consumer_group(client: SdkObject, *, stream_id, topic_id, name):
@@ -229,6 +313,107 @@ async def get_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id
 
 async def delete_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id):
     await client.delete_consumer_group(stream_id, topic_id, group_id)
+
+
+async def get_consumer_groups(client: SdkObject, *, stream_id, topic_id):
+    return [
+        canonical.consumer_group_summary(group)
+        for group in await client.get_consumer_groups(stream_id, topic_id)
+    ]
+
+
+async def get_consumer_groups_page(
+    client: SdkObject,
+    *,
+    stream_id,
+    topic_id,
+    order="id",
+    descending=False,
+    limit=None,
+    cursor=None,
+    name=None,
+):
+    page = await client.get_consumer_groups_page(
+        stream_id,
+        topic_id,
+        order=args.page_order(order),
+        descending=descending,
+        limit=limit,
+        cursor=cursor,
+        name=name,
+    )
+    return canonical.page(page, canonical.consumer_group_summary)
+
+
+async def join_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id):
+    await client.join_consumer_group(stream_id, topic_id, group_id)
+
+
+async def leave_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id):
+    await client.leave_consumer_group(stream_id, topic_id, group_id)
+
+
+async def store_consumer_offset(
+    client: SdkObject, *, consumer, stream_id, topic_id, partition_id, offset
+):
+    await client.store_consumer_offset(
+        stream_id,
+        topic_id,
+        consumer=args.consumer(consumer),
+        partition_id=partition_id,
+        offset=args.u64(offset),
+    )
+
+
+async def get_consumer_offset(
+    client: SdkObject, *, consumer, stream_id, topic_id, partition_id
+):
+    offset = await client.get_consumer_offset(
+        stream_id, topic_id, consumer=args.consumer(consumer), partition_id=partition_id
+    )
+    return None if offset is None else canonical.consumer_offset(offset)
+
+
+async def delete_consumer_offset(
+    client: SdkObject, *, consumer, stream_id, topic_id, partition_id
+):
+    await client.delete_consumer_offset(
+        stream_id, topic_id, consumer=args.consumer(consumer), partition_id=partition_id
+    )
+
+
+async def store_consumer_position(
+    client: SdkObject,
+    last_poll: PolledMessages | None,
+    *,
+    consumer,
+    stream_id,
+    topic_id,
+    checkpoint,
+):
+    await client.store_consumer_position(
+        stream_id,
+        topic_id,
+        consumer=args.consumer(consumer),
+        checkpoint=args.checkpoint(checkpoint, last_poll),
+    )
+
+
+async def delete_consumer_position(
+    client: SdkObject,
+    last_poll: PolledMessages | None,
+    *,
+    consumer,
+    stream_id,
+    topic_id,
+    checkpoint,
+):
+    await client.delete_consumer_position(
+        stream_id,
+        topic_id,
+        consumer=args.consumer(consumer),
+        checkpoint=args.checkpoint(checkpoint, last_poll),
+    )
 
 
 async def build_reader(
@@ -314,6 +499,31 @@ async def describe_options(client: SdkObject, *, scope):
     ]
 
 
+async def get_me(client: SdkObject):
+    return canonical.client_info_details(await client.get_me())
+
+
+async def get_client(client: SdkObject, *, client_id):
+    found = await client.get_client(client_id)
+    return None if found is None else canonical.client_info_details(found)
+
+
+async def get_clients(client: SdkObject):
+    return [canonical.client_info(info) for info in await client.get_clients()]
+
+
+async def get_stats(client: SdkObject):
+    return canonical.stats(await client.get_stats())
+
+
+async def snapshot(client: SdkObject, *, compression, snapshot_types):
+    archive = await client.snapshot(
+        args.snapshot_compression(compression),
+        [args.snapshot_type(snapshot_type) for snapshot_type in snapshot_types],
+    )
+    return {"payload_hex": archive.hex()}
+
+
 async def create_user(
     client: SdkObject, *, username, password, status="active", permissions=None
 ):
@@ -337,6 +547,55 @@ async def delete_user(client: SdkObject, *, user_id):
     await client.delete_user(user_id)
 
 
+async def get_users(client: SdkObject):
+    return [canonical.user(user) for user in await client.get_users()]
+
+
+async def get_users_page(
+    client: SdkObject,
+    *,
+    order="id",
+    descending=False,
+    limit=None,
+    cursor=None,
+    name=None,
+):
+    page = await client.get_users_page(
+        order=args.page_order(order),
+        descending=descending,
+        limit=limit,
+        cursor=cursor,
+        name=name,
+    )
+    return canonical.page(page, canonical.user)
+
+
+async def update_permissions(client: SdkObject, *, user_id, permissions=None):
+    await client.update_permissions(user_id, args.permissions(permissions))
+
+
+async def change_password(
+    client: SdkObject, *, user_id, current_password, new_password
+):
+    await client.change_password(user_id, current_password, new_password)
+
+
+async def get_personal_access_tokens(client: SdkObject):
+    return [
+        canonical.personal_access_token(token)
+        for token in await client.get_personal_access_tokens()
+    ]
+
+
+async def delete_personal_access_token(client: SdkObject, *, name):
+    await client.delete_personal_access_token(name)
+
+
+async def login_with_personal_access_token(client: SdkObject, *, token):
+    identity = await client.login_with_personal_access_token(token)
+    return canonical.identity(identity)
+
+
 async def get_metadata_changes(client: SdkObject, *, start, groups=(), limit=None):
     page = await client.get_metadata_changes(
         args.metadata_start(start),
@@ -356,33 +615,63 @@ METHODS = {
         logout_user,
         get_stream,
         get_streams,
+        get_streams_page,
         create_stream,
         update_stream,
         delete_stream,
         get_topic,
         get_topics,
+        get_topics_page,
         create_topic,
         update_topic,
         delete_topic,
+        create_partitions,
+        delete_partitions,
+        delete_segments,
+        get_partitions_page,
         send_messages,
-        poll_messages,
         create_consumer_group,
         get_consumer_group,
         delete_consumer_group,
+        get_consumer_groups,
+        get_consumer_groups_page,
+        join_consumer_group,
+        leave_consumer_group,
+        store_consumer_offset,
+        get_consumer_offset,
+        delete_consumer_offset,
         resolve_operation,
         abandon_operation,
         send_binary_request,
         send_binary_request_to_replica,
         get_connection_info,
         describe_options,
+        get_me,
+        get_client,
+        get_clients,
+        get_stats,
+        snapshot,
         create_user,
         get_user,
         update_user,
         delete_user,
+        get_users,
+        get_users_page,
+        update_permissions,
+        change_password,
+        get_personal_access_tokens,
+        delete_personal_access_token,
+        login_with_personal_access_token,
         get_metadata_changes,
         cluster.get_cluster_metadata,
         cluster.get_cluster_identity,
+        cluster.retire_geo_origin,
         cluster.get_cluster_members_page,
         cluster.get_cluster_operation,
     )
+}
+
+POSITIONS = {
+    method.__name__: method
+    for method in (store_consumer_position, delete_consumer_position)
 }

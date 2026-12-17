@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import { boolean, fields, hex, optional, text, u32, u32s, u64, type Args } from './args.js';
+import { fields, hex, optional, pageQuery, text, u32, u32s, u64, type Args } from './args.js';
 import type { Method } from './calls.js';
 import { Failure } from './canonical.js';
-import { formatClusterUid, PageCursor, PageOrder, ResponseError, type ClusterOperationSelector } from './iggy.js';
+import { formatClusterUid, PageCursor, ResponseError, type ClusterOperationSelector } from './iggy.js';
 
 const PAGE = ['order', 'descending', 'limit', 'cursor'];
 const REQUEST = ['request_id', 'expected_revision'];
@@ -41,18 +41,6 @@ function clusterView(value: unknown, key = '', parent = ''): unknown {
     return formatClusterUid(value);
   return value;
 }
-
-const order = (value: unknown) => {
-  if (value === PageOrder.Id || value === PageOrder.Created) return value;
-  throw new Failure('unknown page order');
-};
-
-const page = (args: Args) => ({
-  order: optional(args.order, order),
-  descending: optional(args.descending, boolean),
-  limit: optional(args.limit, u32),
-  cursor: optional(args.cursor, cursor => PageCursor.parse(text(cursor)))
-});
 
 const requestId = (value: unknown): bigint => {
   const id = text(value);
@@ -88,12 +76,12 @@ export const clusterMethods: Record<string, Method> = {
   },
   get_cluster_members_page: {
     args: PAGE,
-    run: async ({ client, args }) => clusterView(await client.cluster.getClusterMembersPage(page(args)))
+    run: async ({ client, args }) => clusterView(await client.cluster.getClusterMembersPage(pageQuery(args)))
   },
   get_cluster_operation: {
     args: [...PAGE, 'selector'],
     run: async ({ client, args }) => clusterView(await client.cluster.getClusterOperation({
-      ...page(args), selector: selector(args.selector)
+      ...pageQuery(args), selector: selector(args.selector)
     }))
   },
   admit_cluster_node: {

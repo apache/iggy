@@ -22,6 +22,7 @@ package org.apache.iggy.conformance;
 import org.apache.iggy.client.async.reader.IggyConsumer;
 import org.apache.iggy.client.async.reader.PartitionReader;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
+import org.apache.iggy.message.PolledMessages;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,7 +36,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
-/** The clients, readers and consumers of the agent, by entity id. */
+/** The clients, readers and consumers of the agent, and the last poll of each client, by entity id. */
 final class Entities {
 
     /** A close can wait for the reply of a committing poll, which ends at its request timeout. */
@@ -46,6 +47,8 @@ final class Entities {
     private final Map<String, AsyncIggyTcpClient> clients = new ConcurrentHashMap<>();
     private final Map<String, Guarded<PartitionReader>> readers = new ConcurrentHashMap<>();
     private final Map<String, Guarded<IggyConsumer>> consumers = new ConcurrentHashMap<>();
+    /** The last {@code poll_messages} answer of each client, whose checkpoints the position methods take. */
+    private final Map<String, PolledMessages> polls = new ConcurrentHashMap<>();
 
     AsyncIggyTcpClient client(String entity) {
         return clients.get(entity);
@@ -57,6 +60,10 @@ final class Entities {
 
     Guarded<IggyConsumer> consumer(String entity) {
         return consumers.get(entity);
+    }
+
+    PolledMessages poll(String entity) {
+        return polls.get(entity);
     }
 
     void keepClient(Call call, String entity, AsyncIggyTcpClient client) {
@@ -74,6 +81,10 @@ final class Entities {
                 entity,
                 new Guarded<>(consumer),
                 kept -> kept.value().shutdown());
+    }
+
+    void keepPoll(String entity, PolledMessages polled) {
+        polls.put(entity, polled);
     }
 
     /**
@@ -98,6 +109,7 @@ final class Entities {
         if (reader != null) {
             await(reader.value().closeAsync(), entity);
         }
+        polls.remove(entity);
         AsyncIggyTcpClient client = clients.remove(entity);
         if (client != null) {
             await(client.close(), entity);

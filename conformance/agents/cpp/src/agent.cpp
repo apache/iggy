@@ -180,6 +180,19 @@ Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelle
     }
 }
 
+void LastPoll::Keep(ffi::PolledMessages polled) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    polled_ = std::move(polled);
+}
+
+std::optional<rust::Box<ffi::Checkpoint>> LastPoll::CheckpointAt(std::uint32_t message) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!polled_ || message >= polled_->messages.size()) {
+        return std::nullopt;
+    }
+    return polled_->checkpoint_at(message);
+}
+
 void Threads::Spawn(std::function<void()> work) {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -297,7 +310,9 @@ Json Agent::Call(const std::string &entity,
         }
     }
     if (client) {
-        return WireForm(CallClient(ClientCall{*this, client->Handle(), save_as, cancelled}, method, args), method);
+        return WireForm(
+            CallClient(ClientCall{*this, client->Handle(), client->Polled(), save_as, cancelled}, method, args),
+            method);
     }
     if (!reader && !consumer) {
         throw AgentFailure("no entity " + entity);

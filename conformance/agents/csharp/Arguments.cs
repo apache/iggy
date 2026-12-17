@@ -51,7 +51,9 @@ internal static class Arguments
             new MetadataStartConverter(),
             new JsonStringEnumConverter<OptionsScope>(JsonNamingPolicy.SnakeCaseLower, false),
             new JsonStringEnumConverter<UserStatus>(JsonNamingPolicy.SnakeCaseLower, false),
-            new JsonStringEnumConverter<MetadataChangeGroup>(JsonNamingPolicy.SnakeCaseLower, false)
+            new JsonStringEnumConverter<MetadataChangeGroup>(JsonNamingPolicy.SnakeCaseLower, false),
+            new JsonStringEnumConverter<SnapshotCompression>(JsonNamingPolicy.SnakeCaseLower, false),
+            new JsonStringEnumConverter<SystemSnapshotType>(JsonNamingPolicy.SnakeCaseLower, false)
         }
     };
 
@@ -293,6 +295,63 @@ internal static class ClusterId
             : throw new JsonException("A cluster request id must have 32 hex digits.");
 }
 
+internal sealed record NamedPageArgs(
+    PageOrder Order = PageOrder.Id,
+    bool Descending = false,
+    uint Limit = PageQuery.DEFAULT_LIMIT,
+    PageCursor? Cursor = null,
+    string? Name = null)
+{
+    internal NamedPageQuery Query => new()
+    {
+        Page = new PageQuery { Order = Order, Descending = Descending, Limit = Limit, Cursor = Cursor },
+        Name = Name
+    };
+}
+
+internal sealed record TopicsPageArgs(
+    Identifier StreamId,
+    PageOrder Order = PageOrder.Id,
+    bool Descending = false,
+    uint Limit = PageQuery.DEFAULT_LIMIT,
+    PageCursor? Cursor = null,
+    string? Name = null)
+{
+    internal NamedPageQuery Query => new()
+    {
+        Page = new PageQuery { Order = Order, Descending = Descending, Limit = Limit, Cursor = Cursor },
+        Name = Name
+    };
+}
+
+internal sealed record ConsumerGroupsPageArgs(
+    Identifier StreamId,
+    Identifier TopicId,
+    PageOrder Order = PageOrder.Id,
+    bool Descending = false,
+    uint Limit = PageQuery.DEFAULT_LIMIT,
+    PageCursor? Cursor = null,
+    string? Name = null)
+{
+    internal NamedPageQuery Query => new()
+    {
+        Page = new PageQuery { Order = Order, Descending = Descending, Limit = Limit, Cursor = Cursor },
+        Name = Name
+    };
+}
+
+/// <summary>A partition has no name, so its page takes no name filter.</summary>
+internal sealed record PartitionsPageArgs(
+    Identifier StreamId,
+    Identifier TopicId,
+    PageOrder Order = PageOrder.Id,
+    bool Descending = false,
+    uint Limit = PageQuery.DEFAULT_LIMIT,
+    PageCursor? Cursor = null)
+{
+    internal PageQuery Query => new() { Order = Order, Descending = Descending, Limit = Limit, Cursor = Cursor };
+}
+
 internal sealed record ClusterOperationArgs(ClusterOperationSelector Selector, PageOrder Order = PageOrder.Id,
     bool Descending = false, uint Limit = PageQuery.DEFAULT_LIMIT, PageCursor? Cursor = null)
 {
@@ -341,6 +400,14 @@ internal sealed record UpdateTopicArgs(
     TopicSize? MaxTopicSize = null,
     IReadOnlyList<string>? Reset = null);
 
+internal sealed record PartitionsArgs(Identifier StreamId, Identifier TopicId, uint PartitionsCount);
+
+internal sealed record DeleteSegmentsArgs(
+    Identifier StreamId,
+    Identifier TopicId,
+    uint PartitionId,
+    uint SegmentsCount);
+
 internal sealed record SendMessagesArgs(
     Identifier StreamId,
     Identifier TopicId,
@@ -368,6 +435,28 @@ internal sealed record PollMessagesArgs(
 internal sealed record CreateConsumerGroupArgs(Identifier StreamId, Identifier TopicId, string Name);
 
 internal sealed record ConsumerGroupArgs(Identifier StreamId, Identifier TopicId, Identifier GroupId);
+
+internal sealed record ConsumerOffsetArgs(
+    Consumer Consumer,
+    Identifier StreamId,
+    Identifier TopicId,
+    uint PartitionId);
+
+internal sealed record StoreConsumerOffsetArgs(
+    Consumer Consumer,
+    Identifier StreamId,
+    Identifier TopicId,
+    uint PartitionId,
+    ulong Offset);
+
+internal sealed record ConsumerPositionArgs(
+    Consumer Consumer,
+    Identifier StreamId,
+    Identifier TopicId,
+    CheckpointArg Checkpoint);
+
+/// <summary>The checkpoint of a message, counted from 0, of the last poll_messages answer of the same client.</summary>
+internal sealed record CheckpointArg(uint Message);
 
 internal sealed record BuildReaderArgs(
     Identifier StreamId,
@@ -416,6 +505,22 @@ internal sealed record GlobalPermissionsArg(
 internal sealed record UserArgs(Identifier UserId);
 
 internal sealed record UpdateUserArgs(Identifier UserId, string? Username = null, UserStatus? Status = null);
+
+internal sealed record UpdatePermissionsArgs(Identifier UserId, PermissionsArg? Permissions = null);
+
+internal sealed record ChangePasswordArgs(Identifier UserId, string CurrentPassword, string NewPassword);
+
+internal sealed record CreatePersonalAccessTokenArgs(string Name, Expiry Expiry);
+
+internal sealed record PersonalAccessTokenArgs(string Name);
+
+internal sealed record LoginWithPersonalAccessTokenArgs(string Token);
+
+internal sealed record ClientArgs(uint ClientId);
+
+internal sealed record SnapshotArgs(SnapshotCompression Compression, IReadOnlyList<SystemSnapshotType> SnapshotTypes);
+
+internal sealed record RetireGeoOriginArgs(string Origin);
 
 internal sealed record MetadataChangesArgs(
     MetadataChangeStart Start,

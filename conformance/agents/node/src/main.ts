@@ -24,7 +24,8 @@ import { fields, optional, text } from './args.js';
 import { call } from './calls.js';
 import { Failure, answerFor, type Answer, type Timed } from './canonical.js';
 import {
-  Client, SDK_VERSION, type ClientConfig, type ConsumerMessage, type IggyConsumer, type PartitionReader
+  Client, SDK_VERSION, type Checkpoint, type ClientConfig, type ConsumerMessage, type IggyConsumer,
+  type PartitionReader, type PolledBatch
 } from './iggy.js';
 
 declare global {
@@ -99,6 +100,8 @@ export class Agent {
   readonly clients = new Map<string, Client>();
   readonly readers = new Map<string, Exclusive<PartitionReader>>();
   readonly consumers = new Map<string, Exclusive<ConsumerEntity>>();
+  /** The last `poll_messages` answer of each client, whose checkpoints the position methods take. */
+  private readonly polls = new Map<string, PolledBatch>();
   private readonly tasks = new Map<string, Task>();
 
   /** Answers a request. A reset aborts `signal`, the scope of every call that runs before it. */
@@ -118,10 +121,21 @@ export class Agent {
     await this.keep(this.consumers, entity, new Exclusive(new ConsumerEntity(consumer)), () => consumer.shutdown(), signal);
   }
 
+  /** Keeps a poll of the client `entity`. A poll that a reset or a cancel ended has no answer, so it keeps nothing. */
+  keepPoll(entity: string, polled: PolledBatch, signal: AbortSignal): void {
+    if (!signal.aborted) this.polls.set(entity, polled);
+  }
+
+  /** The checkpoint of message `message` of the last poll of the client `entity`. */
+  checkpoint(entity: string, message: number): Checkpoint | undefined {
+    return this.polls.get(entity)?.checkpointAt(message);
+  }
+
   /** Cancels every task and closes every entity, the readers and consumers before the clients under them. */
   async reset(): Promise<void> {
     for (const task of this.tasks.values()) task.cancel.abort();
     this.tasks.clear();
+    this.polls.clear();
     await Promise.all([...this.readers.keys(), ...this.consumers.keys()].map((entity) => this.close(entity)));
     await Promise.all([...this.clients.keys()].map((entity) => this.close(entity)));
   }
@@ -222,6 +236,7 @@ export class Agent {
     this.consumers.delete(entity);
     this.readers.delete(entity);
     this.clients.delete(entity);
+    this.polls.delete(entity);
     try {
       await consumer?.value.consumer.shutdown();
       await reader?.value.close();
