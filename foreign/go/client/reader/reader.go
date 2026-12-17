@@ -392,44 +392,15 @@ func NewPartitionReader(
 	consumer iggcon.Consumer,
 	options ...Option,
 ) (*PartitionReader, error) {
-	for {
-		wrapper, wraps := client.(interface{ Unwrap() iggcon.Client })
-		if _, reads := client.(transport); reads || !wraps {
-			break
-		}
-		client = wrapper.Unwrap()
+	client, fetcher, err := transportOf(client)
+	if err != nil {
+		return nil, err
 	}
-	fetcher, ok := client.(transport)
-	if !ok {
-		return nil, fmt.Errorf("%w: the client cannot read partitions in groups", ierror.ErrFeatureUnavailable)
-	}
-	cfg := config{
-		start:         iggcon.NextPollingStrategy(),
-		options:       iggcon.WaitPollOptions(DefaultMaxWait),
-		retryInterval: DefaultRetryInterval,
-		logger:        slog.New(slog.DiscardHandler),
-	}
-	for _, option := range options {
-		option(&cfg)
-	}
-	if err := cfg.options.Validate(); err != nil {
+	cfg, err := newConfig(consumer, options)
+	if err != nil {
 		return nil, err
 	}
 	group := consumer.Kind == iggcon.ConsumerKindGroup
-	if _, bound := cfg.start.Partition(); bound || group == (len(cfg.partitions) > 0) || cfg.retryInterval <= 0 {
-		return nil, fmt.Errorf("%w: a standalone reader needs its partitions, a group reader reads its assignment, "+
-			"and the start cannot be the continuation of one partition", ierror.ErrInvalidCommand)
-	}
-	cfg.start = withoutZeroContext(cfg.start)
-	if cfg.start.Kind == iggcon.POLLING_FIRST {
-		// Under OnRead a stored offset wins over the start, and without one the
-		// server answers Next from offset 0.
-		if cfg.options.Commit.Kind == iggcon.CommitOnRead {
-			cfg.start = iggcon.NextPollingStrategy()
-		} else {
-			cfg.start = iggcon.OffsetPollingStrategy(0)
-		}
-	}
 	prefetch := uint64(cfg.prefetchMessages)
 	if prefetch == 0 {
 		prefetch = DefaultPrefetchMessages
@@ -466,6 +437,53 @@ func NewPartitionReader(
 	go r.loop()
 	r.signal()
 	return r, nil
+}
+
+// transportOf returns the client that reads partitions in groups, under the
+// wrappers of client.
+func transportOf(client iggcon.Client) (iggcon.Client, transport, error) {
+	for {
+		if fetcher, reads := client.(transport); reads {
+			return client, fetcher, nil
+		}
+		wrapper, wraps := client.(interface{ Unwrap() iggcon.Client })
+		if !wraps {
+			return nil, nil, fmt.Errorf("%w: the client cannot read partitions in groups", ierror.ErrFeatureUnavailable)
+		}
+		client = wrapper.Unwrap()
+	}
+}
+
+// newConfig applies and checks the options of a reader of consumer.
+func newConfig(consumer iggcon.Consumer, options []Option) (config, error) {
+	cfg := config{
+		start:         iggcon.NextPollingStrategy(),
+		options:       iggcon.WaitPollOptions(DefaultMaxWait),
+		retryInterval: DefaultRetryInterval,
+		logger:        slog.New(slog.DiscardHandler),
+	}
+	for _, option := range options {
+		option(&cfg)
+	}
+	if err := cfg.options.Validate(); err != nil {
+		return config{}, err
+	}
+	group := consumer.Kind == iggcon.ConsumerKindGroup
+	if _, bound := cfg.start.Partition(); bound || group == (len(cfg.partitions) > 0) || cfg.retryInterval <= 0 {
+		return config{}, fmt.Errorf("%w: a standalone reader needs its partitions, a group reader reads its assignment, "+
+			"and the start cannot be the continuation of one partition", ierror.ErrInvalidCommand)
+	}
+	cfg.start = withoutZeroContext(cfg.start)
+	if cfg.start.Kind == iggcon.POLLING_FIRST {
+		// Under OnRead a stored offset wins over the start, and without one the
+		// server answers Next from offset 0.
+		if cfg.options.Commit.Kind == iggcon.CommitOnRead {
+			cfg.start = iggcon.NextPollingStrategy()
+		} else {
+			cfg.start = iggcon.OffsetPollingStrategy(0)
+		}
+	}
+	return cfg, nil
 }
 
 // Next returns the next batch of one partition, never empty. A cancelled call
