@@ -20,7 +20,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::fs::FsStore;
 use crate::gcs::GcsStore;
@@ -29,7 +29,8 @@ use crate::mock_s3::MockS3Store;
 use crate::s3::S3Store;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PartsLimits,
-    PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads, copies_unsupported,
+    PartsUpload, PutBody, PutOptions, PutOutcome, StoredPart, SweptUploads, compose_unsupported,
+    copies_unsupported,
 };
 
 /// One of the providers, chosen at boot.
@@ -244,5 +245,29 @@ impl ObjectStore for Backend {
         }
         admits()?;
         self.copy_from(source, from, to, size).await
+    }
+
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        match self {
+            Self::S3(store) => store.compose_parts(sources),
+            Self::Gcs(store) => store.compose_parts(sources),
+            Self::Fs(_) | Self::MockS3(_) => Err(compose_unsupported()),
+        }
+    }
+
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        match self {
+            Self::S3(store) => store.copy_part(upload, number, sources).await,
+            Self::Gcs(store) => store.copy_part(upload, number, sources).await,
+            Self::Fs(_) | Self::MockS3(_) => Err(compose_unsupported()),
+        }
     }
 }

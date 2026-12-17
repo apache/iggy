@@ -587,7 +587,7 @@ async fn recover_offsets_at(
         partition.dirty_offset.store(last_offset, Ordering::Relaxed);
     }
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         config,
         IggyNamespace::new(1, 1, 0),

@@ -186,11 +186,11 @@ async fn given_deleted_history_when_retirement_is_replicated_or_repaired_should_
 #[test]
 fn recovered_history_keeps_the_observed_batch_read_floor() {
     let (mut partition, _) = recording_partition();
-    assert_eq!(partition.widest_committed_batch(), 0);
-    partition.widest_batch_bytes.set(4096);
-    assert_eq!(partition.widest_committed_batch(), 4096);
+    assert_eq!(partition.read_policy.widest_batch(), 0);
+    partition.read_policy.note_batch(4096);
+    assert_eq!(partition.read_policy.widest_batch(), 4096);
     partition.recovered_durable_offset = Some(100);
-    assert_eq!(partition.widest_committed_batch(), 4096);
+    assert_eq!(partition.read_policy.widest_batch(), 4096);
 }
 
 #[compio::test]

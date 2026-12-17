@@ -21,6 +21,7 @@ use super::crash_recovery_corruption::stderr_is_captured;
 use super::metadata_membership::refused_boot;
 use super::metadata_membership::{await_voters, create_stream, logged_in, promote, remove_voter};
 use super::register_forwarding::connect_without_login;
+use super::release_activation::await_registered_disks;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use crate::server::http_client::{HttpClient, leader_and_follower, node_url};
@@ -82,10 +83,8 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
     )
     .await
     .expect("create the reader");
-    let before = root
-        .get_cluster_members_page(&PageQuery::default())
-        .await
-        .expect("root reads the members");
+    // Each static node's first disk report advances the membership revision.
+    let before = await_registered_disks(harness, &root).await;
     assert_eq!(before.members.items.len(), STATIC_NODES);
 
     let (leader, follower) = leader_and_follower(harness).await;

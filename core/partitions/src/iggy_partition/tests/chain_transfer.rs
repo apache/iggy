@@ -86,6 +86,7 @@ async fn store_sealed(
                 .into_owned()
         };
         let upload = SegmentUpload {
+            disk_io: partition.disk_io(),
             prefix: PREFIX,
             record: partition.sealed_segment_record(start_offset).unwrap(),
             log_path: path("log"),

@@ -29,8 +29,8 @@ Consensus runs on a **fixed 10ms tick**. Every duration below is converted to wh
 | `view_change_status_timeout` | `5s` | Escalate a view change that does not conclude within this window to a fresh election |
 | `request_start_view_retransmit_interval` | `1s` | How often a recovering replica re-requests the current view's `StartView` |
 | `view_probe_attempts_max` | `5` | Unanswered `RequestStartView` probes a recovering replica tolerates before falling back to an election |
-| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window |
-| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms |
+| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval |
+| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms. A partition backup whose prepares arrive in order and that the primary still probes neither opens nor retries a repair while its last answer to a probe is less than 3s old and its held prefix grew within 20s, because the primary replays the missing ops itself |
 | `repair_chunk_max` | `128` | Prepares a peer serves per repair round |
 
 Raise `heartbeat_timeout` on oversubscribed hosts where scheduling stalls fake primary death. Otherwise keep the defaults unless tests show a specific scheduling or network problem.
@@ -54,6 +54,43 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 ## Superblock failure handling
 
 `superblock_wedged_fatal_timeout` defaults to `2m`. It controls how long repeated superblock persistence failures can continue before the process exits. The affected consensus group stays fenced while persistence is failing. `0`, `disabled`, or `unlimited` disables the process exit, leaving the group fenced. A nonzero value must be at least `30s`.
+
+## Overloaded nodes
+
+A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run, and judges them once per `window`. A shard is overloaded when every window of `entry_interval` was late. While any shard of a node is overloaded:
+
+- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since. Each handoff refuses new requests for its partition until it ends. It waits half a second at most for accepted writes that are not committed yet, and the next primary commits the rest. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer.
+- It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
+- It stays a backup of every partition it stores, so durability does not change.
+- It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
+
+The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+
+These settings live under `[cluster.overload]`.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `window` | `10s` | The span of one window. `0` turns the detection off |
+| `ticks_run_percent_min` | `70` | A window is late when fewer than this percentage of the ticks it holds ran. From 1 to 100 |
+| `tick_lateness_p99_max` | `250ms` | A window is also late when the 99th percentile of how late its ticks ran exceeds this. Nonzero |
+| `entry_interval` | `30s` | A shard is overloaded once every window of this span was late. At least `window`, and rounded up to whole windows |
+| `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window`, and rounded up to whole windows |
+| `recovery_tick_lateness_p99_max` | `10ms` | The lateness bound of a recovering shard. At most `tick_lateness_p99_max` |
+
+The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_ENTRY_INTERVAL`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.
+
+`entry_interval` keeps a burst of work from moving primaries: a healthy node is through with it before every window of the interval was late. The longer the interval, the longer a node that is really too slow leads its partitions.
+
+The CPU time that a shard spends on the password checks of clients that sign in does not count. Many clients that sign in at once, for example after another node failed, keep the shards busy with these checks, and a handoff of partitions would not take that work off the node. On a starved node the checks also wait for the CPU. That wait counts, so clients that sign in all the time do not hide such a node.
+
+A node whose network is slow while its CPU keeps up runs its ticks on time, so this detection does not see it.
+
+A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:
+
+- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one first and about twice as many every 30 seconds while the node holds them all. Each time the node loses a moved primary, the rebalancer waits from 30 seconds, doubling up to 4 minutes, and starts with one again. A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it the same way, but without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
+- The node itself accepts a primary only for a partition whose commits it applied for the last 5 seconds without a gap of more than 1 second. A partition without traffic proves nothing about how the node copes under load, so the node takes no idle partition until 4 minutes after it saw the loss. A restart ends this probation.
+
+The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.
 
 ## Coordinator placement
 

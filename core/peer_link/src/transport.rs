@@ -23,7 +23,7 @@ use compio::io::{AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpStream;
 use compio::tls::{TlsConnector, TlsStream};
 use futures::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use message_bus::transports::tls::{install_default_crypto_provider, load_ca_pem};
+use message_bus::transports::tls::{client_config_builder, load_ca_pem};
 use rustls::pki_types::ServerName;
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
@@ -43,7 +43,6 @@ impl TlsContext {
     /// Reads the certificate authorities from disk, so the caller builds the
     /// link before the shard starts to serve.
     pub(crate) fn new(settings: &PeerTlsSettings) -> Result<Self, SettingsError> {
-        install_default_crypto_provider();
         if let Some(domain) = &settings.domain
             && ServerName::try_from(domain.as_str()).is_err()
         {
@@ -59,7 +58,8 @@ impl TlsContext {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             roots
         };
-        let config = rustls::ClientConfig::builder()
+        let config = client_config_builder()
+            .map_err(SettingsError::TlsConfig)?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self {

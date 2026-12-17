@@ -30,7 +30,7 @@ use semver::Version;
 use std::collections::BTreeMap;
 
 /// The server version of this build.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.5";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.10";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.

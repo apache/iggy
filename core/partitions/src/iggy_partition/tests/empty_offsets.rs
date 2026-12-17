@@ -741,7 +741,7 @@ async fn given_emptied_marker_beside_an_offset_file_when_recovering_should_remov
     let (mut partition, _) = recording_partition();
 
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),

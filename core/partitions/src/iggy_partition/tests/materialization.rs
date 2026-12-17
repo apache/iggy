@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use server_common::disk_io::{DiskIo, direct_test_supported};
 
 #[compio::test]
 async fn given_transfer_above_cap_when_file_write_fails_should_refuse_until_retry_succeeds() {
@@ -476,19 +477,25 @@ async fn given_full_backup_wal_when_cluster_commits_past_its_head_should_reclaim
     const OPS: u64 = WAL_HEAD + 2;
     const ROUNDS_MAX: usize = 16;
     let payload = vec![0; PAYLOAD_BYTES];
-    for durability in [
-        iggy_common::Durability::Replicated,
-        iggy_common::Durability::Persisted,
+    for (disk_io, durability) in [
+        (DiskIo::Buffered, iggy_common::Durability::Replicated),
+        (DiskIo::Buffered, iggy_common::Durability::Persisted),
+        (DiskIo::Direct, iggy_common::Durability::Replicated),
+        (DiskIo::Direct, iggy_common::Durability::Persisted),
     ] {
         let directory = tempfile::tempdir().unwrap();
+        if disk_io == DiskIo::Direct && !direct_test_supported(directory.path()).await {
+            continue;
+        }
         // Checkpoints sync the segment paths the layout names.
-        let mut config = repair_config();
-        config.path_layout.streams_root = directory.path().to_string_lossy().into_owned();
+        let mut config = offsets_config(&directory);
+        config.disk_io = disk_io;
         let partition_dir = config.get_partition_path(1, 1, 0);
         std::fs::create_dir_all(&partition_dir).unwrap();
         let (mut backup, _) = recording_partition_at(1, 3);
         set_offset_dirs_under(&mut backup, std::path::Path::new(&partition_dir));
         backup.set_partition_dir(partition_dir);
+        backup.set_disk_io(disk_io);
         backup.runtime_options.durability = durability;
         backup.log.retire_front().unwrap();
         backup.install_empty_segment(&config, 0).await.unwrap();
@@ -532,8 +539,19 @@ async fn given_full_backup_wal_when_cluster_commits_past_its_head_should_reclaim
         );
         assert!(!persistence.has_capacity(frame_bytes), "{durability:?}");
 
+        backup.consensus().advance_commit_max(WAL_HEAD);
+        assert_eq!(
+            backup.replication_progress().map(|prefix| prefix.held_op),
+            Some(OPS),
+            "{durability:?}: an uncommitted suffix may still need a retransmit"
+        );
         // A commit heartbeat: the other backup's acks committed every op.
         backup.consensus().advance_commit_max(OPS);
+        assert_eq!(
+            backup.replication_progress(),
+            None,
+            "{durability:?}: pause this peer while the committed suffix waits for WAL space"
+        );
         backup.commit_journal(&config).await;
 
         for _ in 0..ROUNDS_MAX {
@@ -564,6 +582,14 @@ async fn given_full_backup_wal_when_cluster_commits_past_its_head_should_reclaim
         assert!(
             persistence.checkpoint_op() >= WAL_HEAD,
             "{durability:?}: only a checkpoint can free the full WAL"
+        );
+        assert_eq!(
+            backup.replication_progress(),
+            Some(consensus::BackupPrefix {
+                held_op: OPS,
+                received_op: OPS,
+            }),
+            "{durability:?}: resume replication after the WAL catches up"
         );
     }
 }

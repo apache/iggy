@@ -631,11 +631,11 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             format!(
-                "The memory that each node keeps for what the reads of the topic fetch from the \
-                 object store, divided between the topic's partitions, in bytes or a byte-size \
-                 string (e.g. 16 MiB). 0 keeps nothing that they fetch, otherwise at least {} \
-                 KiB. The share of a partition is a limit within the read cache of its shard, \
-                 not a reservation, and a share below {} blocks of the node's \
+                "Cache budget for object store reads and, in direct mode, local segment reads. \
+                 Each node divides it evenly across the topic's partitions. Set bytes or a \
+                 byte-size string (e.g. 16 MiB). 0 disables caching and readahead, otherwise \
+                 at least {} KiB. Each share caps a partition's use of the shared shard cache \
+                 without reserving space. A share below {} blocks of the node's \
                  read_cache_block_size keeps nothing. Overrides [tiered_storage] \
                  read_cache_size. An update can change it but not reset it. Unset, each node \
                  applies its server setting of the same name, and only the read cache of the \
@@ -656,8 +656,8 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             format!(
-                "The most bytes that readahead fetches from the object store in front of a \
-                 sequential reader of the topic, in bytes or a byte-size string (e.g. 1 MiB). \
+                "How far to read ahead for sequential polls of the object store and, in \
+                 direct mode, local segments. Set bytes or a byte-size string (e.g. 1 MiB). \
                  0 turns readahead off, otherwise at least {} KiB, and at most one part in {} \
                  of a positive read_cache_size that the topic sets. A partition reads ahead at most one \
                  part in {} of its share of read_cache_size. Overrides [tiered_storage] \

@@ -73,7 +73,7 @@ impl<T> Default for RecoveredOffsets<T> {
 pub async fn load_consumer_offsets(
     path: &str,
 ) -> Result<RecoveredOffsets<ConsumerOffset>, IggyError> {
-    load_consumer_offsets_with_storage(&DiskStorage, path).await
+    load_consumer_offsets_with_storage(&DiskStorage::default(), path).await
 }
 
 /// Recover consumer records, ordered by consumer ID, from a storage backend.
@@ -98,7 +98,8 @@ pub async fn load_consumer_offsets_with_storage<S: DurableStorage>(
 pub async fn load_consumer_group_offsets(
     path: &str,
 ) -> Result<RecoveredOffsets<(ConsumerGroupId, ConsumerOffset)>, IggyError> {
-    load_group_offsets_with_storage(&DiskStorage, path, ConsumerKind::ConsumerGroup).await
+    load_group_offsets_with_storage(&DiskStorage::default(), path, ConsumerKind::ConsumerGroup)
+        .await
 }
 
 /// Recover the records of a kind keyed by consumer group, `ConsumerGroup` or `ExternalGroup`,
@@ -348,43 +349,43 @@ mod tests {
             if mode == OpenMode::Read {
                 return Err(io::Error::from_raw_os_error(self.0 as i32));
             }
-            DiskStorage.open(path, mode).await
+            DiskStorage::default().open(path, mode).await
         }
 
         async fn create_directories(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.create_directories(path).await
+            DiskStorage::default().create_directories(path).await
         }
 
         async fn sync_directory(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.sync_directory(path).await
+            DiskStorage::default().sync_directory(path).await
         }
 
         async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-            DiskStorage.rename(source, target).await
+            DiskStorage::default().rename(source, target).await
         }
 
         async fn remove_file(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.remove_file(path).await
+            DiskStorage::default().remove_file(path).await
         }
 
         async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-            DiskStorage.hard_link(source, target).await
+            DiskStorage::default().hard_link(source, target).await
         }
 
         async fn exists(&self, path: &Path) -> io::Result<bool> {
-            DiskStorage.exists(path).await
+            DiskStorage::default().exists(path).await
         }
 
         async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-            DiskStorage.entries(path).await
+            DiskStorage::default().entries(path).await
         }
 
         async fn regular_files(&self, path: &Path) -> io::Result<RegularFiles> {
-            DiskStorage.regular_files(path).await
+            DiskStorage::default().regular_files(path).await
         }
 
         async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.remove_tree(path).await
+            DiskStorage::default().remove_tree(path).await
         }
     }
 
