@@ -2,7 +2,7 @@
 
 Run the Apache Iggy server and optional Web UI on Kubernetes
 
-![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.1-edge.10](https://img.shields.io/badge/AppVersion-0.10.1--edge.9-informational?style=flat-square)
+![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.1-edge.10](https://img.shields.io/badge/AppVersion-0.10.1--edge.10-informational?style=flat-square)
 
 ## Prerequisites
 
