@@ -78,10 +78,11 @@ export class Client extends CommandAPI {
     this.destroying = true;
     try { this.events.destroy(); }
     catch (error) { this.rejectDestroy(error); }
-    void Promise.all([this.events.ended, this.destroyProvidedClient()]).then(
-      () => this.finishDestroy(this.resolveDestroy),
-      (error) => this.finishDestroy(() => this.rejectDestroy(error))
-    );
+    // Wait for both clients even when one fails, so that `end` never precedes a socket closure.
+    void Promise.allSettled([this.events.ended, this.destroyProvidedClient()]).then((results) => {
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      this.finishDestroy(failed ? () => this.rejectDestroy(failed.reason) : this.resolveDestroy);
+    });
     return this.destroyPromise;
   }
 

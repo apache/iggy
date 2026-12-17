@@ -1276,8 +1276,10 @@ export class CommandResponseStream extends EventEmitter {
     connection.on('connect', () => {
       if (!this.lifetime.signal.aborted) {
         this.connecting = false;
-        // Listener exceptions must not enter the dial's transport retry path.
-        process.nextTick(() => {
+        // Listener exceptions must not enter the dial's transport retry path. A microtask runs
+        // before the continuations of the connect() that is about to resolve, so no caller
+        // can close the socket first.
+        queueMicrotask(() => {
           if (!this.lifetime.signal.aborted)
             this.emit('connected');
         });

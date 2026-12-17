@@ -236,6 +236,42 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('emits end after the raw client has closed even when the provider rejects', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const raw = await client.clientProvider();
+    const failure = new Error('provider failed');
+    const order: string[] = [];
+    try {
+      await client.system.ping();
+      raw.once('end', () => order.push('raw end'));
+      client.on('end', () => order.push('public end'));
+      client.clientProvider = async () => { throw failure; };
+      await assert.rejects(client.destroy(), (error) => error === failure);
+      assert.deepEqual(order, ['raw end', 'public end']);
+    } finally {
+      raw.destroy();
+      await server.close();
+    }
+  });
+
+  it('delivers connected before connect resolves, so disconnect cannot overtake it', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const raw = await client.clientProvider();
+    const socketOpenAtEvent: boolean[] = [];
+    client.on('connected', () => { socketOpenAtEvent.push(!(raw.getReadStream() as Socket).destroyed); });
+    try {
+      await client.connect();
+      await client.disconnect();
+      await nextTick();
+      assert.deepEqual(socketOpenAtEvent, [true]);
+    } finally {
+      await client.destroy();
+      await server.close();
+    }
+  });
+
   it('announces the dial before a synchronous lookup failure', async () => {
     const server = await startServer();
     const config = clientConfig(server.server);
