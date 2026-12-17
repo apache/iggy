@@ -877,25 +877,24 @@ impl PrimaryRebalance {
         previous.and_then(|((view, ..), received)| (view == header.view).then_some(received))
     }
 
-    fn matches_pending(
+    fn matching_move(
         &self,
         header: &PrimaryRebalanceHeader,
         phase: MovePhase,
         now: Instant,
-    ) -> bool {
-        self.view == Some(header.view)
-            && self
-                .pending
-                .get(&IggyNamespace::from_raw(header.namespace))
-                .is_some_and(|pending| {
-                    pending.phase == phase
-                        && now.duration_since(pending.since) <= PROBE_TIMEOUT
-                        && pending.probe.nonce == header.nonce
-                        && pending.probe.created_revision == header.created_revision
-                        && pending.probe.configuration_epoch == header.configuration_epoch
-                        && pending.probe.partition_view == header.partition_view
-                        && (phase == MovePhase::Capture || pending.probe.commit == header.commit)
-                })
+    ) -> Option<&PendingMove> {
+        self.pending
+            .get(&IggyNamespace::from_raw(header.namespace))
+            .filter(|pending| {
+                self.view == Some(header.view)
+                    && pending.phase == phase
+                    && now.duration_since(pending.since) <= PROBE_TIMEOUT
+                    && pending.probe.nonce == header.nonce
+                    && pending.probe.created_revision == header.created_revision
+                    && pending.probe.configuration_epoch == header.configuration_epoch
+                    && pending.probe.partition_view == header.partition_view
+                    && (phase == MovePhase::Capture || pending.probe.commit == header.commit)
+            })
     }
 }
 
@@ -1324,6 +1323,47 @@ where
         } else {
             u32::MAX
         };
+        self.update_placement_readiness(
+            &mut state,
+            consensus,
+            now,
+            changed,
+            readiness_known,
+            live_nodes,
+        );
+        // Published every tick because this node's own flag can change
+        // without any peer's report changing.
+        let tiered_storage_ready = self.cluster_tiered_storage_ready(
+            &state,
+            consensus,
+            &members,
+            registered,
+            readiness_known,
+            now,
+        );
+        metadata.observe_tiered_storage_readiness(tiered_storage_ready);
+        self.advance_replication_pass(&mut state, &live_by_node, readiness_known, now);
+        self.expire_pending_moves(&mut state, now);
+        self.judge_lost_primaries(&mut state, consensus, &members, now);
+        self.watch_moved_primaries(&mut state, now);
+        self.plan_primary_moves(&mut state, consensus, now, &mut captures);
+        RebalanceSends {
+            outgoing,
+            learner_probes,
+            captures,
+        }
+    }
+
+    fn update_placement_readiness(
+        &self,
+        state: &mut PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        now: Instant,
+        changed: bool,
+        readiness_known: bool,
+        live_nodes: u32,
+    ) {
+        let metadata = self.plane.metadata();
         // A voter can decline new primaries long before it stops answering.
         if changed || (state.readiness_known && state.live_nodes & !live_nodes != 0) {
             state.stable_since = now;
@@ -1351,33 +1391,12 @@ where
                 metadata.observe_replica_readiness(&[], 0, 0);
             }
         }
-        // Published every tick because this node's own flag can change
-        // without any peer's report changing.
-        let tiered_storage_ready = self.cluster_tiered_storage_ready(
-            &state,
-            consensus,
-            &members,
-            registered,
-            readiness_known,
-            now,
-        );
-        metadata.observe_tiered_storage_readiness(tiered_storage_ready);
         if live_nodes != state.live_nodes {
             state.live_nodes = live_nodes;
             metadata
                 .mux_stm
                 .streams()
                 .set_partition_directory_ready_nodes(live_nodes);
-        }
-        self.advance_replication_pass(&mut state, &live_by_node, readiness_known, now);
-        self.expire_pending_moves(&mut state, now);
-        self.judge_lost_primaries(&mut state, consensus, &members, now);
-        self.watch_moved_primaries(&mut state, now);
-        self.plan_primary_moves(&mut state, consensus, now, &mut captures);
-        RebalanceSends {
-            outgoing,
-            learner_probes,
-            captures,
         }
     }
 
@@ -2154,6 +2173,17 @@ where
             let (answered, evidence) = {
                 let mut state = self.primary_rebalance.borrow_mut();
                 let answered = state.observe_peer(&consensus.members(), &header, now);
+                // A create or a grant can run before the next tick.
+                if answered
+                    && header.ready != 1
+                    && let Some(eligible) = state.eligible.get_mut(usize::from(header.replica))
+                    && *eligible
+                {
+                    *eligible = false;
+                    let known = state.readiness_known;
+                    let live = state.live_nodes;
+                    self.update_placement_readiness(&mut state, consensus, now, true, known, live);
+                }
                 (
                     answered,
                     state.quorum_evidence(
@@ -2240,7 +2270,10 @@ where
         }
         let (target, probe, members) = {
             let mut state = self.primary_rebalance.borrow_mut();
-            if !state.matches_pending(&header, MovePhase::Capture, now) {
+            if state
+                .matching_move(&header, MovePhase::Capture, now)
+                .is_none()
+            {
                 return;
             }
             let namespace = IggyNamespace::from_raw(header.namespace);
@@ -2290,23 +2323,20 @@ where
         let outgoing = {
             let mut state = self.primary_rebalance.borrow_mut();
             let namespace = IggyNamespace::from_raw(header.namespace);
-            if !state.matches_pending(&header, MovePhase::Probe, now) {
+            let Some(matched) = state.matching_move(&header, MovePhase::Probe, now) else {
                 return;
-            }
+            };
+            let target = matched.plan.target;
             let Some((members, source)) = self.move_members(&header) else {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             };
-            let Some(target) = state
-                .pending
-                .get(&namespace)
-                .map(|pending| pending.plan.target)
-            else {
-                return;
-            };
             let quorum = quorum_view_change(members.len());
             if members.member(header.replica).is_none()
-                || (header.replica != target && (header.ready == 0 || quorum <= 2))
+                || (header.replica != target
+                    && (header.ready == 0
+                        || quorum <= 2
+                        || state.eligible.get(usize::from(header.replica)) != Some(&true)))
             {
                 return;
             }

@@ -122,6 +122,56 @@ async fn given_four_voters_when_only_the_target_confirms_should_wait_for_a_parti
 }
 
 #[compio::test]
+async fn given_a_witness_leaving_before_the_target_replies_should_withdraw_placement_and_the_move()
+{
+    const VOTERS: u8 = 4;
+    const WITNESS: u8 = 1;
+    const OFFLINE: usize = 3;
+    let (shard, inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let target = arm(&shard, MovePhase::Probe);
+    let mut witness = target;
+    witness.replica = WITNESS;
+    let mut decline = probe_header(
+        shard.plane.metadata().consensus.as_ref().unwrap(),
+        NONCE + 1,
+    );
+    decline.kind = PrimaryRebalanceKind::MetadataReply;
+    decline.replica = WITNESS;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        state.eligible[OFFLINE] = false;
+        state.readiness_known = true;
+        state.live_nodes = node_mask(&state.eligible);
+        let peer = &mut state.peers[usize::from(WITNESS)];
+        peer.sent_at = Some(shard.bus.monotonic_now());
+        peer.nonce = Some(decline.nonce);
+    }
+    shard.on_primary_rebalance(witness, Vec::new()).await;
+    let mut stale = decline;
+    stale.nonce -= 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    {
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.eligible[usize::from(WITNESS)]);
+        assert_eq!(
+            state
+                .pending
+                .values()
+                .next()
+                .unwrap()
+                .confirmed
+                .count_ones(),
+            2
+        );
+    }
+    shard.on_primary_rebalance(decline, Vec::new()).await;
+    assert!(!shard.primary_rebalance.borrow().eligible[usize::from(WITNESS)]);
+    shard.on_primary_rebalance(target, Vec::new()).await;
+    assert!(inbox.try_recv().is_err());
+    assert!(shard.primary_rebalance.borrow().pending.is_empty());
+}
+
+#[compio::test]
 async fn given_primary_frontier_when_target_confirms_it_should_grant_the_source_primary_once() {
     let (shard, inbox) = owner();
     let mut source = arm(&shard, MovePhase::Capture);
