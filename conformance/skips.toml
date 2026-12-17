@@ -129,43 +129,6 @@ operation = 0
 issue = "https://github.com/apache/iggy/issues/5422"
 reason = "The bridge has no sign-in with a token for a connected client"
 
-[[skip]]
-sdk = "java"
-test = "offsets/consumer_offsets.yaml#A consumer reads no offset after it deletes the position."
-operation = 2
-issue = "https://github.com/apache/iggy/issues/5420"
-reason = "The SDK has no public delete of a consumer position"
-
-[[skip]]
-sdk = "java"
-test = "partitions/partitions.yaml#A delete of segments in a partition that does not exist fails."
-operation = 0
-issue = "https://github.com/apache/iggy/issues/5420"
-reason = "The SDK has no public delete of segments"
-
-[[skip]]
-sdk = "java"
-test = "partitions/partitions.yaml#A delete of segments keeps the active segment and its messages."
-operation = 1
-issue = "https://github.com/apache/iggy/issues/5420"
-reason = "The SDK has no public delete of segments"
-
-[[divergence]]
-sdk = "java"
-test = "system/system_calls.yaml#A client reads its own info."
-operation = 0
-answer = { result = { user_id = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5420"
-reason = "The client info reads the root user id 0 as no user"
-
-[[divergence]]
-sdk = "java"
-test = "system/system_calls.yaml#A read of a client that does not exist answers none."
-operation = 0
-answer = { error = { code = 0 } }
-issue = "https://github.com/apache/iggy/issues/5420"
-reason = "getClient throws IndexOutOfBoundsException for a missing client, where Rust returns no client"
-
 [[divergence]]
 sdk = "node"
 test = "system/system_calls.yaml#A client reads its own info."

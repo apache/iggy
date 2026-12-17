@@ -92,6 +92,24 @@ public class PartitionsTcpClient implements PartitionsClient {
     }
 
     @Override
+    public CompletableFuture<Void> deleteSegments(
+            StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        var payload = BytesSerializer.toBytes(streamId);
+        payload.writeBytes(BytesSerializer.toBytes(topicId));
+        payload.writeIntLE(partitionId.intValue());
+        payload.writeIntLE(segmentsCount.intValue());
+
+        log.debug(
+                "Deleting {} segments of partition: {}, stream: {}, topic: {}",
+                segmentsCount,
+                partitionId,
+                streamId,
+                topicId);
+
+        return connection().sendAndRelease(CommandCode.Segment.DELETE, payload);
+    }
+
+    @Override
     public CompletableFuture<Page<Partition>> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query) {
         return PageReads.read(
                 connection(),

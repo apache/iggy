@@ -30,6 +30,7 @@ import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
@@ -1001,6 +1002,33 @@ class AsyncIggyTcpClientPartitionContextTest {
                 client.login().get(5, TimeUnit.SECONDS);
                 ((ConsumerOffsetsTcpClient) client.consumerOffsets())
                         .deleteConsumerOffset(StreamId.of(1L), TopicId.of(1L), 0L, Consumer.of(7L), CALLER_CONTEXT)
+                        .get(5, TimeUnit.SECONDS);
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            cluster.awaitServed();
+            assertThat(cluster.primaryWrites)
+                    .extracting(Request::operation)
+                    .containsExactly(OPERATION_DELETE_CONSUMER_OFFSET);
+            assertThat(cluster.primaryWrites)
+                    .extracting(AsyncIggyTcpClientPartitionContextTest::stampedContext)
+                    .containsExactly(CALLER_CONTEXT);
+        }
+    }
+
+    @Test
+    void shouldDeleteAPositionWithTheContextOfItsCheckpoint() throws Exception {
+        Checkpoint checkpoint = new PolledMessages(
+                        0L, BigInteger.ZERO, 1L, List.of(Message.of("polled")), CALLER_CONTEXT)
+                .checkpoint()
+                .orElseThrow();
+        try (OffsetCluster cluster = new OffsetCluster(1, STORED)) {
+            AsyncIggyTcpClient client = client(cluster.coordinatorSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+                client.consumerOffsets()
+                        .deleteConsumerPosition(StreamId.of(1L), TopicId.of(1L), Consumer.of(7L), checkpoint)
                         .get(5, TimeUnit.SECONDS);
             } finally {
                 client.close().get(5, TimeUnit.SECONDS);

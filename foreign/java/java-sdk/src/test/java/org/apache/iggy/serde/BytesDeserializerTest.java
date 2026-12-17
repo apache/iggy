@@ -1147,6 +1147,30 @@ class BytesDeserializerTest {
             assertThat(clientInfo.transport()).isEqualTo("Tcp");
         }
 
+        @Test
+        void shouldReadUserIdZeroAsTheRootUser() {
+            // given
+            ByteBuf buffer = clientInfoWithUserId(0);
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.userId()).hasValue(0L);
+        }
+
+        @Test
+        void shouldReadTheLargestUserIdAsNoUser() {
+            // given
+            ByteBuf buffer = clientInfoWithUserId(0xFFFF_FFFF);
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.userId()).isEmpty();
+        }
+
         @ParameterizedTest
         @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "5, Ipc", "3, Unknown", "255, Unknown"})
         void shouldMapTransportCode(int code, String expected) {
@@ -1206,6 +1230,17 @@ class BytesDeserializerTest {
             assertThat(groupInfo.streamId()).isEqualTo(1L);
             assertThat(groupInfo.topicId()).isEqualTo(2L);
             assertThat(groupInfo.consumerGroupId()).isEqualTo(3L);
+        }
+
+        private static ByteBuf clientInfoWithUserId(int userId) {
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE(100); // client ID
+            buffer.writeIntLE(userId);
+            buffer.writeByte(1); // transport (TCP)
+            buffer.writeIntLE(9); // address length
+            buffer.writeBytes("127.0.0.1".getBytes());
+            buffer.writeIntLE(0); // consumer groups count
+            return buffer;
         }
     }
 

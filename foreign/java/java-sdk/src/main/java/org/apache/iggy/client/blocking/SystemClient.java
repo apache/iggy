@@ -40,6 +40,7 @@ import org.apache.iggy.system.Stats;
 import org.apache.iggy.system.SystemSnapshotType;
 
 import java.util.List;
+import java.util.Optional;
 
 public interface SystemClient {
 
@@ -108,7 +109,8 @@ public interface SystemClient {
 
     ClientInfoDetails getMe();
 
-    ClientInfoDetails getClient(Long clientId);
+    /** The client of this ID, or empty when no client has it. */
+    Optional<ClientInfoDetails> getClient(Long clientId);
 
     List<ClientInfo> getClients();
 

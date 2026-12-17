@@ -42,13 +42,14 @@ class SystemTcpClientTest extends SystemClientBaseTest {
         ClientInfoDetails me = systemClient.getMe();
 
         // then
-        assertThat(me).isNotNull();
+        assertThat(me.userId()).hasValue(ROOT_USER_ID);
 
         // when
         var clientInfo = systemClient.getClient(me.clientId());
 
         // then
-        assertThat(clientInfo).isNotNull();
+        assertThat(clientInfo)
+                .hasValueSatisfying(found -> assertThat(found.clientId()).isEqualTo(me.clientId()));
     }
 
     @Test
