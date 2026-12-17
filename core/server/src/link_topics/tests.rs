@@ -71,6 +71,8 @@ struct FakePeer {
     stream_reads: Cell<usize>,
     fail_partitions: Cell<bool>,
     pages: RefCell<Vec<Option<WirePageCursor>>>,
+    /// The node that answers reads from this op on, when this one lags.
+    current: Option<(u64, Box<Self>)>,
 }
 
 impl PeerCatalog for FakePeer {
@@ -87,6 +89,9 @@ impl PeerCatalog for FakePeer {
         cursor: Option<WirePageCursor>,
         minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>> {
+        if let Some(current) = self.current_for(minimum_metadata_op) {
+            return current.streams(cursor, minimum_metadata_op);
+        }
         self.pages.borrow_mut().push(cursor);
         self.page_minimums.borrow_mut().push(minimum_metadata_op);
         // One stream per page, so a listing has to follow the cursor.
@@ -118,6 +123,9 @@ impl PeerCatalog for FakePeer {
         stream_id: u32,
         minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
+        if let Some(current) = self.current_for(minimum_metadata_op) {
+            return current.stream(stream_id, minimum_metadata_op);
+        }
         self.stream_minimums.borrow_mut().push(minimum_metadata_op);
         let read_before = self.stream_reads.replace(self.stream_reads.get() + 1) > 0;
         let found = self.stream_of(stream_id, read_before);
@@ -144,6 +152,9 @@ impl PeerCatalog for FakePeer {
         topic_id: u32,
         minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<(PartitionResponse, u8)>, LinkError>> {
+        if let Some(current) = self.current_for(minimum_metadata_op) {
+            return current.first_partition(stream_id, topic_id, minimum_metadata_op);
+        }
         self.partition_reads.set(self.partition_reads.get() + 1);
         self.partition_minimums
             .borrow_mut()
@@ -175,6 +186,20 @@ impl PeerCatalog for FakePeer {
 }
 
 impl FakePeer {
+    fn current_for(&self, minimum_metadata_op: u64) -> Option<&Self> {
+        self.current
+            .as_ref()
+            .filter(|(op, _)| minimum_metadata_op >= *op)
+            .map(|(_, current)| &**current)
+    }
+
+    /// This node lags behind `current`, which committed `op` since.
+    fn behind(mut self, op: u64, current: Self) -> Self {
+        self.committed_op.set(op);
+        self.current = Some((op, Box::new(current)));
+        self
+    }
+
     fn stream_of(&self, stream_id: u32, replaced: bool) -> Option<GetStreamResponse> {
         let mut found = self
             .streams
@@ -630,7 +655,8 @@ fn given_an_op_that_one_listing_observed_when_listing_again_should_ask_every_rea
         assert_eq!(minimums.take(), vec![0]);
     }
 
-    // The peer deleted topic 2, so the listing looks for it once more.
+    // No op that covers topic 2 was observed, so the listing that misses it
+    // runs once more.
     run(&peer, &[key(1, 2, 42)], &mut incarnations).unwrap();
 
     for minimums in [
@@ -638,7 +664,7 @@ fn given_an_op_that_one_listing_observed_when_listing_again_should_ask_every_rea
         &peer.stream_minimums,
         &peer.partition_minimums,
     ] {
-        assert_eq!(minimums.take(), vec![30]);
+        assert_eq!(minimums.take(), vec![30, 30]);
     }
 
     // Another cluster counts its own ops.
@@ -694,7 +720,7 @@ fn given_shadows_no_listing_read_when_listed_should_first_ask_for_a_committed_op
     peer.page_minimums.take();
     run(&peer, &[key(1, 1, 41), key(1, 2, 42)], &mut incarnations).unwrap();
     assert_eq!(peer.committed_op_reads.get(), 2);
-    assert_eq!(peer.page_minimums.take(), vec![90]);
+    assert_eq!(peer.page_minimums.take(), vec![70, 90]);
 }
 
 #[test]
@@ -710,12 +736,13 @@ fn given_a_deleted_topic_when_a_lagging_node_lists_it_again_should_not_take_it_b
     let mut incarnations = Incarnations::default();
     run(&live(), &[], &mut incarnations).unwrap();
     let after_delete =
-        FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)]);
+        || FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)]);
     let known = [key(1, 1, 41), key(1, 2, 42)];
-    let listing = run(&after_delete, &known, &mut incarnations).unwrap();
+    let listing = run(&after_delete(), &known, &mut incarnations).unwrap();
     assert_eq!(listing.gone, vec![key(1, 2, 42)]);
 
-    let listing = run(&live(), &[key(1, 1, 41)], &mut incarnations).unwrap();
+    let lagging = live().behind(90, after_delete());
+    let listing = run(&lagging, &[key(1, 1, 41)], &mut incarnations).unwrap();
 
     let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
     assert_eq!(listed, vec![key(1, 1, 41)]);
@@ -724,30 +751,36 @@ fn given_a_deleted_topic_when_a_lagging_node_lists_it_again_should_not_take_it_b
 /// Releases before 0.10.1-edge.10 can list a topic that is newer than the op
 /// they name.
 #[test]
-fn given_a_topic_that_only_a_listing_showed_when_it_is_adopted_should_ask_for_a_committed_op() {
-    let mut peer = FakePeer::default().with_stream(
-        1,
-        "orders",
-        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 20)],
-    );
-    peer.partition_ops.insert((1, 1), 19);
+fn given_an_adopted_topic_that_a_lagging_node_misses_when_listed_should_ask_for_a_committed_op() {
+    let live = || {
+        let mut peer = FakePeer::default().with_stream(
+            1,
+            "orders",
+            vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 20)],
+        );
+        peer.partition_ops.insert((1, 1), 19);
+        peer
+    };
     let mut incarnations = Incarnations::default();
-    run(&peer, &[], &mut incarnations).unwrap();
-    peer.committed_op.set(25);
-    peer.page_minimums.take();
+    let current = live();
+    run(&current, &[], &mut incarnations).unwrap();
+    run(&current, &[key(1, 1, 20)], &mut incarnations).unwrap();
+    assert_eq!(current.committed_op_reads.get(), 1);
 
-    for _ in 0..2 {
-        run(&peer, &[key(1, 1, 20)], &mut incarnations).unwrap();
-    }
+    let lagging = FakePeer::default().behind(25, live());
+    let listing = run(&lagging, &[key(1, 1, 20)], &mut incarnations).unwrap();
 
-    assert_eq!(peer.page_minimums.take(), vec![25, 25]);
-    assert_eq!(peer.committed_op_reads.get(), 2);
+    assert_eq!(lagging.committed_op_reads.get(), 1);
+    assert_eq!(listing.topics.len(), 1);
+    assert!(listing.gone.is_empty() && listing.unlisted.is_empty());
 }
 
 #[test]
 fn given_a_deleted_shadow_when_a_lagging_node_lists_it_should_stay_gone() {
     let linked = geo(GeoMode::GeoLink);
-    let live = FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)]);
+    let live = FakePeer::default()
+        .with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)])
+        .behind(90, FakePeer::default());
     let mut incarnations = Incarnations::default();
     let known = [key(1, 1, 41)];
     let deleted = run(&FakePeer::default(), &known, &mut incarnations).unwrap();
@@ -798,28 +831,64 @@ fn given_a_topic_of_the_cluster_before_when_a_recovery_has_not_restored_it_shoul
     let listing = list_from(&restored, PREDECESSOR, &mut incarnations);
     assert_eq!(listing.topics.len(), 1);
 
-    let reads = restored.committed_op_reads.get();
-    list_from(&restored, CLUSTER, &mut incarnations);
-    assert_eq!(restored.committed_op_reads.get(), reads + 1);
-    let listing = list_from(&FakePeer::default(), CLUSTER, &mut incarnations);
+    let deleted = FakePeer::default();
+    let listing = list_from(&deleted, CLUSTER, &mut incarnations);
+    assert_eq!(deleted.committed_op_reads.get(), 1);
     assert_eq!(listing.gone, vec![key(1, 1, 41)]);
 }
 
 #[test]
 fn given_a_topic_created_again_when_a_lagging_node_lists_the_old_one_should_keep_the_new_one() {
     let linked = geo(GeoMode::GeoLink);
-    let mut created_again = topic(1, "a", &linked);
-    created_again.created_at = 500;
-    let current = FakePeer::default().with_stream(1, "orders", vec![(created_again, 77)]);
-    let lagging = FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)]);
+    let current = || {
+        let mut created_again = topic(1, "a", &linked);
+        created_again.created_at = 500;
+        FakePeer::default().with_stream(1, "orders", vec![(created_again, 77)])
+    };
+    let lagging = FakePeer::default()
+        .with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)])
+        .behind(90, current());
     let mut incarnations = Incarnations::default();
-    run(&current, &[], &mut incarnations).unwrap();
+    run(&current(), &[], &mut incarnations).unwrap();
 
     let listing = run(&lagging, &[key(1, 1, 77)], &mut incarnations).unwrap();
 
-    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
-    assert_eq!(listing.gone, Vec::<TopicKey>::new());
-    assert_eq!(listing.unlisted, vec![key(1, 1, 77)]);
+    let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
+    assert_eq!(listed, vec![key(1, 1, 77)]);
+    assert!(listing.gone.is_empty() && listing.unlisted.is_empty());
+}
+
+/// A cluster that recovered its origin can create a topic before it restores
+/// one with a higher revision.
+#[test]
+fn given_ids_reused_at_a_lower_revision_than_a_deleted_one_when_listed_should_list_the_new_topic() {
+    let mut incarnations = Incarnations::default();
+    let known = [key(1, 1, 41)];
+    run(&FakePeer::default(), &known, &mut incarnations).unwrap();
+    let mut reused = topic(1, "a", &geo(GeoMode::GeoLink));
+    reused.created_at = 500;
+    let peer = FakePeer::default().with_stream(1, "orders", vec![(reused, 2)]);
+    peer.committed_op.set(90);
+
+    for _ in 0..2 {
+        let listing = run(&peer, &known, &mut incarnations).unwrap();
+
+        let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
+        assert_eq!(listed, vec![key(1, 1, 2)]);
+        assert_eq!(listing.gone, known);
+    }
+    assert_eq!(peer.committed_op_reads.get(), 1, "settled by the first");
+}
+
+#[test]
+fn given_shadows_of_another_cluster_when_the_peer_does_not_name_it_should_check_the_peer_again() {
+    const PREDECESSOR: u128 = CLUSTER + 1;
+    let own = KnownTopics::from([(key(1, 1, 41), CLUSTER)]);
+    let foreign = KnownTopics::from([(key(1, 1, 41), CLUSTER), (key(1, 2, 42), PREDECESSOR)]);
+
+    assert!(!names_unknown_cluster(&own, CLUSTER, &[]));
+    assert!(names_unknown_cluster(&foreign, CLUSTER, &[]));
+    assert!(!names_unknown_cluster(&foreign, CLUSTER, &[PREDECESSOR]));
 }
 
 #[test]

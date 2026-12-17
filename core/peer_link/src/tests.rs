@@ -685,6 +685,37 @@ async fn given_a_learned_leader_when_a_separate_link_connects_should_not_need_th
 }
 
 #[compio::test]
+async fn given_a_node_that_stalls_sign_ins_when_connecting_separately_again_should_ask_the_next() {
+    let stalls = Rc::new(Cell::new(false));
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: Rc<Cell<bool>>| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| {
+            if stalls.get() && request.header.operation == Operation::Register {
+                return Some(Answer::Silent);
+            }
+            (request.code == GET_CLUSTER_METADATA_CODE)
+                .then(|| Answer::Payload(roster(&addresses.borrow(), 0)))
+        })
+    };
+    let stalled = start(Rc::clone(&stalls)).await;
+    let healthy = start(Rc::default()).await;
+    addresses
+        .borrow_mut()
+        .extend([stalled.address, healthy.address]);
+    let link = link_to(&stalled);
+    link.connect().await.unwrap();
+    stalls.set(true);
+
+    let first = link.connect_separate().await;
+    let second = link.connect_separate().await;
+
+    assert!(matches!(first, Err(LinkError::Timeout)));
+    assert!(second.unwrap().session().is_some());
+    assert_eq!(healthy.with_operation(Operation::Register).len(), 1);
+}
+
+#[compio::test]
 async fn given_a_moved_leader_when_returning_to_it_should_leave_the_node_that_answered_last() {
     let leader = Rc::new(Cell::new(0));
     let [first, second] = cluster_led_by(&leader).await;

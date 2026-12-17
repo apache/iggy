@@ -120,7 +120,8 @@ pub struct Incarnations {
     /// later read asks for at least that op, so a node that lags cannot answer
     /// with the topics of before.
     observed_op: u64,
-    /// Whether [`Self::observe_committed_op`] ran for this cluster.
+    /// Whether [`Self::observe_committed_op`] ran for this cluster. It costs
+    /// the peer a session, so it runs again only when a listing needs it.
     started: bool,
     /// The incarnations whose creation `observed_op` covers, so a read that
     /// misses one proves that the peer deleted it. A topic that a listing
@@ -144,27 +145,28 @@ impl Incarnations {
         }
     }
 
-    /// Ask the peer for an op it committed just now, unless `observed_op`
-    /// already covers each of `known` that came from this cluster. They can
-    /// be newer than anything this link read.
+    /// Ask the peer for an op it committed just now, which covers the creation
+    /// of each of `known` and every delete so far. What the reads after this
+    /// find stands, also where it goes against what earlier ones found at the
+    /// ids of `conflicts`.
     async fn observe_committed_op(
         &mut self,
         catalog: &impl PeerCatalog,
         known: &KnownTopics,
+        conflicts: &BTreeSet<(u32, u32)>,
     ) -> Result<(), LinkError> {
-        let cluster_uid = self.cluster_uid;
-        let own = known
-            .iter()
-            .filter(|(_, source)| **source == cluster_uid)
-            .map(|(key, _)| *key);
-        if self.started && own.clone().all(|key| self.covered.contains(&key)) {
-            return Ok(());
-        }
         let committed = catalog.committed_op(self.cluster_uid).await?;
         self.observed_op = self.observed_op.max(committed);
         self.started = true;
-        self.covered.extend(own);
+        let cluster_uid = self.cluster_uid;
+        self.covered.extend(
+            known
+                .iter()
+                .filter(|(_, source)| **source == cluster_uid)
+                .map(|(key, _)| *key),
+        );
         self.deleted.clear();
+        self.known.retain(|ids, _| !conflicts.contains(ids));
         Ok(())
     }
 
@@ -190,13 +192,16 @@ impl Incarnations {
         revision: u64,
         read: &mut StreamIncarnations<'a>,
     ) {
-        // Revisions only grow, so the node that named an older one lags.
+        // A node that lags names an older revision. So does a cluster that
+        // recovered its origin, for a topic it created before it restored one
+        // with a higher revision.
+        let ids = (stream_id, topic.id);
         let is_replaced = self
             .known
-            .get(&(stream_id, topic.id))
+            .get(&ids)
             .is_some_and(|(_, newest)| *newest > revision);
-        if is_replaced || self.is_deleted((stream_id, topic.id), revision) {
-            read.unreadable.push(topic.id);
+        if is_replaced || self.is_deleted(ids, revision) {
+            read.conflicts.push(topic.id);
             return;
         }
         let _: Option<(u64, u64)> = self
@@ -205,8 +210,8 @@ impl Incarnations {
         read.found.push((topic, revision));
     }
 
-    /// Whether the peer deleted `revision` of the topic at `ids`. Revisions
-    /// only grow, so a deleted one proves the ones before it deleted too.
+    /// Whether the peer deleted `revision` of the topic at `ids`, or one after
+    /// it.
     fn is_deleted(&self, ids: (u32, u32), revision: u64) -> bool {
         self.deleted
             .get(&ids)
@@ -301,8 +306,7 @@ impl PeerCatalog for PeerLink {
     /// holds for long does not. So this signs in once more, on the side.
     fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>> {
         Box::pin(async move {
-            let link = self.separate()?;
-            link.connect().await?;
+            let link = self.connect_separate().await?;
             let session = link.session().ok_or(LinkError::ConnectionLost)?;
             let link = link.bound_to(session);
             let identity: Result<ClusterIdentityResponse, LinkError> = link
@@ -433,7 +437,10 @@ pub async fn list_peer(
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkListError> {
-    let verified = links.verified(origin).await?;
+    let mut verified = links.verified(origin).await?;
+    if names_unknown_cluster(known, verified.cluster_uid(), verified.predecessors()) {
+        verified = links.check_again(origin).await?;
+    }
     let link = verified.checked_link();
     let mut listing = list(
         &link,
@@ -455,6 +462,15 @@ pub async fn list_peer(
     Ok(listing)
 }
 
+/// Whether `known` holds a topic of a cluster that is neither the peer's nor
+/// one it names its predecessor. A cluster names the one before it once it
+/// restored a topic, which can come after the link checked its identity.
+fn names_unknown_cluster(known: &KnownTopics, cluster_uid: u128, predecessors: &[u128]) -> bool {
+    known
+        .values()
+        .any(|source| *source != cluster_uid && !predecessors.contains(source))
+}
+
 /// List the `geo_link` topics of the peer `origin`, whose cluster is
 /// `cluster_uid`, through `catalog`.
 ///
@@ -470,12 +486,56 @@ pub async fn list(
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkError> {
+    incarnations.enter(cluster_uid);
+    let mut is_fresh = !incarnations.started;
+    if is_fresh {
+        incarnations
+            .observe_committed_op(catalog, known, &BTreeSet::new())
+            .await?;
+    }
+    loop {
+        let (listing, doubts) =
+            list_once(catalog, origin, cluster_uid, known, incarnations, now).await?;
+        if is_fresh || !doubts.any() {
+            incarnations.settle(known, &listing);
+            return Ok(listing);
+        }
+        incarnations
+            .observe_committed_op(catalog, known, &doubts.conflicts)
+            .await?;
+        is_fresh = true;
+    }
+}
+
+/// Why a listing may come from nodes that lag.
+#[derive(Debug, Default)]
+struct Doubts {
+    /// It misses a topic whose creation `observed_op` may not cover.
+    uncovered_miss: bool,
+    /// The ids at which it goes against what earlier reads found.
+    conflicts: BTreeSet<(u32, u32)>,
+}
+
+impl Doubts {
+    fn any(&self) -> bool {
+        self.uncovered_miss || !self.conflicts.is_empty()
+    }
+}
+
+/// One pass over the streams of the peer, as [`list`].
+async fn list_once(
+    catalog: &impl PeerCatalog,
+    origin: &str,
+    cluster_uid: u128,
+    known: &KnownTopics,
+    incarnations: &mut Incarnations,
+    now: u64,
+) -> Result<(LinkListing, Doubts), LinkError> {
     let mut listing = LinkListing {
         cluster_uid,
         ..LinkListing::default()
     };
-    incarnations.enter(cluster_uid);
-    incarnations.observe_committed_op(catalog, known).await?;
+    let mut doubts = Doubts::default();
     let mut seen_topics = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
     let mut cursor = None;
@@ -496,8 +556,12 @@ pub async fn list(
             unreadable.extend(
                 read.unreadable
                     .iter()
+                    .chain(&read.conflicts)
                     .map(|topic_id| (stream.id, *topic_id)),
             );
+            doubts
+                .conflicts
+                .extend(read.conflicts.iter().map(|topic_id| (stream.id, *topic_id)));
             for (topic, revision) in read.found {
                 let _: bool = seen_topics.insert((stream.id, topic.id));
                 if let Some(object) =
@@ -536,6 +600,7 @@ pub async fn list(
         }
         if seen_topics.contains(&(stream_id, topic_id)) {
             // Listed in another incarnation.
+            doubts.uncovered_miss |= !incarnations.covered.contains(key);
             listing.gone.push(*key);
             continue;
         }
@@ -546,13 +611,15 @@ pub async fn list(
             Ok(Some((first, _))) if first.context.incarnation == key.created_revision => {
                 listing.unlisted.push(*key);
             }
-            Ok(_) => listing.gone.push(*key),
+            Ok(_) => {
+                doubts.uncovered_miss |= !incarnations.covered.contains(key);
+                listing.gone.push(*key);
+            }
             Err(LinkError::Permission(_)) => listing.unlisted.push(*key),
             Err(error) => return Err(error),
         }
     }
-    incarnations.settle(known, &listing);
-    Ok(listing)
+    Ok((listing, doubts))
 }
 
 /// The `geo_link` topics of one stream, as far as the peer told their
@@ -565,6 +632,9 @@ struct StreamIncarnations<'a> {
     /// metadata that does not hold the topic. They say nothing until the next
     /// listing.
     unreadable: Vec<u32>,
+    /// The ids of the topics whose incarnation is older than one that an
+    /// earlier read found or proved deleted.
+    conflicts: Vec<u32>,
 }
 
 /// The incarnation of each `geo_link` topic of `stream`, from `incarnations`

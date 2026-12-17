@@ -690,6 +690,19 @@ impl PeerLinks {
         Err(self.failed(peer, LinkError::ConnectionLost))
     }
 
+    /// [`Self::verified`] with a new identity check, whatever the last one
+    /// said: a cluster can finish an origin recovery after the link checked
+    /// it, in the same session.
+    ///
+    /// # Errors
+    /// As [`Self::verified`].
+    pub async fn check_again(&self, origin: &str) -> Result<VerifiedLink, LinkUnusable> {
+        if let Some(peer) = self.peer(origin) {
+            peer.checked.set(None);
+        }
+        self.verified(origin).await
+    }
+
     /// Report that a call through the link to `origin` failed with `error`,
     /// so the node's status of the link follows what its users see. An
     /// error that says nothing of the link, such as a refusal of one

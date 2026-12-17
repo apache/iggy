@@ -113,6 +113,8 @@ struct Inner {
     /// the leader, where [`PeerLink::return_to_leader`] sends it again. It outlives a call, because a call can time out before a
     /// node that lags refuses it.
     bounded_reader: Cell<Option<SocketAddr>>,
+    /// The node that the next [`PeerLink::connect_separate`] signs in at.
+    registrar: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
     /// The host names of the last roster that the settings give no address
     /// for.
@@ -205,6 +207,13 @@ impl PeerLink {
         let mut settings = self.inner.settings.clone();
         let mut nodes = self.nodes();
         nodes.sort_by_key(|node| (!node.is_connected, !node.is_leader));
+        let registrar = self.inner.registrar.get();
+        if let Some(position) = nodes
+            .iter()
+            .position(|node| registrar == Some(node.address))
+        {
+            nodes.rotate_left(position);
+        }
         let seeds = mem::replace(
             &mut settings.addresses,
             nodes.iter().map(|node| node.address).collect(),
@@ -215,6 +224,21 @@ impl PeerLink {
             }
         }
         Self::with_tls(settings, self.inner.tls.clone())
+    }
+
+    /// [`Self::separate`], signed in. A node that stalls can use up the
+    /// timeout alone, so after one the next call starts at another node.
+    ///
+    /// # Errors
+    /// As [`Self::separate`] and [`Self::connect`].
+    pub async fn connect_separate(&self) -> Result<Self, LinkError> {
+        let separate = self.separate()?;
+        let connected = separate.connect().await;
+        if matches!(connected, Err(LinkError::Timeout)) {
+            let next = separate.inner.settings.addresses.get(1).copied();
+            self.inner.registrar.set(next);
+        }
+        connected.map(|()| separate)
     }
 
     fn with_tls(settings: PeerLinkSettings, tls: Option<TlsContext>) -> Result<Self, LinkError> {
@@ -231,6 +255,7 @@ impl PeerLink {
                 nodes: RefCell::new(nodes),
                 leader: Cell::new(None),
                 bounded_reader: Cell::new(None),
+                registrar: Cell::new(None),
                 nodes_known: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 roster: Cell::new(RosterKind::Unknown),
