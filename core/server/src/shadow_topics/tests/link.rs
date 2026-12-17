@@ -51,6 +51,9 @@ fn link_view(
         predecessors: Vec::new(),
         accepted_successor: None,
         share: Share::Linked { with_store },
+        can_tier: false,
+        tiered: BTreeSet::new(),
+        listed: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
@@ -341,6 +344,7 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
             cluster_uid: PEER_CLUSTER,
             predecessors: Vec::new(),
             topics: vec![linked(recreated_key())],
+            tiered: BTreeSet::from([recreated_key()]),
             gone,
             unlisted: Vec::new(),
         })
@@ -358,6 +362,8 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
     let view = &state.links[PEER];
     assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
     assert!(view.objects.contains_key(&recreated_key()));
+    assert_eq!(view.tiered, BTreeSet::from([recreated_key()]));
+    assert_eq!(view.listed, BTreeSet::from([recreated_key()]));
     assert!(view.complete && !view.stale);
     assert_eq!(view.accepted_successor, Some(OTHER_CLUSTER));
 
@@ -372,6 +378,147 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
     assert!(view.stale && !view.complete);
     assert!(view.objects.contains_key(&recreated_key()));
     assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
+}
+
+/// An operator can remove the link settings of a peer and keep its store,
+/// which never held an object of a topic that does not tier.
+#[test]
+fn given_an_untiered_linked_shadow_when_only_the_store_is_read_should_keep_it_though_the_store_lacks_it()
+ {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let mut stores = view([]);
+    note_absences(&inner, &mut stores, NOW);
+    let later = NOW + micros(ABSENCE_CONFIRM) + 1;
+
+    assert_eq!(proposal(&inner, &stores, &NO_VIEWS, later), None);
+
+    apply(
+        &mut inner,
+        &ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+        },
+    );
+    assert_eq!(
+        proposal(&inner, &stores, &NO_VIEWS, later),
+        Some(ShadowTopicRequest::RemoveTopic {
+            target: target(stream_id)
+        }),
+        "the topic of a tiered shadow had an object there"
+    );
+}
+
+/// The recovery of an origin takes back only what its store held.
+#[test]
+fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep_the_shadow_unless_it_was_deleted_there()
+ {
+    let (inner, stream_id) = adopted_over_the_link();
+    let gone = |objects: Vec<TopicObject>| {
+        let mut links = link_view(objects, &[(key(), NOW)], false);
+        links.get_mut(PEER).unwrap().predecessors = vec![OTHER_CLUSTER];
+        links
+    };
+    let detach = Some(ShadowTopicRequest::DetachTopic {
+        target: target(stream_id),
+        deleted_at: NOW,
+    });
+
+    let links = gone(Vec::new());
+    let kept = plan(
+        &inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &links,
+        },
+        NOW,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    );
+    assert_eq!(kept.proposal, None);
+    assert_eq!(
+        kept.reports,
+        vec![Report::NotRecovered {
+            origin: PEER.to_owned(),
+            key: key(),
+        }]
+    );
+
+    let mut deleted_there = gone(Vec::new());
+    let _: bool = deleted_there.get_mut(PEER).unwrap().listed.insert(key());
+    assert_eq!(proposal(&inner, &NO_VIEWS, &deleted_there, NOW), detach);
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &gone(vec![linked(recreated_key())]), NOW),
+        detach,
+        "the cluster gave the id to another topic"
+    );
+}
+
+fn tiers(inner: &StreamsInner, stream_id: u32) -> bool {
+    inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT]
+        .resolved
+        .tiered_storage
+}
+
+/// The shadow topic tiers once its topic does and this cluster can, and the
+/// end of either leaves it tiered.
+#[test]
+fn given_an_untiered_linked_shadow_when_its_topic_tiers_and_this_cluster_can_should_start_once() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    assert!(!tiers(&inner, stream_id));
+    let listed = |tiered: bool, can_tier: bool| {
+        let mut links = link_view([linked(key())], &[], false);
+        let view = links.get_mut(PEER).unwrap();
+        view.can_tier = can_tier;
+        if tiered {
+            let _: bool = view.tiered.insert(key());
+        }
+        links
+    };
+    for (tiered, can_tier) in [(false, false), (true, false), (false, true)] {
+        assert_eq!(
+            proposal(&inner, &NO_VIEWS, &listed(tiered, can_tier), NOW),
+            None,
+            "tiered {tiered}, can tier {can_tier}"
+        );
+    }
+    let links = listed(true, true);
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(ShadowTopicRequest::StartTiering {
+            target: target(stream_id)
+        })
+    );
+    apply_plan(
+        &mut inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &links,
+        },
+    );
+    assert!(tiers(&inner, stream_id));
+    for (tiered, can_tier) in [(true, true), (false, true), (true, false)] {
+        assert_eq!(
+            proposal(&inner, &NO_VIEWS, &listed(tiered, can_tier), NOW),
+            None
+        );
+    }
+}
+
+/// The object of a `geo_link` topic is in its cluster's store only once the
+/// topic tiers.
+#[test]
+fn given_a_tiered_geo_link_topic_when_adopted_should_tier_its_shadow_only_in_a_cluster_that_can() {
+    for can_tier in [false, true] {
+        let mut stores = view([linked(key())]);
+        stores.get_mut(PEER).unwrap().can_tier = can_tier;
+        let mut inner = StreamsInner::new();
+        let views = Views::from(&stores);
+        apply_plan(&mut inner, views);
+        apply_plan(&mut inner, views);
+        let stream_id =
+            u32::try_from(inner.resolve_stream_id(&named(SHADOW_NAME)).unwrap()).unwrap();
+        assert_eq!(tiers(&inner, stream_id), can_tier);
+    }
 }
 
 /// The peer's `geo_link` topic with `partition_count` partitions.

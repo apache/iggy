@@ -28,7 +28,7 @@ use crate::{SegmentEviction, SegmentLocation};
 
 /// A partition with [`RECEIVER_OPS`] one-message ops and no chain: two sealed
 /// segments and an active one that holds a message.
-async fn untiered_partition() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+pub(super) async fn untiered_partition() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
     Box::pin(untiered_partition_of(Bytes::from_static(b"abcdefgh"))).await
 }
 

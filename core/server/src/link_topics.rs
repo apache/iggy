@@ -65,6 +65,8 @@ pub struct LinkListing {
     pub predecessors: Vec<u128>,
     /// The live `geo_link` topics of the peer.
     pub topics: Vec<TopicObject>,
+    /// The ones of `topics` that tier in the peer.
+    pub tiered: BTreeSet<TopicKey>,
     /// The incarnations that the caller knew of and that the peer no longer
     /// has.
     pub gone: Vec<TopicKey>,
@@ -236,9 +238,9 @@ pub async fn list(
                 continue;
             };
             for topic in &details.topics {
-                if geo_link_options(topic).is_none() {
+                let Some(options) = geo_link_options(topic) else {
                     continue;
-                }
+                };
                 let revision = match incarnation(catalog, incarnations, stream.id, topic).await {
                     Ok(Some(revision)) => revision,
                     Ok(None) => continue,
@@ -254,6 +256,9 @@ pub async fn list(
                 if let Some(object) =
                     topic_object(origin, cluster_uid, &details.stream, topic, revision, now)
                 {
+                    if options.tiered_storage == Some(true) {
+                        let _: bool = listing.tiered.insert(object.key);
+                    }
                     listing.topics.push(object);
                 }
             }

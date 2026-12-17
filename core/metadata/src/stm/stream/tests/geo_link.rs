@@ -123,8 +123,8 @@ fn given_a_linked_shadow_when_asking_for_its_retention_should_give_the_peers_lim
     assert!(
         streams
             .topic_local_retention(stream_id, PEER_TOPIC as usize)
-            .is_some(),
-        "a linked shadow tiers its log"
+            .is_none(),
+        "a linked shadow tiers its log only once told to"
     );
 }
 

@@ -843,9 +843,10 @@ fn geo_patch_fault(
     topic: &Topic,
 ) -> Option<UpdateTopicResult> {
     if topic.resolved.topic_type == TopicType::Geo {
+        let mode = topic.resolved.geo_mode.unwrap_or_default();
         if request.name.is_some()
-            || !sets_only_geo_updatable(&request.explicit_options)
-            || !sets_only_geo_updatable(&request.derived_options)
+            || !sets_only_geo_updatable(&request.explicit_options, mode)
+            || !sets_only_geo_updatable(&request.derived_options, mode)
         {
             return Some(UpdateTopicResult::OptionNotUpdatable);
         }
@@ -981,13 +982,13 @@ pub enum PatchError {
 }
 
 /// Whether every key that `block` sets names one that an update can change
-/// on a geo topic. The names alone decide, so every build gives the same
-/// verdict for them. The primary adds the `critical_keys` marker to a patch
+/// on a geo topic in `mode`. The names and the mode alone decide, so every
+/// build gives the same verdict for them. The primary adds the `critical_keys` marker to a patch
 /// that sets or resets `geo_mode`, a critical key, so the marker passes too.
-fn sets_only_geo_updatable(block: &WireOptions) -> bool {
+fn sets_only_geo_updatable(block: &WireOptions, mode: GeoMode) -> bool {
     block.into_iter().all(|entry| {
         names_a(entry.key, |key| {
-            key == OptionKey::CriticalKeys || key.is_geo_updatable()
+            key == OptionKey::CriticalKeys || key.is_geo_updatable(mode)
         })
     })
 }
@@ -999,7 +1000,7 @@ fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
         .any(|entry| names_a(entry.key, OptionKey::is_geo_duration))
 }
 
-fn names_a(key: &[u8], kind: fn(OptionKey) -> bool) -> bool {
+fn names_a(key: &[u8], kind: impl Fn(OptionKey) -> bool) -> bool {
     str::from_utf8(key)
         .ok()
         .and_then(|name| name.parse::<OptionKey>().ok())

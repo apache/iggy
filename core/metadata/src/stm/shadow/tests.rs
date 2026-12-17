@@ -799,6 +799,15 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
     }
 }
 
+#[test]
+fn given_a_start_of_tiering_when_encoded_should_decode_to_itself_and_refuse_a_cut_target() {
+    let request = ShadowTopicRequest::StartTiering { target: target(4) };
+    let bytes = request.to_bytes();
+    assert_eq!(bytes.len(), request.encoded_size());
+    assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
+    assert!(ShadowTopicRequest::decode_from(&bytes[..bytes.len() - 1]).is_err());
+}
+
 fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
     let ShadowTopicRequest::AdoptTopic {
         target,
@@ -836,8 +845,7 @@ fn given_an_adoption_in_each_mode_when_encoded_should_decode_to_the_same_mode_an
 }
 
 #[test]
-fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_delete_its_objects()
-{
+fn given_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_tier_it_once_told() {
     let mut inner = StreamsInner::new();
     let create = ShadowTopicRequest::CreateStream {
         source: source(),
@@ -850,36 +858,66 @@ fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_d
         0
     );
 
-    let check = |topic: &Topic, case: &str| {
+    let check = |topic: &Topic, tiered: bool, case: &str| {
         let shadow = topic.shadow.expect("the topic is a shadow topic");
         assert!(shadow.is_linked(), "{case}");
         assert!(!topic.is_geo(), "{case}: stored as a normal topic");
         assert!(!topic.skips_object_deletes(), "{case}");
-        assert!(topic.resolved.tiered_storage, "{case}");
+        assert_eq!(topic.resolved.tiered_storage, tiered, "{case}");
         let runtime = topic.resolved.runtime;
-        assert!(runtime.geo_link_shadow && runtime.tiered_storage, "{case}");
+        assert!(runtime.geo_link_shadow, "{case}");
+        assert_eq!(runtime.tiered_storage, tiered, "{case}");
         assert!(!runtime.geo_link_origin && !runtime.geo_topic, "{case}");
         assert!(!runtime.places_batches, "{case}");
         assert!(!runtime.awaits_topic_object(), "{case}");
         assert_eq!(runtime.durability, Durability::Persisted, "{case}");
         assert_eq!(
-            TopicCreateOptions::from_resource_options(&topic.options).tiered_storage,
-            Some(true),
+            TopicCreateOptions::from_resource_options(&topic.options)
+                .tiered_storage
+                .unwrap_or_default(),
+            tiered,
             "{case}: a read reports what the partitions run with"
         );
     };
     check(
         &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        false,
         "applied",
     );
+    let start = ShadowTopicRequest::StartTiering {
+        target: target(stream_id),
+    };
+    let revision = inner.revision;
+    let started = apply(&mut inner, 3, &start);
+    assert_eq!((started.code, started.changes.len()), (0, 1));
+    assert_ne!(inner.revision, revision, "each node enables its partitions");
+    check(
+        &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        true,
+        "started",
+    );
+    let revision = inner.revision;
+    let again = apply(&mut inner, 4, &start);
+    assert_eq!((again.code, again.changes), (0, Vec::new()));
+    assert_eq!(inner.revision, revision);
     let snapshot = Streams::from(inner).to_snapshot();
     let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
     check(
         &restored.items[stream_id as usize].topics[PEER_TOPIC as usize],
+        true,
         "restored",
     );
 
-    let (inner, stream_id) = shadowed();
+    // A shadow topic that reads its peer's store has nothing to tier.
+    let (mut inner, stream_id) = shadowed();
+    let refused = apply(
+        &mut inner,
+        4,
+        &ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+        },
+    );
+    assert_eq!((refused.code, refused.changes), (0, Vec::new()));
     let followed = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
     assert!(!followed.shadow.unwrap().is_linked());
     assert!(followed.skips_object_deletes());

@@ -262,6 +262,43 @@ async fn given_a_linked_log_above_zero_when_its_segments_are_tiered_should_mark_
     assert!(recorded.iter().all(|(_, _, after_gap)| *after_gap));
 }
 
+/// The shadow of a topic that starts to tier later holds its gaps already.
+#[compio::test]
+async fn given_a_linked_log_with_gaps_when_tiering_is_enabled_later_should_record_and_store_each_gap()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = starts_at_100();
+    Box::pin(commit_linked(&mut partition, &config, &batches)).await;
+    assert!(!partition.is_tiered());
+
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert!(partition.is_tiered());
+    // The front may be what retention left, so the primary commits the trim
+    // point below it before an advance covers those offsets.
+    assert_eq!(partition.trim_point_to_commit(0), Some(99));
+    partition.note_committed_truncation(99);
+    attach(&mut partition, store.clone());
+    partition.set_local_envelope(Some(KEEP_NOTHING));
+    let advanced = Box::pin(tier(&mut partition, &*store, usize::MAX)).await;
+
+    assert_eq!(advanced, [(0, 104), (105, 201)]);
+    assert_eq!(
+        shape(&partition),
+        [
+            (100, 104, REMOTE, true),
+            (200, 201, REMOTE, true),
+            (300, 300, LOCAL, true)
+        ]
+    );
+    assert_polls_across_the_gaps(&mut partition, &batches).await;
+    drop(partition);
+    let mut partition = Box::pin(rebooted(&config, store)).await;
+    assert_polls_across_the_gaps(&mut partition, &batches).await;
+}
+
 #[compio::test]
 async fn given_an_evicted_linked_log_above_zero_when_polled_and_rebooted_should_read_across_each_gap_from_the_store()
  {

@@ -69,6 +69,9 @@ fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, Peer
         predecessors: Vec::new(),
         accepted_successor: None,
         share: Share::All,
+        can_tier: false,
+        tiered: BTreeSet::new(),
+        listed: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
@@ -142,6 +145,7 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         | ShadowTopicRequest::SetReadCache { .. }
         | ShadowTopicRequest::FollowSuccessor { .. }
         | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::StartTiering { .. }
         | ShadowTopicRequest::RestorePartitions { .. } => {}
     }
     apply(inner, &proposal);
@@ -1439,10 +1443,10 @@ fn given_the_shadow_of_a_topic_that_places_batches_when_deriving_its_runtime_opt
 }
 
 /// A linked shadow topic holds the copy of the peer's log that the link
-/// appends to, so its partitions follow no log in the peer's store and
-/// tier their own.
+/// appends to, so its partitions follow no log in the peer's store. They
+/// tier their own only in a cluster that can.
 #[test]
-fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_follow_no_peer_log()
+fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_follow_no_peer_log()
  {
     let (inner, stream_id) = adopted_from(TopicObject {
         geo_mode: TopicGeoMode::GeoLink,
@@ -1457,7 +1461,7 @@ fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of
     );
     let runtime = topic.resolved.runtime;
     assert!(runtime.geo_link_shadow);
-    assert!(runtime.tiered_storage);
+    assert!(!runtime.tiered_storage);
     assert!(!runtime.places_batches);
     assert!(!runtime.geo_topic);
     assert!(!runtime.geo_link_origin);

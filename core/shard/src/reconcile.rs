@@ -220,7 +220,8 @@ where
         }
     }
 
-    /// Stage a retention pass for `namespace`, a partition of a tiered topic,
+    /// Stage a retention pass for `namespace`, a partition of a tiered or a
+    /// `geo_link` topic,
     /// on this shard's pump. `created_revision` is the incarnation the policy
     /// belongs to, and `committed_up_to` the truncation watermark metadata
     /// already holds for it. A refused frame is picked up by the cleaner's
@@ -251,7 +252,8 @@ where
     }
 
     /// Run a retention pass over `namespace` on the pump: when its partition
-    /// is the incarnation `created_revision` and a tiered primary whose
+    /// is the incarnation `created_revision` and a primary, tiered or of a
+    /// `geo_link` topic, whose
     /// retention removes segments past `committed_up_to`, hand the offset to
     /// shard 0 to commit.
     pub(crate) fn on_retain_partition(

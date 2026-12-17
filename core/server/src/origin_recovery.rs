@@ -1251,6 +1251,8 @@ fn restored_topic(
             TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
             TopicGeoMode::GeoLink => GeoMode::GeoLink,
         }),
+        // Only a `geo_link` topic that tiers has an object.
+        tiered_storage: (object.geo_mode == TopicGeoMode::GeoLink).then_some(true),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
             tombstone_grace: (object.tombstone_grace != 0)
@@ -1813,6 +1815,7 @@ mod tests {
                 | ShadowTopicRequest::SetReadCache { .. }
                 | ShadowTopicRequest::FollowSuccessor { .. }
                 | ShadowTopicRequest::SetGeoMode { .. }
+                | ShadowTopicRequest::StartTiering { .. }
                 | ShadowTopicRequest::AddPartitions { .. }) => {
                     panic!("a restore of a topic: {other:?}")
                 }

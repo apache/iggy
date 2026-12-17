@@ -74,7 +74,8 @@ use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
 use crate::stm::StateHandler;
 use crate::stm::result::{ApplyReply, ShadowTopicResult};
 use crate::stm::stream::{
-    FixedTopic, Stream, StreamsInner, Topic, add_partitions, admits_slab_key, create_topic,
+    FixedTopic, PartitionChangeKind, Stream, StreamsInner, Topic, add_partitions, admits_slab_key,
+    create_topic,
 };
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChange;
 use server_common::sharding::MAX_STREAMS;
@@ -418,6 +419,12 @@ pub enum ShadowTopicRequest {
         /// The mode the peer's topic switched to.
         geo_mode: GeoMode,
     },
+    /// The peer's `geo_link` topic tiers and this cluster can: the shadow
+    /// topic tiers its own log into this cluster's store from now on.
+    StartTiering {
+        /// The shadow topic.
+        target: ShadowTopicTarget,
+    },
 }
 
 const CREATE_STREAM: u8 = 1;
@@ -433,6 +440,7 @@ const ADD_PARTITIONS: u8 = 10;
 const RESTORE_PARTITIONS: u8 = 11;
 const FOLLOW_SUCCESSOR: u8 = 12;
 const SET_GEO_MODE: u8 = 13;
+const START_TIERING: u8 = 14;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
@@ -480,7 +488,8 @@ impl ShadowTopicRequest {
             | Self::RestoreStream { .. }
             | Self::SetReadCache { .. }
             | Self::FollowSuccessor { .. }
-            | Self::SetGeoMode { .. } => None,
+            | Self::SetGeoMode { .. }
+            | Self::StartTiering { .. } => None,
         }
     }
 
@@ -502,7 +511,8 @@ impl ShadowTopicRequest {
             | Self::RestoreStream { .. }
             | Self::SetReadCache { .. }
             | Self::FollowSuccessor { .. }
-            | Self::SetGeoMode { .. } => {}
+            | Self::SetGeoMode { .. }
+            | Self::StartTiering { .. } => {}
         }
     }
 
@@ -521,6 +531,7 @@ impl ShadowTopicRequest {
             Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
             Self::FollowSuccessor { .. } => FOLLOW_SUCCESSOR,
             Self::SetGeoMode { .. } => SET_GEO_MODE,
+            Self::StartTiering { .. } => START_TIERING,
         }
     }
 
@@ -538,7 +549,8 @@ impl ShadowTopicRequest {
             | Self::SetReadCache { target, .. }
             | Self::AddPartitions { target, .. }
             | Self::RestorePartitions { target, .. }
-            | Self::SetGeoMode { target, .. } => &target.source,
+            | Self::SetGeoMode { target, .. }
+            | Self::StartTiering { target } => &target.source,
         }
     }
 }
@@ -566,6 +578,7 @@ impl ShadowTopicRequest {
 //   follow successor: successor cluster_uid u128
 //   set geo mode:  stream_id u32 | topic_id u32 | created_revision u64
 //                  | geo_mode u8
+//   start tiering: stream_id u32 | topic_id u32 | created_revision u64
 //
 // A retention is message_expiry u64 | max_topic_size u64.
 //
@@ -595,7 +608,7 @@ impl WireEncode for ShadowTopicRequest {
             }
             Self::RestoreTopic { create, .. } => TARGET_LEN + 4 + create.encoded_size(),
             Self::DetachTopic { .. } => TARGET_LEN + 8,
-            Self::RemoveTopic { .. } => TARGET_LEN,
+            Self::RemoveTopic { .. } | Self::StartTiering { .. } => TARGET_LEN,
             Self::SetReadCache { .. } => TARGET_LEN + READ_CACHE_LEN,
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 TARGET_LEN + 4 + 4 + create.encoded_size()
@@ -648,7 +661,9 @@ impl WireEncode for ShadowTopicRequest {
                 encode_target(target, buf);
                 buf.put_u64_le(*deleted_at);
             }
-            Self::RemoveTopic { target } => encode_target(target, buf),
+            Self::RemoveTopic { target } | Self::StartTiering { target } => {
+                encode_target(target, buf);
+            }
             Self::SetReadCache { target, read_cache } => {
                 encode_target(target, buf);
                 encode_read_cache(*read_cache, buf);
@@ -813,7 +828,7 @@ impl WireDecode for ShadowTopicRequest {
                 Self::FollowSuccessor { source, successor }
             }
             ADOPT_TOPIC | DETACH_TOPIC | REMOVE_TOPIC | RESTORE_TOPIC | SET_READ_CACHE
-            | ADD_PARTITIONS | RESTORE_PARTITIONS | SET_GEO_MODE => {
+            | ADD_PARTITIONS | RESTORE_PARTITIONS | SET_GEO_MODE | START_TIERING => {
                 let target = ShadowTopicTarget {
                     stream_id: read_u32_le(buf, position)?,
                     source,
@@ -881,6 +896,7 @@ fn decode_topic_request(
             },
             READ_CACHE_LEN,
         ),
+        START_TIERING => (ShadowTopicRequest::StartTiering { target }, 0),
         SET_GEO_MODE => (
             ShadowTopicRequest::SetGeoMode {
                 target,
@@ -1047,6 +1063,7 @@ impl StateHandler for ShadowTopicRequest {
                 follow_successor(state, source, *successor)
             }
             Self::SetGeoMode { target, geo_mode } => set_geo_mode(state, target, *geo_mode),
+            Self::StartTiering { target } => start_tiering(state, target),
         };
         state.shadow_write = false;
         reply
@@ -1369,6 +1386,75 @@ fn set_read_cache(
         })
         .into_iter()
         .collect();
+    ApplyReply {
+        changes,
+        ..ApplyReply::ok(Bytes::new())
+    }
+}
+
+/// Turn `tiered_storage` on for the linked shadow topic `target` names. Its
+/// partitions start their chains once their nodes apply it, as those of a
+/// normal topic do after an update. Nothing turns it off again.
+///
+/// A retired origin is followed no more, so a start that its retirement
+/// overtook in the log changes nothing.
+fn start_tiering(state: &mut StreamsInner, target: &ShadowTopicTarget) -> ApplyReply {
+    if state.retired_origins.contains_key(&target.source.origin) {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    }
+    let Some((stream_id, topic_id)) = shadow_topic_ids(state, target) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    // Read first: `make_mut` copies a stream that a checkpoint capture shares.
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    if current_topic.resolved.tiered_storage
+        || !current_topic
+            .shadow
+            .is_some_and(|shadow| shadow.is_linked())
+    {
+        return ApplyReply::ok(Bytes::new());
+    }
+    let before = topic_body(current_stream, current_topic);
+    let has_partitions = !current_topic.partitions.is_empty();
+    let mut options = current_topic.options.clone();
+    let _: Option<OptionValue> = options.insert(
+        HeaderKey::from(OptionKey::TieredStorage),
+        OptionValue::explicit(HeaderValue::from(true)),
+    );
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(ShadowTopicResult::TopicNotFound);
+    };
+    updated_topic.set_options(options);
+    let changes = stream
+        .topics
+        .get(topic_id)
+        .and_then(|topic| topic_body(stream, topic))
+        .filter(|after| before.as_ref() != Some(after))
+        .map(|body| {
+            AppliedChange::new(
+                &WireMetadataChange::TopicUpdated(body),
+                change_actor(&state.apply_context),
+            )
+        })
+        .into_iter()
+        .collect();
+    if has_partitions {
+        state.revision = state.revision.wrapping_add(1);
+        state.record_topic_partition_changes(
+            stream_id,
+            topic_id,
+            PartitionChangeKind::TieringEnabled,
+        );
+    }
     ApplyReply {
         changes,
         ..ApplyReply::ok(Bytes::new())

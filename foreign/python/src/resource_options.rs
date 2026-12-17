@@ -339,8 +339,8 @@ impl TopicOptions {
     ///         add partitions but never delete one.
     ///     `geo_mode`: How a geo topic writes its messages, as `GeoMode | None`.
     ///         `None` resolves to `GeoMode.Geo` on a geo topic.
-    ///         `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
-    ///         fixes `tiered_storage` to on. Every mode fixes both durability
+    ///         `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and an
+    ///         object store only for `tiered_storage`. Every mode fixes both durability
     ///         policies to `Durability.PERSISTED`. A topic update switches a
     ///         geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
     ///         server refuses any mode on a normal topic.

@@ -1262,6 +1262,7 @@ async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_th
         replication_factor: Some(COPIES),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         ..Default::default()
     };
     let create_deadline = Instant::now() + Duration::from_secs(60);
@@ -1568,6 +1569,7 @@ async fn create_linked_topic(
         replication_factor: Some(COPIES),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
         ..TopicCreateOptions::default()
     };

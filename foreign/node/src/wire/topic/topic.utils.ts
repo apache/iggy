@@ -383,8 +383,7 @@ export type TopicType = typeof TopicType[keyof typeof TopicType];
 /**
  * How a geo topic writes its messages, fixed at create. `geo` uploads a batch
  * to the object store before it commits, `geo_tiered` replicates it first and
- * uploads sealed segments later. `geo_link` replicates it first and tiers
- * sealed segments into the cluster's own store later, and the other
+ * uploads sealed segments later. `geo_link` replicates it first, and the other
  * datacenters pull the committed messages over a link between the clusters.
  */
 export const GeoMode = {

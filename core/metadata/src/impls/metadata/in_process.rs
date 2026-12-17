@@ -1126,7 +1126,8 @@ where
             | ShadowTopicRequest::RestoreStream { .. }
             | ShadowTopicRequest::SetReadCache { .. }
             | ShadowTopicRequest::FollowSuccessor { .. }
-            | ShadowTopicRequest::SetGeoMode { .. } => return Ok(()),
+            | ShadowTopicRequest::SetGeoMode { .. }
+            | ShadowTopicRequest::StartTiering { .. } => return Ok(()),
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request

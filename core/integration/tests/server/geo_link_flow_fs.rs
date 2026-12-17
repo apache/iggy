@@ -386,6 +386,7 @@ pub(super) fn geo_link_options(partitions: u32) -> TopicCreateOptions {
         partitions_count: Some(partitions),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         ..TopicCreateOptions::default()
     }
 }

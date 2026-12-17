@@ -514,8 +514,10 @@ where
         // the remote segments together, which the primary commits as a
         // truncation. A replica that expired segments by itself could drop
         // one that was never uploaded. The origin's manifests alone trim the
-        // log of a partition that follows another cluster's.
-        if self.is_tiered() || self.peer_log.is_some() {
+        // log of a partition that follows another cluster's. The primary of
+        // a `geo_link` partition decides too, tiered or not, because the
+        // peers that pull it hold its retention.
+        if self.commits_retention() || self.peer_log.is_some() {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing
@@ -543,7 +545,8 @@ where
     /// Nothing is removed here. The caller commits the offset as a
     /// truncation, which is what removes the segments on every replica.
     ///
-    /// `None` on a partition without a chain, and on every replica but a
+    /// `None` on a partition that neither keeps a chain nor serves a
+    /// `geo_link` topic of this cluster, and on every replica but a
     /// primary that applied the view it started: a backup's segment list can
     /// trail the primary's, and one decision per partition is what keeps the
     /// replicas and the store on the same front.
@@ -575,7 +578,7 @@ where
         cap: LinkHoldCap,
     ) -> Option<HeldRetention> {
         let consensus = &self.consensus;
-        if !self.is_tiered()
+        if !self.commits_retention()
             || !consensus.is_primary()
             || !consensus.is_normal()
             || consensus.is_transferring()
@@ -1140,6 +1143,12 @@ where
             .tiering
             .as_ref()
             .map(|pending| pending.prefix)
+    }
+
+    /// Whether the primary commits what retention removes from this
+    /// partition, instead of each replica expiring its own segments.
+    const fn commits_retention(&self) -> bool {
+        self.is_tiered() || self.runtime_options.geo_link_origin
     }
 
     /// Whether this partition keeps a chain.
