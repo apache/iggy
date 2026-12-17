@@ -69,6 +69,7 @@ pub use peer_log::{
 };
 mod persistence;
 mod poll_plan;
+mod primary_flow;
 pub mod producer_state;
 mod repair_memory;
 pub use persistence::FileSyncBarrier;
@@ -203,8 +204,10 @@ pub use iggy_index_writer::IggyIndexWriter;
 #[cfg(any(test, feature = "simulator"))]
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
-    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
+    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
+    copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
@@ -219,6 +222,7 @@ pub use journal::{
     BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,
     ReleasedBodies, ReleasedRead,
 };
+pub use primary_flow::{PRIMARY_FLOW_ANSWER_TICKS, PRIMARY_FLOW_STALL_TICKS};
 pub use view_fence::ViewWindowVerdict;
 
 /// Offsets a partition claims in its superblock ahead of the mint counter
@@ -268,8 +272,8 @@ pub(crate) use types::PollQueryResult;
 pub use types::{
     AppendResult, COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit,
     Fragment, PartitionOffsets, PartitionPathLayout, PartitionsConfig, PollFragments, PollingArgs,
-    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_TICKS, RepairConclusion, RepairIngest,
-    RepairSession,
+    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_BACKOFF_SHIFT_MAX, REPAIR_RETRY_TICKS,
+    RepairConclusion, RepairIngest, RepairSession,
 };
 
 /// A partition's message log, named so a caller can carry one across a rebuild.

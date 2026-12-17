@@ -34,10 +34,17 @@ use server_common::send_messages::{decode_prepare_batch_trusted, stamp_prepare_f
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use consensus::Consensus;
 use journal::Journal;
 use tracing::warn;
+
+/// How long a primary transfer waits for the prepares in the pipeline to
+/// commit. The transfer refuses new requests meanwhile, and a starved primary
+/// commits late. Past the wait, the view change leaves the prepares to the next
+/// primary, as a failover does, and a client sends the same request there.
+const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -226,8 +233,9 @@ where
             || self.transition.is_some()
     }
 
-    /// Fence new admission while accepted history work drains for this grant.
-    /// Refusal leaves the current history owner unchanged.
+    /// Fence new admission while accepted history work drains for this grant,
+    /// and the prepares in the pipeline for `PRIMARY_TRANSFER_PIPELINE_WAIT`
+    /// at most. Refusal leaves the current history owner unchanged.
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
@@ -235,8 +243,11 @@ where
         {
             return false;
         }
+        let pipeline_until =
+            self.consensus.message_bus().monotonic_now() + PRIMARY_TRANSFER_PIPELINE_WAIT;
         self.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-            request,
+            request: Box::new(request),
+            pipeline_until,
             drain: None,
         });
         self.notify_io();
@@ -577,11 +588,11 @@ where
                 .await;
             return Ok(crate::PartitionIoStep::Progress);
         }
-        if matches!(
-            self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
-        ) && (self.consensus.commit_min() < self.consensus.commit_max()
-            || !self.consensus.pipeline_is_empty())
+        if let Some(PendingPartitionTransition::PrimaryTransfer { pipeline_until, .. }) =
+            &self.transition
+            && (self.consensus.commit_min() < self.consensus.commit_max()
+                || (!self.consensus.pipeline_is_empty()
+                    && self.consensus.message_bus().monotonic_now() < *pipeline_until))
         {
             // Commit selection refuses history transitions. This synchronous
             // window keeps admission fenced between pump events while draining
@@ -618,7 +629,7 @@ where
             if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) =
                 self.transition.take()
             {
-                return Ok(crate::PartitionIoStep::PrimaryTransfer(request));
+                return Ok(crate::PartitionIoStep::PrimaryTransfer(*request));
             }
             let next = self
                 .deferred_views

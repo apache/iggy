@@ -42,6 +42,8 @@ impl ShardMetrics {
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
+        self.catch_up.register(registry);
+        self.prepare_receipts.register(registry);
         self.register_partition_io(registry);
 
         registry.register(
@@ -68,6 +70,11 @@ impl ShardMetrics {
             "pump_tick_lateness_seconds",
             "how late each consensus tick of the message pump ran after its timer was due",
             self.pump_tick_lateness.clone(),
+        );
+        registry.register(
+            "pump_overloaded",
+            "1 while the message pump of this shard runs too late for the node to lead partitions",
+            self.placement.pump_overloaded.clone(),
         );
         self.register_cache_reads(registry);
         self.register_remote_reads(registry);

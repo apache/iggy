@@ -579,8 +579,15 @@ view_probe_attempts_max = 5
 # remaining window from the serving peer (duration). Repair frames are
 # fire-and-forget over the lossy bus, so a session with no retry wedges forever
 # on a single dropped frame. Paces both the metadata and partition repair loops;
-# must be nonzero. Paces streams that are already OPEN only: how long a hole
-# waits before one is opened for it is repair_gap_debounce_interval below.
+# must be nonzero. A partition stream whose peer served frames and stays
+# connected waits twice as long after each retry that brought nothing, up to 8
+# times this interval, and the next repaired frame restores it. Paces streams
+# that are already OPEN only: how long a hole waits before one is opened for it
+# is repair_gap_debounce_interval below.
+# A partition backup whose prepares arrive in order and that the primary still
+# probes sends no retry while its last answer to a probe is less than 3s old
+# and its held prefix grew within 20s: the primary replays the ops past that
+# prefix itself.
 # Also paces the RequestStartView probe a partition backup sends while its
 # entries from before a newer view wait for a header to prove them against;
 # those probes have no attempt cap.
@@ -596,12 +603,13 @@ repair_retry_interval = "1s"
 # would fire on healthy traffic.
 #
 # Recovery latency for one hole is max(this, 500ms) plus up to one tick of sweep
-# granularity. Under a correlated fault the partition sweep opens at most 3
-# sessions per tick and holds at most 8 at once, so the Nth group waiting on
-# this shard adds ceil(N / 3) ticks on top, and more while sessions are already
-# in flight. That cap is what keeps a node-wide rejoin from putting every
-# group's repair stream on one serving peer at once. There is one metadata group
-# per node, so its detector is not rate-capped.
+# granularity, and a partition backup that the primary still probes may wait
+# as repair_retry_interval above describes. Under a correlated fault the partition
+# sweep opens at most 3 sessions per tick and holds at most 8 at once, so the
+# Nth group waiting on this shard adds ceil(N / 3) ticks on top, and more while
+# sessions are already in flight. That cap is what keeps a node-wide rejoin from
+# putting every group's repair stream on one serving peer at once. There is one
+# metadata group per node, so its detector is not rate-capped.
 repair_gap_debounce_interval = "1s"
 
 # Prepares a peer serves per repair round before the requester asks for the next
@@ -732,6 +740,45 @@ endpoint = ""
 # restarts from the slot, storage incarnation and replica endpoint it keeps
 # on disk.
 secret = ""
+
+# When this node counts as too slow to lead partitions. Each shard measures how
+# late the consensus ticks of its message pump run, for example when a CPU quota
+# or a noisy neighbour starves the process. The CPU time of the password checks
+# of clients that sign in does not count. While any shard is overloaded, the
+# node hands off the partition primaries it leads to healthy in-sync replicas,
+# refuses new ones and keeps replicating as a backup. It takes primaries again
+# only after it recovered. The metadata primary does not move, and the HTTP
+# readiness probe still reports the node ready. The metric
+# pump_overloaded is 1 on each overloaded shard.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.overload]
+# The span of one window (duration). "0" turns the detection off.
+window = "10s"
+
+# A window is late when fewer than this percentage of the consensus ticks it
+# holds ran in it (integer, 1 to 100).
+ticks_run_percent_min = 70
+
+# A window is also late when the 99th percentile of how late its consensus ticks
+# ran exceeds this (duration, nonzero).
+tick_lateness_p99_max = "250ms"
+
+# A shard is overloaded once every window of this span was late (duration, at
+# least window, rounded up to whole windows). A burst of work that a healthy
+# node gets through sooner then moves no primary. The longer the span, the
+# longer a node that is really too slow leads its partitions.
+entry_interval = "30s"
+
+# An overloaded shard recovers once every window of this span ran enough ticks
+# and the 99th percentile of their lateness stayed at most
+# recovery_tick_lateness_p99_max (duration, at least window, rounded up to whole
+# windows).
+recovery_interval = "60s"
+
+# The lateness bound of a recovering shard (duration, at most
+# tick_lateness_p99_max).
+recovery_tick_lateness_p99_max = "10ms"
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]

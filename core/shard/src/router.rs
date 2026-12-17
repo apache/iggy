@@ -722,12 +722,12 @@ where
         M: RestorableMetadataStm,
         SB: 'static,
     {
-        self.metrics
-            .record_pump_tick_lateness(std::time::Duration::from_micros(
-                self.bus.monotonic_micros().saturating_sub(tick_due),
-            ));
+        let lateness =
+            std::time::Duration::from_micros(self.bus.monotonic_micros().saturating_sub(tick_due));
+        self.metrics.record_pump_tick_lateness(lateness);
+        self.record_pump_tick(lateness);
         self.tick_metadata().await;
-        self.tick_primary_handoff();
+        self.tick_primary_shedding();
         for request in self.handover_submissions() {
             let (reply, _unread) = crate::channel(1);
             self.dispatch_partition_submit(request, reply, None, None)
@@ -751,7 +751,10 @@ where
         // revocation wakes the reconciler each tick. A published
         // fence wakes it once, and retries of an unpublished one
         // stay on its periodic pass.
-        let fence_published = self.plane.partitions().take_fence_published();
+        let partitions = self.plane.partitions();
+        self.metrics
+            .record_retirement_debts_paid(partitions.take_retirement_debts_paid());
+        let fence_published = partitions.take_fence_published();
         let streams = self.plane.metadata().mux_stm.streams();
         if fence_published || streams.has_pending_revocations() {
             let _: bool = self.dispatch_metadata_commit_tick();
@@ -1806,7 +1809,7 @@ where
         M: RestorableMetadataStm,
     {
         if self.id == 0 {
-            self.plane.metadata().observe_partition_views(reports);
+            self.observe_partition_views(reports);
             self.partition_status_outbox.record(statuses);
             self.record_partition_statuses(statuses);
         } else {

@@ -30,8 +30,8 @@ use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
 use crate::shadow_topics::attach_peer_log;
 use crate::shell::{
-    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, repair_gap_debounce_ticks,
-    repair_retry_ticks,
+    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, overload_thresholds,
+    repair_gap_debounce_ticks, repair_retry_ticks,
 };
 use configs::server::ServerConfig;
 use consensus::{
@@ -603,6 +603,7 @@ fn configure_shard(shard: &ServerShard, config: &ServerConfig) {
     // per-shard tunable set once here rather than per consensus group.
     shard.set_repair_retry_ticks(repair_retry_ticks(config));
     shard.set_repair_gap_debounce_ticks(repair_gap_debounce_ticks(config));
+    shard.set_overload_thresholds(overload_thresholds(config));
     shard.set_superblock_wedged_fatal_failures(superblock_wedged_fatal_failures(config));
     shard.set_partition_io_timeout(
         config
@@ -2089,6 +2090,17 @@ mod tests {
             config_default, built_in,
             "[cluster] repair_gap_debounce_interval default drifted from the shard's \
              compile-time debounce"
+        );
+    }
+
+    #[test]
+    fn default_overload_section_matches_the_shard_thresholds() {
+        // The simulator and the unit fixtures judge by the shard's built-in
+        // thresholds, so they must be what the shipped config.toml sets.
+        let config = ServerConfig::default();
+        assert_eq!(
+            crate::shell::overload_thresholds(&config),
+            shard::overload::OverloadThresholds::DEFAULT
         );
     }
 

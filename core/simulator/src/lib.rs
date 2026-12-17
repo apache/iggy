@@ -391,8 +391,20 @@ pub struct Simulator {
     geo: Option<geo::SimGeo>,
     /// Whether each node binds its disk in metadata, see [`Self::bind_static_disks`].
     static_disk_voters: u8,
+    /// Replicas whose pumps run on only some steps, see
+    /// [`Self::throttle_replica`].
+    throttles: BTreeMap<u8, PumpThrottle>,
+    /// Steps taken, the clock of the throttles.
+    steps: u64,
     // The liveness fence directory survives replica restarts and is removed last.
     system_directory: Option<tempfile::TempDir>,
+}
+
+/// The pumps of a replica run on `run` of every `every` steps.
+#[derive(Debug, Clone, Copy)]
+struct PumpThrottle {
+    run: u64,
+    every: u64,
 }
 
 /// What [`Simulator::build_inner`] builds a cluster from.
@@ -599,6 +611,8 @@ impl Simulator {
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             geo: None,
             static_disk_voters: 0,
+            throttles: BTreeMap::new(),
+            steps: 0,
             system_directory,
         };
         for _ in 0..rc {
@@ -667,11 +681,7 @@ impl Simulator {
                 .expect("mesh yields exactly one reply inbox per shard");
             // Shard 0 owns metadata consensus, so only it carries the
             // superblock. Peers persist nothing.
-            let shard_superblock = if shard_idx == 0 {
-                Some(Rc::clone(&replica.superblock))
-            } else {
-                None
-            };
+            let shard_superblock = (shard_idx == 0).then(|| Rc::clone(&replica.superblock));
             let shard_journal = (shard_idx == 0).then(|| Rc::clone(&replica.metadata_journal));
             let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
                 replica_id: id,
@@ -713,11 +723,13 @@ impl Simulator {
             // The simulator crashes replicas explicitly, so nothing reads
             // the shutdown flag a commit fault would flip.
             let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
-            replica.pump_tasks.push(self.executor.spawn(async move {
-                pump_shard
-                    .run_message_pump(stop_rx, pump_shutdown_flag)
-                    .await;
-            }));
+            replica
+                .pump_tasks
+                .push(self.executor.spawn_owned(id, async move {
+                    pump_shard
+                        .run_message_pump(stop_rx, pump_shutdown_flag)
+                        .await;
+                }));
             replica.stop_txs.push(stop_tx);
             replica.shards.push(shard);
             replica
@@ -1160,6 +1172,7 @@ impl Simulator {
         // retransmits) and run them to quiescence. Crashed replicas have no
         // live pump tasks, so they are skipped implicitly.
         self.wake_partitions_if_every_one_is_due();
+        self.apply_throttles();
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
         self.persist_retirements();
@@ -1389,7 +1402,9 @@ impl Simulator {
     )]
     fn assert_inboxes_drained(&self) {
         for (replica_id, replica) in self.replicas.iter().enumerate() {
-            if self.crashed.contains(&(replica_id as u8)) {
+            if self.crashed.contains(&(replica_id as u8))
+                || self.executor.replica_paused(replica_id as u8)
+            {
                 continue;
             }
             for shard in &replica.shards {
@@ -2147,7 +2162,7 @@ impl Simulator {
             let (stop_tx, stop_rx) = shard::channel::<()>(1);
             let pump_shard = Rc::clone(&shard);
             let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
-            pump_tasks.push(self.executor.spawn(async move {
+            pump_tasks.push(self.executor.spawn_owned(replica_index, async move {
                 pump_shard
                     .run_message_pump(stop_rx, pump_shutdown_flag)
                     .await;
@@ -2228,6 +2243,31 @@ impl Simulator {
             retained.insert(namespace, partition.take_retained_state());
         }
         retained
+    }
+
+    /// Run the pumps of `replica` on only `run` of every `every` steps, as a
+    /// node starved of CPU does while time runs on. The frames sent to it wait
+    /// in its inboxes meanwhile.
+    ///
+    /// # Panics
+    /// If `run` is zero or larger than `every`.
+    pub fn throttle_replica(&mut self, replica: u8, run: u64, every: u64) {
+        assert!(run > 0 && run <= every, "throttle {run} of {every}");
+        let _: Option<PumpThrottle> = self.throttles.insert(replica, PumpThrottle { run, every });
+    }
+
+    /// End the throttle of `replica`.
+    pub fn unthrottle_replica(&mut self, replica: u8) {
+        let _: Option<PumpThrottle> = self.throttles.remove(&replica);
+        self.executor.set_replica_paused(replica, false);
+    }
+
+    fn apply_throttles(&mut self) {
+        self.steps += 1;
+        for (&replica, throttle) in &self.throttles {
+            self.executor
+                .set_replica_paused(replica, self.steps % throttle.every >= throttle.run);
+        }
     }
 
     /// Advance consensus timeouts on every live replica without a full step cycle:
@@ -3174,6 +3214,9 @@ mod idempotent_producer_tests;
 
 #[cfg(test)]
 mod slow_replica_tests;
+
+#[cfg(test)]
+mod slow_node_handoff_tests;
 
 #[cfg(test)]
 mod stale_prepare_commit_tests;

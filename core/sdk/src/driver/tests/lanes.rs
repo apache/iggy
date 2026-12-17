@@ -558,6 +558,9 @@ async fn given_a_future_dropped_after_write_when_the_next_op_enters_should_fail_
 async fn given_a_caller_that_gave_up_after_a_refusal_when_entering_the_lane_should_send_a_new_operation()
  {
     let f = Fixture::new().await;
+    f.send_messages().await.unwrap();
+    // A refusal looks the route up again once its lookup is this old.
+    sleep(ROUTE_PROGRESS_INTERVAL).await;
     f.script_sends([Answer::Refuse(IggyError::TransientNotAccepted)]);
     // The lookup after the refusal never ends, so the caller gives up
     // there.
@@ -572,8 +575,8 @@ async fn given_a_caller_that_gave_up_after_a_refusal_when_entering_the_lane_shou
 
     assert!(gave_up.is_err());
     let sends = f.sends();
-    assert_eq!(sends.len(), 2);
-    assert_ne!(sends[0].header.request, sends[1].header.request);
+    assert_eq!(sends.len(), 3);
+    assert_ne!(sends[1].header.request, sends[2].header.request);
 }
 
 #[tokio::test(start_paused = true)]

@@ -46,7 +46,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
 use partitions::state_transfer::PrefixSeed;
-use partitions::{FatalCommit, IggyPartition, SentReport};
+use partitions::{FatalCommit, IggyPartition, SentReport, TenureReading};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
@@ -83,6 +83,7 @@ where
         M: crate::RestorableMetadataStm,
     {
         self.tick_release_activation_partitions().await;
+        self.plane.partitions().expire_primary_flows();
         let fatal = self.tick_partition_groups(namespace_scratch).await;
         // One batch per peer node for this shard tick, with the Commits of
         // both planes.
@@ -91,6 +92,9 @@ where
         // After the flushes: a failed send records itself on its partition.
         self.settle_ticked_partitions(namespace_scratch);
         namespace_scratch.clear();
+        // After the sweep, so its count of running view changes holds those
+        // that started since the last tick.
+        self.tick_primary_handoff();
         fatal
     }
 
@@ -311,18 +315,24 @@ where
         // Count after every rotation, transfer abandonment and scheduled arm,
         // including paths that skip the rest of their partition's sweep.
         let mut repairs_live = 0usize;
+        let mut view_moves = 0usize;
         // A stranded key stays until its own store or delete succeeds, so a
         // gauge that never falls is the operator's only signal.
         let mut stranded = [0usize; ConsumerKind::COUNT];
         for namespace in namespace_scratch.iter() {
             if let Some(partition) = partitions.get_by_ns(namespace) {
                 repairs_live += usize::from(partition.repair().is_some());
+                view_moves += usize::from(
+                    partition.primary_transfer_pending()
+                        || partition.consensus().view_change_in_flight(),
+                );
                 for kind in ConsumerKind::ALL {
                     stranded[kind.index()] += partition.stranded_consumer_offset_count(kind);
                 }
             }
         }
         self.partition_repairs_inflight.set(repairs_live);
+        self.partition_view_moves_inflight.set(view_moves);
         self.metrics
             .set_partition_view_changes(view_changes, sweep.view_change_votes_held);
         for kind in ConsumerKind::ALL {
@@ -793,6 +803,21 @@ where
             return;
         }
         self.exit_on_wedged_superblock(namespace, partition);
+        let consensus = partition.consensus();
+        partition.catch_up.observe(
+            self.bus.monotonic_now(),
+            consensus.commit_min(),
+            consensus.commit_max(),
+            partition.repair().is_some(),
+        );
+        if partition.primary_tenure.observe(TenureReading {
+            configuration_epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+            normal: consensus.is_normal(),
+            leads: consensus.is_primary() && !consensus.has_ceded_primaryship(),
+        }) {
+            self.note_primary_lost(namespace, consensus.view());
+        }
         self.tick_group_consensus(namespace, partition, sweep).await;
         let ControlFlow::Continue(stalled) = self.stalled_repair(namespace, sweep).await else {
             return;
@@ -1018,9 +1043,14 @@ where
             );
             return ControlFlow::Break(());
         }
+        if partition.repair().is_none() {
+            return ControlFlow::Continue(None);
+        }
+        let flow_replays = partitions.primary_replays_missing_ops(namespace, partition);
         ControlFlow::Continue(due_repair_retry(
             partition,
             session_live,
+            flow_replays,
             commit_min,
             sweep.repair_retry_ticks,
         ))
@@ -1057,6 +1087,7 @@ where
             let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            let to_op = partition.repair_request_to_op(from_op, to_op);
             tracing::info!(
                 target: "shard",
                 shard = self.id,
@@ -1075,7 +1106,7 @@ where
                     to_op,
                     namespace: namespace.inner(),
                     partition_incarnation: partition.created_revision(),
-                    held_below_hole: partition.note_proof_walk_request(),
+                    held_below_hole: partition.note_requested_ops(from_op, to_op),
                 },
             )
             .await;
@@ -1214,6 +1245,17 @@ where
             let may_arm = group_is_gap_stopped(&probe)
                 && sweep.repair_arms < PARTITION_REPAIR_ARMS_PER_TICK_MAX;
             let mut gap_ticks = partition.gap_ticks.get();
+            if group_is_gap_stopped(&probe) {
+                let head = partition.log.journal().inner.last_op();
+                let in_order = delivers_in_order(
+                    partition.gap_journal_head.replace(head),
+                    head,
+                    probe.commit_min,
+                );
+                if in_order || partitions.primary_replays_missing_ops(namespace, partition) {
+                    gap_ticks = 0;
+                }
+            }
             let verdict =
                 drive_group_gap_debounce(&probe, &mut gap_ticks, sweep.gap_debounce_ticks, may_arm);
             partition.gap_ticks.set(gap_ticks);
@@ -1511,7 +1553,7 @@ where
             };
             let journal_recovered = partition.transfer_rearm.is_some()
                 && !partition.requires_state_transfer()
-                && partition.held_through() >= partition.consensus().commit_max();
+                && partition.holds_known_commits();
             match partition.transfer_rearm.as_mut() {
                 Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
                     pending.after_ticks -= 1;
@@ -1544,10 +1586,12 @@ where
 
 /// The window of a repair session that stalled, if its retry is due, with
 /// whether its peer rotates: the part of the stall retry that reads and
-/// updates the session.
+/// updates the session. A session counts no stall while `flow_replays`, the
+/// replication flow of the primary still bringing what it lacks.
 fn due_repair_retry<B, SB>(
     partition: &mut IggyPartition<B, SB>,
     session_live: bool,
+    flow_replays: bool,
     commit_min: u64,
     repair_retry_ticks: u32,
 ) -> Option<(StalledRepairWindow, bool)>
@@ -1557,21 +1601,24 @@ where
 {
     let proof_op = partition.consensus().view_log_repair_op();
     let fetch_ready = partition.repair_fetch_ready();
+    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks);
+    partition.age_repair_request();
+    let mut silent_retry = false;
     let retry_due = partition.repair_mut().is_some_and(|session| {
-        if !session_live || !fetch_ready {
+        if !session_live || !fetch_ready || flow_replays {
             return false;
         }
         session.idle_ticks += 1;
-        if !partition_repair_retry_due(
-            session.requested_from,
-            session.idle_ticks,
-            repair_retry_ticks,
-        ) {
+        if !partition_repair_retry_due(session.requested_from, session.idle_ticks, retry_ticks) {
             return false;
         }
+        silent_retry = session.requested_from.is_some();
         session.idle_ticks = 0;
         true
     });
+    if silent_retry {
+        partition.note_silent_repair_retry();
+    }
     // A pending proof names the hole to fetch. Otherwise the held run,
     // not `commit_min`, marks progress: a fenced commit point cannot
     // move until the whole window is held.
@@ -1614,12 +1661,62 @@ where
     // would rotate a served session away while this replica's own
     // walk stalls.
     due.map(|stalled| {
+        partition.note_repair_request();
         let walk_owns_progress = group_is_walk_stalled(&partition_gap_probe(partition));
         (
             stalled,
             !walk_owns_progress && partition.burn_repair_attempt(),
         )
     })
+}
+
+/// The stall retry interval of the open repair session of `partition`,
+/// doubled for each retry in a row that brought nothing from a peer that
+/// served before and is still connected, and at least the answer wait of
+/// [`IggyPartition::repair_answer_wait_ticks`] while that peer is up.
+fn repair_retry_ticks_after_silence<B, SB>(
+    partition: &IggyPartition<B, SB>,
+    retry_ticks: u32,
+) -> u32
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    let peer_up = partition.repair().is_some_and(|session| {
+        consensus
+            .message_bus()
+            .replica_is_up(consensus.member_node(session.peer))
+    });
+    backed_off_retry_ticks(
+        retry_ticks,
+        partition.repair_retry_backoff_shift(),
+        partition.repair_answer_wait_ticks(retry_ticks),
+        peer_up,
+    )
+}
+
+/// `retry_ticks` doubled `shift` times, and at least `answer_wait`, while
+/// frames reach the peer. A peer that is down keeps the base interval, so its
+/// session rotates away as fast as before.
+const fn backed_off_retry_ticks(
+    retry_ticks: u32,
+    shift: u32,
+    answer_wait: u32,
+    peer_up: bool,
+) -> u32 {
+    if !peer_up {
+        return retry_ticks;
+    }
+    let backed_off = match 1_u32.checked_shl(shift) {
+        Some(factor) => retry_ticks.saturating_mul(factor),
+        None => u32::MAX,
+    };
+    if backed_off > answer_wait {
+        backed_off
+    } else {
+        answer_wait
+    }
 }
 
 /// The peer, nonce and op window of a stalled repair session to request
@@ -1734,3 +1831,21 @@ impl PersistencePass {
         }
     }
 }
+
+/// Whether the journal head grew since the previous gap-stopped visit with no
+/// hole below it: the primary's replay or live prepares still deliver the next
+/// op in order, and a pull repair would fetch the same ops a second time. A
+/// head that stopped, or a hole below the head, lets the debounce run out.
+pub const fn delivers_in_order(
+    previous_head: Option<u64>,
+    head: Option<u64>,
+    commit_min: u64,
+) -> bool {
+    match (previous_head, head) {
+        (Some(previous), Some(head)) => head > previous && head <= commit_min,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod catch_up_traffic_tests;

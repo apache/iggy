@@ -22,6 +22,7 @@ use iggy_common::{
 use server_common::disk_io::{BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -271,6 +272,12 @@ pub const REPAIR_RETRY_TICKS: u32 = 100;
 /// dead peer costs one debounce interval, not a view change.
 pub const REPAIR_MAX_STALL_RETRIES: u32 = 3;
 
+/// Doublings of the stall retry interval that silent retries in a row reach.
+///
+/// A peer that served and is up but slow gets fewer requests for the same
+/// window, while a dead peer is rotated away at the undoubled pace.
+pub const REPAIR_RETRY_BACKOFF_SHIFT_MAX: u32 = 3;
+
 /// Committed ops one journal-driven commit walk applies before returning to the
 /// pump.
 ///
@@ -331,6 +338,16 @@ pub struct RepairSession {
     /// the cut window from the held run without waiting out
     /// [`REPAIR_RETRY_TICKS`].
     pub requested_from: Option<u64>,
+}
+
+/// What the commits of a shard's partitions leave for its next tick.
+#[derive(Debug, Default)]
+pub struct CommitSignals {
+    /// A fence published, so the pump wakes the reconciler that reports it to
+    /// metadata.
+    pub fence_published: Cell<bool>,
+    /// Session retirement debts that partitions here paid as primaries.
+    pub retirement_debts_paid: Cell<u64>,
 }
 
 /// How a repair-window commit walk concluded, decided by

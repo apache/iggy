@@ -780,7 +780,7 @@ where
                 let _: bool = offset_keys.insert((offset.kind, offset.consumer_id));
             }
             if let Some((_, retirement)) = retirements.next_if(|(op, _)| *op == header.op) {
-                self.apply_session_retirement(retirement);
+                self.apply_session_retirement(retirement, pending.send_client_replies);
             }
             let reply = match self.commit_receipt(
                 &entry,
@@ -839,8 +839,10 @@ where
     }
 
     /// Forgets the sessions that a committed retirement ended, and raises the
-    /// frontiers that keep them from writing here again.
-    fn apply_session_retirement(&mut self, retirement: RetireSessionsRequest) {
+    /// frontiers that keep them from writing here again. `as_primary` is set
+    /// on the replica that committed the retirement from its pipeline, which
+    /// counts the debt that it pays.
+    fn apply_session_retirement(&mut self, retirement: RetireSessionsRequest, as_primary: bool) {
         for identity in retirement.identities {
             let _: bool = self
                 .dedup
@@ -852,7 +854,13 @@ where
         // A finalized session absent from the slice still must not
         // start writing here, so the frontier covers the whole debt,
         // and a walk barrier covers its whole batch.
-        self.retirement_paid_through = self.retirement_paid_through.max(retirement.paid_through);
+        if retirement.paid_through > self.retirement_paid_through {
+            self.retirement_paid_through = retirement.paid_through;
+            if as_primary {
+                let paid = &self.commit_signals.retirement_debts_paid;
+                paid.set(paid.get() + 1);
+            }
+        }
         self.required_metadata_frontier = self
             .required_metadata_frontier
             .max(retirement.paid_through)

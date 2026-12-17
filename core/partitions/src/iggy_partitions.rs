@@ -17,6 +17,7 @@
 
 use crate::iggy_partition::ReliefFlush;
 use crate::poll_plan::{PollPlan, PollReadResult};
+use crate::primary_flow::PrimaryFlows;
 use crate::repair_memory::{Relief, RepairRingShed, RingCharge, RingTicket};
 use crate::state_transfer::TransferSlot;
 use crate::stream_keyring::{StreamKeyIdentity, StreamKeyring};
@@ -146,7 +147,7 @@ where
     /// finds every copy whose acknowledgements still wait.
     unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
     awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
-    fence_published: Rc<Cell<bool>>,
+    commit_signals: Rc<crate::types::CommitSignals>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
     /// Where the partitions here read their remote segments from. `None` on a
@@ -194,6 +195,7 @@ where
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::try_insert`] installs it.
     tick_clock: TickClock,
+    primary_flows: PrimaryFlows,
     loopback_ready: Rc<LoopbackReady>,
     /// Debug-only tripwire: counts live [`Self::with_partition`] borrows so
     /// `remove` can assert no partition leaves while a sanctioned non-pump
@@ -425,7 +427,7 @@ where
             consumer_group_offsets_dirty: Rc::default(),
             unsettled_history: RefCell::default(),
             awaiting_load: RefCell::default(),
-            fence_published: Rc::default(),
+            commit_signals: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
             remote_segments: RefCell::new(None),
@@ -444,6 +446,7 @@ where
             transfer_space: None,
             transfer_slots: None,
             tick_clock: TickClock::default(),
+            primary_flows: PrimaryFlows::default(),
             loopback_ready: Rc::default(),
             #[cfg(debug_assertions)]
             borrow_active: Cell::new(0),
@@ -549,6 +552,47 @@ where
     #[must_use]
     pub const fn tick_clock(&self) -> &TickClock {
         &self.tick_clock
+    }
+
+    /// Record the answer of the backup `partition` of `namespace` to the
+    /// checkpoint probe of the primary of its view: the held prefix, or
+    /// `None` when it answered that it cannot take prepares.
+    pub fn note_primary_probe_answer(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        held_op: Option<u64>,
+    ) {
+        self.primary_flows.note_answer(
+            namespace,
+            partition.consensus().view(),
+            held_op,
+            self.tick_clock.now(),
+        );
+    }
+
+    /// Drop the probe answers of backups that no primary probed for
+    /// [`crate::PRIMARY_FLOW_STALL_TICKS`].
+    pub fn expire_primary_flows(&self) {
+        self.primary_flows.expire(self.tick_clock.now());
+    }
+
+    /// Whether a repair request of the backup `partition` of `namespace` now
+    /// would fetch ops that the replication flow of its primary still
+    /// brings: the primary probed it lately, and the backup may leave them to
+    /// the flow ([`IggyPartition::may_leave_repair_to_primary`]).
+    #[must_use]
+    pub fn primary_replays_missing_ops(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool {
+        // `may_leave_repair_to_primary` can walk the journal, so it runs last.
+        self.primary_flows.replays_missing_ops(
+            namespace,
+            partition.consensus().view(),
+            self.tick_clock.now(),
+        ) && partition.may_leave_repair_to_primary()
     }
 
     /// Puts a partition that came due at the back of the checkpoint queue.
@@ -1468,7 +1512,7 @@ where
         self.install_loopback_notifier(namespace, &partition);
         partition.publish_current_offset();
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
-        partition.set_fence_published_flag(Rc::clone(&self.fence_published));
+        partition.set_commit_signals(Rc::clone(&self.commit_signals));
         if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
             let _: bool = self.unsettled_history.borrow_mut().insert(namespace);
         }
@@ -1554,7 +1598,13 @@ where
 
     /// Whether a partition here published a fence since the last call.
     pub fn take_fence_published(&self) -> bool {
-        self.fence_published.replace(false)
+        self.commit_signals.fence_published.replace(false)
+    }
+
+    /// How many session retirement debts the partitions here paid as
+    /// primaries since the last call.
+    pub fn take_retirement_debts_paid(&self) -> u64 {
+        self.commit_signals.retirement_debts_paid.take()
     }
 
     /// Check if a namespace exists.
@@ -1692,6 +1742,7 @@ where
         self.free_slots.borrow_mut().push(local_idx);
         let partition = UnsafeCell::into_inner(*slot.partition);
         let _: Option<crate::PartitionTeardown> = self.teardown.borrow_mut().remove(namespace);
+        self.primary_flows.forget(*namespace);
         partition.invalidate_workerless_offset_files();
         partition.consensus().set_loopback_notifier(None);
         let _: Option<crate::PartitionIncarnation> = self
@@ -1815,10 +1866,10 @@ where
         })
     }
 
-    /// The partition of `namespace` for a read that changes nothing, such as
-    /// the oracle of a simulation. Unlike [`Self::get_by_ns`] it does NOT
-    /// wake the partition, so an observer cannot hide a missed wake-up.
-    #[cfg(any(test, feature = "simulator"))]
+    /// The partition of `namespace` for a read that changes nothing, such as a
+    /// scan of the whole shard or the oracle of a simulation. Unlike
+    /// [`Self::get_by_ns`] it does NOT wake the partition, so a scan leaves
+    /// quiet partitions asleep and an observer cannot hide a missed wake-up.
     pub fn peek_by_ns(&self, namespace: &IggyNamespace) -> Option<&IggyPartition<B, SB>> {
         self.find(*namespace)
     }

@@ -90,6 +90,17 @@ where
             .held_through(self.consensus.commit_min())
     }
 
+    /// Whether this replica holds every op that it knows is committed.
+    #[must_use]
+    pub fn holds_known_commits(&self) -> bool {
+        let commit_max = self.consensus.commit_max();
+        self.log
+            .journal()
+            .inner
+            .held_through_until(self.consensus.commit_min(), commit_max)
+            >= commit_max
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
     /// follows the same per-operation durability contract as prepare acks.
     #[must_use]
