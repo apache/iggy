@@ -1136,21 +1136,28 @@ impl OptionKey {
         GeoTopicDurations::KEYS.contains(&self)
     }
 
-    /// Whether an update can change the key on a geo topic in `mode`: one of its
-    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its mode,
-    /// which [`validate_geo_mode_switch`] rules on, or how long its local
-    /// segments stay once the store holds them. A `geo_link` topic can also
-    /// turn `tiered_storage` on. A geo topic keeps its name and every other
-    /// option.
+    /// Whether an update can change the key on a geo topic in any mode: one of
+    /// its [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its
+    /// mode, which [`validate_geo_mode_switch`] rules on, or how long its
+    /// local segments stay once the store holds them. A geo topic keeps its
+    /// name and every other option but the one that
+    /// [`Self::is_updatable_in_geo_mode`] adds.
     #[must_use]
-    pub fn is_geo_updatable(self, mode: GeoMode) -> bool {
+    pub fn is_geo_updatable(self) -> bool {
         self.is_geo_duration()
             || TopicReadCache::KEYS.contains(&self)
             || matches!(
                 self,
                 Self::GeoMode | Self::LocalRetentionAge | Self::LocalRetentionSize
             )
-            || (self == Self::TieredStorage && mode.may_tier())
+    }
+
+    /// Whether an update can change the key on a geo topic in `mode`: one that
+    /// [`Self::is_geo_updatable`] names, or `tiered_storage` in a mode that
+    /// [may tier](GeoMode::may_tier), which an update turns on and never off.
+    #[must_use]
+    pub fn is_updatable_in_geo_mode(self, mode: GeoMode) -> bool {
+        self.is_geo_updatable() || (self == Self::TieredStorage && mode.may_tier())
     }
 }
 
@@ -1906,6 +1913,14 @@ impl TopicCreateOptions {
         } else {
             None
         }
+    }
+
+    /// Whether the topic's mode makes it tier its sealed segments whatever
+    /// `tiered_storage` these options name. No mode does.
+    #[deprecated(note = "no mode fixes tiered_storage, use GeoMode::may_tier")]
+    #[must_use]
+    pub const fn fixes_tiered_storage(&self) -> bool {
+        false
     }
 
     /// Encode the present keys as [`Self::to_wire`] does, but leave out each

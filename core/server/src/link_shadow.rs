@@ -143,6 +143,8 @@ mod tests {
             deleted_at: None,
             retention: ShadowRetention::default(),
             geo_mode,
+            origin_tiers: false,
+            unproven: false,
         });
         topic
     }

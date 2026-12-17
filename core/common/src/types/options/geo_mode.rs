@@ -110,6 +110,14 @@ impl GeoMode {
         self.is_link()
     }
 
+    /// Whether a topic in this mode always tiers its sealed segments. No mode
+    /// does: a `geo_link` topic tiers with `tiered_storage`.
+    #[deprecated(note = "no mode fixes tiered_storage, use may_tier")]
+    #[must_use]
+    pub const fn fixes_tiered_storage(self) -> bool {
+        false
+    }
+
     /// Whether an update may switch a live topic from this mode to `target`.
     ///
     /// `geo` and `geo_tiered` write the same long-term segments, and each

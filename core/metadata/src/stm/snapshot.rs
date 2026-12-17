@@ -115,8 +115,9 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// so versions 21 through 23 stay readable.
 ///
 /// Version 25: `StreamsSnapshot` gained `predecessors`, the clusters whose geo
-/// topics a recovery restored, as a trailing, defaulted field, so versions 21
-/// through 24 stay readable.
+/// topics a recovery restored, the shadow record of a topic `origin_tiers` and
+/// `unproven`, and `PartitionSnapshot` `first_offset_deleted`, as trailing,
+/// defaulted fields, so versions 21 through 24 stay readable.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
 /// Metadata format after the ordered activation barrier.
 pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 26;
@@ -1483,7 +1484,7 @@ pub(crate) mod tests {
         // `purge_generation` from the middle, which no default can cover.
         // `members`, `retirement_debt_op` and `created_op` are appended with
         // defaults, and so are the four configuration fields of version 24.
-        const PARTITION_FIELD_COUNT: u32 = 13;
+        const PARTITION_FIELD_COUNT: u32 = 14;
 
         let topic = TopicSnapshot {
             id: 0,
@@ -1524,6 +1525,7 @@ pub(crate) mod tests {
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         };
         let encoded = rmp_serde::to_vec(&partition).unwrap();
         assert_eq!(
@@ -2737,6 +2739,7 @@ pub(crate) mod tests {
                                 incarnations: Vec::new(),
                                 epoch_view: 0,
                                 transition: None,
+                                first_offset_deleted: false,
                             }],
                             consumer_groups: Vec::new(),
                             // Nonzero and distinct from every id above so the

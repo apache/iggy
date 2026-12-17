@@ -532,6 +532,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         let depth = self.reads_in_flight();
         let metrics = &self.metrics;
         self.partitions.retain(|partition_id, pulled| {
+            // The origin can start to tier at any time, which changes what
+            // the partition may read and not which partition it is.
+            if let Some(member) = wanted.get(partition_id) {
+                pulled.member.source.tiers = member.source.tiers;
+            }
             let keep = wanted
                 .get(partition_id)
                 .is_some_and(|member| *member == pulled.member);
@@ -777,11 +782,15 @@ impl<L: LinkedLogs> TopicPull<L> {
         }));
     }
 
-    /// The origin's bucket, while this node reads it as the cluster that the
-    /// shadow topic was adopted from and a partition decides where it reads
-    /// next.
+    /// The origin's bucket, while the topic tiers there, this node reads it
+    /// as the cluster that the shadow topic was adopted from and a partition
+    /// decides where it reads next.
     fn readable_bucket(&self) -> Option<PeerBucket> {
-        if !self.partitions.values().any(Pulled::decides_read) {
+        if !self
+            .partitions
+            .values()
+            .any(|pulled| pulled.member.source.tiers && pulled.decides_read())
+        {
             return None;
         }
         self.logs

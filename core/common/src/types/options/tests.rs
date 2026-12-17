@@ -167,7 +167,7 @@ fn given_every_topic_catalog_row_when_creating_should_parse_store_and_default_it
                 matches!(
                     descriptor.key,
                     OptionKey::ReplicationFactor | OptionKey::GeoMode
-                ) || descriptor.key.is_geo_updatable(GeoMode::Geo),
+                ) || descriptor.key.is_geo_updatable(),
                 "{} has no default",
                 descriptor.key
             );

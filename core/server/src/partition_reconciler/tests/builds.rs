@@ -560,7 +560,7 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
 
         let target = CommittedTarget {
             created_revision: snapshot_epoch,
-            delete_watermark: 0,
+            delete_watermark: None,
         };
         let dates = StorageDates::read(&ctx.config.get_system_path())
             .await

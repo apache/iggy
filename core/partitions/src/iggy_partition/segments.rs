@@ -1201,7 +1201,7 @@ where
     /// partition. Uploads and floor advances are judged against the highest
     /// one taken, so a pass that cannot read metadata still judges against a
     /// watermark that was committed.
-    pub fn note_committed_truncation(&mut self, committed_up_to: u64) {
+    pub fn note_committed_truncation(&mut self, committed_up_to: Option<u64>) {
         self.committed_truncation = self.committed_truncation.max(committed_up_to);
     }
 
@@ -1219,7 +1219,7 @@ where
     /// replica but a primary that applied the view it started, as for
     /// [`Self::total_retention_end`].
     #[must_use]
-    pub fn trim_point_to_commit(&self, committed_up_to: u64) -> Option<u64> {
+    pub fn trim_point_to_commit(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let consensus = &self.consensus;
         if !self.is_tiered()
             || !consensus.is_primary()
@@ -1231,6 +1231,6 @@ where
         }
         let trim_point = self.chain_trim_point()?;
         let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
-        (above_floor && trim_point > committed_up_to).then_some(trim_point)
+        (above_floor && Some(trim_point) > committed_up_to).then_some(trim_point)
     }
 }

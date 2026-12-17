@@ -224,9 +224,9 @@ where
     /// rewrite that waited for the command.
     pub(crate) long_term_changed: Cell<bool>,
     /// The highest committed truncation watermark a timed pass read from
-    /// metadata for this partition. The watermark only rises, so the one
-    /// metadata holds now is never below it.
-    committed_truncation: u64,
+    /// metadata for this partition, `None` before any. The watermark only
+    /// rises, so the one metadata holds now is never below it.
+    committed_truncation: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,
@@ -1713,7 +1713,7 @@ struct ObjectDeletes {
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
     /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: u64 },
+    Sweep { committed_up_to: Option<u64> },
     /// A delete of these segments, as they were queued when it started.
     Delete(Vec<(u64, RetiredSegment)>),
 }

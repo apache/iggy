@@ -857,6 +857,8 @@ mod tests {
             deleted_at: shadow.detached.then_some(1),
             retention: ShadowRetention::default(),
             geo_mode: shadow.geo_mode,
+            origin_tiers: false,
+            unproven: false,
         });
         shadow_stream.topics.insert(shadow_topic);
         let mut inner = StreamsInner::default();

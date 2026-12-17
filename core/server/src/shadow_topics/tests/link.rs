@@ -53,7 +53,6 @@ fn link_view(
         share: Share::Linked { with_store },
         can_tier: false,
         tiered: BTreeSet::new(),
-        listed: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
@@ -363,7 +362,6 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
     assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
     assert!(view.objects.contains_key(&recreated_key()));
     assert_eq!(view.tiered, BTreeSet::from([recreated_key()]));
-    assert_eq!(view.listed, BTreeSet::from([recreated_key()]));
     assert!(view.complete && !view.stale);
     assert_eq!(view.accepted_successor, Some(OTHER_CLUSTER));
 
@@ -396,6 +394,7 @@ fn given_an_untiered_linked_shadow_when_only_the_store_is_read_should_keep_it_th
         &mut inner,
         &ShadowTopicRequest::StartTiering {
             target: target(stream_id),
+            here: false,
         },
     );
     assert_eq!(
@@ -403,22 +402,76 @@ fn given_an_untiered_linked_shadow_when_only_the_store_is_read_should_keep_it_th
         Some(ShadowTopicRequest::RemoveTopic {
             target: target(stream_id)
         }),
-        "the topic of a tiered shadow had an object there"
+        "the peer's store held the topic once, though this cluster keeps it on disk"
     );
+}
+
+#[test]
+fn given_an_untiered_linked_shadow_when_the_store_gives_its_ids_to_another_topic_should_remove_it()
+{
+    let (inner, stream_id) = adopted_over_the_link();
+    for geo_mode in [
+        TopicGeoMode::Geo,
+        TopicGeoMode::GeoTiered,
+        TopicGeoMode::GeoLink,
+    ] {
+        let reused = TopicObject {
+            geo_mode,
+            ..linked(recreated_key())
+        };
+        let mut stores = view([reused]);
+        note_absences(&inner, &mut stores, NOW);
+        assert_eq!(proposal(&inner, &stores, &NO_VIEWS, NOW), None);
+        assert_eq!(
+            proposal(
+                &inner,
+                &stores,
+                &NO_VIEWS,
+                NOW + micros(ABSENCE_CONFIRM) + 1
+            ),
+            Some(ShadowTopicRequest::RemoveTopic {
+                target: target(stream_id)
+            }),
+            "{geo_mode:?}"
+        );
+    }
 }
 
 /// The recovery of an origin takes back only what its store held.
 #[test]
 fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep_the_shadow_unless_it_was_deleted_there()
  {
-    let (inner, stream_id) = adopted_over_the_link();
+    let (mut inner, stream_id) = adopted_over_the_link();
+    apply(
+        &mut inner,
+        &ShadowTopicRequest::FollowSuccessor {
+            source: ShadowStream {
+                stream_id: 0,
+                ..source()
+            },
+            successor: OTHER_CLUSTER,
+        },
+    );
+    let followed = ShadowTopicTarget {
+        source: ShadowStream {
+            cluster_uid: OTHER_CLUSTER,
+            ..source()
+        },
+        ..target(stream_id)
+    };
+    let of_successor = |key: TopicKey| TopicObject {
+        cluster_uid: OTHER_CLUSTER,
+        ..linked(key)
+    };
     let gone = |objects: Vec<TopicObject>| {
         let mut links = link_view(objects, &[(key(), NOW)], false);
-        links.get_mut(PEER).unwrap().predecessors = vec![OTHER_CLUSTER];
+        let view = links.get_mut(PEER).unwrap();
+        view.cluster_uid = Some(OTHER_CLUSTER);
+        view.predecessors = vec![PEER_CLUSTER];
         links
     };
     let detach = Some(ShadowTopicRequest::DetachTopic {
-        target: target(stream_id),
+        target: followed.clone(),
         deleted_at: NOW,
     });
 
@@ -443,14 +496,55 @@ fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep
         }]
     );
 
-    let mut deleted_there = gone(Vec::new());
-    let _: bool = deleted_there.get_mut(PEER).unwrap().listed.insert(key());
-    assert_eq!(proposal(&inner, &NO_VIEWS, &deleted_there, NOW), detach);
     assert_eq!(
-        proposal(&inner, &NO_VIEWS, &gone(vec![linked(recreated_key())]), NOW),
+        proposal(
+            &inner,
+            &NO_VIEWS,
+            &gone(vec![of_successor(recreated_key())]),
+            NOW
+        ),
         detach,
         "the cluster gave the id to another topic"
     );
+    let mut stores = view([TopicObject {
+        geo_mode: TopicGeoMode::Geo,
+        ..of_successor(recreated_key())
+    }]);
+    let store = stores.get_mut(PEER).unwrap();
+    store.cluster_uid = Some(OTHER_CLUSTER);
+    store.share = Share::of_store(true);
+    assert_eq!(
+        proposal(&inner, &stores, &gone(Vec::new()), NOW),
+        detach,
+        "the store shows another topic under the id, which the link does not list"
+    );
+
+    apply(
+        &mut inner,
+        &ShadowTopicRequest::ProveTopic { target: followed },
+    );
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &gone(Vec::new()), NOW),
+        detach,
+        "the cluster held the topic, so someone deleted it there"
+    );
+}
+
+/// Before the shadows follow the successor, its store alone can prove the
+/// recovery.
+#[test]
+fn given_a_successor_that_only_the_store_proves_when_it_lacks_an_untiered_topic_should_keep_the_shadow()
+ {
+    let (inner, _) = adopted_over_the_link();
+    let mut stores = view([]);
+    let store = stores.get_mut(PEER).unwrap();
+    store.cluster_uid = Some(OTHER_CLUSTER);
+    store.share = Share::of_store(true);
+    let mut links = link_view([], &[(key(), NOW)], true);
+    let link = links.get_mut(PEER).unwrap();
+    link.cluster_uid = Some(OTHER_CLUSTER);
+
+    assert_eq!(proposal(&inner, &stores, &links, NOW), None);
 }
 
 fn tiers(inner: &StreamsInner, stream_id: u32) -> bool {
@@ -474,18 +568,34 @@ fn given_an_untiered_linked_shadow_when_its_topic_tiers_and_this_cluster_can_sho
         }
         links
     };
-    for (tiered, can_tier) in [(false, false), (true, false), (false, true)] {
+    for can_tier in [false, true] {
         assert_eq!(
-            proposal(&inner, &NO_VIEWS, &listed(tiered, can_tier), NOW),
+            proposal(&inner, &NO_VIEWS, &listed(false, can_tier), NOW),
             None,
-            "tiered {tiered}, can tier {can_tier}"
+            "can tier {can_tier}"
         );
     }
+    let record = proposal(&inner, &NO_VIEWS, &listed(true, false), NOW);
+    assert_eq!(
+        record,
+        Some(ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+            here: false,
+        })
+    );
+    apply(&mut inner, &record.unwrap());
+    assert!(!tiers(&inner, stream_id));
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &listed(true, false), NOW),
+        None,
+        "recorded once"
+    );
     let links = listed(true, true);
     assert_eq!(
         proposal(&inner, &NO_VIEWS, &links, NOW),
         Some(ShadowTopicRequest::StartTiering {
-            target: target(stream_id)
+            target: target(stream_id),
+            here: true,
         })
     );
     apply_plan(
@@ -622,7 +732,14 @@ fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_o
 
     assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
     assert_eq!(proposal(&inner, &stores, &links, NOW), None);
-    assert_eq!(proposal(&inner, &store_only, &NO_VIEWS, NOW), None);
+    assert_eq!(
+        proposal(&inner, &store_only, &NO_VIEWS, NOW),
+        Some(ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+            here: false,
+        }),
+        "the store holds the topic's object, so the topic tiers there"
+    );
 }
 
 #[test]
@@ -692,6 +809,12 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
             .topics
             .contains(usize::try_from(key().topic_id).unwrap())
     );
+    let prove = proposal(&inner, &NO_VIEWS, &links, NOW).unwrap();
+    assert!(
+        matches!(prove, ShadowTopicRequest::ProveTopic { .. }),
+        "{prove:?}"
+    );
+    apply(&mut inner, &prove);
     assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW), None);
 }
 

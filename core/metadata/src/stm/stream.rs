@@ -157,6 +157,9 @@ pub struct PartitionSnapshot {
     /// `#[serde(default)]` so older snapshots restore with no move.
     #[serde(default)]
     pub transition: Option<u64>,
+    /// `#[serde(default)]` so older snapshots restore as never trimmed at 0.
+    #[serde(default)]
+    pub first_offset_deleted: bool,
 }
 
 /// A committed partition of a topic.
@@ -181,7 +184,8 @@ pub struct Partition {
     /// Replicated delete watermark: the reconciler on every replica removes
     /// sealed segments with `end_offset` below this. Advanced monotonically by
     /// `TruncatePartition` (the resolved form of a client `DeleteSegments`).
-    /// `0` means nothing has been trimmed.
+    /// `0` alone does not say whether offset 0 was trimmed, see
+    /// [`Self::delete_watermark`].
     pub deleted_up_to_offset: u64,
     /// The nodes storing this partition. `None` for one created before
     /// replication factors, which every node stores.
@@ -204,9 +208,21 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
+    /// Retention trimmed offset 0, which `deleted_up_to_offset` cannot say.
+    pub first_offset_deleted: bool,
 }
 
 impl Partition {
+    /// The last trimmed offset, `None` while nothing was trimmed.
+    #[must_use]
+    pub const fn delete_watermark(&self) -> Option<u64> {
+        if self.deleted_up_to_offset > 0 || self.first_offset_deleted {
+            Some(self.deleted_up_to_offset)
+        } else {
+            None
+        }
+    }
+
     /// A partition that every node stores, with nothing trimmed and no
     /// retirement debt.
     #[cfg(any(test, feature = "simulator"))]
@@ -232,6 +248,7 @@ impl Partition {
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         }
     }
 
@@ -398,6 +415,7 @@ impl TryFrom<PartitionSnapshot> for Partition {
             incarnations: snapshot.incarnations,
             epoch_view: snapshot.epoch_view,
             transition: snapshot.transition,
+            first_offset_deleted: snapshot.first_offset_deleted,
         })
     }
 }
@@ -730,6 +748,13 @@ impl Topic {
     pub fn skips_object_deletes(&self) -> bool {
         (self.is_geo() && !self.resolved.runtime.geo_link_origin)
             || self.shadow.is_some_and(|shadow| !shadow.is_linked())
+    }
+
+    /// Whether the topic of a linked shadow topic tiers in the peer, as far
+    /// as this cluster learned. A shadow topic tiers only once it does.
+    #[must_use]
+    pub fn origin_tiers(&self) -> bool {
+        self.resolved.tiered_storage || self.shadow.is_some_and(|shadow| shadow.origin_tiers)
     }
 
     /// Whether every partition of the topic carries one incarnation, the
@@ -1672,7 +1697,11 @@ impl StateHandler for TruncatePartitionRequest {
             let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
                 return ApplyReply::err(TruncatePartitionResult::StreamNotFound);
             };
-            if state.refuses_shadow_write(stream_id) {
+            // Retention names the incarnation it decided for, and the server
+            // sends it as no client.
+            let from_retention = self.expected_history.is_some()
+                && state.apply_context.client_id == consensus::RESERVED_CLIENT_ID;
+            if !from_retention && state.refuses_shadow_write(stream_id) {
                 return ApplyReply::err(TruncatePartitionResult::ShadowStreamReadOnly);
             }
             let Some(topic_id) = state.resolve_topic_id(stream_id, &self.topic_id) else {
@@ -1707,8 +1736,11 @@ impl StateHandler for TruncatePartitionRequest {
                 committed_partition.created_revision,
                 skips_object_deletes,
             );
-            // Monotonic within the resolved history.
-            if self.up_to_offset > committed_partition.deleted_up_to_offset
+            // Monotonic within the resolved history. A client's delete that
+            // found nothing to remove names offset 0 as well, so only
+            // retention trims it.
+            if (self.up_to_offset > committed_partition.deleted_up_to_offset
+                || (from_retention && committed_partition.delete_watermark().is_none()))
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1716,6 +1748,7 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
+                partition.first_offset_deleted |= from_retention;
             }
             truncated
         };
@@ -2831,6 +2864,7 @@ impl From<&Partition> for PartitionSnapshot {
             incarnations: partition.incarnations.clone(),
             epoch_view: partition.epoch_view,
             transition: partition.transition,
+            first_offset_deleted: partition.first_offset_deleted,
         }
     }
 }

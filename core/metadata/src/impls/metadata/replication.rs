@@ -640,7 +640,9 @@ where
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
                     | ShadowTopicRequest::SetGeoMode { .. }
-                    | ShadowTopicRequest::StartTiering { .. } => return,
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopic { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. } => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()

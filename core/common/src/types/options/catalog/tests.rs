@@ -801,10 +801,7 @@ fn given_read_cache_keys_when_described_should_be_updatable_topic_sizes_without_
         assert!(!descriptor.is_resettable(), "{key}");
         assert_eq!(descriptor.flags(), OPTION_FLAG_UPDATABLE, "{key}");
         assert_eq!(descriptor.default_value(), Ok(None), "{key}");
-        assert!(
-            key.is_geo_updatable(GeoMode::Geo) && !key.is_geo_duration(),
-            "{key}"
-        );
+        assert!(key.is_geo_updatable() && !key.is_geo_duration(), "{key}");
         assert_eq!(
             admit(
                 OptionsScope::Topic,

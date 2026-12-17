@@ -170,7 +170,7 @@ pub fn stage_owned_partitions(
             // was read for.
             let Some((created_revision, committed_up_to)) = streams
                 .with_committed_partition(namespace, |partition| {
-                    (partition.created_revision, partition.deleted_up_to_offset)
+                    (partition.created_revision, partition.delete_watermark())
                 })
             else {
                 continue;
@@ -293,19 +293,16 @@ fn stage_link_origin(
 
 /// The incarnation and the committed truncation watermark of the partition
 /// of `namespace` when its topic is a `geo_link` topic of this cluster.
-fn link_origin(streams: &Streams, namespace: IggyNamespace) -> Option<(u64, u64)> {
-    let serves_link = streams.read(|inner| {
+fn link_origin(streams: &Streams, namespace: IggyNamespace) -> Option<(u64, Option<u64>)> {
+    streams.read(|inner| {
         let stream = inner.items.get(namespace.stream_id())?;
         let topic = stream.topics.get(namespace.topic_id())?;
-        Some(topic.resolved.runtime.geo_link_origin)
-    })?;
-    serves_link
-        .then(|| {
-            streams.with_committed_partition(namespace, |partition| {
-                (partition.created_revision, partition.deleted_up_to_offset)
-            })
-        })
-        .flatten()
+        if !topic.resolved.runtime.geo_link_origin {
+            return None;
+        }
+        let partition = inner.committed_partition(namespace)?;
+        Some((partition.created_revision, partition.delete_watermark()))
+    })
 }
 
 /// Say that `budget` enforces more than the topic's cap gives a partition.
@@ -354,7 +351,7 @@ fn stage_long_term_passes(
     }
     shard.request_publish_manifest(namespace, created_revision, now);
     // The long-term log alone bounds these deletes, so no watermark.
-    shard.request_delete_objects(namespace, created_revision, now, 0);
+    shard.request_delete_objects(namespace, created_revision, now, None);
 }
 
 /// What one partition of a topic that keeps the long-term log keeps on local

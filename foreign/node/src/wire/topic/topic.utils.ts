@@ -399,8 +399,7 @@ export type GeoMode = typeof GeoMode[keyof typeof GeoMode];
  * `updateTopic`. Each overrides the server setting of the same name on every
  * node, and one left out leaves that setting. `0n` is a value here, not the
  * server-default sentinel of `messageExpiry`, so it is sent. An update can set
- * them but cannot reset them, and on a geo topic they and `TopicReadCache` are
- * the only keys it may change. A normal topic refuses them with error 4042,
+ * them but cannot reset them. A normal topic refuses them with error 4042,
  * invalid option value.
  */
 export type GeoTopicDurations = {

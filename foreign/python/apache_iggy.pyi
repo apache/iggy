@@ -1954,8 +1954,9 @@ class GeoMode:
     """
     GeoLink: typing.ClassVar[GeoMode]
     r"""
-    A batch is replicated first, sealed segments are uploaded later, and
-    the other datacenters pull it over a link between the clusters.
+    A batch is replicated first, and the other datacenters pull it over a
+    link between the clusters. Sealed segments are uploaded only with
+    `tiered_storage`.
     """
 
 @typing.final
@@ -7977,10 +7978,10 @@ class TopicOptions:
                 same as `None`. The server refuses a size above a finite
                 `max_topic_size`.
             `topic_type`: `TopicType.Geo` also makes the topic's messages
-                readable in the other datacenters, through the object store.
-                `None` creates a normal topic. A geo topic needs an object
-                store on every node of the cluster: while one is not ready,
-                the server refuses `TopicType.Geo` with `FeatureUnavailable`.
+                readable in the other datacenters. `None` creates a normal
+                topic. A geo topic in any mode but `GeoMode.GeoLink` needs an
+                object store on every node of the cluster: while one is not
+                ready, the server refuses it with `FeatureUnavailable`.
                 A geo topic refuses an encrypted stream, and tiered storage
                 outside `GeoMode.GeoLink`, keeps its name and options, and can
                 add partitions but never delete one.
@@ -8101,8 +8102,8 @@ class TopicType:
     """
     Geo: typing.ClassVar[TopicType]
     r"""
-    Its messages also become readable in the other datacenters, through
-    the object store.
+    Its messages also become readable in the other datacenters. The geo
+    mode says how they get there.
     """
 
 @typing.final

@@ -28,8 +28,8 @@ use tokio::time::sleep;
 
 use super::geo_link_flow_fs::{
     QUIET_WAIT, STREAM, clients, create_and_follow, first_held, geo_link_options, link_pair, named,
-    pull_labels, read_range, read_series, send, serves, sized_message, started, wait_for,
-    wait_for_link_offset, wait_until_served,
+    pull_labels, read_first_held, read_range, read_series, send, serves, sized_message, started,
+    wait_for, wait_for_link_offset, wait_until_served,
 };
 use super::tiered_storage_fs::{files_named, segment_logs, wait_for_upload};
 
@@ -138,15 +138,17 @@ async fn given_a_cut_link_without_a_store_when_the_origins_messages_expire_shoul
     )
     .await;
     assert_eq!(skipped.unwrap_or(0), 0, "dc-b pulled every offset");
-    assert!(
-        wait_for(
-            || first_held(&client_a, &own, 0),
-            |first| first.is_none_or(|first| first > PULLED),
-            "the first offset that dc-a holds once dc-b pulled the rest",
-        )
-        .await
-        .is_none_or(|first| first > PULLED)
-    );
+    let removed_past_pulled = |held: &Result<Option<u64>, String>| {
+        held.as_ref()
+            .is_ok_and(|first| first.is_none_or(|first| first > PULLED))
+    };
+    let held = wait_for(
+        || read_first_held(&client_a, &own, 0),
+        removed_past_pulled,
+        "the first offset that dc-a holds once dc-b pulled the rest",
+    )
+    .await;
+    assert!(removed_past_pulled(&held), "{held:?}");
 }
 
 /// Tiering starts on a log that already holds sealed segments, in the origin

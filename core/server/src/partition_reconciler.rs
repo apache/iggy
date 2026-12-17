@@ -2472,8 +2472,8 @@ async fn tear_down_owned_partition(
 #[derive(Clone, Copy)]
 struct CommittedTarget {
     created_revision: u64,
-    /// The committed `TruncatePartition` watermark, `0` when never trimmed.
-    delete_watermark: u64,
+    /// The committed `TruncatePartition` watermark, `None` when never trimmed.
+    delete_watermark: Option<u64>,
 }
 
 /// The committed partition `ns` names when this node stores it. A partition
@@ -2492,7 +2492,7 @@ fn committed_target(ctx: &ReconcilerCtx, ns: IggyNamespace) -> Option<CommittedT
                     .is_some())
             .then_some(CommittedTarget {
                 created_revision: partition.created_revision,
-                delete_watermark: partition.deleted_up_to_offset,
+                delete_watermark: partition.delete_watermark(),
             })
         })
         .flatten()
@@ -2690,12 +2690,12 @@ fn stage_topic_options(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) {
 fn trim_to_watermark(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
-    watermark: u64,
+    watermark: Option<u64>,
     counters: &mut PassCounters,
 ) -> Convergence {
-    if watermark == 0 {
+    let Some(watermark) = watermark else {
         return Convergence::Converged;
-    }
+    };
     let trimmed = ctx
         .shard
         .plane

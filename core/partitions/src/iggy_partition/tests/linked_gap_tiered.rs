@@ -278,8 +278,8 @@ async fn given_a_linked_log_with_gaps_when_tiering_is_enabled_later_should_recor
     assert!(partition.is_tiered());
     // The front may be what retention left, so the primary commits the trim
     // point below it before an advance covers those offsets.
-    assert_eq!(partition.trim_point_to_commit(0), Some(99));
-    partition.note_committed_truncation(99);
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+    partition.note_committed_truncation(Some(99));
     attach(&mut partition, store.clone());
     partition.set_local_envelope(Some(KEEP_NOTHING));
     let advanced = Box::pin(tier(&mut partition, &*store, usize::MAX)).await;
@@ -475,7 +475,7 @@ async fn given_offsets_removed_below_a_gap_before_their_upload_when_the_next_seg
     Box::pin(partition.remove_sealed_segments_up_to(101)).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
     assert_eq!(partition.chain_trim_point(), Some(199));
-    assert_eq!(partition.trim_point_to_commit(0), Some(199));
+    assert_eq!(partition.trim_point_to_commit(None), Some(199));
 
     let upload = partition.next_segment_upload().unwrap();
     assert_eq!(upload.record.start_offset, 200);
@@ -485,7 +485,7 @@ async fn given_offsets_removed_below_a_gap_before_their_upload_when_the_next_seg
     // them, so no advance may declare them stored before they are deleted.
     assert_eq!(partition.note_segment_uploaded(&upload.record), None);
     assert_eq!(partition.pending_floor_advance(), None);
-    partition.note_committed_truncation(199);
+    partition.note_committed_truncation(Some(199));
     assert_eq!(
         partition.pending_floor_advance(),
         Some(AdvanceTieredFloor {
@@ -574,7 +574,7 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
     assert_eq!((front.start_offset, front.starts_after_gap), (300, true));
     let local = LocalFront {
         front: Some(front.start_offset),
-        watermark: 0,
+        watermark: None,
         floor,
         stems_without_log: &recovered.stems_without_log,
     };

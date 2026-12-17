@@ -1087,7 +1087,8 @@ async fn store_report<S: ObjectStore>(
     Ok(())
 }
 
-/// Restore every stream, then every topic in the order of its revision.
+/// Restore every stream, then every topic in the order of its revision, and
+/// record the recovery.
 async fn restore_metadata(
     shard: &ServerShard,
     retired_cluster_uid: u128,
@@ -1123,7 +1124,15 @@ async fn restore_metadata(
     {
         submit(shard, request).await?;
     }
-    Ok(())
+    // Last, so a peer follows this cluster only once it holds every topic
+    // that the store had, and also when the store had none.
+    submit(
+        shard,
+        ShadowTopicRequest::FinishRecovery {
+            source: restored_source(origin, retired_cluster_uid, 0),
+        },
+    )
+    .await
 }
 
 fn restored_source(origin: &str, retired_cluster_uid: u128, stream_id: u64) -> ShadowStream {
@@ -1816,6 +1825,8 @@ mod tests {
                 | ShadowTopicRequest::FollowSuccessor { .. }
                 | ShadowTopicRequest::SetGeoMode { .. }
                 | ShadowTopicRequest::StartTiering { .. }
+                | ShadowTopicRequest::ProveTopic { .. }
+                | ShadowTopicRequest::FinishRecovery { .. }
                 | ShadowTopicRequest::AddPartitions { .. }) => {
                     panic!("a restore of a topic: {other:?}")
                 }

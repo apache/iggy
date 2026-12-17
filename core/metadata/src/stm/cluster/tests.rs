@@ -909,6 +909,8 @@ fn given_a_partition_of_a_geo_or_shadow_topic_when_moving_should_admit_it() {
         deleted_at: None,
         retention: ShadowRetention::default(),
         geo_mode: GeoMode::default(),
+        origin_tiers: false,
+        unproven: false,
     });
     for mut inner in [geo, shadow, movable()] {
         reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));

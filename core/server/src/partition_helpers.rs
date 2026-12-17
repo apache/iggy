@@ -1650,7 +1650,7 @@ async fn check_loaded_history(
     {
         let local = LocalFront {
             front: None,
-            watermark: load.partition_metadata.deleted_up_to_offset,
+            watermark: load.partition_metadata.delete_watermark(),
             floor: None,
             stems_without_log: &[],
         };
@@ -1945,7 +1945,7 @@ async fn recover_loaded_log(
                 .first()
                 .map(|recovered| recovered.segment.start_offset),
             stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.deleted_up_to_offset,
+            watermark: partition_metadata.delete_watermark(),
             checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
             namespace,
             prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
@@ -2021,7 +2021,7 @@ struct LostChain {
     /// The first offset of the first `.log` segment loading found.
     front: Option<u64>,
     stems_without_log: Vec<u64>,
-    watermark: u64,
+    watermark: Option<u64>,
     /// The first offset of the segment the WAL checkpoint names.
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,

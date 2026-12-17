@@ -253,14 +253,18 @@ pub async fn list(
                     Err(error) => return Err(error),
                 };
                 let _: bool = seen_topics.insert((stream.id, topic.id));
-                if let Some(object) =
-                    topic_object(origin, cluster_uid, &details.stream, topic, revision, now)
-                {
-                    if options.tiered_storage == Some(true) {
-                        let _: bool = listing.tiered.insert(object.key);
-                    }
-                    listing.topics.push(object);
+                let object = topic_object(
+                    origin,
+                    cluster_uid,
+                    &details.stream,
+                    (topic, &options),
+                    revision,
+                    now,
+                );
+                if options.tiered_storage == Some(true) {
+                    let _: bool = listing.tiered.insert(object.key);
                 }
+                listing.topics.push(object);
             }
         }
         // A cursor that does not move would page forever.
@@ -359,17 +363,16 @@ fn geo_link_options(topic: &TopicResponse) -> Option<TopicCreateOptions> {
 }
 
 /// The object that the peer's store would hold for the live `geo_link`
-/// topic `topic` of `stream`, as the origin builds it.
+/// topic `topic` of `stream` with `options`, as the origin builds it.
 fn topic_object(
     origin: &str,
     cluster_uid: u128,
     stream: &StreamResponse,
-    topic: &TopicResponse,
+    (topic, options): (&TopicResponse, &TopicCreateOptions),
     created_revision: u64,
     now: u64,
-) -> Option<TopicObject> {
-    let options = geo_link_options(topic)?;
-    Some(TopicObject {
+) -> TopicObject {
+    TopicObject {
         key: TopicKey {
             stream_id: u64::from(stream.id),
             topic_id: u64::from(topic.id),
@@ -405,7 +408,7 @@ fn topic_object(
             .read_cache
             .read_ahead
             .map(|bytes| bytes.as_bytes_u64()),
-    })
+    }
 }
 
 #[cfg(test)]

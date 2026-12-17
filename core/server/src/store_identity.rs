@@ -1297,6 +1297,14 @@ mod tests {
         for request in restore_requests(THEIRS) {
             assert_eq!(request.apply(&mut inner, now).code, 0);
         }
+        let finish = ShadowTopicRequest::FinishRecovery {
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: THEIRS,
+                stream_id: 0,
+            },
+        };
+        assert_eq!(finish.apply(&mut inner, now).code, 0);
 
         // What a committed delete of the topic leaves.
         inner.items.make_mut(0, 1).unwrap().topics.remove(0);

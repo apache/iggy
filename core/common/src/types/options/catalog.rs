@@ -475,8 +475,8 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              the other datacenters, and its geo_mode says how they get there. Every mode but \
              geo_link needs an object store on every node of the cluster: while one is not \
              ready, it is refused. A geo topic refuses an encrypted stream, takes \
-             tiered_storage only in the geo_link mode, keeps its name and options, and can add partitions but never \
-             delete one"
+             tiered_storage only in the geo_link mode, keeps its name and options, and can add \
+             partitions but never delete one"
                 .to_owned()
         },
     },
@@ -1226,7 +1226,7 @@ fn check_keys(
         .map(|current| TopicCreateOptions::from_resource_options(current).resolved_geo_mode());
     let stored_geo = stored_mode.map(|mode| mode.is_some());
     if let Some(mode) = stored_mode.flatten()
-        && let Some(key) = all_keys().find(|key| !key.is_geo_updatable(mode))
+        && let Some(key) = all_keys().find(|key| !key.is_updatable_in_geo_mode(mode))
     {
         return Err(IggyError::OptionNotUpdatable(key.to_string()));
     }

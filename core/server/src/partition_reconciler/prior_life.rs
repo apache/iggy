@@ -179,7 +179,7 @@ pub(super) async fn load_prior_life(
     let wait = ctx.take_chain_wait(ns).filter(|wait| {
         wait.request().is_for(
             partition_metadata.created_revision,
-            partition_metadata.deleted_up_to_offset,
+            partition_metadata.delete_watermark(),
         )
     });
     let request = match wait {

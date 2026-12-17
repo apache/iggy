@@ -113,8 +113,9 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
    * not ready, the server refuses `geo` with error 5, feature unavailable. A
    * geo topic refuses an encrypted stream, keeps its name and options, and can
    * add partitions but never delete one. Only the `geo_link` mode takes
-   * `tieredStorage`, and without it that mode needs no object store. The server
-   * refuses it in the other modes with error 4042, invalid option value.
+   * `tieredStorage: true`, and without it that mode needs no object store. The
+   * server refuses `true` in the other modes with error 4042, invalid option
+   * value. Every mode takes `false`.
    */
   topicType?: TopicType,
   /**

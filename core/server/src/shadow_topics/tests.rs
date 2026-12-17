@@ -71,7 +71,6 @@ fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, Peer
         share: Share::All,
         can_tier: false,
         tiered: BTreeSet::new(),
-        listed: BTreeSet::new(),
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
@@ -146,6 +145,8 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         | ShadowTopicRequest::FollowSuccessor { .. }
         | ShadowTopicRequest::SetGeoMode { .. }
         | ShadowTopicRequest::StartTiering { .. }
+        | ShadowTopicRequest::ProveTopic { .. }
+        | ShadowTopicRequest::FinishRecovery { .. }
         | ShadowTopicRequest::RestorePartitions { .. } => {}
     }
     apply(inner, &proposal);

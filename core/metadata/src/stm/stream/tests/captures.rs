@@ -238,6 +238,8 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
             max_topic_size: 13,
         },
         geo_mode: GeoMode::GeoTiered,
+        origin_tiers: false,
+        unproven: false,
     });
     topic.recovered_from = Some(u128::MAX);
     inner.retired_origins.insert(
@@ -340,6 +342,8 @@ fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
         .target_set(&stored)
         .unwrap()
         .unwrap();
+    // A client's: retention trims offset 0, which no watermark covers yet.
+    inner.apply_context.client_id = 7;
     let truncate = |expected_history| TruncatePartitionRequest {
         stream_id: WireIdentifier::numeric(1),
         topic_id: WireIdentifier::numeric(0),
@@ -1788,6 +1792,8 @@ fn given_a_shadow_partition_when_its_origin_retires_should_give_its_incarnation_
             deleted_at: None,
             retention: RETENTION,
             geo_mode: GeoMode::Geo,
+            origin_tiers: false,
+            unproven: false,
         });
         topic.partitions[0].created_revision = 22;
         topic.partitions[1].created_revision = 23;

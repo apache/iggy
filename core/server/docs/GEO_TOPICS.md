@@ -417,8 +417,9 @@ A topic that a listing no longer shows is detached only once a read of the topic
 that it is gone or created again. The shadow topic is then removed after this cluster's
 `[geo] tombstone_grace`, counted from that confirmation, and a topic created again is adopted as a
 new shadow topic once the old one is removed. When the link settings of a peer are removed and
-its bucket stays configured, the shadow topics that do not tier stay, because the bucket never
-held their topics. A listing that fails changes nothing. A topic that
+its bucket stays configured, the shadow topics whose topics did not tier in the peer stay, because
+the bucket never held them. One of them is removed only once the bucket shows another topic under
+its id. A listing that fails changes nothing. A topic that
 the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
 it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic, and
 so does a switch of the topic between `geo` and `geo_tiered` once the peer publishes the topic's
@@ -2073,9 +2074,10 @@ only one of its durations that the object records, and its `read_cache_size` and
 from its topic object. It keeps its mode, `geo`, `geo_tiered` or `geo_link`, and is `persisted`
 as every geo topic is, although its topic object records no durability. Its segment size is the
 node's. A `geo_link` topic that did not tier left nothing in the bucket, so the recovery does not
-restore it. The peers that pulled it keep their shadow topics and warn about each. A shadow topic
-is removed as after a delete once the rebuilt cluster gives its topic id to a new `geo_link`
-topic, so copy what it holds before you create topics there.
+restore it. The peers that pulled it keep their shadow topics and warn about each. The link moves
+no messages and no positions for such a shadow topic, and local reads go on. It is removed as
+after a delete once the rebuilt cluster gives its topic id to a new topic, so copy what it holds
+before you create topics there.
 
 Nothing else comes back from the bucket: consumer offsets, consumer groups, users and
 permissions, normal topics, and the idempotent producer state of the published messages are

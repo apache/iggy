@@ -405,9 +405,6 @@ pub fn create_topic(
     };
     state.revision = new_revision;
     state.namespace_revision = state.revision;
-    if let Some(retired_cluster_uid) = fixed.and_then(FixedTopic::recovered_from) {
-        let _: bool = state.predecessors.insert(retired_cluster_uid);
-    }
 
     let Some(topic_stats) = new_topic_stats(state, stream_id, topic_id) else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
@@ -466,6 +463,7 @@ pub fn create_topic(
                 incarnations: Vec::new(),
                 epoch_view: 0,
                 transition: None,
+                first_offset_deleted: false,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -988,7 +986,7 @@ pub enum PatchError {
 fn sets_only_geo_updatable(block: &WireOptions, mode: GeoMode) -> bool {
     block.into_iter().all(|entry| {
         names_a(entry.key, |key| {
-            key == OptionKey::CriticalKeys || key.is_geo_updatable(mode)
+            key == OptionKey::CriticalKeys || key.is_updatable_in_geo_mode(mode)
         })
     })
 }
@@ -1215,6 +1213,7 @@ pub fn add_partitions(
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         };
         state.placement_index.insert(&partition);
         state.recent_partition_changes.push(

@@ -1127,7 +1127,9 @@ where
             | ShadowTopicRequest::SetReadCache { .. }
             | ShadowTopicRequest::FollowSuccessor { .. }
             | ShadowTopicRequest::SetGeoMode { .. }
-            | ShadowTopicRequest::StartTiering { .. } => return Ok(()),
+            | ShadowTopicRequest::StartTiering { .. }
+            | ShadowTopicRequest::ProveTopic { .. }
+            | ShadowTopicRequest::FinishRecovery { .. } => return Ok(()),
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request
