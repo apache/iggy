@@ -1152,18 +1152,15 @@ async fn plan_local_segment(
         durable_segments,
         ..
     } = *load;
-    let mut messages_path = format!("{}/{start_offset:0>20}.log", identity.partition_path);
-    if let Some((storage, directory)) = load.overlay
-        && !Path::new(&messages_path)
-            .try_exists()
-            .map_err(|_| IggyError::CannotReadFile)?
-    {
-        messages_path = storage
+    let messages_path = if let Some((storage, directory)) = load.overlay {
+        storage
             .backing_path(&directory.join(format!("{start_offset:0>20}.log")))
             .map_err(|_| IggyError::CannotReadFile)?
             .to_string_lossy()
-            .into_owned();
-    }
+            .into_owned()
+    } else {
+        format!("{}/{start_offset:0>20}.log", identity.partition_path)
+    };
     let index_path = format!("{}/{start_offset:0>20}.index", identity.partition_path);
 
     let raw_messages_size = file_len(&messages_path).await?;

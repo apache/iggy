@@ -374,7 +374,7 @@ impl ImportPartitionRequest {
         }
         let kind = read_u8(buf, HEAD_SIZE - 1)?;
         let (step, consumed) = match kind {
-            MESSAGES_KIND => decode_messages(&messages(), HEAD_SIZE, read_u32_le(buf, 24)?)?,
+            MESSAGES_KIND => decode_messages(buf, messages, read_u32_le(buf, 24)?)?,
             OFFSETS_KIND => {
                 let (offsets, size) = WireStoredOffsets::decode(buf, HEAD_SIZE)?;
                 (WireImportPartitionStep::Offsets(offsets), size)
@@ -496,20 +496,21 @@ impl WireDecode for ImportPartitionResponse {
 }
 
 fn decode_messages(
-    bytes: &Bytes,
-    start: usize,
+    buf: &[u8],
+    frame: impl FnOnce() -> Bytes,
     partition_id: u32,
 ) -> Result<(WireImportPartitionStep, usize), WireError> {
-    let count = read_u32_le(bytes, start)? as usize;
-    let mut position = start + 4;
+    let count = read_u32_le(buf, HEAD_SIZE)? as usize;
+    let mut position = HEAD_SIZE + 4;
     if count == 0
         || count > MAX_IMPORT_REQUEST_MESSAGES
-        || count > bytes.len().saturating_sub(position) / MESSAGE_HEAD_SIZE
+        || count > buf.len().saturating_sub(position) / MESSAGE_HEAD_SIZE
     {
         return Err(WireError::Validation(
             "invalid imported message count".into(),
         ));
     }
+    let bytes = frame();
     let mut messages = Vec::with_capacity(count);
     let mut next = None;
     while messages.len() < count {
@@ -554,7 +555,7 @@ fn decode_messages(
     }
     Ok((
         WireImportPartitionStep::Messages(messages),
-        position - start,
+        position - HEAD_SIZE,
     ))
 }
 
@@ -696,7 +697,10 @@ mod tests {
         for count in [0, u32::MAX] {
             let mut bytes = requests()[0].to_bytes().to_vec();
             bytes[HEAD_SIZE..HEAD_SIZE + 4].copy_from_slice(&count.to_le_bytes());
-            assert!(ImportPartitionRequest::decode_from(&bytes).is_err());
+            assert!(
+                ImportPartitionRequest::decode_frame(&bytes, || panic!("copied invalid frame"))
+                    .is_err()
+            );
         }
     }
 

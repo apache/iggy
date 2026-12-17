@@ -47,7 +47,6 @@ use crate::wire::{request_body, rewrite_request_body};
 use configs::cluster::ClusterConfig;
 use configs::geo::check_origin;
 use consensus::{MetadataHandle, PartitionsHandle};
-use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, DeletePartitionsRequest,
@@ -625,16 +624,7 @@ where
     if request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
-    if matches!(
-        kind,
-        WireClusterActionKind::BeginMigration
-            | WireClusterActionKind::SealMigration
-            | WireClusterActionKind::DecideMigration
-            | WireClusterActionKind::BeginImport
-            | WireClusterActionKind::PrepareImport
-            | WireClusterActionKind::OpenImport
-            | WireClusterActionKind::ImportCatalog
-    ) {
+    if kind.is_migration() {
         return Err(IggyError::FeatureUnavailable);
     }
     let manage = ManageClusterRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;

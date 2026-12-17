@@ -490,3 +490,19 @@ async fn given_copied_wal_links_when_republishing_should_compare_only_the_served
             .unwrap()
     );
 }
+
+#[compio::test]
+async fn given_a_directory_when_renaming_a_file_over_it_should_leave_the_overlay_unchanged() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("log");
+    let target = directory.path().join("store");
+    std::fs::write(&source, b"data").unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let storage = ReadOnlyStorage::new(directory.path()).unwrap();
+    assert_eq!(
+        storage.rename(&source, &target).await.unwrap_err().kind(),
+        io::ErrorKind::IsADirectory
+    );
+    assert!(storage.exists(&source).await.unwrap());
+    assert!(storage.entries(&target).await.unwrap().is_empty());
+}
