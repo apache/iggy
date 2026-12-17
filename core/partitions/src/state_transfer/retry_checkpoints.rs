@@ -21,6 +21,7 @@ use super::{
     write_staging_file,
 };
 use crate::IggyPartition;
+use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
 use compio::io::AsyncReadAtExt;
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
@@ -187,13 +188,17 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
     group: u64,
     created_revision: u64,
     through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<bool> {
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
     ));
-    if through_op == 0 && !storage.exists(&path).await? {
+    if through_op == 0
+        && !matches!(expected, Some(PartitionReleaseFloor::Crossed(_)))
+        && !storage.exists(&path).await?
+    {
         return Ok(false);
     }
     let file = storage.open(&path, OpenMode::Read).await?;
@@ -212,7 +217,14 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
         wire.machines.as_ref(),
         through_op,
         (group, created_revision),
-        [None, None],
+        [
+            expected.filter(|floor| {
+                through_op != 0
+                    || release_part(wire.machines.as_ref()).is_some()
+                    || matches!(floor, PartitionReleaseFloor::Crossed(_))
+            }),
+            None,
+        ],
     )
     .map_err(|error| invalid(error.to_string()))?;
     if let Some(snapshot) = &wire.machines {
@@ -333,7 +345,96 @@ pub async fn reclaim_retry_checkpoint_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::release_activation::{
+        DurableReleaseActivationBarrier, InitializedReleaseFloor, ReleaseActivationBarrier,
+    };
     use journal::read_only_storage::ReadOnlyStorage;
+
+    #[compio::test]
+    async fn given_an_activated_partition_when_a_checkpoint_predates_the_floor_should_refuse_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = ReadOnlyStorage::new(directory.path()).unwrap();
+        let mut machines = StateMachines::default();
+        let inherited = PartitionReleaseFloor::Initialized(InitializedReleaseFloor {
+            generation: 1,
+            published_op: 2,
+            namespace: 2,
+            incarnation: 3,
+            level: 2,
+        });
+        let crossed = PartitionReleaseFloor::Crossed(DurableReleaseActivationBarrier {
+            barrier: ReleaseActivationBarrier {
+                generation: 1,
+                authorized_op: 2,
+                namespace: 2,
+                incarnation: 3,
+                configuration_epoch: 0,
+                source_level: 1,
+                target_level: 2,
+                inventory_digest: [1; 32],
+            },
+            op: 1,
+            checksum: 42,
+        });
+        assert!(
+            !inspect_retry_checkpoint(
+                &storage,
+                directory.path(),
+                2,
+                3,
+                0,
+                Some(inherited),
+                &mut machines
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            inspect_retry_checkpoint(
+                &storage,
+                directory.path(),
+                2,
+                3,
+                0,
+                Some(crossed),
+                &mut machines
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let path = directory.path().join(format!(
+            "{RETRY_CHECKPOINT_PREFIX}1{RETRY_CHECKPOINT_SUFFIX}"
+        ));
+        let wire = ConsumerOffsetsWire {
+            dedup_capacity: 1,
+            ..Default::default()
+        };
+        let bytes = retry_checkpoint_bytes(2, 3, 1, &wire);
+        std::fs::write(&path, &bytes).unwrap();
+        for floor in [inherited, crossed] {
+            let error = inspect_retry_checkpoint(
+                &storage,
+                directory.path(),
+                2,
+                3,
+                1,
+                Some(floor),
+                &mut machines,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("release activation floor is missing"),
+                "{error}"
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
     #[compio::test]
     async fn given_a_checkpoint_without_capacity_when_inspected_should_refuse_nonzero_history() {
         let directory = tempfile::tempdir().unwrap();
@@ -349,7 +450,8 @@ mod tests {
             };
             std::fs::write(&path, retry_checkpoint_bytes(2, 3, 1, &wire)).unwrap();
             let result =
-                inspect_retry_checkpoint(&storage, directory.path(), 2, 3, 1, &mut machines).await;
+                inspect_retry_checkpoint(&storage, directory.path(), 2, 3, 1, None, &mut machines)
+                    .await;
             if capacity == 0 {
                 assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
             } else {

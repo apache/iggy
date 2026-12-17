@@ -24,7 +24,7 @@ use crate::offset_recovery::{
 };
 use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
+use crate::segment_verify::{Finding, SEGMENT_VERIFY_BATCH_MAX, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, PartitionStateMachine, RegistrationError, StateMachines,
@@ -227,26 +227,28 @@ pub async fn verify_remote_segments<S: ObjectStore>(
     prefix: ObjectPrefix,
     segments: &[SegmentRecord],
 ) -> Result<usize, RemoteMismatch> {
-    let job = SegmentVerifyJob {
-        prefix,
-        segments: segments.to_vec(),
-    };
-    let report = head_segments(store, layout, &job).await;
-    if let Some(mismatch) = report.answered.iter().find_map(|heads| {
-        finding(heads).map(|found| RemoteMismatch::Different {
-            start_offset: heads.record.start_offset,
-            finding: found,
-        })
-    }) {
-        return Err(mismatch);
+    for batch in segments.chunks(SEGMENT_VERIFY_BATCH_MAX) {
+        let job = SegmentVerifyJob {
+            prefix,
+            segments: batch.to_vec(),
+        };
+        let report = head_segments(store, layout, &job).await;
+        if let Some(mismatch) = report.answered.iter().find_map(|heads| {
+            finding(heads).map(|found| RemoteMismatch::Different {
+                start_offset: heads.record.start_offset,
+                finding: found,
+            })
+        }) {
+            return Err(mismatch);
+        }
+        if let Some(unanswered) = report.unanswered {
+            return Err(RemoteMismatch::Unavailable {
+                start_offset: unanswered.start_offset,
+                source: unanswered.error,
+            });
+        }
     }
-    if let Some(unanswered) = report.unanswered {
-        return Err(RemoteMismatch::Unavailable {
-            start_offset: unanswered.start_offset,
-            source: unanswered.error,
-        });
-    }
-    Ok(report.answered.len())
+    Ok(segments.len())
 }
 
 /// Load the stored offsets of the partition `namespace` through `storage` as
