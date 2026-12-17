@@ -10,7 +10,7 @@
 
 C++ client for [Apache Iggy](https://iggy.apache.org) message streaming.
 
-Bazel uses the Cargo and Rust toolchain provisioned by `rules_rust`. The Rust bridge builds locally into a separate target directory in the Bazel output tree. Use the Bazel version pinned in `.bazelversion` with a compatible Java runtime (Java 21 or newer for Bazel 9.2.0).
+Bazel uses the Cargo and Rust toolchain provisioned by `rules_rust`. The Rust bridge builds locally into a separate target directory in the Bazel output tree. Use the Bazel version pinned in `.bazelversion` with a compatible Java runtime (Java 21 or newer for Bazel 9.3.1).
 
 Build commands
 
@@ -18,7 +18,7 @@ Build commands
 # Build library
 bazel build //:iggy-cpp
 
-# Unit tests
+# C++ and Rust unit tests
 bazel test //:unit
 
 # Low-level integration tests (require a running server)
@@ -40,7 +40,7 @@ See [metadata freshness and counters](../../core/server/README.md#metadata-fresh
 
 ## Resource options
 
-Streams, topics and users take typed create and update options. Unset settings use the server default on create and keep their stored value on update. `SetRawEntries()` and `RawReset()` name keys newer than this SDK build and leave the decision to the server. `DescribeOptions()` serves each scope's catalog. A topic update can change `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize`, reset each of them, and turn `TieredStorage` on, never off.
+Streams, topics and users take typed create and update options. Unset settings use the server default on create and keep their stored value on update. `SetRawEntries()` and `RawReset()` name keys newer than this SDK build and leave the decision to the server. `DescribeOptions(OptionsScope)` serves each scope's catalog. A topic update can change `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize`, reset each of them, and turn `TieredStorage` on, never off.
 
 A geo topic also takes six durations, each a `std::chrono::microseconds` that overrides the server
 setting of the same name on every node: `SetFreshUploadInterval`, `SetConsumerOffsetUploadInterval`,
@@ -140,7 +140,7 @@ So a client of a follower reports the primary once it read the roster, whether o
 Before the client knows the primary, the address is the endpoint of the first link that answered `Connect`, and without one the configured address.
 Over HTTP it is the URL of the API.
 
-`IggyBlockingClient::PollMessages` reads one batch of one partition for a `PollingStrategy` and `PollOptions`, and its overload that takes a `Continuation` reads on after a batch. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
+`IggyBlockingClient::PollMessages` takes the consumer first and reads one batch of one partition for a `PollingStrategy` and `PollOptions`. Its overload that takes a `Continuation` reads on after a batch. Set the count and commit policy with `PollOptions::SetCount` and `SetCommit`. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
 
 `PolledMessages::Checkpoint()` and `CheckpointAt(index)` name the position after a delivered message. Pass one to `StoreConsumerPosition` to store it, or to `DeleteConsumerPosition` to delete the stored offset of its partition. Only a polled batch or a read error makes a `Checkpoint` or a `Continuation`, so a caller cannot change the partition context that they keep.
 

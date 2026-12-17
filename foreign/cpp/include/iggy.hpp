@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -576,6 +577,11 @@ class TopicsPage;
 class PartitionsPage;
 class ConsumerGroupsPage;
 class UsersPage;
+class OptionSpec;
+class Partitioning;
+class PolledMessages;
+class SendMessagesConfirmation;
+class SendMessagesResponse;
 
 namespace detail {
 /** @brief Internal base for string-backed option types. */
@@ -820,6 +826,7 @@ class Identifier final {
 
     [[nodiscard]] ffi::Identifier ToFfi() const;
 
+    friend class Consumer;
     friend class IggyBlockingClient;
 
     Kind kind_;
@@ -1322,6 +1329,22 @@ class Permissions final {
  * A consumer offset belongs either to an individual consumer or to a consumer
  * group. Create a value with Single() or Group(), then pass it to the consumer
  * offset operations on IggyBlockingClient.
+ *
+ * Individual consumers using the same identifier share a stored offset within
+ * each partition. With PollingStrategy::Next() and CommitPolicy::OnRead,
+ * subsequent polls resume after that offset. Use distinct identifiers for
+ * independent reading positions.
+ *
+ * Group polls require the current client to join the group and own the
+ * requested partition.
+ *
+ * @code{.cpp}
+ * const auto polled{client.PollMessages(
+ *     iggy::Consumer::Single(iggy::Identifier::String("my-consumer")),
+ *     stream, topic, 0,
+ *     iggy::PollingStrategy::Next(),
+ *     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead))};
+ * @endcode
  */
 class Consumer final {
   public:
@@ -1359,8 +1382,11 @@ class Consumer final {
   private:
     Consumer(Kind kind, Identifier id) : kind_(kind), id_(std::move(id)) {}
 
-    [[nodiscard]] std::string_view KindName() const noexcept {
-        return kind_ == Kind::Single ? "consumer" : "consumer_group";
+    [[nodiscard]] ffi::Consumer ToFfi() const {
+        ffi::Consumer consumer{};
+        consumer.kind = kind_ == Kind::Single ? ffi::ConsumerKind::Consumer : ffi::ConsumerKind::ConsumerGroup;
+        consumer.id   = id_.ToFfi();
+        return consumer;
     }
 
     friend class IggyBlockingClient;
@@ -1373,9 +1399,9 @@ class Consumer final {
  * @brief Snapshot of a consumer offset and its partition state.
  *
  * GetConsumerOffset() returns this value for an individual consumer or a
- * consumer group. The partition's current offset can advance immediately after
- * the request completes, while the stored offset changes only when explicitly
- * stored or deleted.
+ * consumer group. Both offsets can change after the request completes. The
+ * stored offset changes through explicit stores or deletes and automatic
+ * commits.
  */
 class ConsumerOffsetInfo final {
   public:
@@ -1414,24 +1440,29 @@ class ConsumerOffsetInfo final {
  * @brief Type tag for a HeaderField payload.
  *
  * Specifies how a HeaderField payload is encoded. Each field stores a type tag
- * and its corresponding bytes. Numeric payloads use little-endian byte order.
+ * and its corresponding bytes. Raw and string payloads contain between 1 and
+ * 255 bytes, and string payloads must contain valid UTF-8. A boolean is one
+ * byte containing either 0 or 1. Integers use their exact natural width and
+ * little-endian byte order; signed integers use two's-complement
+ * representation. Floating-point values use little-endian IEEE 754 binary32
+ * or binary64 representation.
  */
 enum class HeaderKind : std::uint8_t {
-    Raw     = 1,
-    String  = 2,
-    Bool    = 3,
-    Int8    = 4,
-    Int16   = 5,
-    Int32   = 6,
-    Int64   = 7,
-    Int128  = 8,
-    Uint8   = 9,
-    Uint16  = 10,
-    Uint32  = 11,
-    Uint64  = 12,
-    Uint128 = 13,
-    Float32 = 14,
-    Float64 = 15,
+    Raw     = 1,   ///< Uninterpreted byte sequence.
+    String  = 2,   ///< UTF-8 encoded text.
+    Bool    = 3,   ///< Boolean encoded as one byte: 0 for false or 1 for true.
+    Int8    = 4,   ///< One-byte signed integer.
+    Int16   = 5,   ///< Two-byte signed integer.
+    Int32   = 6,   ///< Four-byte signed integer.
+    Int64   = 7,   ///< Eight-byte signed integer.
+    Int128  = 8,   ///< Sixteen-byte signed integer.
+    Uint8   = 9,   ///< One-byte unsigned integer.
+    Uint16  = 10,  ///< Two-byte unsigned integer.
+    Uint32  = 11,  ///< Four-byte unsigned integer.
+    Uint64  = 12,  ///< Eight-byte unsigned integer.
+    Uint128 = 13,  ///< Sixteen-byte unsigned integer.
+    Float32 = 14,  ///< Four-byte IEEE 754 binary32 value.
+    Float64 = 15,  ///< Eight-byte IEEE 754 binary64 value.
 };
 
 /**
@@ -1451,6 +1482,28 @@ class HeaderField final {
      */
     static HeaderField Create(HeaderKind kind, std::vector<std::uint8_t> value) {
         return HeaderField(kind, std::move(value));
+    }
+
+    /**
+     * @brief Creates a typed header field from a byte list.
+     * @param kind Type tag for @p value.
+     * @param value Payload encoded according to @p kind.
+     * @return Header field containing the supplied type and bytes.
+     */
+    static HeaderField Create(HeaderKind kind, std::initializer_list<std::uint8_t> value) {
+        return Create(kind, std::vector<std::uint8_t>(value));
+    }
+
+    /**
+     * @brief Creates a typed header field by copying bytes from a string view.
+     * @param kind Type tag for @p value.
+     * @param value Bytes to copy into the field.
+     * @return Header field containing the supplied type and bytes.
+     * @note This overload does not validate that the bytes match @p kind or
+     *       that a HeaderKind::String value contains valid UTF-8.
+     */
+    static HeaderField Create(HeaderKind kind, std::string_view value) {
+        return HeaderField(kind, std::vector<std::uint8_t>(value.begin(), value.end()));
     }
 
     /**
@@ -1540,10 +1593,38 @@ class IggyMessageToSend final {
      * @note Payload and header constraints are validated when the message is
      *       sent, not by this function.
      */
+    static IggyMessageToSend Create(std::string_view payload,
+                                    std::vector<HeaderEntry> user_headers = {},
+                                    absl::uint128 id                      = 0) {
+        return Create(std::vector<std::uint8_t>(payload.begin(), payload.end()), std::move(user_headers), id);
+    }
+
+    /**
+     * @brief Creates a message, taking ownership of the payload and headers.
+     * @param payload Binary message payload. Move it to avoid a copy.
+     * @param user_headers Optional typed user headers. Keys must be unique.
+     * @param id Application-defined message ID.
+     * @return Message owning @p payload and @p user_headers.
+     * @note Payload and header constraints are validated when the message is sent.
+     */
     static IggyMessageToSend Create(std::vector<std::uint8_t> payload,
                                     std::vector<HeaderEntry> user_headers = {},
                                     absl::uint128 id                      = 0) {
         return IggyMessageToSend(id, std::move(payload), std::move(user_headers));
+    }
+
+    /**
+     * @brief Creates a message from a byte list.
+     * @param payload Binary message payload.
+     * @param user_headers Optional typed user headers. Keys must be unique.
+     * @param id Application-defined message ID.
+     * @return Message owning the payload bytes and @p user_headers.
+     * @note Payload and header constraints are validated when the message is sent.
+     */
+    static IggyMessageToSend Create(std::initializer_list<std::uint8_t> payload,
+                                    std::vector<HeaderEntry> user_headers = {},
+                                    absl::uint128 id                      = 0) {
+        return Create(std::vector<std::uint8_t>(payload), std::move(user_headers), id);
     }
 
     /**
@@ -1596,8 +1677,9 @@ class IggyMessagePolled final {
     [[nodiscard]] std::uint64_t Checksum() const noexcept { return checksum_; }
 
     /**
-     * @brief Returns the application-defined message ID.
-     * @return Message ID supplied when the message was sent.
+     * @brief Returns the stored message ID.
+     * @return Supplied message ID, or a generated ID when a binary send
+     *         replaced a zero ID.
      */
     [[nodiscard]] absl::uint128 Id() const noexcept { return id_; }
 
@@ -2224,6 +2306,8 @@ class PartitionContext final {
     static PartitionContext FromFfi(ffi::PartitionContext context);
 
     friend class Partition;
+    friend class PolledMessages;
+    friend class IggyBlockingClient;
 
     std::uint64_t incarnation_;
     std::uint64_t owner_generation_;
@@ -3235,9 +3319,8 @@ class ClientInfoDetails final {
 /**
  * @brief Cache counters for one stream, topic, and partition.
  *
- * Stats::CacheMetrics() contains these entries when the server implementation
- * reports partition cache metrics. The current VSR server returns an empty
- * cache-metrics collection.
+ * Stats::CacheMetrics() contains these entries when partition cache metrics
+ * are available. The server returns an empty cache-metrics collection.
  */
 class CacheMetricEntry final {
   public:
@@ -3463,8 +3546,8 @@ class Stats final {
 
     /**
      * @brief Returns partition cache metrics reported by the server.
-     * @return Entries owned by this value. The current VSR server returns an
-     *         empty collection.
+     * @return Entries owned by this value. The server returns an empty
+     *         collection.
      */
     [[nodiscard]] const std::vector<CacheMetricEntry> &CacheMetrics() const noexcept { return cache_metrics_; }
 
@@ -3722,7 +3805,7 @@ class MaxTopicSize final : private detail::StringTag<MaxTopicSize> {
      * @param bytes Maximum topic size in bytes.
      * @return Server-default size for zero, unlimited size for
      *         std::numeric_limits<std::uint64_t>::max(), or the requested limit.
-     * @note The configured limit cannot be smaller than the server segment size.
+     * @note The configured limit cannot be smaller than the topic's effective segment size.
      */
     static MaxTopicSize FromBytes(std::uint64_t bytes) {
         if (bytes == 0) {
@@ -4674,12 +4757,14 @@ class TopicCreateOptions final {
  * SetGeoMode(), the durations from SetFreshUploadInterval() to
  * SetLongTermRewriteMaxInterval() and the read cache settings
  * SetReadCacheSize() and SetReadAhead() have no default, so none of them can
- * be reset: UpdateTopic() refuses a Reset() of one before sending with
- * OptionNotResettable. With the local retention settings they are the only
- * settings an update can change on a geo topic. The server refuses a mode or
- * a duration on a normal topic with InvalidOptionValue, while the read cache
- * settings apply to any topic. A zero duration or size is a value, sent as
- * zero.
+ * be reset: a reset fails with OptionNotResettable. With the local retention
+ * settings they are the only settings an update can change on a geo topic.
+ * The server refuses a mode or a duration on a normal topic with
+ * InvalidOptionValue, while the read cache settings apply to any topic. A zero
+ * duration or size is a value, sent as zero.
+ *
+ * Reset eligibility is checked before sending unless the update includes raw
+ * entries or raw reset names, in which case the server checks it.
  */
 class TopicUpdateOptions final {
   public:
@@ -5063,8 +5148,7 @@ class TopicUpdateOptions final {
      * @brief Resets a setting to its server default.
      * @param key Setting to reset. Only MessageExpiry, MaxTopicSize,
      *        LocalRetentionAge, and LocalRetentionSize are resettable.
-     *        UpdateTopic() refuses any other key before sending with the
-     *        error the server would return.
+     *        UpdateTopic() refuses any other key.
      * @return Reference to this options object.
      */
     TopicUpdateOptions &Reset(TopicOptionKey key) {
@@ -5209,10 +5293,10 @@ class StreamCreateOptions final {
  * @brief Options for updating a stream.
  *
  * Leave a setting unset to retain its current value. The name is the only
- * updatable stream setting, and no stream setting is resettable, so Reset()
- * exists to refuse a reset before anything is sent, with the error the server
- * would return. RawReset() names keys newer than this SDK build and leaves the
- * decision to the server. An update must change at least one setting.
+ * updatable stream setting, and no stream setting is resettable. Reset
+ * eligibility is checked before sending unless the update includes raw entries
+ * or raw reset names, in which case the server checks it. RawReset() names keys
+ * newer than this SDK build. An update must change at least one setting.
  */
 class StreamUpdateOptions final {
   public:
@@ -5278,7 +5362,7 @@ class StreamUpdateOptions final {
     /**
      * @brief Requests a reset of a stream setting.
      * @param key Setting to reset. No stream key is resettable in this
-     *        release, so UpdateStream() refuses every reset before sending.
+     *        release, so UpdateStream() refuses every reset.
      * @return Reference to this options object.
      */
     StreamUpdateOptions &Reset(StreamOptionKey key) {
@@ -5369,10 +5453,10 @@ class UserCreateOptions final {
  * @brief Options for updating a user.
  *
  * Updating a user patches only the supplied settings. Omitted settings remain
- * unchanged. No user setting is resettable, so Reset() exists to refuse a
- * reset before anything is sent, with the error the server would return.
- * RawReset() names keys newer than this SDK build and leaves the decision to
- * the server. An update must change at least one setting.
+ * unchanged. No user setting is resettable. Reset eligibility is checked before
+ * sending unless the update includes raw entries or raw reset names, in which
+ * case the server checks it. RawReset() names keys newer than this SDK build.
+ * An update must change at least one setting.
  */
 class UserUpdateOptions final {
   public:
@@ -5458,7 +5542,7 @@ class UserUpdateOptions final {
     /**
      * @brief Requests a reset of a user setting.
      * @param key Setting to reset. No user key is resettable in this release,
-     *        so UpdateUser() refuses every reset before sending.
+     *        so UpdateUser() refuses every reset.
      * @return Reference to this options object.
      */
     UserUpdateOptions &Reset(UserOptionKey key) {
@@ -7540,6 +7624,159 @@ class PollingStrategy final {
 };
 
 /**
+ * @brief Selects the destination partition for a batch of messages.
+ *
+ * Balanced() distributes batches across the topic's partitions. PartitionId()
+ * selects one partition explicitly. MessagesKey() hashes the supplied bytes
+ * modulo the topic's partition count, so changing that count can change the
+ * destination for a key.
+ *
+ * The selected strategy applies to the entire SendMessages() call. Validation
+ * is deferred until the batch is sent. In particular, a message key must
+ * contain between 1 and 255 bytes.
+ */
+class Partitioning final {
+  public:
+    /**
+     * @brief Selects partitions using the client's balanced strategy.
+     * @return Balanced partitioning with no value payload.
+     */
+    static Partitioning Balanced() { return Partitioning("balanced", {}); }
+
+    /**
+     * @brief Selects a partition by numeric ID.
+     * @param partition_id Destination partition ID.
+     * @return Explicit partitioning whose value is the ID encoded as four
+     *         little-endian bytes.
+     */
+    static Partitioning PartitionId(std::uint32_t partition_id) {
+        constexpr std::size_t kPartitionIdBytes = 4;
+        constexpr std::uint32_t kBitsPerByte    = 8;
+        std::vector<std::uint8_t> partitioning_value(kPartitionIdBytes);
+        for (std::size_t index = 0; index < partitioning_value.size(); ++index) {
+            partitioning_value[index] = static_cast<std::uint8_t>(partition_id >> (index * kBitsPerByte));
+        }
+        return Partitioning("partition_id", std::move(partitioning_value));
+    }
+
+    /**
+     * @brief Selects a partition by hashing a message key.
+     * @param key Binary key used to select the destination partition.
+     * @return Key-based partitioning owning @p key.
+     * @note The key length is validated by SendMessages() and must be between
+     *       1 and 255 bytes.
+     */
+    static Partitioning MessagesKey(std::vector<std::uint8_t> key) {
+        return Partitioning("messages_key", std::move(key));
+    }
+
+    /**
+     * @brief Returns the partitioning strategy name.
+     * @return `balanced`, `partition_id`, or `messages_key`.
+     */
+    [[nodiscard]] std::string_view Kind() const { return partitioning_kind_; }
+
+    /**
+     * @brief Returns the strategy's encoded value.
+     * @return Empty bytes for balanced partitioning, four little-endian bytes
+     *         for an explicit partition ID, or the message key bytes.
+     */
+    [[nodiscard]] const std::vector<std::uint8_t> &Value() const noexcept { return partitioning_value_; }
+
+  private:
+    explicit Partitioning(std::string kind, std::vector<std::uint8_t> value)
+        : partitioning_kind_(std::move(kind)), partitioning_value_(std::move(value)) {}
+
+    std::string partitioning_kind_;
+    std::vector<std::uint8_t> partitioning_value_;
+};
+
+/**
+ * @brief Commit information for one partition written by SendMessages().
+ *
+ * BaseOffset() identifies where the first message from the committed batch
+ * landed in this partition. Sending is at least once, so a retry may have
+ * committed the same batch at an earlier offset. The confirmation therefore
+ * does not establish uniqueness. It reports quorum commit; recoverable
+ * stable-storage durability depends on the topic's durability policy.
+ */
+class SendMessagesConfirmation final {
+  public:
+    /**
+     * @brief Returns the numeric stream ID resolved by the server.
+     * @return Stream ID containing the committed batch.
+     */
+    [[nodiscard]] std::uint32_t StreamId() const noexcept { return stream_id_; }
+
+    /**
+     * @brief Returns the numeric topic ID resolved by the server.
+     * @return Topic ID containing the committed batch.
+     */
+    [[nodiscard]] std::uint32_t TopicId() const noexcept { return topic_id_; }
+
+    /**
+     * @brief Returns the partition that received the batch.
+     * @return Numeric partition ID.
+     */
+    [[nodiscard]] std::uint32_t PartitionId() const noexcept { return partition_id_; }
+
+    /**
+     * @brief Returns the offset assigned to the batch's first message.
+     * @return First committed message offset in this partition.
+     */
+    [[nodiscard]] std::uint64_t BaseOffset() const noexcept { return base_offset_; }
+
+  private:
+    SendMessagesConfirmation(std::uint32_t stream_id,
+                             std::uint32_t topic_id,
+                             std::uint32_t partition_id,
+                             std::uint64_t base_offset)
+        : stream_id_(stream_id), topic_id_(topic_id), partition_id_(partition_id), base_offset_(base_offset) {}
+
+    static SendMessagesConfirmation FromFfi(ffi::SendMessagesConfirmation confirmation);
+
+    friend class SendMessagesResponse;
+
+    std::uint32_t stream_id_;
+    std::uint32_t topic_id_;
+    std::uint32_t partition_id_;
+    std::uint64_t base_offset_;
+};
+
+/**
+ * @brief Result of a successful SendMessages() operation.
+ *
+ * Confirmations are returned per partition. The collection may be empty when
+ * the server reports no offsets. An empty collection does not mean the send
+ * failed.
+ */
+class SendMessagesResponse final {
+  public:
+    /**
+     * @brief Returns the available per-partition commit information.
+     * @return Confirmations owned by this response. The reference remains
+     *         valid while this SendMessagesResponse remains alive.
+     */
+    [[nodiscard]] const std::vector<SendMessagesConfirmation> &Confirmations() const & noexcept {
+        return confirmations_;
+    }
+
+    [[nodiscard]] std::vector<SendMessagesConfirmation> Confirmations() && noexcept {
+        return std::move(confirmations_);
+    }
+
+  private:
+    explicit SendMessagesResponse(std::vector<SendMessagesConfirmation> confirmations)
+        : confirmations_(std::move(confirmations)) {}
+
+    static SendMessagesResponse FromFfi(const ffi::SendMessagesResponse &response);
+
+    friend class IggyBlockingClient;
+
+    std::vector<SendMessagesConfirmation> confirmations_;
+};
+
+/**
  * @brief When the offsets of the messages that a read returns are stored.
  */
 enum class CommitPolicy : std::uint8_t {
@@ -7804,6 +8041,8 @@ class PolledMessages final {
 
     [[nodiscard]] std::uint64_t CurrentOffset() const noexcept { return current_offset_; }
 
+    [[nodiscard]] std::uint32_t Count() const noexcept { return static_cast<std::uint32_t>(messages_.size()); }
+
     [[nodiscard]] const std::vector<IggyMessagePolled> &Messages() const noexcept { return messages_; }
 
     /**
@@ -7900,7 +8139,9 @@ class ReaderOptions final {
         return *this;
     }
 
-    /** @param start Where a partition without a stored offset starts. Default next. A continuation is refused. */
+    /** @param start Where a partition starts. Default next. With CommitPolicy::OnRead, an existing stored offset
+     * takes precedence. Other commit policies use this strategy even when an offset is stored. A continuation is
+     * refused. */
     ReaderOptions &SetStart(const PollingStrategy &start) {
         start_ = start;
         return *this;
@@ -7963,9 +8204,10 @@ class PendingPoll final {
     /**
      * @brief Drops the request, also while another thread waits for it.
      *
-     * A parked deferred poll is cancelled on the server. A poll with
-     * CommitPolicy::OnRead that the server had not answered stores nothing. It
-     * returns after the request was dropped and does nothing after the poll ended.
+     * Cancellation can stop a parked deferred poll on the server. It does not
+     * undo an OnRead offset update that already happened, even if no reply was
+     * received. It returns after the local request was dropped and does
+     * nothing after the poll ended.
      */
     void Cancel();
 
@@ -8094,7 +8336,8 @@ class ConsumerOptions final {
         return *this;
     }
 
-    /** @param start Where a partition without a stored offset starts. Default next. */
+    /** @param start Where a partition starts. Default next. With CommitPolicy::OnRead, an existing stored offset
+     * takes precedence. Other commit policies use this strategy even when an offset is stored. */
     ConsumerOptions &SetStart(const PollingStrategy &start) {
         start_ = start;
         return *this;
@@ -8217,11 +8460,11 @@ class IggyConsumer final {
     void Close();
 
   private:
-    explicit IggyConsumer(rust::Box<ffi::Consumer> consumer) : consumer_(std::move(consumer)) {}
+    explicit IggyConsumer(rust::Box<ffi::IggyConsumer> consumer) : consumer_(std::move(consumer)) {}
 
     friend class IggyBlockingClient;
 
-    rust::Box<ffi::Consumer> consumer_;
+    rust::Box<ffi::IggyConsumer> consumer_;
 };
 
 /**
@@ -8683,9 +8926,9 @@ class IggyBlockingClient final {
      * Settings left unset retain their current values. A supplied name must
      * contain between 3 and 50 bytes and remain unique. Setting the status to
      * inactive prevents subsequent authentication. An update that changes
-     * nothing, sets and resets the same setting, or resets a typed user
-     * setting is refused before anything is sent. Renaming the authenticated user also
-     * updates the credentials the client uses when it reconnects.
+     * nothing or sets and resets the same setting is refused before anything
+     * is sent. No user setting is resettable. Renaming the authenticated user
+     * also updates the credentials the client uses when it reconnects.
      *
      * A failed or unknown transport outcome can leave the update committed.
      * Retrieve the user before retrying with different values.
@@ -8753,8 +8996,8 @@ class IggyBlockingClient final {
      *
      * The supplied StreamUpdateOptions changes only the settings it contains.
      * Renaming keeps the stream's ID, encryption key, and data. An update that
-     * changes nothing or resets any stream setting is refused before anything
-     * is sent.
+     * changes nothing is refused before anything is sent. No stream setting
+     * is resettable.
      *
      * @param stream Stream to update, addressed by numeric ID or name.
      * @param options Settings to change.
@@ -8852,9 +9095,9 @@ class IggyBlockingClient final {
      * Topic creation settings, such as the compression algorithm, partition
      * count, and segment size, cannot be changed after the topic is created.
      * Use SetRawEntries() for supported mutable settings without a dedicated
-     * setter. An update that changes nothing, sets and resets the same
-     * setting, or resets a setting that has no default is refused before
-     * anything is sent.
+     * setter. An update that changes nothing or sets and resets the same
+     * setting is refused before anything is sent. A setting without a default
+     * cannot be reset.
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Topic to update, addressed by numeric ID or name.
@@ -9029,9 +9272,9 @@ class IggyBlockingClient final {
      * The group name must be unique within the topic, non-empty, and no more
      * than 255 UTF-8 bytes. The new group initially has no members.
      *
-     * The VSR server assigns consumer group IDs monotonically. Deleting a
-     * group and recreating it with the same name is allowed, but the recreated
-     * group receives a new ID rather than reusing the deleted group's ID.
+     * The server assigns consumer group IDs monotonically. Deleting a group
+     * and recreating it with the same name is allowed, but the recreated group
+     * receives a new ID rather than reusing the deleted group's ID.
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Parent topic, addressed by numeric ID or name.
@@ -9072,10 +9315,9 @@ class IggyBlockingClient final {
      * The summaries include member and partition counts but omit individual
      * member details. Use GetConsumerGroup() to retrieve those details.
      *
-     * The VSR server reports a missing parent stream or topic as an error. This
-     * differs from the legacy server, which returned an empty list, so an empty
-     * result does not establish whether the parent resources exist across
-     * server implementations.
+     * The server reports a missing parent stream or topic as an error. An empty
+     * result means both parent resources existed when the request was
+     * evaluated.
      *
      * The list is read in pages, so it is not one consistent read: a group
      * that someone creates or deletes during the read can appear or not
@@ -9229,12 +9471,13 @@ class IggyBlockingClient final {
                                const Checkpoint &checkpoint);
 
     /**
-     * @brief Deletes the stored offset of the partition of a checkpoint under
-     *        the partition context that delivered it.
+     * @brief Deletes the stored offset of the partition of a checkpoint.
      *
-     * The delete fails instead of removing the offset of a recreated
-     * partition or of a newer consumer-group owner. The offset of
-     * @p checkpoint is not used.
+     * Over TCP, QUIC, and WebSocket, the checkpoint's context prevents deleting
+     * the offset of a recreated partition or a newer consumer-group owner.
+     * Over HTTP, this behaves as DeleteConsumerOffset() for the checkpoint's
+     * partition and does not send its context. The offset of @p checkpoint is
+     * not used.
      *
      * @param consumer Consumer identity that owns the offset.
      * @param stream Parent stream, addressed by numeric ID or name.
@@ -9243,10 +9486,11 @@ class IggyBlockingClient final {
      *        from a batch that PollMessages() or PartitionReader::Next()
      *        returned.
      * @throws IggyException if no offset is stored (ConsumerOffsetNotFound,
-     *         3021), if the partition was deleted or recreated after the
-     *         context of @p checkpoint was captured (HistoryUnavailable, 87),
-     *         or if this client no longer owns the partition in the consumer
-     *         group (ConsumerGroupPartitionNotOwned, 5009).
+     *         3021). Over TCP, QUIC, and WebSocket, also if the partition was
+     *         deleted or recreated after the context of @p checkpoint was
+     *         captured (HistoryUnavailable, 87), or if this client no longer
+     *         owns the partition in the consumer group
+     *         (ConsumerGroupPartitionNotOwned, 5009).
      */
     void DeleteConsumerPosition(const Consumer &consumer,
                                 const Identifier &stream,
@@ -9511,6 +9755,144 @@ class IggyBlockingClient final {
      *         the request fails.
      */
     Stats GetStats();
+
+    /**
+     * @brief Sends a non-empty batch of messages to one topic.
+     *
+     * The partitioning strategy selects one destination for the entire batch.
+     * Message and partitioning constraints are validated before the request is
+     * sent. The Rust SDK assigns generated IDs to messages whose ID is zero;
+     * the C++ input objects are not modified.
+     *
+     * Delivery is at least once. A failed or unknown transport outcome can
+     * leave the batch committed, so retrying may append duplicates. Successful
+     * responses can contain no confirmations; see SendMessagesResponse.
+     *
+     * @param stream Parent stream, addressed by numeric ID or name.
+     * @param topic Destination topic, addressed by numeric ID or name.
+     * @param partitioning Strategy used to select the destination partition.
+     * @param messages Messages to send. The collection must not be empty.
+     * @return Available per-partition commit confirmations.
+     * @throws IggyException if the client is unavailable or unauthenticated;
+     *         an identifier, partitioning strategy, message, or batch is
+     *         invalid; the stream, topic, or partition does not exist; the
+     *         caller lacks send permission; or the request fails.
+     */
+    SendMessagesResponse SendMessages(const Identifier &stream,
+                                      const Identifier &topic,
+                                      const Partitioning &partitioning,
+                                      const std::vector<IggyMessageToSend> &messages);
+
+    /**
+     * @brief Checks whether the configured server can answer a request.
+     *
+     * Ping does not require authentication and returns no server data.
+     *
+     * @throws IggyException if the client is unavailable or the request fails.
+     */
+    void Ping();
+
+    /**
+     * @brief Returns the client's configured heartbeat interval.
+     * @return Non-zero interval in microseconds.
+     * @note This reads client configuration and does not contact the server.
+     * @throws IggyException if this client has been moved from.
+     */
+    std::chrono::microseconds HeartbeatInterval();
+
+    /**
+     * @brief Captures server diagnostics as a ZIP archive.
+     *
+     * Duplicate snapshot types are removed. SystemSnapshotType::All() must be
+     * the only requested type and expands to all production diagnostic
+     * sections. The server runs only one snapshot collection at a time; a
+     * concurrent request fails. A section that cannot be captured can be
+     * omitted while the remaining archive is still returned.
+     *
+     * @param compression Compression method used for ZIP entries.
+     * @param types Non-empty collection of diagnostic sections to capture.
+     * @return Complete ZIP archive bytes owned by the caller.
+     * @throws IggyException if the client is unavailable or unauthenticated;
+     *         the caller lacks read-servers or manage-servers permission; the
+     *         requested types are invalid; another snapshot is in progress;
+     *         archive creation fails; or the request fails.
+     */
+    std::vector<std::uint8_t> Snapshot(const SnapshotCompression &compression,
+                                       const std::vector<SystemSnapshotType> &types);
+
+    /**
+     * @brief Sends one command through the raw Iggy binary protocol.
+     *
+     * The caller supplies only the command body and receives only the response
+     * body; the configured transport adds and removes protocol framing. The
+     * command keeps its normal authentication, authorization, and mutation
+     * semantics. Session-control commands for login, logout, and registration
+     * are rejected so that the SDK's session state cannot be bypassed.
+     *
+     * @param code Iggy binary-protocol command code.
+     * @param payload Command body encoded for @p code.
+     * @return Raw response body without protocol framing.
+     * @throws IggyException if the transport is HTTP; @p code is a
+     *         session-control or unsupported command; the payload is invalid;
+     *         the command's access checks fail; or the request fails.
+     */
+    std::vector<std::uint8_t> SendBinaryRequest(std::uint32_t code, const std::vector<std::uint8_t> &payload);
+
+    /**
+     * @brief Sends a non-replicated raw command to a specific cluster replica.
+     *
+     * Use the typed APIs for writes and partition reads.
+     *
+     * @throws IggyException with InvalidCommand for replicated or session-control
+     *         commands, polls, fetches, deferred-request cancellation, or
+     *         consumer-offset reads.
+     * @throws IggyException for an unknown replica or a failed request.
+     */
+    std::vector<std::uint8_t> SendBinaryRequestToReplica(std::uint32_t code,
+                                                         const std::vector<std::uint8_t> &payload,
+                                                         std::uint8_t replica_id);
+
+    /**
+     * @brief Replaces or removes a user's complete permission assignment.
+     *
+     * Passing `std::nullopt` removes the permission object. Passing a
+     * default-constructed Permissions assigns an explicit permission object
+     * with no enabled grants. The root user's permissions are immutable.
+     *
+     * A failed or unknown transport outcome can leave the replacement
+     * committed. Retrieve the user before retrying with a different value.
+     *
+     * @param user User to update, addressed by numeric ID or name.
+     * @param permissions Replacement assignment, or `std::nullopt` to remove
+     *        the current assignment.
+     * @throws IggyException if the client is unavailable or unauthenticated;
+     *         the identifier or permissions are invalid; the user does not
+     *         exist or is the root user; the caller lacks manage-users
+     *         permission; or the request fails.
+     */
+    void UpdatePermissions(const Identifier &user, const std::optional<Permissions> &permissions);
+
+    /**
+     * @brief Changes a user's password after verifying its current value.
+     *
+     * Both passwords must contain between 3 and 100 bytes. The current password
+     * is checked against the target user even when an administrator changes
+     * another account. A user may change its own password without manage-users
+     * permission; changing another user's password requires that permission.
+     *
+     * A failed or unknown transport outcome can leave the password changed.
+     * Verify which credential works before retrying.
+     *
+     * @param user User whose password is changed, addressed by numeric ID or
+     *        name.
+     * @param current_password Target user's current password.
+     * @param new_password Replacement password.
+     * @throws IggyException if the client is unavailable or unauthenticated;
+     *         the identifier or password is invalid; the user does not exist;
+     *         the current password does not match; the caller lacks permission;
+     *         or the request fails.
+     */
+    void ChangePassword(const Identifier &user, std::string current_password, std::string new_password);
 
     /**
      * @brief Retires the geo origin of a datacenter that never returns.

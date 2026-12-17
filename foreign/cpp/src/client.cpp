@@ -76,12 +76,7 @@ rust::Vec<rust::String> ToFfiRawResetKeys(const std::set<std::string> &keys) {
 }
 
 rust::Vec<std::uint8_t> ToFfiBytes(const std::vector<std::uint8_t> &bytes) {
-    rust::Vec<std::uint8_t> ffi_bytes;
-    ffi_bytes.reserve(bytes.size());
-    for (const auto byte : bytes) {
-        ffi_bytes.push_back(byte);
-    }
-    return ffi_bytes;
+    return ffi::copy_bytes(rust::Slice<const std::uint8_t>(bytes.data(), bytes.size()));
 }
 
 void SetGeoTopicDuration(bool &has_value, std::uint64_t &micros, std::optional<std::chrono::microseconds> duration) {
@@ -712,8 +707,8 @@ void IggyBlockingClient::StoreConsumerOffset(const Consumer &consumer,
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        Handle()->store_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                        std::string(consumer.KindName()), consumer.Id().ToFfi(), offset, error_info);
+        Handle()->store_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id, consumer.ToFfi(), offset,
+                                        error_info);
     });
 }
 
@@ -722,8 +717,8 @@ void IggyBlockingClient::StoreConsumerPosition(const Consumer &consumer,
                                                const Identifier &topic,
                                                const Checkpoint &checkpoint) {
     RethrowAsIggyException([this, &consumer, &stream, &topic, &checkpoint](ffi::ErrorInfo &error_info) {
-        Handle()->store_consumer_position(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                          consumer.Id().ToFfi(), *checkpoint.inner_, error_info);
+        Handle()->store_consumer_position(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), *checkpoint.inner_,
+                                          error_info);
     });
 }
 
@@ -732,8 +727,8 @@ void IggyBlockingClient::DeleteConsumerPosition(const Consumer &consumer,
                                                 const Identifier &topic,
                                                 const Checkpoint &checkpoint) {
     RethrowAsIggyException([this, &consumer, &stream, &topic, &checkpoint](ffi::ErrorInfo &error_info) {
-        Handle()->delete_consumer_position(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                           consumer.Id().ToFfi(), *checkpoint.inner_, error_info);
+        Handle()->delete_consumer_position(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), *checkpoint.inner_,
+                                           error_info);
     });
 }
 
@@ -747,9 +742,8 @@ ConsumerOffsetInfo IggyBlockingClient::GetConsumerOffset(const Consumer &consume
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        return ConsumerOffsetInfo::FromFfi(
-            Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info));
+        return ConsumerOffsetInfo::FromFfi(Handle()->get_consumer_offset(
+            stream.ToFfi(), topic.ToFfi(), ffi_partition_id, consumer.ToFfi(), error_info));
     });
 }
 
@@ -763,8 +757,7 @@ void IggyBlockingClient::DeleteConsumerOffset(const Consumer &consumer,
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        Handle()->delete_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                         std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info);
+        Handle()->delete_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id, consumer.ToFfi(), error_info);
     });
 }
 
@@ -818,6 +811,75 @@ Stats IggyBlockingClient::GetStats() {
 void IggyBlockingClient::RetireGeoOrigin(const std::string &origin) {
     RethrowAsIggyException(
         [this, &origin](ffi::ErrorInfo &error_info) { Handle()->retire_geo_origin(origin, error_info); });
+}
+
+SendMessagesResponse IggyBlockingClient::SendMessages(const Identifier &stream,
+                                                      const Identifier &topic,
+                                                      const Partitioning &partitioning,
+                                                      const std::vector<IggyMessageToSend> &messages) {
+    return RethrowAsIggyException([this, &stream, &topic, &partitioning, &messages](ffi::ErrorInfo &error_info) {
+        rust::Vec<ffi::IggyMessageToSend> ffi_messages;
+        ffi_messages.reserve(messages.size());
+        for (const auto &message : messages) {
+            ffi_messages.push_back(message.ToFfi());
+        }
+        return SendMessagesResponse::FromFfi(
+            Handle()->send_messages(stream.ToFfi(), topic.ToFfi(), std::string(partitioning.Kind()),
+                                    ToFfiBytes(partitioning.Value()), std::move(ffi_messages), error_info));
+    });
+}
+
+void IggyBlockingClient::Ping() {
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->ping(error_info); });
+}
+
+std::chrono::microseconds IggyBlockingClient::HeartbeatInterval() {
+    return RethrowAsIggyException([this] { return std::chrono::microseconds(Handle()->heartbeat_interval()); });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::Snapshot(const SnapshotCompression &compression,
+                                                       const std::vector<SystemSnapshotType> &types) {
+    return RethrowAsIggyException([this, &compression, &types](ffi::ErrorInfo &error_info) {
+        rust::Vec<rust::String> ffi_types;
+        ffi_types.reserve(types.size());
+        for (const auto &snapshot_type : types) {
+            ffi_types.push_back(rust::String(std::string(snapshot_type.SnapshotTypeValue())));
+        }
+        auto ffi_snapshot = Handle()->snapshot(std::string(compression.Value()), std::move(ffi_types), error_info);
+        return std::vector<std::uint8_t>(ffi_snapshot.begin(), ffi_snapshot.end());
+    });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::SendBinaryRequest(std::uint32_t code,
+                                                                const std::vector<std::uint8_t> &payload) {
+    return RethrowAsIggyException([this, code, &payload](ffi::ErrorInfo &error_info) {
+        auto ffi_response = Handle()->send_binary_request(code, ToFfiBytes(payload), error_info);
+        return std::vector<std::uint8_t>(ffi_response.begin(), ffi_response.end());
+    });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::SendBinaryRequestToReplica(std::uint32_t code,
+                                                                         const std::vector<std::uint8_t> &payload,
+                                                                         std::uint8_t replica_id) {
+    return RethrowAsIggyException([this, code, &payload, replica_id](ffi::ErrorInfo &error_info) {
+        auto ffi_response = Handle()->send_binary_request_to_replica(code, ToFfiBytes(payload), replica_id, error_info);
+        return std::vector<std::uint8_t>(ffi_response.begin(), ffi_response.end());
+    });
+}
+
+void IggyBlockingClient::UpdatePermissions(const Identifier &user, const std::optional<Permissions> &permissions) {
+    RethrowAsIggyException([this, &user, &permissions](ffi::ErrorInfo &error_info) {
+        auto ffi_permissions = permissions ? permissions->ToFfi() : ffi::Permissions{};
+        Handle()->update_permissions(user.ToFfi(), permissions.has_value(), std::move(ffi_permissions), error_info);
+    });
+}
+
+void IggyBlockingClient::ChangePassword(const Identifier &user,
+                                        std::string current_password,
+                                        std::string new_password) {
+    RethrowAsIggyException([this, &user, &current_password, &new_password](ffi::ErrorInfo &error_info) {
+        Handle()->change_password(user.ToFfi(), current_password, new_password, error_info);
+    });
 }
 
 IggyBlockingClient::IggyBlockingClient(ffi::Client *client) : client_(client) {

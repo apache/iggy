@@ -385,7 +385,9 @@ void Agent::KeepReader(const std::string &entity,
     Keep(readers_, entity, std::make_shared<ReaderEntity>(std::move(reader)), cancelled);
 }
 
-void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled) {
+void Agent::KeepConsumer(const std::string &entity,
+                         rust::Box<ffi::IggyConsumer> consumer,
+                         const Cancellation &cancelled) {
     Keep(consumers_, entity, std::make_shared<ConsumerEntity>(std::move(consumer)), cancelled);
 }
 

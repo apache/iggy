@@ -690,27 +690,19 @@ HeaderEntry HeaderEntry::FromFfi(ffi::HeaderEntry entry) {
 
 ffi::IggyMessageToSend IggyMessageToSend::ToFfi() const {
     ffi::IggyMessageToSend ffi_message;
-    ffi_message.id_lo = absl::Uint128Low64(id_);
-    ffi_message.id_hi = absl::Uint128High64(id_);
-    ffi_message.payload.reserve(payload_.size());
-    for (const auto byte : payload_) {
-        ffi_message.payload.push_back(byte);
-    }
+    ffi_message.id_lo   = absl::Uint128Low64(id_);
+    ffi_message.id_hi   = absl::Uint128High64(id_);
+    ffi_message.payload = ffi::copy_bytes(rust::Slice<const std::uint8_t>(payload_.data(), payload_.size()));
     ffi_message.user_headers.reserve(user_headers_.size());
     for (const auto &entry : user_headers_) {
         const auto &key   = entry.Key();
         const auto &value = entry.Value();
         ffi::HeaderEntry ffi_entry;
-        ffi_entry.key.kind = static_cast<std::uint8_t>(key.Kind());
-        ffi_entry.key.value.reserve(key.Value().size());
-        for (const auto byte : key.Value()) {
-            ffi_entry.key.value.push_back(byte);
-        }
+        ffi_entry.key.kind   = static_cast<std::uint8_t>(key.Kind());
+        ffi_entry.key.value  = ffi::copy_bytes(rust::Slice<const std::uint8_t>(key.Value().data(), key.Value().size()));
         ffi_entry.value.kind = static_cast<std::uint8_t>(value.Kind());
-        ffi_entry.value.value.reserve(value.Value().size());
-        for (const auto byte : value.Value()) {
-            ffi_entry.value.value.push_back(byte);
-        }
+        ffi_entry.value.value =
+            ffi::copy_bytes(rust::Slice<const std::uint8_t>(value.Value().data(), value.Value().size()));
         ffi_message.user_headers.push_back(std::move(ffi_entry));
     }
     return ffi_message;
@@ -1412,6 +1404,20 @@ UsersPage UsersPage::FromFfi(ffi::UsersPage page) {
     }
     result.next_ = TextFromFfi(page.has_next, page.next);
     return result;
+}
+
+SendMessagesConfirmation SendMessagesConfirmation::FromFfi(ffi::SendMessagesConfirmation confirmation) {
+    return SendMessagesConfirmation(confirmation.stream_id, confirmation.topic_id, confirmation.partition_id,
+                                    confirmation.base_offset);
+}
+
+SendMessagesResponse SendMessagesResponse::FromFfi(const ffi::SendMessagesResponse &response) {
+    std::vector<SendMessagesConfirmation> confirmations;
+    confirmations.reserve(response.confirmations.size());
+    for (const auto &confirmation : response.confirmations) {
+        confirmations.push_back(SendMessagesConfirmation::FromFfi(confirmation));
+    }
+    return SendMessagesResponse(std::move(confirmations));
 }
 
 }  // namespace iggy

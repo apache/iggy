@@ -42,6 +42,10 @@ pub struct BatchPositions {
     continuation: PollingStrategy,
 }
 
+pub fn copy_bytes(bytes: &[u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
 pub const fn make_message(
     payload: Vec<u8>,
     user_headers: Vec<ffi::HeaderEntry>,
