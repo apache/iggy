@@ -39,6 +39,9 @@ public interface PartitionsClient {
 
     void deletePartitions(StreamId streamId, TopicId topicId, Long partitionsCount);
 
+    /** Deletes the oldest {@code segmentsCount} sealed segments of a partition. The active segment and its messages stay. */
+    void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount);
+
     /** Gets one page of partitions. A query that breaks the page rules fails with an invalid command error. */
     Page<Partition> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query);
 }

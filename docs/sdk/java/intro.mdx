@@ -213,6 +213,12 @@ var client = Iggy.tcpClientBuilder()
 
 Beyond streams, topics, and messages, the client exposes consumer groups, partitions, users, and personal access tokens through `client.consumerGroups()`, `client.partitions()`, `client.users()`, and `client.personalAccessTokens()`. The SDK's custom exception types inherit from `IggyException`. Failed futures can wrap them in `CompletionException` when joined.
 
+`client.partitions().deleteSegments(stream, topic, partitionId, segmentsCount)` deletes the oldest sealed segments of a partition, and the active segment keeps its messages. `client.consumerOffsets().deleteConsumerPosition(stream, topic, consumer, checkpoint)` deletes the offset of the partition of a `Checkpoint` under the history of that partition, as `storeConsumerPosition` stores it. The blocking client also deletes an offset with `deleteConsumerOffset`.
+
+> Unreleased: `client.system().getClient(id)` returns an empty `Optional` for a client that does not exist, as the Rust SDK returns `None`. In `0.10.0` it returns the details without an `Optional`, and a missing client fails the call with an `IndexOutOfBoundsException`.
+
+> Unreleased: the `userId` of a client info is 0 for a client signed in as root, and empty only for a client that has not signed in. `0.10.0` gives an empty `userId` for root.
+
 ## Deferred reads and recovery
 
 `PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies. The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`.
