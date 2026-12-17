@@ -24,8 +24,8 @@ import {
   u32, u32s, u64, userStatus, type Args
 } from './args.js';
 import {
-  Failure, Unsupported, answerFor, clientInfoView, clusterView, groupSummaryView, groupView, identityView,
-  offsetView, optionSpecView, pageView, partitionView, polledView, rawView, receivedView, statsView,
+  Failure, Unsupported, answerFor, clientDetailsView, clientInfoView, clusterView, groupSummaryView, groupView,
+  identityView, offsetView, optionSpecView, pageView, partitionView, polledView, rawView, receivedView, statsView,
   streamDetailsView, streamView, tokenView, topicDetailsView, topicView, userDetailsView, userView, type Answer
 } from './canonical.js';
 import {
@@ -458,12 +458,12 @@ const METHODS: Record<string, Method> = {
   },
   get_me: {
     args: [],
-    run: async ({ client }) => clientInfoView(await client.client.getMe())
+    run: async ({ client }) => clientDetailsView(await client.client.getMe())
   },
   get_client: {
     args: ['client_id'],
     run: async ({ client, args }) =>
-      nullOr(await client.client.get({ clientId: u32(args.client_id) }), clientInfoView)
+      nullOr(await client.client.get({ clientId: u32(args.client_id) }), clientDetailsView)
   },
   get_clients: {
     args: [],
@@ -519,10 +519,9 @@ const METHODS: Record<string, Method> = {
   update_permissions: {
     args: ['user_id', 'permissions'],
     run: async ({ client, args }) => {
-      const userPermissions = optional(args.permissions, permissions);
-      if (userPermissions === undefined)
-        throw new Unsupported('an update to no permissions, which the SDK cannot send');
-      await client.user.updatePermissions({ userId: identifier(args.user_id), permissions: userPermissions });
+      await client.user.updatePermissions({
+        userId: identifier(args.user_id), permissions: optional(args.permissions, permissions)
+      });
       return null;
     }
   },

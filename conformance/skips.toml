@@ -129,37 +129,6 @@ operation = 0
 issue = "https://github.com/apache/iggy/issues/5422"
 reason = "The bridge has no sign-in with a token for a connected client"
 
-[[divergence]]
-sdk = "node"
-test = "system/system_calls.yaml#A client reads its own info."
-operation = 0
-answer = { result = { consumer_groups = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5421"
-reason = "The client info has no consumer_groups list"
-
-[[divergence]]
-sdk = "node"
-test = "system/system_calls.yaml#A client reads the info of another client by its id."
-operation = 3
-answer = { result = { consumer_groups = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5421"
-reason = "The client info has no consumer_groups list"
-
-[[divergence]]
-sdk = "node"
-test = "system/system_calls.yaml#A member finds the group that it joined in its own info."
-operation = 1
-answer = { result = { consumer_groups = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5421"
-reason = "The client info has no consumer_groups list"
-
-[[skip]]
-sdk = "node"
-test = "users/user_crud.yaml#An update without permissions leaves the user with none."
-operation = 0
-issue = "https://github.com/apache/iggy/issues/5421"
-reason = "updatePermissions needs permissions, so it cannot remove every permission"
-
 [[skip]]
 sdk = "php"
 test = "groups/consumer_group_membership.yaml#A client that joins a group becomes its only member and owns every partition."

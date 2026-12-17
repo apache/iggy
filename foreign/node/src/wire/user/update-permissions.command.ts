@@ -29,8 +29,8 @@ import { serializePermissions, type UserPermissions } from './permissions.utils.
 export type UpdatePermissions = {
   /** User identifier (ID or username) */
   userId: Id,
-  /** New permissions to set */
-  permissions: UserPermissions
+  /** New permissions to set. Without them the user has no permissions. */
+  permissions?: UserPermissions
 };
 
 /**
@@ -41,12 +41,15 @@ export const UPDATE_PERMISSIONS = {
   code: COMMAND_CODE.UpdatePermissions,
 
   serialize: ({ userId, permissions }: UpdatePermissions) => {
+    const bUserId = serializeIdentifier(userId);
+    if (!permissions)
+      return Buffer.concat([bUserId, boolToBuf(false)]);
 
     const bPermissions = serializePermissions(permissions);
 
     return Buffer.concat([
-      serializeIdentifier(userId),
-      boolToBuf(!!permissions),
+      bUserId,
+      boolToBuf(true),
       uint32ToBuf(bPermissions.length),
       bPermissions
     ]);
