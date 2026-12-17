@@ -940,6 +940,7 @@ struct PendingPartitionMaintenance {
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
     sidecars_next: bool,
+    sidecars_yielding: bool,
     install_removals: VecDeque<Arc<str>>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
@@ -982,6 +983,7 @@ impl PendingPartitionMaintenance {
         removing: None,
         removing_sidecars: VecDeque::new(),
         sidecars_next: false,
+        sidecars_yielding: false,
         install_removals: VecDeque::new(),
         eviction: None,
         tiering: None,
@@ -1010,6 +1012,7 @@ impl PendingPartitionMaintenance {
             removing: _,
             removing_sidecars: _,
             sidecars_next: _,
+            sidecars_yielding: _,
             install_removals: _,
             eviction,
             tiering,

@@ -1705,11 +1705,10 @@ where
         })
     }
 
-    fn backed_up_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
+    fn isolated_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
         if isolated_retry
             && let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
                 &self.transition
-            && previous.backup_ready
         {
             return Some(previous);
         }
@@ -1719,7 +1718,9 @@ where
     fn install_rewind_frontier(&self, isolated_retry: bool) -> u64 {
         // Cancellation can leave the attempted frontier on disk before it
         // is reflected in either the superblock cache or the live counter.
-        if let Some(previous) = self.backed_up_install_retry(isolated_retry) {
+        if let Some(previous) = self.isolated_install_retry(isolated_retry)
+            && previous.backup_ready
+        {
             return self.advanced_frontier(previous.offsets_wire.next_offset);
         }
         self.offset_frontier()
@@ -1760,8 +1761,10 @@ where
         isolated_retry: bool,
     ) -> Result<(), PartitionInstallError> {
         // The old validation covered every protected op at or below its
-        // offer. It may already have cleared the journal that proved this.
-        if let Some(previous) = self.backed_up_install_retry(isolated_retry)
+        // offer. A mutating install can clear that evidence even without a WAL.
+        if let Some(previous) = self.isolated_install_retry(isolated_retry)
+            && (previous.backup_ready
+                || matches!(previous.disposition, InstallDisposition::Mutating))
             && commit_op < previous.commit_op
         {
             return Err(PartitionInstallError::OfferErasesHeldOps {

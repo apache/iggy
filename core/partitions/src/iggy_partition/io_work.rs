@@ -434,6 +434,9 @@ where
                 crate::PartitionIoStep::Pending
             }
         };
+        if matches!(step, crate::PartitionIoStep::Progress) && self.maintenance.sidecars_yielding {
+            self.maintenance.sidecars_yielding = false;
+        }
         // Maintenance work outside this lane notifies it, so the last call of
         // a run sees the finished state here.
         self.maintenance.release_if_idle();
@@ -802,7 +805,13 @@ where
                 return Ok(crate::PartitionIoStep::Pending);
             }
         }
-        if let Some(continuation) = self.ready_retention_continuation() {
+        // A full queue can stay due despite per-entry backoff. Give other
+        // ready work a turn before taking another sidecar retry.
+        let retention = self.ready_retention_continuation();
+        if let Some(continuation) = retention
+            && (continuation != crate::PartitionIoContinuation::RetentionSidecars
+                || !self.maintenance.sidecars_yielding)
+        {
             return self.io_plan(continuation);
         }
         if let Some(through) = self.maintenance.eviction
@@ -837,6 +846,9 @@ where
         }
         if tiering {
             return self.io_plan(crate::PartitionIoContinuation::Tiering);
+        }
+        if let Some(continuation) = retention {
+            return self.io_plan(continuation);
         }
         Ok(self.drive_shutdown_io())
     }
@@ -995,6 +1007,11 @@ where
         let Some(job) = job else {
             return Ok(None);
         };
+        // A planned job may still be waiting for capacity.
+        let sidecars = plan.continuation == crate::PartitionIoContinuation::RetentionSidecars;
+        if self.maintenance.sidecars_yielding != sidecars {
+            self.maintenance.sidecars_yielding = sidecars;
+        }
         let identity = crate::PartitionIoIdentity {
             namespace: self.namespace(),
             incarnation: self.incarnation,
