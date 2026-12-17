@@ -68,8 +68,7 @@ env:
   IGGY_CI_BUILD: true
 
 permissions:
-  contents: write # For tag creation
-  packages: write
+  contents: read
 
 # Static group so two concurrent release dispatches cannot race the
 # crates.io / Maven Central / npm / NuGet / DockerHub / PyPI uploads.
@@ -89,16 +88,21 @@ jobs:
       commit: ${{ steps.resolve.outputs.commit }}
       has_targets: ${{ steps.check.outputs.has_targets }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check if any targets specified
         id: check
+        env:
+          INPUTS_PUBLISH_CRATES: ${{ inputs.publish_crates }}
+          INPUTS_PUBLISH_DOCKERHUB: ${{ inputs.publish_dockerhub }}
+          INPUTS_PUBLISH_OTHER: ${{ inputs.publish_other }}
         run: |
-          if [ -z "${{ inputs.publish_crates }}" ] && \
-             [ -z "${{ inputs.publish_dockerhub }}" ] && \
-             [ -z "${{ inputs.publish_other }}" ]; then
+          if [ -z "${INPUTS_PUBLISH_CRATES}" ] && \
+             [ -z "${INPUTS_PUBLISH_DOCKERHUB}" ] && \
+             [ -z "${INPUTS_PUBLISH_OTHER}" ]; then
             echo "has_targets=false" >> "$GITHUB_OUTPUT"
           else
             echo "has_targets=true" >> "$GITHUB_OUTPUT"
@@ -196,10 +200,11 @@ jobs:
     # policy contract intact. Composite action is shared with
     # .github/workflows/_common.yml.
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
-      - uses: ./.github/actions/utils/validate-third-party-licenses
+      - uses: ./.github/actions/utils/validate-third-party-licenses # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
 
   plan:
     name: Build publish plan
@@ -226,8 +231,9 @@ jobs:
           chmod +x /tmp/copy-latest-from-master.sh
           echo "✅ Downloaded latest copy script from master"
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
 
       - name: Save and apply latest CI from master
@@ -263,25 +269,33 @@ jobs:
 
       - name: Build matrix from inputs
         id: mk
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          COMPONENTS_B64: ${{ steps.cfg.outputs.components_b64 }}
+          INPUTS_CREATE_EDGE_DOCKER_TAG: ${{ inputs.create_edge_docker_tag }}
+          INPUTS_SKIP_TAG_CREATION: ${{ inputs.skip_tag_creation }}
+          INPUTS_PUBLISH_CRATES: ${{ inputs.publish_crates }}
+          INPUTS_PUBLISH_DOCKERHUB: ${{ inputs.publish_dockerhub }}
+          INPUTS_USE_LATEST_CI: ${{ inputs.use_latest_ci }}
+          INPUTS_PUBLISH_OTHER: ${{ inputs.publish_other }}
         with:
           script: |
             const { execFileSync } = require('node:child_process');
-            const componentsB64 = '${{ steps.cfg.outputs.components_b64 }}';
+            const componentsB64 = process.env.COMPONENTS_B64;
             const cfg = JSON.parse(Buffer.from(componentsB64, 'base64').toString('utf-8') || "{}");
-            const edgeDockerTag = '${{ inputs.create_edge_docker_tag }}' === 'true';
-            const skipReleased = edgeDockerTag && '${{ inputs.skip_tag_creation }}' !== 'true';
+            const edgeDockerTag = process.env.INPUTS_CREATE_EDGE_DOCKER_TAG === 'true';
+            const skipReleased = edgeDockerTag && process.env.INPUTS_SKIP_TAG_CREATION !== 'true';
 
             const wants = [];
 
             // Parse Rust crates
-            ('${{ inputs.publish_crates }}').split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
+            process.env.INPUTS_PUBLISH_CRATES.split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
               if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common','rust-ipc'].includes(crate)) wants.push(crate);
               else core.warning(`Unknown crate: ${crate}`);
             });
 
             // Parse Docker images
-            ('${{ inputs.publish_dockerhub }}').split(',').map(s => s.trim()).filter(Boolean).forEach(img => {
+            process.env.INPUTS_PUBLISH_DOCKERHUB.split(',').map(s => s.trim()).filter(Boolean).forEach(img => {
               // With use_latest_ci off, the config of a commit from before the move still lists
               // this image. This workflow no longer selects the glibc build that the image needs.
               if (img === 'rust-connectors') {
@@ -289,7 +303,7 @@ jobs:
               }
               // The latest server and web UI Dockerfiles build the Dioxus UI. A commit that still
               // holds web/ embeds the Svelte build, which only its own Dockerfiles produce.
-              if (['rust-server', 'web-ui'].includes(img) && '${{ inputs.use_latest_ci }}' === 'true' &&
+              if (['rust-server', 'web-ui'].includes(img) && process.env.INPUTS_USE_LATEST_CI === 'true' &&
                   require('node:fs').existsSync('web/package.json')) {
                 throw new Error(`${img}: this commit still has the Svelte web UI. Publish it with use_latest_ci off.`);
               }
@@ -298,7 +312,7 @@ jobs:
             });
 
             // Parse other SDKs
-            ('${{ inputs.publish_other }}').split(',').map(s => s.trim()).filter(Boolean).forEach(sdk => {
+            process.env.INPUTS_PUBLISH_OTHER.split(',').map(s => s.trim()).filter(Boolean).forEach(sdk => {
               if (sdk === 'swift') {
                 throw new Error('Run Publish in apache/iggy-swift-sdk to release Swift.');
               }
@@ -435,8 +449,9 @@ jobs:
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
           # check-tags only runs `git ls-remote --tags` against origin,
           # which does not need local history. fetch-depth:1 is enough.
@@ -460,13 +475,19 @@ jobs:
           sudo chmod +x /usr/local/bin/yq
 
       - name: Check for existing tags
+        env:
+          INPUTS_SKIP_TAG_CREATION: ${{ inputs.skip_tag_creation }}
+          NEEDS_PLAN_OUTPUTS_TARGETS: ${{ needs.plan.outputs.targets }}
+          INPUTS_DRY_RUN: ${{ inputs.dry_run }}
+          INPUTS_CREATE_EDGE_DOCKER_TAG: ${{ inputs.create_edge_docker_tag }}
+          NEEDS_VALIDATE_OUTPUTS_COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           set -euo pipefail
 
           echo "## 🏷️ Tag Existence Check" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+          if [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
             echo "### ℹ️ Tag Creation Disabled" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "Tag creation has been explicitly disabled for this run." >> "$GITHUB_STEP_SUMMARY"
@@ -474,7 +495,7 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          TARGETS_JSON='${{ needs.plan.outputs.targets }}'
+          TARGETS_JSON="${NEEDS_PLAN_OUTPUTS_TARGETS}"
 
           EXISTING_TAGS=()
           NEW_TAGS=()
@@ -483,10 +504,10 @@ jobs:
           # Every tag step is gated on dry_run == false at job or step level, and
           # skip_tag_creation suppresses the tag push, so neither mode may
           # render the "Will create" cell that promises a real tag write.
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "${INPUTS_DRY_RUN}" = "true" ]; then
             NEW_TAG_CELL="🔍 Would create (dry run)"
             NEW_TAG_LOG="🔍 Tag would be created (dry run):"
-          elif [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+          elif [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
             NEW_TAG_CELL="ℹ️ Would create (tag creation disabled)"
             NEW_TAG_LOG="ℹ️ Tag would be created (tag creation disabled):"
           else
@@ -543,7 +564,7 @@ jobs:
             # In auto-publish mode, stable Docker versions only get :edge tag.
             # Versioned git tags require manual publish (workflow_dispatch).
             REGISTRY=$(_jq '.registry')
-            if [ "${{ inputs.create_edge_docker_tag }}" = "true" ] && [ "$REGISTRY" = "dockerhub" ]; then
+            if [ "${INPUTS_CREATE_EDGE_DOCKER_TAG}" = "true" ] && [ "$REGISTRY" = "dockerhub" ]; then
               if [[ ! "$VERSION" =~ -(edge|rc) ]]; then
                 echo "⏭️ $NAME: Stable Docker version in auto-publish mode, tag will be skipped"
                 echo "| $NAME | $VERSION | $TAG | ⏭️ Stable (manual publish only) |" >> "$GITHUB_STEP_SUMMARY"
@@ -582,7 +603,7 @@ jobs:
               # ANY commit - is therefore informational, never fatal.
               # WRONG_TARGET_TAGS stays empty in this mode so the fail-fast
               # exit 1 below cannot trigger.
-              if [ "${{ inputs.create_edge_docker_tag }}" = "true" ]; then
+              if [ "${INPUTS_CREATE_EDGE_DOCKER_TAG}" = "true" ]; then
                 echo "ℹ️ $NAME: $TAG already exists at $SHORT_SHA - already released, run will refresh :edge only"
                 echo "| $NAME | $VERSION | $TAG | ℹ️ Already released ($SHORT_SHA) - :edge refresh only |" >> "$GITHUB_STEP_SUMMARY"
               # Fail-fast on wrong-target for MANUAL publish. A wrong-target tag
@@ -600,9 +621,9 @@ jobs:
               # manually or run a follow-up without skip_tag_creation to
               # converge. The fail-fast exit 1 below is gated on
               # skip_tag_creation != true.
-              elif [ "$EXISTING_SHA" != "${{ needs.validate.outputs.commit }}" ]; then
+              elif [ "$EXISTING_SHA" != "${NEEDS_VALIDATE_OUTPUTS_COMMIT}" ]; then
                 WRONG_TARGET_TAGS+=("$TAG|$SHORT_SHA")
-                if [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+                if [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
                   echo "⚠️  Tag exists on remote at WRONG target: $TAG (points to $SHORT_SHA, not enforced: skip_tag_creation=true)"
                   echo "| $NAME | $VERSION | $TAG | ⚠️ Wrong target at $SHORT_SHA (NOT enforced) |" >> "$GITHUB_STEP_SUMMARY"
                 else
@@ -633,8 +654,8 @@ jobs:
             done
             echo "" >> "$GITHUB_STEP_SUMMARY"
 
-            if [ "${{ inputs.dry_run }}" = "false" ]; then
-              if [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+            if [ "${INPUTS_DRY_RUN}" = "false" ]; then
+              if [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
                 echo "**Note:** Tag creation is disabled for this run." >> "$GITHUB_STEP_SUMMARY"
                 echo "Components will be (re)published, but no git tags will be pushed." >> "$GITHUB_STEP_SUMMARY"
               else
@@ -657,12 +678,12 @@ jobs:
             echo "### ℹ️ No New Tags to Create" >> "$GITHUB_STEP_SUMMARY"
             echo "All specified components are already tagged at some commit. If tags match this run's commit, the rerun converges cleanly. If not, see the wrong-target recovery above or bump versions." >> "$GITHUB_STEP_SUMMARY"
           elif [ ${#NEW_TAGS[@]} -gt 0 ]; then
-            if [ "${{ inputs.dry_run }}" = "true" ]; then
+            if [ "${INPUTS_DRY_RUN}" = "true" ]; then
               echo "### 🔍 Tags That Would Be Created (Dry Run)" >> "$GITHUB_STEP_SUMMARY"
               echo "" >> "$GITHUB_STEP_SUMMARY"
               echo "The following tags would be created by a real run:" >> "$GITHUB_STEP_SUMMARY"
               echo "" >> "$GITHUB_STEP_SUMMARY"
-            elif [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+            elif [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
               echo "### ℹ️ Tags That Would Be Created (Skipped)" >> "$GITHUB_STEP_SUMMARY"
               echo "" >> "$GITHUB_STEP_SUMMARY"
               echo "The following tags would be created if tag creation wasn't disabled:" >> "$GITHUB_STEP_SUMMARY"
@@ -688,7 +709,7 @@ jobs:
               echo ""
               echo "### ❌ Wrong-target tags detected"
               echo ""
-              echo "One or more tags already exist on the remote at a commit DIFFERENT from this run's target (\`${{ needs.validate.outputs.commit }}\`):"
+              echo "One or more tags already exist on the remote at a commit DIFFERENT from this run's target (\`${NEEDS_VALIDATE_OUTPUTS_COMMIT}\`):"
               echo ""
               for entry in "${WRONG_TARGET_TAGS[@]}"; do
                 tag="${entry%|*}"
@@ -704,7 +725,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             echo "❌ Wrong-target tags detected: ${WRONG_TARGET_TAGS[*]}"
             echo "See the Wrong-target tags block in the step summary for recovery steps."
-            if [ "${{ inputs.skip_tag_creation }}" != "true" ]; then
+            if [ "${INPUTS_SKIP_TAG_CREATION}" != "true" ]; then
               exit 1
             fi
             echo "ℹ️  skip_tag_creation=true, continuing despite wrong-target tags (operator opt-out)."
@@ -716,7 +737,7 @@ jobs:
     if: |
       needs.validate.outputs.has_targets == 'true' &&
       needs.plan.outputs.has_python == 'true'
-    uses: ./.github/workflows/_build_python_wheels.yml
+    uses: $/.github/workflows/_build_python_wheels.yml
     with:
       upload_artifacts: true
       use_latest_ci: ${{ inputs.use_latest_ci }}
@@ -730,11 +751,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
-      - uses: ./.github/actions/php/pre-merge
+      - uses: ./.github/actions/php/pre-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           task: build
 
@@ -745,7 +766,7 @@ jobs:
     if: |
       needs.validate.outputs.has_targets == 'true' &&
       needs.plan.outputs.crates != ''
-    uses: ./.github/workflows/_publish_rust_crates.yml
+    uses: $/.github/workflows/_publish_rust_crates.yml
     permissions:
       contents: write
       id-token: write
@@ -786,8 +807,9 @@ jobs:
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
 
@@ -810,14 +832,16 @@ jobs:
 
       - name: Extract version
         id: ver
+        env:
+          MATRIX_KEY: ${{ matrix.key }}
         run: |
-          VERSION=$(scripts/extract-version.sh "${{ matrix.key }}")
+          VERSION=$(scripts/extract-version.sh "${MATRIX_KEY}")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "✅ Resolved ${{ matrix.key }} -> version=$VERSION"
+          echo "✅ Resolved ${MATRIX_KEY} -> version=$VERSION"
 
       - name: Publish Docker image
         id: docker
-        uses: ./.github/actions/utils/docker-buildx
+        uses: ./.github/actions/utils/docker-buildx # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           task: publish
           component: ${{ matrix.key }}
@@ -829,11 +853,14 @@ jobs:
       - name: Export digest
         if: ${{ !inputs.dry_run }}
         shell: bash
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          STEPS_DOCKER_OUTPUTS_DIGEST: ${{ steps.docker.outputs.digest }}
         run: |
-          mkdir -p ${{ runner.temp }}/digests
-          digest="${{ steps.docker.outputs.digest }}"
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest="${STEPS_DOCKER_OUTPUTS_DIGEST}"
           if [ -n "$digest" ]; then
-            touch "${{ runner.temp }}/digests/${digest#sha256:}"
+            touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
             echo "Exported digest: $digest"
           else
             echo "::error::No digest available"
@@ -842,7 +869,7 @@ jobs:
 
       - name: Upload digest
         if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: docker-digest-${{ matrix.key }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
@@ -852,6 +879,8 @@ jobs:
   # Create multi-arch Docker manifests after platform-specific images are pushed
   docker-manifests:
     name: Docker manifests
+    permissions:
+      contents: write
     needs: [validate, plan, publish-docker]
     if: |
       !cancelled() &&
@@ -876,8 +905,9 @@ jobs:
           chmod +x /tmp/copy-latest-from-master.sh
           echo "✅ Downloaded latest copy script from master"
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
           # create-git-tag's shallow-safe fallback at action.yml:86-96
           # will `git fetch --no-tags --depth=1 origin <commit>` if the
@@ -948,13 +978,13 @@ jobs:
           echo "✅ Resolved $MATRIX_KEY -> version=$VERSION tag=${TAG:-<none>} should_tag=$SHOULD_TAG"
 
       - name: Download amd64 digest
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: docker-digest-${{ matrix.key }}-amd64
           path: ${{ runner.temp }}/digests
 
       - name: Download arm64 digest
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: docker-digest-${{ matrix.key }}-arm64
           path: ${{ runner.temp }}/digests
@@ -963,7 +993,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to Docker Hub
-        uses: ./.github/actions/utils/docker-login
+        uses: ./.github/actions/utils/docker-login # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           username: ${{ env.DOCKERHUB_USER }}
           password: ${{ env.DOCKERHUB_TOKEN }}
@@ -971,15 +1001,17 @@ jobs:
       - name: Create and push manifest
         working-directory: ${{ runner.temp }}/digests
         env:
+          STEPS_VER_OUTPUTS_VERSION: ${{ steps.ver.outputs.version }}
+          INPUTS_CREATE_EDGE_DOCKER_TAG: ${{ inputs.create_edge_docker_tag }}
           IMAGE: ${{ matrix.image }}
           SHOULD_TAG: ${{ steps.ver.outputs.should_tag }}
         run: |
-          VERSION="${{ steps.ver.outputs.version }}"
+          VERSION="${STEPS_VER_OUTPUTS_VERSION}"
 
           echo "Creating manifests for $IMAGE from digests:"
           ls -la
 
-          if [ "${{ inputs.create_edge_docker_tag }}" = "true" ]; then
+          if [ "${INPUTS_CREATE_EDGE_DOCKER_TAG}" = "true" ]; then
             # Auto-publish: :edge is the rolling tag and is ALWAYS refreshed.
             docker buildx imagetools create \
               -t "${IMAGE}:edge" \
@@ -1018,14 +1050,16 @@ jobs:
 
       - name: Inspect manifest
         env:
+          STEPS_VER_OUTPUTS_VERSION: ${{ steps.ver.outputs.version }}
+          INPUTS_CREATE_EDGE_DOCKER_TAG: ${{ inputs.create_edge_docker_tag }}
           IMAGE: ${{ matrix.image }}
           SHOULD_TAG: ${{ steps.ver.outputs.should_tag }}
         run: |
-          VERSION="${{ steps.ver.outputs.version }}"
+          VERSION="${STEPS_VER_OUTPUTS_VERSION}"
 
           # Auto-publish pushed :version only when should_tag was true; in
           # every other auto-publish case (:edge-only) inspect :edge instead.
-          if [ "${{ inputs.create_edge_docker_tag }}" = "true" ] && [ "$SHOULD_TAG" != "true" ]; then
+          if [ "${INPUTS_CREATE_EDGE_DOCKER_TAG}" = "true" ] && [ "$SHOULD_TAG" != "true" ]; then
             echo "Inspecting :edge manifest (versioned manifest was skipped: should_tag=false)"
             docker buildx imagetools inspect "${IMAGE}:edge"
           else
@@ -1041,7 +1075,7 @@ jobs:
           success() &&
           inputs.skip_tag_creation == false &&
           steps.ver.outputs.should_tag == 'true'
-        uses: ./.github/actions/utils/create-git-tag
+        uses: ./.github/actions/utils/create-git-tag # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           tag: ${{ steps.ver.outputs.tag }}
           commit: ${{ needs.validate.outputs.commit }}
@@ -1060,7 +1094,7 @@ jobs:
       !cancelled() && needs.docker-manifests.result == 'success' &&
       !inputs.dry_run && !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
       (contains(inputs.publish_dockerhub, 'rust-server') || contains(inputs.publish_dockerhub, 'rust-kafka-gateway'))
-    uses: ./.github/workflows/helm.yml
+    uses: $/.github/workflows/helm.yml
     permissions:
       contents: read
     with:
@@ -1104,8 +1138,9 @@ jobs:
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
           # create-git-tag falls back to a shallow fetch when the commit
           # is missing locally, so fetch-depth:1 is sufficient.
@@ -1127,10 +1162,12 @@ jobs:
       # Python's maturin build needs the Rust toolchain.
       - name: Setup Rust toolchain (if needed)
         if: matrix.type == 'python'
-        uses: ./.github/actions/utils/setup-rust
+        uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
 
       - name: Debug matrix
-        run: echo '${{ toJson(matrix) }}'
+        env:
+          MATRIX_JSON: ${{ toJson(matrix) }}
+        run: echo "${MATRIX_JSON}"
 
       - name: Extract version & tag
         id: ver
@@ -1178,7 +1215,7 @@ jobs:
       # ─────────────────────────────────────────
       - name: Publish Python SDK
         if: matrix.type == 'python'
-        uses: ./.github/actions/python-maturin/post-merge
+        uses: ./.github/actions/python-maturin/post-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           version: ${{ steps.ver.outputs.version }}
           dry_run: ${{ inputs.dry_run }}
@@ -1198,7 +1235,7 @@ jobs:
       # ─────────────────────────────────────────
       - name: Publish Node SDK
         if: matrix.type == 'node'
-        uses: ./.github/actions/node-npm/post-merge
+        uses: ./.github/actions/node-npm/post-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           version: ${{ steps.ver.outputs.version }}
           dry_run: ${{ inputs.dry_run }}
@@ -1208,7 +1245,7 @@ jobs:
       # ─────────────────────────────────────────
       - name: Publish Java SDK
         if: matrix.type == 'java'
-        uses: ./.github/actions/java-gradle/post-merge
+        uses: ./.github/actions/java-gradle/post-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         env:
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PW: ${{ secrets.NEXUS_PW }}
@@ -1223,7 +1260,7 @@ jobs:
       # ─────────────────────────────────────────
       - name: Publish C# SDK
         if: matrix.type == 'csharp'
-        uses: ./.github/actions/csharp-dotnet/post-merge
+        uses: ./.github/actions/csharp-dotnet/post-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           version: ${{ steps.ver.outputs.version }}
           dry_run: ${{ inputs.dry_run }}
@@ -1233,7 +1270,7 @@ jobs:
       # ─────────────────────────────────────────
       - name: Prepare Go tag
         if: matrix.type == 'go'
-        uses: ./.github/actions/go/post-merge
+        uses: ./.github/actions/go/post-merge # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           version: ${{ steps.ver.outputs.version }}
           dry_run: ${{ inputs.dry_run }}
@@ -1252,7 +1289,7 @@ jobs:
           inputs.dry_run == false &&
           matrix.type == 'python' &&
           steps.ver.outputs.should_tag == 'true'
-        uses: ./.github/actions/utils/wait-for-url
+        uses: ./.github/actions/utils/wait-for-url # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           url: https://pypi.org/pypi/apache-iggy/${{ steps.ver.outputs.version }}/json
           description: apache-iggy ${{ steps.ver.outputs.version }} on PyPI
@@ -1265,7 +1302,7 @@ jobs:
           inputs.dry_run == false &&
           matrix.type == 'node' &&
           steps.ver.outputs.should_tag == 'true'
-        uses: ./.github/actions/utils/wait-for-url
+        uses: ./.github/actions/utils/wait-for-url # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           url: https://registry.npmjs.org/apache-iggy/${{ steps.ver.outputs.version }}
           description: apache-iggy ${{ steps.ver.outputs.version }} on npm
@@ -1317,7 +1354,7 @@ jobs:
           matrix.type == 'java' &&
           steps.ver.outputs.should_tag == 'true'
         continue-on-error: true
-        uses: ./.github/actions/utils/wait-for-url
+        uses: ./.github/actions/utils/wait-for-url # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           url: https://repo1.maven.org/maven2/org/apache/iggy/iggy/${{ steps.ver.outputs.version }}/iggy-${{ steps.ver.outputs.version }}.pom
           description: org.apache.iggy:iggy:${{ steps.ver.outputs.version }} on Maven Central
@@ -1333,7 +1370,7 @@ jobs:
           inputs.dry_run == false &&
           matrix.type == 'csharp' &&
           steps.ver.outputs.should_tag == 'true'
-        uses: ./.github/actions/utils/wait-for-url
+        uses: ./.github/actions/utils/wait-for-url # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           url: https://api.nuget.org/v3-flatcontainer/apache.iggy/${{ steps.ver.outputs.version }}/apache.iggy.${{ steps.ver.outputs.version }}.nupkg
           description: Apache.Iggy ${{ steps.ver.outputs.version }} on NuGet
@@ -1352,7 +1389,7 @@ jobs:
           inputs.dry_run == false &&
           inputs.skip_tag_creation == false &&
           steps.ver.outputs.should_tag == 'true'
-        uses: ./.github/actions/utils/create-git-tag
+        uses: ./.github/actions/utils/create-git-tag # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
         with:
           tag: ${{ steps.ver.outputs.tag }}
           commit: ${{ needs.validate.outputs.commit }}
@@ -1367,7 +1404,9 @@ jobs:
       - name: Set status output
         id: status
         if: always()
-        run: echo "status=${{ job.status }}" >> "$GITHUB_OUTPUT"
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: echo "status=${JOB_STATUS}" >> "$GITHUB_OUTPUT"
 
   summary:
     name: Publish Summary
@@ -1396,8 +1435,9 @@ jobs:
           chmod +x /tmp/copy-latest-from-master.sh
           echo "✅ Downloaded latest copy script from master"
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
 
       - name: Save and apply latest CI from master
@@ -1414,6 +1454,24 @@ jobs:
           test -x scripts/extract-version.sh || chmod +x scripts/extract-version.sh
 
       - name: Generate summary
+        env:
+          NEEDS_VALIDATE_OUTPUTS_COMMIT: ${{ needs.validate.outputs.commit }}
+          INPUTS_DRY_RUN: ${{ inputs.dry_run }}
+          INPUTS_SKIP_TAG_CREATION: ${{ inputs.skip_tag_creation }}
+          NEEDS_PLAN_OUTPUTS_COUNT: ${{ needs.plan.outputs.count }}
+          NEEDS_PLAN_OUTPUTS_TARGETS: ${{ needs.plan.outputs.targets }}
+          NEEDS_PUBLISH_RESULT: ${{ needs.publish.result }}
+          INPUTS_PUBLISH_CRATES: ${{ inputs.publish_crates }}
+          INPUTS_PUBLISH_DOCKERHUB: ${{ inputs.publish_dockerhub }}
+          INPUTS_PUBLISH_OTHER: ${{ inputs.publish_other }}
+          NEEDS_PLAN_OUTPUTS_HAS_PYTHON: ${{ needs.plan.outputs.has_python }}
+          NEEDS_BUILD_PYTHON_WHEELS_RESULT: ${{ needs.build-python-wheels.result }}
+          NEEDS_PUBLISH_RUST_CRATES_RESULT: ${{ needs.publish-rust-crates.result }}
+          NEEDS_PLAN_OUTPUTS_HAS_DOCKER: ${{ needs.plan.outputs.has_docker }}
+          NEEDS_PUBLISH_DOCKER_RESULT: ${{ needs.publish-docker.result }}
+          NEEDS_DOCKER_MANIFESTS_RESULT: ${{ needs.docker-manifests.result }}
+          NEEDS_HELM_CHARTS_RESULT: ${{ needs.helm-charts.result }}
+          NEEDS_HELM_CHARTS_OUTPUTS_CHART_COUNT: ${{ needs.helm-charts.outputs.chart_count }}
         run: |
           {
             echo "# 📦 Publish Summary"
@@ -1422,10 +1480,10 @@ jobs:
             echo
             echo "| Setting | Value |"
             echo "|---------|-------|"
-            echo "| **Commit** | \`${{ needs.validate.outputs.commit }}\` |"
-            echo "| **Dry run** | \`${{ inputs.dry_run }}\` |"
-            echo "| **Skip tag creation** | \`${{ inputs.skip_tag_creation }}\` |"
-            echo "| **Total components** | ${{ needs.plan.outputs.count }} |"
+            echo "| **Commit** | \`${NEEDS_VALIDATE_OUTPUTS_COMMIT}\` |"
+            echo "| **Dry run** | \`${INPUTS_DRY_RUN}\` |"
+            echo "| **Skip tag creation** | \`${INPUTS_SKIP_TAG_CREATION}\` |"
+            echo "| **Total components** | ${NEEDS_PLAN_OUTPUTS_COUNT} |"
             echo
 
             # Extract version information for all requested components
@@ -1435,7 +1493,7 @@ jobs:
             echo "|-----------|---------|-----|----------|--------|"
 
             # Parse the targets from plan job
-            TARGETS_JSON='${{ needs.plan.outputs.targets }}'
+            TARGETS_JSON="${NEEDS_PLAN_OUTPUTS_TARGETS}"
 
             echo "$TARGETS_JSON" | jq -r '.include[] | select(.key!="noop") | @base64' | while read -r row; do
               _jq() { echo "$row" | base64 -d | jq -r "$1"; }
@@ -1456,11 +1514,11 @@ jobs:
               fi
 
               # Determine status emoji based on dry run
-              if [ "${{ inputs.dry_run }}" = "true" ]; then
+              if [ "${INPUTS_DRY_RUN}" = "true" ]; then
                 STATUS="🔍 Dry run"
               elif [[ "$REGISTRY" == packagist ]]; then
                 STATUS="Source tag only, check mirror sync"
-                if [[ "${{ inputs.skip_tag_creation }}" == true || "${{ needs.publish.result }}" != success ]]; then
+                if [[ "${INPUTS_SKIP_TAG_CREATION}" == true || "${NEEDS_PUBLISH_RESULT}" != success ]]; then
                   STATUS="Check tag step"
                 fi
               else
@@ -1485,22 +1543,22 @@ jobs:
 
             echo
 
-            if [ -n "${{ inputs.publish_crates }}" ]; then
+            if [ -n "${INPUTS_PUBLISH_CRATES}" ]; then
               echo "### 🦀 Rust Crates Requested"
               echo '```'
-              echo "${{ inputs.publish_crates }}"
+              echo "${INPUTS_PUBLISH_CRATES}"
               echo '```'
             fi
-            if [ -n "${{ inputs.publish_dockerhub }}" ]; then
+            if [ -n "${INPUTS_PUBLISH_DOCKERHUB}" ]; then
               echo "### 🐳 Docker Images Requested"
               echo '```'
-              echo "${{ inputs.publish_dockerhub }}"
+              echo "${INPUTS_PUBLISH_DOCKERHUB}"
               echo '```'
             fi
-            if [ -n "${{ inputs.publish_other }}" ]; then
+            if [ -n "${INPUTS_PUBLISH_OTHER}" ]; then
               echo "### 📦 Other SDKs Requested"
               echo '```'
-              echo "${{ inputs.publish_other }}"
+              echo "${INPUTS_PUBLISH_OTHER}"
               echo '```'
             fi
             echo
@@ -1508,9 +1566,9 @@ jobs:
             echo
 
             # Python wheels building status
-            if [ "${{ needs.plan.outputs.has_python }}" = "true" ]; then
+            if [ "${NEEDS_PLAN_OUTPUTS_HAS_PYTHON}" = "true" ]; then
               echo "### Python Wheels Building"
-              case "${{ needs.build-python-wheels.result }}" in
+              case "${NEEDS_BUILD_PYTHON_WHEELS_RESULT}" in
                 success)   echo "✅ **Python wheels built successfully for all platforms**" ;;
                 failure)   echo "❌ **Python wheel building failed**" ;;
                 skipped)   echo "⏭️ **Python wheel building was skipped**" ;;
@@ -1519,9 +1577,9 @@ jobs:
             fi
 
             # Rust crates publishing status
-            if [ -n "${{ inputs.publish_crates }}" ]; then
+            if [ -n "${INPUTS_PUBLISH_CRATES}" ]; then
               echo "### Rust Crates Publishing (Sequential)"
-              case "${{ needs.publish-rust-crates.result }}" in
+              case "${NEEDS_PUBLISH_RUST_CRATES_RESULT}" in
                 success)   echo "✅ **Rust crates published successfully in dependency order**" ;;
                 failure)   echo "❌ **Rust crates publishing failed - check logs for details**" ;;
                 skipped)   echo "⏭️ **Rust crates publishing was skipped**" ;;
@@ -1530,25 +1588,25 @@ jobs:
             fi
 
             # Docker publishing status
-            if [ "${{ needs.plan.outputs.has_docker }}" = "true" ]; then
+            if [ "${NEEDS_PLAN_OUTPUTS_HAS_DOCKER}" = "true" ]; then
               echo "### Docker Publishing (Native Runners)"
-              case "${{ needs.publish-docker.result }}" in
+              case "${NEEDS_PUBLISH_DOCKER_RESULT}" in
                 success)   echo "✅ **Docker images built and pushed successfully on native runners**" ;;
                 failure)   echo "❌ **Docker image publishing failed - check logs for details**" ;;
                 skipped)   echo "⏭️ **Docker publishing was skipped**" ;;
               esac
               echo
               echo "### Docker Manifests"
-              case "${{ needs.docker-manifests.result }}" in
+              case "${NEEDS_DOCKER_MANIFESTS_RESULT}" in
                 success)   echo "✅ **Multi-arch manifests created successfully**" ;;
                 failure)   echo "❌ **Manifest creation failed - check logs for details**" ;;
                 skipped)   echo "⏭️ **Manifest creation was skipped**" ;;
               esac
               echo
-              if [ "${{ needs.helm-charts.result }}" != "skipped" ]; then
+              if [ "${NEEDS_HELM_CHARTS_RESULT}" != "skipped" ]; then
                 echo "### Helm Charts"
-                case "${{ needs.helm-charts.result }}" in
-                  success)   echo "Stable Helm charts packaged as workflow artifacts: ${{ needs.helm-charts.outputs.chart_count }}" ;;
+                case "${NEEDS_HELM_CHARTS_RESULT}" in
+                  success)   echo "Stable Helm charts packaged as workflow artifacts: ${NEEDS_HELM_CHARTS_OUTPUTS_CHART_COUNT}" ;;
                   failure)   echo "❌ **Helm chart packaging failed - check logs for details**" ;;
                   cancelled) echo "🚫 **Helm chart packaging was cancelled**" ;;
                 esac
@@ -1558,16 +1616,16 @@ jobs:
 
             # SDK publishing status
             echo "### SDK Publishing"
-            case "${{ needs.publish.result }}" in
+            case "${NEEDS_PUBLISH_RESULT}" in
               success)   echo "✅ **SDK publishing completed successfully**" ;;
               failure)   echo "❌ **SDK publishing failed - check logs for details**" ;;
               cancelled) echo "🚫 **SDK publishing was cancelled**" ;;
               *)         echo "⏭️ **SDK publishing was skipped**" ;;
             esac
-            if [ "${{ inputs.dry_run }}" = "true" ]; then
+            if [ "${INPUTS_DRY_RUN}" = "true" ]; then
               echo
               echo "**ℹ️ This was a dry run - no actual publishing occurred**"
-            elif [ "${{ inputs.skip_tag_creation }}" = "true" ]; then
+            elif [ "${INPUTS_SKIP_TAG_CREATION}" = "true" ]; then
               echo
               echo "**ℹ️ Tag creation was skipped as requested**"
             else
