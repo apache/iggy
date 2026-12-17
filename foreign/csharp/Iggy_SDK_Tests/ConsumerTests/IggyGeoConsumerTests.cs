@@ -345,6 +345,34 @@ public sealed class IggyGeoConsumerTests
     }
 
     [Fact]
+    public async Task given_a_stream_id_that_went_to_another_origin_when_joining_should_leave_it()
+    {
+        var old = new FakeLog(1);
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = old } };
+        catalog.OnOpen = () =>
+        {
+            catalog.Shadows["dc-c"] = new FakeLog(2);
+            catalog.Shadows.TryRemove("dc-b", out _);
+        };
+        await using var consumer = await StartAsync(catalog);
+
+        var message = Assert.Single(await ReceiveAsync(consumer, 1));
+
+        Assert.Equal(("dc-c", 1), (message.Origin.Name, old.Shutdowns));
+    }
+
+    [Fact]
+    public void given_a_built_configuration_when_its_source_changes_should_keep_its_own()
+    {
+        var config = new IggyConsumerConfig { PollOptions = new PollOptions { Commit = CommitPolicy.Manual } };
+
+        var copy = config.Copy();
+        config.PollOptions = new PollOptions { Commit = CommitPolicy.OnRead };
+
+        Assert.Equal(CommitMode.Manual, copy.PollOptions.Commit.Mode);
+    }
+
+    [Fact]
     public void given_a_configuration_that_names_no_group_when_building_should_refuse_it()
     {
         var client = Mock.Of<IIggyClient>();
@@ -588,6 +616,10 @@ public sealed class IggyGeoConsumerTests
         internal Exception? ListError { get; set; }
         internal FakeLog Local { get; init; } = new();
         internal int Opened => Volatile.Read(ref _opened);
+
+        /// <summary>Runs once, when the next shadow opens.</summary>
+        internal Action? OnOpen { get; set; }
+
         internal Exception? OpenError { get; set; }
         internal string? ShadowOrigin { get; init; }
         internal ConcurrentDictionary<string, FakeLog> Shadows { get; } = new();
@@ -627,17 +659,23 @@ public sealed class IggyGeoConsumerTests
                 ]);
         }
 
-        public Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token)
+        public Task<ShadowTopic?> FindTopicAsync(ShadowStream shadow, string topic, CancellationToken token)
         {
-            return Task.FromResult<ShadowTopic?>(TopicGone || Shadows.IsEmpty ? null : new ShadowTopic(0, CreatedAt));
+            return Task.FromResult<ShadowTopic?>(TopicGone || !Shadows.ContainsKey(shadow.Origin) ? null : new ShadowTopic(0, CreatedAt));
         }
 
         public Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId)
         {
             Interlocked.Increment(ref _opened);
-            return OpenError is { } error
-                ? Task.FromException<IGeoLogConsumer>(error)
-                : Task.FromResult<IGeoLogConsumer>(Shadows.Single().Value);
+            if (OpenError is { } error)
+            {
+                return Task.FromException<IGeoLogConsumer>(error);
+            }
+
+            var log = Shadows.Single().Value;
+            OnOpen?.Invoke();
+            OnOpen = null;
+            return Task.FromResult<IGeoLogConsumer>(log);
         }
 
         public Task CloseAsync()

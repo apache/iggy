@@ -140,6 +140,8 @@ asyncio.run(main())
 
 ## Geo topics and their shadow topics
 
+> Unreleased: `apache-iggy` 0.10.0 has no geo consumer. Build the SDK from source until a later release ships it.
+
 A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `geo_consumer_group(...)` reads the topic in this cluster and each of its shadow topics as one consumer:
 
 ```python

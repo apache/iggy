@@ -115,6 +115,9 @@ private actor FakeCatalog: GeoCatalog {
     private static let shadowID: UInt32 = 7
 
     private let local: FakeLog
+    private let stream: String
+    /// The name of the stream in the names of its shadows.
+    private let shadowedStream: String
     private let isGeo: Bool
     private let shadowOrigin: String?
     private var shadows: [String: FakeLog]
@@ -123,13 +126,17 @@ private actor FakeCatalog: GeoCatalog {
     private var createdAt: UInt64 = 0
     private var listFailure: TestFailure?
     private var openFailure: TestFailure?
+    /// Replaces the shadows once the next one opened.
+    private var shadowsAfterOpen: [String: FakeLog]?
     private(set) var opened = 0
 
     init(
         local: FakeLog = FakeLog(), shadows: [String: FakeLog] = [:], isGeo: Bool = true, shadowOrigin: String? = nil, listFailure: TestFailure? = nil,
-        openFailure: TestFailure? = nil
+        openFailure: TestFailure? = nil, stream: String = "orders", shadowedStream: String = "orders"
     ) {
         self.local = local
+        self.stream = stream
+        self.shadowedStream = shadowedStream
         self.shadows = shadows
         self.isGeo = isGeo
         self.shadowOrigin = shadowOrigin
@@ -151,6 +158,10 @@ private actor FakeCatalog: GeoCatalog {
         shadows[origin] = log
     }
 
+    func replaceShadowsAfterOpen(_ shadows: [String: FakeLog]) {
+        shadowsAfterOpen = shadows
+    }
+
     func loseTopic() {
         isTopicGone = true
     }
@@ -161,11 +172,11 @@ private actor FakeCatalog: GeoCatalog {
     }
 
     func findNames() async throws -> GeoTopicNames {
-        GeoTopicNames(stream: "orders", topic: topic)
+        GeoTopicNames(stream: stream, topic: topic)
     }
 
     func findLocal() async throws -> LocalGeoTopic {
-        LocalGeoTopic(names: GeoTopicNames(stream: "orders", topic: topic), shadowOrigin: shadowOrigin, isGeo: isGeo)
+        LocalGeoTopic(names: GeoTopicNames(stream: stream, topic: topic), shadowOrigin: shadowOrigin, isGeo: isGeo)
     }
 
     func openLocal() async throws -> any GeoLogConsumer {
@@ -177,11 +188,11 @@ private actor FakeCatalog: GeoCatalog {
             throw listFailure
         }
         let other = ShadowStream(id: 99, name: "__shadow_dc-z_invoices", origin: "dc-z")
-        return [other] + shadows.keys.map { ShadowStream(id: Self.shadowID, name: "__shadow_\($0)_orders", origin: $0) }
+        return [other] + shadows.keys.map { ShadowStream(id: Self.shadowID, name: "__shadow_\($0)_\(shadowedStream)", origin: $0) }
     }
 
-    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic? {
-        guard !isTopicGone, streamID == Self.shadowID, !shadows.isEmpty else {
+    func findTopic(shadow: ShadowStream, topic: String) async throws -> ShadowTopic? {
+        guard !isTopicGone, shadow.id == Self.shadowID, shadows[shadow.origin] != nil else {
             return nil
         }
         return ShadowTopic(id: 0, createdAt: IggyTimestamp(microseconds: createdAt))
@@ -194,6 +205,10 @@ private actor FakeCatalog: GeoCatalog {
         }
         guard let log = shadows.values.first else {
             throw IggyError(.streamIdNotFound)
+        }
+        if let shadowsAfterOpen {
+            shadows = shadowsAfterOpen
+            self.shadowsAfterOpen = nil
         }
         return log
     }
@@ -320,6 +335,32 @@ struct GeoConsumerTests {
 
         #expect(try await receive(consumer).origin == .shadow("dc-b"))
         #expect(await old.shutdowns == 1)
+        await consumer.shutdown()
+    }
+
+    @Test func leavesAShadowWhoseStreamIDWentToAnotherOrigin() async throws {
+        let old = FakeLog([.message(1)])
+        let catalog = FakeCatalog(shadows: ["dc-b": old])
+        await catalog.replaceShadowsAfterOpen(["dc-c": FakeLog([.message(2)])])
+        let consumer = try await start(catalog)
+
+        #expect(try await receive(consumer).origin == .shadow("dc-c"))
+        #expect(await old.handed == 0)
+        #expect(await old.shutdowns == 1)
+        await consumer.shutdown()
+    }
+
+    @Test func ignoresAShadowOfAStreamWhoseNameHasOtherBytes() async throws {
+        let composed = "caf\u{e9}"
+        let decomposed = "cafe\u{301}"
+        #expect(composed == decomposed)
+        let catalog = FakeCatalog(shadows: ["dc-b": FakeLog([.message(1)])], stream: composed, shadowedStream: decomposed)
+        let consumer = try await start(catalog)
+
+        try await Task.sleep(for: discovery * 3)
+
+        #expect(await consumer.origins == [.local])
+        #expect(await catalog.opened == 0)
         await consumer.shutdown()
     }
 

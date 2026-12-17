@@ -28,9 +28,21 @@ protocol GeoLogConsumer: Sendable {
 
 extension IggyConsumer: GeoLogConsumer {}
 
+extension String {
+    /// Compares the bytes, as the server does. `==` also holds for names that
+    /// spell the same characters in other bytes, which are other streams.
+    func hasSameBytes(as other: String) -> Bool {
+        utf8.elementsEqual(other.utf8)
+    }
+}
+
 struct GeoTopicNames: Sendable, Equatable {
     let stream: String
     let topic: String
+
+    static func == (left: GeoTopicNames, right: GeoTopicNames) -> Bool {
+        left.stream.hasSameBytes(as: right.stream) && left.topic.hasSameBytes(as: right.topic)
+    }
 }
 
 struct LocalGeoTopic: Sendable {
@@ -60,8 +72,9 @@ protocol GeoCatalog: Sendable {
     func findNames() async throws -> GeoTopicNames
     /// Every shadow stream that the user may list.
     func shadowStreams() async throws -> [ShadowStream]
-    /// The topic named `topic` in a shadow stream, nil when it holds none.
-    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic?
+    /// The topic named `topic` in `shadow`, nil when the stream of that id has
+    /// another name or origin, or holds none.
+    func findTopic(shadow: ShadowStream, topic: String) async throws -> ShadowTopic?
     func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer
 }
 
@@ -71,9 +84,7 @@ struct ClientGeoCatalog: GeoCatalog {
     let configuration: ConsumerConfiguration
 
     func findLocal() async throws -> LocalGeoTopic {
-        try await local.waitForStreamAndTopic()
-        let stream = try await lookUpStream()
-        let topic = try await lookUpTopic()
+        let (stream, topic) = try await local.waitForStreamAndTopic()
         return LocalGeoTopic(
             names: GeoTopicNames(stream: stream.name, topic: topic.name), shadowOrigin: stream.shadowOrigin, isGeo: topic.topicType == .geo)
     }
@@ -112,8 +123,15 @@ struct ClientGeoCatalog: GeoCatalog {
         }
     }
 
-    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic? {
-        guard let found = try await client.getTopic(streamID: Identifier(numeric: streamID), topicID: Identifier(named: topic)) else {
+    func findTopic(shadow: ShadowStream, topic: String) async throws -> ShadowTopic? {
+        let streamID = Identifier(numeric: shadow.id)
+        // Another stream can take the id of a deleted one.
+        guard let stream = try await client.getStream(streamID), stream.name.hasSameBytes(as: shadow.name),
+            let origin = stream.shadowOrigin, origin.hasSameBytes(as: shadow.origin)
+        else {
+            return nil
+        }
+        guard let found = try await client.getTopic(streamID: streamID, topicID: Identifier(named: topic)) else {
             return nil
         }
         return ShadowTopic(id: found.id, createdAt: found.createdAt)

@@ -129,7 +129,10 @@ public sealed class PartitionReader : IAsyncDisposable
     private TaskCompletionSource _arrival = NewArrival();
     private bool _closed;
     private Task? _closing;
-    private bool _demand;
+
+    /// <summary>The calls of <see cref="NextAsync" /> that wait. With on read commits the reader reads only for them.</summary>
+    private int _waiting;
+
     private int _fetching;
     private int _groupCursor;
 
@@ -309,7 +312,6 @@ public sealed class PartitionReader : IAsyncDisposable
                         continue;
                     }
 
-                    _demand = false;
                     if (entry.Error is { } error)
                     {
                         throw error;
@@ -318,12 +320,22 @@ public sealed class PartitionReader : IAsyncDisposable
                     return Deliver(entry.Batch!);
                 }
 
-                _demand = true;
+                _waiting++;
                 arrival = _arrival.Task;
             }
 
-            Wake();
-            await arrival.WaitAsync(token);
+            try
+            {
+                Wake();
+                await arrival.WaitAsync(token);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _waiting--;
+                }
+            }
         }
     }
 
@@ -1351,7 +1363,7 @@ public sealed class PartitionReader : IAsyncDisposable
                 ? Math.Min(aloneLimit - Polling, MaxRequestsInFlight - Requests)
                 : 0;
             var reading = confirmed && (OnRead
-                ? _demand && _queue.Count == 0
+                ? _waiting > 0 && _queue.Count == 0
                 : _queuedMessages < _prefetchMessages && _queuedBytes < _prefetchBytes);
             if (reading)
             {

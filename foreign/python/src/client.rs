@@ -58,7 +58,7 @@ use crate::consumer::{
 };
 use crate::duration::{py_delta_to_iggy_duration, reject_zero};
 use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop};
-use crate::geo_consumer::{GeoOrigin, GeoSources, initialized_geo_consumer};
+use crate::geo_consumer::{GeoOrigin, GeoSources, opened_geo_consumer};
 use crate::identifier::PyIdentifier;
 use crate::metadata_changes::{
     MetadataChangeGroup, MetadataChangeStart, MetadataChanges, validated_query,
@@ -3515,7 +3515,7 @@ impl IggyClient {
                 "discovery_interval",
             )?);
         }
-        initialized_geo_consumer(py, builder)
+        opened_geo_consumer(py, builder)
     }
 
     /// Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it

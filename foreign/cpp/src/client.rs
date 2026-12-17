@@ -30,7 +30,7 @@ use iggy::prelude::{
     AutoLogin as RustAutoLogin, Client as IggyConnectionClient, ClusterClient, Consumer,
     ConsumerGroupClient, ConsumerOffsetClient, GeoSources, Identifier as RustIdentifier,
     IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder, IggyConsumerBuilder,
-    IggyDuration as RustIggyDuration, IggyMessage, MessageClient, NonZeroIggyDuration,
+    IggyDuration as RustIggyDuration, IggyMessage, MessageClient,
     NonZeroIggyDuration as RustNonZeroIggyDuration, OptionsScope as RustOptionsScope,
     PartitionClient, Partitioning, Permissions as RustPermissions, PersonalAccessTokenClient,
     PollOptions, PollingStrategy, SegmentClient, SnapshotCompression as RustSnapshotCompression,
@@ -704,7 +704,7 @@ impl Client {
         if geo_options.has_discovery_interval {
             let interval = Duration::from_micros(geo_options.discovery_interval_micros);
             let interval =
-                NonZeroIggyDuration::new(interval).map_err(|error| fail(error.to_string()))?;
+                RustNonZeroIggyDuration::new(interval).map_err(|error| fail(error.to_string()))?;
             builder = builder.discovery_interval(interval);
         }
         let mut consumer = builder.build();

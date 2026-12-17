@@ -651,6 +651,23 @@ async fn given_a_gone_shadow_whose_consumer_fails_to_shut_down_when_it_is_droppe
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_shadow_replaced_while_its_consumer_opens_when_it_opened_should_leave_it_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let replaced = catalog.add_shadow(DC_B);
+    let opening = catalog.hold_opens(&replaced);
+    catalog.queue(&replaced, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    catalog.remove_shadow(&replaced);
+    opening.open();
+
+    let read = timeout(INTERVAL * 3, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&replaced).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_gone_shadow_still_shutting_down_when_the_consumer_shuts_down_should_return_its_failure()
  {
     let catalog = FakeCatalog::default();
@@ -975,6 +992,7 @@ impl ListingCounter {
         move || {
             count.fetch_add(1, Ordering::SeqCst);
             let shadow = ShadowStream {
+                id: 0,
                 name: format!("__shadow_{DC_B}_{STREAM}"),
                 origin: DC_B.to_owned(),
             };
@@ -1134,7 +1152,9 @@ impl FakeCatalog {
     fn add_shadow_of(&self, origin: &str, stream: &str) -> String {
         let name = format!("__shadow_{origin}_{stream}");
         let mut world = self.world();
+        let id = u32::try_from(world.shadows.len()).expect("a stream id");
         world.shadows.push(ShadowStream {
+            id,
             name: name.clone(),
             origin: origin.to_owned(),
         });
@@ -1310,12 +1330,22 @@ impl LogCatalog for FakeCatalog {
         )
     }
 
+    fn find_topic(
+        &self,
+        shadow: &ShadowStream,
+        topic: &str,
+    ) -> BoxFuture<'static, Result<Option<u32>, IggyError>> {
+        self.holds_topic(&shadow.name, topic)
+            .map(|holds| holds.map(|holds| holds.then_some(0)))
+            .boxed()
+    }
+
     fn open_shadow(
         &self,
-        stream: &str,
-        _topic: &str,
+        shadow: &ShadowStream,
+        _topic_id: u32,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>> {
-        self.open(stream)
+        self.open(&shadow.name)
     }
 }
 

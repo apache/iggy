@@ -45,6 +45,12 @@ public class IggyConsumerConfig<T> : IggyConsumerConfig
 /// </summary>
 public class IggyConsumerConfig
 {
+    /// <summary>A copy that later changes of this configuration do not reach.</summary>
+    internal IggyConsumerConfig Copy()
+    {
+        return (IggyConsumerConfig)MemberwiseClone();
+    }
+
     /// <summary>
     ///     Whether to create a new Iggy client internally. If false, an existing client should be provided.
     /// </summary>

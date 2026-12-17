@@ -539,6 +539,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         await (signal ? unlessAborted(arrival, signal) : arrival);
       } finally {
         this.waiting -= 1;
+        // Each aborted wait leaves a callback on the promise, which a reader without messages would keep forever.
+        if (this.waiting === 0 && signal?.aborted && this.arrival.promise === arrival) this.notify();
       }
     }
   }

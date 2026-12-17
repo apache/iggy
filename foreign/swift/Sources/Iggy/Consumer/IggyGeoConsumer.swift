@@ -421,6 +421,9 @@ public actor IggyGeoConsumer: AsyncSequence {
     /// Ends the waits that ``demand()`` started. Otherwise a read could store
     /// offsets after ``next()`` returned.
     private func pause() {
+        guard commitsOnRead else {
+            return
+        }
         for index in logs.indices {
             logs[index].isPaused = true
             logs[index].demand?.cancel()
@@ -497,7 +500,7 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     private func follow(_ names: GeoTopicNames, _ found: [ShadowStream]) {
         rename(names)
-        let shadows = found.filter { $0.name == "\(Self.shadowStreamPrefix)\($0.origin)_\(names.stream)" }
+        let shadows = found.filter { $0.name.hasSameBytes(as: "\(Self.shadowStreamPrefix)\($0.origin)_\(names.stream)") }
         listed = Set(shadows.map(\.id))
         refused = refused.filter { listed.contains($0.key) }
         let found = Dictionary(shadows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -521,7 +524,7 @@ public actor IggyGeoConsumer: AsyncSequence {
             if !log.isChecking {
                 logs[index].isChecking = true
                 let reports = log.missing != nil
-                Task { await self.check(log.token, streamID: shadow.id, name: log.topic, topic: opening.topic, reports: reports) }
+                Task { await self.check(log.token, in: shadow, name: log.topic, topic: opening.topic, reports: reports) }
             }
         }
         for shadow in shadows {
@@ -551,7 +554,7 @@ public actor IggyGeoConsumer: AsyncSequence {
                 if let index = position(of: log.token) {
                     logs[index].stream = names.stream
                 }
-            } else if log.topic != names.topic {
+            } else if !log.topic.hasSameBytes(as: names.topic) {
                 drop(log.token)
             }
         }
@@ -560,10 +563,19 @@ public actor IggyGeoConsumer: AsyncSequence {
     /// Opens the consumer of the topic in `shadow` when the stream holds it.
     private func join(_ shadow: ShadowStream, topic: String) async {
         do {
-            if let found = try await catalog.findTopic(streamID: shadow.id, topic: topic), !isShutDown {
+            if let found = try await catalog.findTopic(shadow: shadow, topic: topic), !isShutDown {
                 let consumer = try await catalog.openShadow(streamID: shadow.id, topicID: found.id)
                 let log = Log(origin: .shadow(shadow.origin), stream: shadow.name, topic: topic, shadow: (shadow.id, found), consumer: consumer)
-                if isShutDown || !listed.contains(shadow.id) || topic != names.topic {
+                // Another stream or topic can have taken the id before the
+                // consumer joined.
+                let joined: ShadowTopic?
+                do {
+                    joined = try await catalog.findTopic(shadow: shadow, topic: topic)
+                } catch {
+                    retire(log)
+                    throw error
+                }
+                if joined != found || isShutDown || !listed.contains(shadow.id) || !topic.hasSameBytes(as: names.topic) {
                     retire(log)
                 } else {
                     refused[shadow.id] = nil
@@ -594,10 +606,10 @@ public actor IggyGeoConsumer: AsyncSequence {
     /// another one under its name, which has no group of this consumer. An error
     /// other than a missing one counts as holding it. `reports` says that a
     /// missing error waited for this check.
-    private func check(_ token: GeoLogToken, streamID: UInt32, name: String, topic: ShadowTopic, reports: Bool) async {
+    private func check(_ token: GeoLogToken, in shadow: ShadowStream, name: String, topic: ShadowTopic, reports: Bool) async {
         let holds: Bool
         do {
-            holds = try await catalog.findTopic(streamID: streamID, topic: name) == topic
+            holds = try await catalog.findTopic(shadow: shadow, topic: name) == topic
         } catch {
             holds = !Self.isMissing(error)
         }
@@ -632,6 +644,8 @@ public actor IggyGeoConsumer: AsyncSequence {
         }
         log.demand?.cancel()
         log.resume?.yield()
+        // A scan that this changes can have skipped a topic with a message.
+        changed?.yield()
         if lastHanded?.token === token {
             lastHanded?.isDropped = true
             if let shadow = log.shadow {

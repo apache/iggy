@@ -134,6 +134,8 @@ class FakeCatalog implements GeoCatalog {
   opened = 0;
   listError?: Error;
   openError?: Error;
+  /** Runs once, when the next shadow opens. */
+  onOpen?: () => void;
   readonly shadows: Map<string, FakeLog>;
 
   constructor(readonly local = new FakeLog(), shadows: Record<string, FakeLog> = {}) {
@@ -160,14 +162,17 @@ class FakeCatalog implements GeoCatalog {
     ];
   }
 
-  async findTopic(streamId: number) {
-    return !this.topicGone && this.find(streamId) ? { id: 0, createdAt: this.createdAt } : undefined;
+  async findTopic({ id, origin }: { id: number, origin: string }) {
+    return !this.topicGone && id === SHADOW_ID && this.shadows.has(origin) ? { id: 0, createdAt: this.createdAt } : undefined;
   }
 
   async openShadow(streamId: number) {
     this.opened += 1;
     if (this.openError) throw this.openError;
-    return this.find(streamId)!;
+    const log = this.find(streamId)!;
+    this.onOpen?.();
+    this.onOpen = undefined;
+    return log;
   }
 
   private find(streamId: number): FakeLog | undefined {
@@ -281,6 +286,21 @@ describe('IggyGeoConsumer', () => {
     assert.equal(old.shutdowns, 1);
   });
 
+  it('leaves a shadow whose stream id went to another origin', async () => {
+    const old = new FakeLog(1);
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': old });
+    catalog.onOpen = () => {
+      catalog.shadows.delete('dc-b');
+      catalog.shadows.set('dc-c', new FakeLog(2));
+    };
+    const { consumer } = await open(catalog);
+
+    const [message] = await receive(consumer, 1);
+
+    assert.equal(labelOf(message.origin), 'dc-c');
+    assert.deepEqual([old.handed, old.shutdowns], [0, 1]);
+  });
+
   it('reads on demand only when a read stores offsets', async () => {
     const local = new FakeLog();
     const shadow = new FakeLog(1);
@@ -304,6 +324,8 @@ describe('IggyGeoConsumer', () => {
     const request = { name: 'billing', streamId: 1, topicId: 2, sources: GeoSources.ShadowsOnly };
     await assert.rejects(openGroup({ ...request, options: { count: 0 } }), ResponseError);
     await assert.rejects(openGroup({ ...request, start: continuation(0, PollingStrategyKind.Offset, 1n, CONTEXT) }), hasCode(INVALID_COMMAND));
+    for (const names of [{ streamId: '' }, { topicId: '' }, { streamId: 's'.repeat(256) }, { name: 'g'.repeat(256) }])
+      await assert.rejects(openGroup({ ...request, ...names }), /between 1 and 255 bytes/);
   });
 
   it('joins a shadow that returned only after its old consumer left', async () => {

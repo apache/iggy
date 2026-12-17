@@ -39,9 +39,9 @@ type logCatalog interface {
 	findNames(ctx context.Context) (topicNames, error)
 	// shadowStreams returns every shadow stream that the user may list.
 	shadowStreams(ctx context.Context) ([]shadowStream, error)
-	// findTopic returns the topic named topic in a shadow stream, or false when
-	// the stream holds none.
-	findTopic(ctx context.Context, stream uint32, topic string) (shadowTopic, bool, error)
+	// findTopic returns the topic named topic in shadow, or false when the stream
+	// of that id has another name or origin, or holds none.
+	findTopic(ctx context.Context, shadow shadowStream, topic string) (shadowTopic, bool, error)
 	openShadow(ctx context.Context, stream, topic uint32) (logConsumer, error)
 }
 
@@ -159,10 +159,24 @@ func (c *clientCatalog) shadowStreams(ctx context.Context) ([]shadowStream, erro
 	}
 }
 
-func (c *clientCatalog) findTopic(ctx context.Context, stream uint32, topic string) (shadowTopic, bool, error) {
-	streamId, err := iggcon.NewIdentifier(stream)
+func (c *clientCatalog) findTopic(ctx context.Context, shadow shadowStream, topic string) (shadowTopic, bool, error) {
+	streamId, err := iggcon.NewIdentifier(shadow.id)
 	if err != nil {
 		return shadowTopic{}, false, err
+	}
+	stream, err := c.client.GetStream(ctx, streamId)
+	if missingLog(err) {
+		return shadowTopic{}, false, nil
+	}
+	if err != nil {
+		return shadowTopic{}, false, err
+	}
+	// Another stream can take the id of a deleted one.
+	if stream == nil || stream.Name != shadow.name {
+		return shadowTopic{}, false, nil
+	}
+	if origin, ok := stream.ShadowOrigin(); !ok || origin != shadow.origin {
+		return shadowTopic{}, false, nil
 	}
 	topicId, err := iggcon.NewIdentifier(topic)
 	if err != nil {

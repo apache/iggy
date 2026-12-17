@@ -922,12 +922,21 @@ func (r *PartitionReader) Close(ctx context.Context) error {
 		r.abandonUncertain(err)
 		if err != nil && !errors.Is(err, ierror.ErrConsumerGroupMemberNotFound) && failure == nil {
 			failure = err
+			if missingLog(err) {
+				failure = &missingGroupTopicError{err}
+			}
 		}
 	}
 	r.closeErr = failure
 	close(r.closeDone)
 	return failure
 }
+
+// missingGroupTopicError is a leave that failed because the stream or the topic
+// of the group is gone. It tells that failure from those of the stores of Close.
+type missingGroupTopicError struct{ error }
+
+func (e *missingGroupTopicError) Unwrap() error { return e.error }
 
 func (r *PartitionReader) addPartition(id uint32) {
 	r.lastGen++

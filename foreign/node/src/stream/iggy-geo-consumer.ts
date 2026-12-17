@@ -19,7 +19,7 @@ import type { ClientProvider } from '../client/client.type.js';
 import { debug } from '../client/client.debug.js';
 import type { Checkpoint } from '../wire/message/checkpoint.js';
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
-import type { Id } from '../wire/identifier.utils.js';
+import { serializeIdentifier, type Id } from '../wire/identifier.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { ResponseError, responseError } from '../wire/error.utils.js';
 import { MAX_PAGE_LIMIT, type PageCursor } from '../wire/page.utils.js';
@@ -144,8 +144,11 @@ export type GeoCatalog = {
   findNames(): Promise<TopicNames>,
   /** Every shadow stream that the user may list. */
   shadowStreams(): Promise<ShadowStream[]>,
-  /** The topic named `topic` in a shadow stream, undefined when the stream holds none. */
-  findTopic(streamId: number, topic: string): Promise<ShadowTopic | undefined>,
+  /**
+   * The topic named `topic` in `shadow`, undefined when the stream of that id
+   * has another name or origin, or holds none.
+   */
+  findTopic(shadow: ShadowStream, topic: string): Promise<ShadowTopic | undefined>,
   openShadow(streamId: number, topicId: number): Promise<GeoLogConsumer>
 };
 
@@ -274,7 +277,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         }
       } finally {
         // Otherwise a read could store offsets after the loop got its message.
-        for (const log of this.logs) log.pause?.();
+        if (this.onRead) for (const log of this.logs) log.pause?.();
       }
       if (!message) return;
       yield message;
@@ -370,7 +373,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       opened.add(shadow.id);
       // A reader that owns no partition never reads, so only a check finds that its topic is gone while another topic
       // keeps the shadow stream.
-      if (!log.checking) void this.check(log, log.shadow, log.missing !== undefined);
+      if (!log.checking) void this.check(log, log.shadow, shadow, log.missing !== undefined);
     }
     for (const shadow of shadows) {
       const { id } = shadow;
@@ -400,11 +403,19 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     const { id, name } = shadow;
     const origin: GeoOrigin = { kind: 'shadow', name: shadow.origin };
     try {
-      const found = await this.catalog.findTopic(id, topic);
+      const found = await this.catalog.findTopic(shadow, topic);
       if (!found || this.closing) return;
       const consumer = await this.catalog.openShadow(id, found.id);
       const log = { origin, stream: name, topic, consumer, shadow: { streamId: id, topic: found } };
-      if (this.closing || !this.listed.has(id) || topic !== this.names.topic) {
+      // Another stream or topic can have taken the id before the consumer joined.
+      let joined: ShadowTopic | undefined;
+      try {
+        joined = await this.catalog.findTopic(shadow, topic);
+      } catch (error) {
+        this.retire(log);
+        throw error;
+      }
+      if (!isSame(joined, found) || this.closing || !this.listed.has(id) || topic !== this.names.topic) {
         this.retire(log);
       } else {
         this.refused.delete(id);
@@ -431,12 +442,13 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
    * other than a missing one counts as holding it. `reports` says that a
    * missing error waited for this check.
    */
-  private async check(log: GeoLog, { streamId, topic }: NonNullable<GeoLog['shadow']>, reports: boolean): Promise<void> {
+  private async check(
+    log: GeoLog, { topic }: NonNullable<GeoLog['shadow']>, stream: ShadowStream, reports: boolean
+  ): Promise<void> {
     log.checking = true;
     let holds: boolean;
     try {
-      const found = await this.catalog.findTopic(streamId, log.topic);
-      holds = found?.id === topic.id && found.createdAt === topic.createdAt;
+      holds = isSame(await this.catalog.findTopic(stream, log.topic), topic);
     } catch (error) {
       holds = !isMissing(error);
     }
@@ -590,7 +602,8 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private logOf(checkpoint: GeoCheckpoint): GeoLog {
     const token = this.handed.get(checkpoint);
     // A dropped log still takes the checkpoint of the message that the application works on.
-    const log = token && [this.lastHanded, ...this.logs].find((candidate) => candidate?.token === token);
+    const log = token && (this.lastHanded?.token === token
+      ? this.lastHanded : this.logs.find((candidate) => candidate.token === token));
     if (!log)
       throw responseError(0, INVALID_COMMAND,
         'the checkpoint belongs to another consumer or to a topic that this one no longer reads');
@@ -613,6 +626,9 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
 }
 
 const nameOf = (origin: GeoOrigin): string => origin.kind === 'local' ? 'local' : origin.name;
+
+const isSame = (found: ShadowTopic | undefined, topic: ShadowTopic): boolean =>
+  found?.id === topic.id && found.createdAt === topic.createdAt;
 
 const isMissing = (error: unknown): boolean => {
   const cause = error instanceof ReadError ? error.error : error;
@@ -654,7 +670,10 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
       return shadows;
     },
     findTopic: async (shadow, topicName) => {
-      const found = await getTopic(getClient)({ streamId: shadow, topicId: topicName });
+      // Another stream can take the id of a deleted one.
+      const holder = await getStream(getClient)({ streamId: shadow.id });
+      if (holder?.name !== shadow.name || holder.shadowOrigin !== shadow.origin) return undefined;
+      const found = await getTopic(getClient)({ streamId: shadow.id, topicId: topicName });
       return found ? { id: found.id, createdAt: found.createdAt.getTime() } : undefined;
     },
     // An application cannot create the group before the shadow topic appears. The ids let the reader leave its group
@@ -675,7 +694,10 @@ export const openGeoConsumerGroup = (getClient: ClientProvider) =>
     if (typeof request.name !== 'string' || request.name === '')
       throw responseError(0, INVALID_CONFIGURATION, 'a geo consumer joins a group of the same name on each topic');
     // Without the topic in this cluster no reader checks the options before the search for shadow topics.
-    const { name, streamId, topicId, start, options } = request;
+    // Every reader takes this copy, so a later change of the caller reaches none.
+    const copy = { ...request, start: structuredClone(request.start), options: structuredClone(request.options) };
+    const { name, streamId, topicId, start, options } = copy;
+    for (const id of [streamId, topicId, name]) serializeIdentifier(id);
     PartitionReader.validate({ streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options });
-    return IggyGeoConsumer.open(catalogOf(getClient, request), request);
+    return IggyGeoConsumer.open(catalogOf(getClient, copy), copy);
   };

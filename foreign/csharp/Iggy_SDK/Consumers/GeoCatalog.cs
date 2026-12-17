@@ -58,8 +58,11 @@ internal interface IGeoCatalog
     /// <summary>Every shadow stream that the user may list.</summary>
     Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token);
 
-    /// <summary>The topic of this name in a shadow stream, null when the stream holds none.</summary>
-    Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token);
+    /// <summary>
+    ///     The topic of this name in <paramref name="shadow" />, null when the stream of that id has another name or
+    ///     origin, or holds none.
+    /// </summary>
+    Task<ShadowTopic?> FindTopicAsync(ShadowStream shadow, string topic, CancellationToken token);
 
     Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId);
     Task CloseAsync();
@@ -149,9 +152,17 @@ internal sealed class ClientGeoCatalog(
         return shadows;
     }
 
-    public async Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token)
+    public async Task<ShadowTopic?> FindTopicAsync(ShadowStream shadow, string topic, CancellationToken token)
     {
-        var found = await client.GetTopicByIdAsync(Identifier.Numeric(streamId), Identifier.String(topic), token);
+        var streamId = Identifier.Numeric(shadow.Id);
+        var stream = await client.GetStreamByIdAsync(streamId, token);
+        // Another stream can take the id of a deleted one.
+        if (stream is null || stream.Name != shadow.Name || stream.ShadowOrigin != shadow.Origin)
+        {
+            return null;
+        }
+
+        var found = await client.GetTopicByIdAsync(streamId, Identifier.String(topic), token);
         return found is null ? null : new ShadowTopic(found.Id, found.CreatedAt);
     }
 

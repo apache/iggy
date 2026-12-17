@@ -508,7 +508,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             if (!log.Checking)
             {
                 log.Checking = true;
-                _ = CheckAsync(log, streamId, log.Missing is not null);
+                _ = CheckAsync(log, shadow, log.Missing is not null);
             }
         }
 
@@ -558,14 +558,18 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         await Task.Yield();
         GeoLog? log = null;
         Exception? failure = null;
+        var replaced = false;
         try
         {
-            if (await _catalog.FindTopicAsync(shadow.Id, topic, _run.Token) is { } found &&
+            if (await _catalog.FindTopicAsync(shadow, topic, _run.Token) is { } found &&
                 !_run.IsCancellationRequested)
             {
                 var consumer = await _catalog.OpenShadowAsync(shadow.Id, found.Id);
                 log = new GeoLog(GeoOrigin.Shadow(shadow.Origin), new GeoTopicNames(shadow.Name, topic), shadow.Id,
                     found, consumer);
+                // Another stream or topic can have taken the id before the consumer joined.
+                replaced = true;
+                replaced = await _catalog.FindTopicAsync(shadow, topic, _run.Token) != found;
             }
         }
         catch (Exception error)
@@ -578,7 +582,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             _joining.Remove(shadow.Id);
             if (log is not null)
             {
-                if (_closing || !_listed.Contains(shadow.Id) || topic != _names.Topic)
+                if (replaced || _closing || !_listed.Contains(shadow.Id) || topic != _names.Topic)
                 {
                     Retire(log);
                 }
@@ -588,7 +592,8 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                     AddLog(log);
                 }
             }
-            else if (failure is not null && !_closing && !IsMissing(failure))
+
+            if (failure is not null && !_closing && !IsMissing(failure))
             {
                 Refuse(shadow, failure);
             }
@@ -621,14 +626,14 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     ///     Drops <paramref name="log" /> when its shadow stream no longer holds its topic, or holds another one under
     ///     its name, which has no group of this consumer. An error other than a missing one counts as holding it. <paramref name="reports" /> says that a missing error waited for this check.
     /// </summary>
-    private async Task CheckAsync(GeoLog log, uint streamId, bool reports)
+    private async Task CheckAsync(GeoLog log, ShadowStream shadow, bool reports)
     {
         // The caller holds the gate.
         await Task.Yield();
         bool holds;
         try
         {
-            holds = await _catalog.FindTopicAsync(streamId, log.Topic, _run.Token) == log.ShadowTopic;
+            holds = await _catalog.FindTopicAsync(shadow, log.Topic, _run.Token) == log.ShadowTopic;
         }
         catch (Exception error)
         {
@@ -834,6 +839,11 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// </summary>
     private void Pause()
     {
+        if (!_onRead)
+        {
+            return;
+        }
+
         foreach (var log in _logs)
         {
             if (log.Demand is { } demand)

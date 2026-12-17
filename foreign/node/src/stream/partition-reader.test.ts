@@ -1184,6 +1184,17 @@ describe('partition reader', () => {
       PollingStrategyKind.Next, [1n]]);
   });
 
+  it('waits on a new arrival after the last wait was aborted', async () => {
+    const reader = await open(new FakeTopic(0n), [1], { commit: CommitPolicy.OnRead });
+    try {
+      const waited = reader['arrival'];
+      await assert.rejects(reader.next({ signal: AbortSignal.timeout(20) }));
+      assert.notEqual(reader['arrival'], waited);
+    } finally {
+      await reader.close();
+    }
+  });
+
   it('ends a catch-up whose read by offset finds nothing, reports the lost range and reads on', async () => {
     const topic = new FakeTopic(8n);
     const reader = await open(topic, [1], { commit: CommitPolicy.OnRead });

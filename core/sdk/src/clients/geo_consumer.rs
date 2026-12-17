@@ -1074,6 +1074,7 @@ pub(crate) struct LocalTopic {
 /// A stream that the server marks as a shadow stream, with the origin that it serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShadowStream {
+    pub(crate) id: u32,
     pub(crate) name: String,
     pub(crate) origin: String,
 }
@@ -1140,11 +1141,19 @@ pub(crate) trait LogCatalog: Send + Sync {
     fn shadow_streams(&self) -> BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>>;
     fn holds_topic(&self, stream: &str, topic: &str)
     -> BoxFuture<'static, Result<bool, IggyError>>;
-    /// Opens the consumer of the topic in a shadow stream, which `holds_topic` found.
+    /// The id of the topic in `shadow`, when the stream of that id still has its name and its
+    /// origin and holds the topic.
+    fn find_topic(
+        &self,
+        shadow: &ShadowStream,
+        topic: &str,
+    ) -> BoxFuture<'static, Result<Option<u32>, IggyError>>;
+    /// Opens the consumer of the topic in `shadow`, which `find_topic` found. The ids let it
+    /// leave its group after the peer renames the stream or the topic.
     fn open_shadow(
         &self,
-        stream: &str,
-        topic: &str,
+        shadow: &ShadowStream,
+        topic_id: u32,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>>;
 }
 
@@ -1318,21 +1327,48 @@ impl LogCatalog for ClientCatalog {
         .boxed()
     }
 
+    fn find_topic(
+        &self,
+        shadow: &ShadowStream,
+        topic: &str,
+    ) -> BoxFuture<'static, Result<Option<u32>, IggyError>> {
+        let client = self.consumer.client();
+        let (shadow, topic) = (shadow.clone(), topic.to_owned());
+        async move {
+            let stream_id = Identifier::numeric(shadow.id)?;
+            let stream = client.read().await.get_stream(&stream_id).await?;
+            let same_stream = stream.is_some_and(|stream| {
+                stream.name == shadow.name
+                    && stream.shadow_origin().as_ref() == Some(&shadow.origin)
+            });
+            if !same_stream {
+                return Ok(None);
+            }
+            let topic = client
+                .read()
+                .await
+                .get_topic(&stream_id, &Identifier::named(&topic)?)
+                .await?;
+            Ok(topic.map(|topic| topic.id))
+        }
+        .boxed()
+    }
+
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the consumer moves into the returned box, so nothing drops here"
     )]
     fn open_shadow(
         &self,
-        stream: &str,
-        topic: &str,
+        shadow: &ShadowStream,
+        topic_id: u32,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>> {
         let consumer = self.consumer.clone();
-        let (stream, topic) = (stream.to_owned(), topic.to_owned());
+        let stream_id = shadow.id;
         async move {
             let mut consumer = consumer
-                .stream(Identifier::named(&stream)?)
-                .topic(Identifier::named(&topic)?)
+                .stream(Identifier::numeric(stream_id)?)
+                .topic(Identifier::numeric(topic_id)?)
                 // The application cannot create the group before the shadow topic appears.
                 .create_consumer_group_if_not_exists()
                 .build();
@@ -1455,6 +1491,7 @@ async fn list_shadow_streams(
         let next = query.next(&page)?;
         shadows.extend(page.items.into_iter().filter_map(|stream| {
             Some(ShadowStream {
+                id: stream.id,
                 origin: stream.shadow_origin()?,
                 name: stream.name,
             })
@@ -1630,17 +1667,37 @@ async fn join(
     shadow: ShadowStream,
     topic: String,
 ) -> (ShadowStream, Joined) {
-    let joined = match catalog.holds_topic(&shadow.name, &topic).await {
-        Ok(true) => match catalog.open_shadow(&shadow.name, &topic).await {
-            Ok(consumer) => Joined::Opened(consumer),
-            Err(error) if names_missing_log(&error) => Joined::Absent,
-            Err(error) => Joined::Refused(error),
-        },
-        Ok(false) => Joined::Absent,
+    let joined = match open_found(catalog.as_ref(), &shadow, &topic).await {
+        Ok(Some(consumer)) => Joined::Opened(consumer),
+        Ok(None) => Joined::Absent,
         Err(error) if names_missing_log(&error) => Joined::Absent,
         Err(error) => Joined::Refused(error),
     };
     (shadow, joined)
+}
+
+/// Another stream or topic can take an id that is free again. The second lookup finds one that
+/// took it before the consumer joined, so its messages never pass for those of the origin.
+async fn open_found(
+    catalog: &dyn LogCatalog,
+    shadow: &ShadowStream,
+    topic: &str,
+) -> Result<Option<Box<dyn LogConsumer>>, IggyError> {
+    let Some(topic_id) = catalog.find_topic(shadow, topic).await? else {
+        return Ok(None);
+    };
+    let mut consumer = catalog.open_shadow(shadow, topic_id).await?;
+    let found = catalog.find_topic(shadow, topic).await;
+    if matches!(found, Ok(Some(found)) if found == topic_id) {
+        return Ok(Some(consumer));
+    }
+    if let Err(error) = consumer.shutdown().await {
+        warn!(
+            "Failed to shut down the consumer of the replaced shadow stream: {} of origin: {}. {error}",
+            shadow.name, shadow.origin
+        );
+    }
+    found.map(|_| None)
 }
 
 /// `now` plus `delay`. `init` refuses an interval whose longest delay overflows, so the

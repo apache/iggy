@@ -163,7 +163,9 @@ type fakeCatalog struct {
 	openErr   map[string]error
 	opened    map[string]int
 	listErr   error
-	listings  int
+	// onOpen runs once, with the catalog locked, when the next shadow opens.
+	onOpen   func()
+	listings int
 }
 
 func newFakeCatalog(local *fakeLog, shadows map[string]*fakeLog) *fakeCatalog {
@@ -203,11 +205,11 @@ func (c *fakeCatalog) shadowStreams(context.Context) ([]shadowStream, error) {
 	return shadows, nil
 }
 
-func (c *fakeCatalog) findTopic(_ context.Context, stream uint32, _ string) (shadowTopic, bool, error) {
+func (c *fakeCatalog) findTopic(_ context.Context, shadow shadowStream, _ string) (shadowTopic, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for origin := range c.shadows {
-		if c.streamIDs[origin] == stream {
+		if c.streamIDs[origin] == shadow.id && origin == shadow.origin {
 			return shadowTopic{createdAt: c.createdAt[origin]}, !c.topicGone[origin], nil
 		}
 	}
@@ -222,6 +224,10 @@ func (c *fakeCatalog) openShadow(_ context.Context, stream, _ uint32) (logConsum
 			c.opened[origin]++
 			if err := c.openErr[origin]; err != nil {
 				return nil, err
+			}
+			if c.onOpen != nil {
+				c.onOpen()
+				c.onOpen = nil
 			}
 			return log, nil
 		}
@@ -634,6 +640,65 @@ func TestIggyGeoConsumer_ACancelledNextLeavesAHeldMessage(t *testing.T) {
 
 	_, err = nextGeo(t, consumer)
 	require.NoError(t, err)
+}
+
+// The consumer of the old shadow already joined the stream that took its id.
+func TestIggyGeoConsumer_LeavesAShadowWhoseStreamIDWentToAnotherOrigin(t *testing.T) {
+	old, reused := newFakeLog(uint32(1)), newFakeLog(uint32(2))
+	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": old})
+	catalog.onOpen = func() {
+		delete(catalog.shadows, "dc-b")
+		catalog.shadows["dc-c"] = reused
+	}
+	consumer := startGeo(t, catalog, GeoSourcesBoth)
+
+	message, err := nextGeo(t, consumer)
+
+	require.NoError(t, err)
+	assert.Equal(t, GeoOrigin{name: "dc-c"}, message.Origin)
+	handed, _, _, shutdowns := old.counts()
+	assert.Equal(t, []int{0, 1}, []int{handed, shutdowns})
+}
+
+func TestIggyGeoConsumer_IgnoresOnlyTheRefusedLeaveOfAGoneTopic(t *testing.T) {
+	for name, test := range map[string]struct {
+		shutdownErr error
+		reported    bool
+	}{
+		"leave": {&missingGroupTopicError{ierror.ErrTopicIdNotFound}, false},
+		"store": {ierror.ErrTopicIdNotFound, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local, shadow := newFakeLog(), newFakeLog()
+			shadow.shutdownErr = test.shutdownErr
+			catalog := newFakeCatalog(local, map[string]*fakeLog{"dc-b": shadow})
+			consumer := startGeo(t, catalog, GeoSourcesBoth)
+			require.Eventually(t, func() bool { return len(consumer.Origins()) == 2 }, testTimeout, time.Millisecond)
+			catalog.change(func() { delete(catalog.shadows, "dc-b") })
+			require.Eventually(t, func() bool {
+				_, _, _, shutdowns := shadow.counts()
+				return shutdowns == 1
+			}, testTimeout, time.Millisecond)
+			time.Sleep(testDiscovery)
+			local.push(uint32(0))
+
+			_, err := nextGeo(t, consumer)
+
+			assert.Equal(t, test.reported, errors.Is(err, ierror.ErrTopicIdNotFound), "%v", err)
+		})
+	}
+}
+
+func TestPartitionReader_NamesALeaveOfAGoneTopic(t *testing.T) {
+	client := newFakeClient()
+	client.leaveErr = ierror.ErrTopicIdNotFound
+	reader := member(t, client, waitOneSecond, 1)
+
+	err := reader.Close(context.Background())
+
+	var gone *missingGroupTopicError
+	require.ErrorAs(t, err, &gone)
+	assert.ErrorIs(t, err, ierror.ErrTopicIdNotFound)
 }
 
 func TestClientCatalog_FailsForAMissingStream(t *testing.T) {

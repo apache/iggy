@@ -434,7 +434,7 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 			g.work.Add(1)
 			go func() {
 				defer g.work.Done()
-				g.shutDown(context.WithoutCancel(ctx), log.origin, log.stream, log.streamID, log.consumer)
+				g.shutDown(context.WithoutCancel(ctx), log.origin, log.stream, log.streamID, log.consumer, log.dropped)
 			}()
 		}
 		go func() {
@@ -564,7 +564,7 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 		// that its topic is gone while another topic keeps the shadow stream.
 		if !log.checking {
 			log.checking = true
-			go g.check(log, log.missing)
+			go g.check(log, shadow, log.missing)
 		}
 	}
 	now := time.Now()
@@ -604,9 +604,16 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	// An end of the join in the middle would leave a member that nobody owns.
 	ctx := context.WithoutCancel(g.run)
 	var consumer logConsumer
-	found, holds, err := g.catalog.findTopic(g.run, shadow.id, topic)
+	found, holds, err := g.catalog.findTopic(g.run, shadow, topic)
 	if err == nil && holds && g.run.Err() == nil {
 		consumer, err = g.catalog.openShadow(ctx, shadow.id, found.id)
+	}
+	// Another stream or topic can have taken the id before the consumer joined.
+	replaced := false
+	if consumer != nil {
+		var joined shadowTopic
+		joined, holds, err = g.catalog.findTopic(g.run, shadow, topic)
+		replaced = err != nil || !holds || joined != found
 	}
 	origin := GeoOrigin{name: shadow.origin}
 	g.mu.Lock()
@@ -614,11 +621,14 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	switch {
 	case g.closing && consumer != nil:
 		g.mu.Unlock()
-		g.shutDown(ctx, origin, shadow.name, shadow.id, consumer)
+		g.shutDown(ctx, origin, shadow.name, shadow.id, consumer, replaced)
 		return
 	case g.closing:
-	case consumer != nil && (!g.listed[shadow.id] || topic != g.names.topic):
+	case consumer != nil && (replaced || !g.listed[shadow.id] || topic != g.names.topic):
 		g.retireLocked(origin, shadow.name, shadow.id, consumer)
+		if err != nil && !missingLog(err) {
+			g.refuseLocked(shadow, err)
+		}
 	case consumer != nil:
 		delete(g.refused, shadow.id)
 		g.addLogLocked(&geoLog{
@@ -648,8 +658,8 @@ func (g *IggyGeoConsumer) refuseLocked(shadow shadowStream, err error) {
 // another one under its name, which has no group of this consumer. An error
 // other than a missing one counts as holding it. reported is the error that
 // made the log wait for this check, if there was one.
-func (g *IggyGeoConsumer) check(log *geoLog, reported *GeoReadError) {
-	found, holds, err := g.catalog.findTopic(g.run, log.streamID, log.topic)
+func (g *IggyGeoConsumer) check(log *geoLog, shadow shadowStream, reported *GeoReadError) {
+	found, holds, err := g.catalog.findTopic(g.run, shadow, log.topic)
 	if err != nil {
 		holds = !missingLog(err)
 	} else {
@@ -742,6 +752,9 @@ func (g *IggyGeoConsumer) demandLocked() {
 // pauseLocked ends the waits that demandLocked started. Without it a read could
 // store offsets after the Next that asked for messages returned.
 func (g *IggyGeoConsumer) pauseLocked() {
+	if !g.onRead {
+		return
+	}
 	for _, log := range g.logs {
 		if log.pause != nil {
 			log.pause()
@@ -813,14 +826,21 @@ func (g *IggyGeoConsumer) retireLocked(origin GeoOrigin, stream string, streamID
 	g.work.Add(1)
 	go func() {
 		defer g.work.Done()
-		g.shutDown(context.WithoutCancel(g.run), origin, stream, streamID, consumer)
+		g.shutDown(context.WithoutCancel(g.run), origin, stream, streamID, consumer, true)
 	}()
 }
 
 // shutDown shuts down consumer and reports its failure: to Next, or to
-// Shutdown once that started.
-func (g *IggyGeoConsumer) shutDown(ctx context.Context, origin GeoOrigin, stream string, streamID uint32, consumer logConsumer) {
+// Shutdown once that started. The group of a gone topic went with it, so the
+// refused leave of a retired consumer is no failure.
+func (g *IggyGeoConsumer) shutDown(
+	ctx context.Context, origin GeoOrigin, stream string, streamID uint32, consumer logConsumer, retired bool,
+) {
 	err := consumer.Shutdown(ctx)
+	var gone *missingGroupTopicError
+	if retired && errors.As(err, &gone) {
+		err = nil
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.removing, streamID)

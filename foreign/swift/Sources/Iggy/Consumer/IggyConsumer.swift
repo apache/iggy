@@ -433,38 +433,40 @@ public actor IggyConsumer: AsyncSequence {
         batch.count = UInt32(batch.messages.count)
     }
 
-    func waitForStreamAndTopic() async throws {
+    @discardableResult
+    func waitForStreamAndTopic() async throws -> (stream: StreamDetails, topic: TopicDetails) {
         let retries = configuration.initRetries ?? 0
         var ticker = RetryTicker(interval: configuration.initRetryInterval)
         try await ticker.tick()
-        var streamExists = try await client.getStream(streamID) != nil
-        var topicExists = false
-        if streamExists {
-            topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+        var stream = try await client.getStream(streamID)
+        var topic: TopicDetails?
+        if stream != nil {
+            topic = try await client.getTopic(streamID: streamID, topicID: topicID)
         }
         var attempt: UInt32 = 0
         // A stream or topic may still be being created by someone else.
-        while !(streamExists && topicExists), attempt < retries {
+        while stream == nil || topic == nil, attempt < retries {
             attempt += 1
             logger.warning(
                 "The stream or topic does not exist yet, retrying",
-                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(streamExists)"]) { $1 })
+                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(stream != nil)"]) { $1 })
             try await ticker.tick()
-            if !streamExists {
-                streamExists = try await client.getStream(streamID) != nil
+            if stream == nil {
+                stream = try await client.getStream(streamID)
             }
-            if streamExists {
-                topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+            if stream != nil {
+                topic = try await client.getTopic(streamID: streamID, topicID: topicID)
             }
         }
-        guard streamExists else {
+        guard let stream else {
             throw streamID.name.map { IggyError(.streamNameNotFound, context: "stream \($0) was not found") }
                 ?? IggyError(.streamIdNotFound, context: "stream \(streamID) was not found")
         }
-        guard topicExists else {
+        guard let topic else {
             throw topicID.name.map { IggyError(.topicNameNotFound, context: "topic \($0) was not found in stream \(streamID)") }
                 ?? IggyError(.topicIdNotFound, context: "topic \(topicID) was not found in stream \(streamID)")
         }
+        return (stream, topic)
     }
 
     static func endsConsumption(_ error: IggyError) -> Bool {

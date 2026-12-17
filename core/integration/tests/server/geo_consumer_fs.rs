@@ -240,6 +240,67 @@ async fn given_group_creation_disabled_when_a_shadow_topic_appears_should_create
     assert_read(&read, &[pair.b().origin()]);
 }
 
+#[tokio::test]
+async fn given_a_group_reading_a_shadow_topic_when_the_other_datacenter_renames_the_stream_should_leave_the_group_there()
+ {
+    let pair = started_pair().await;
+    create_topic(pair.a()).await;
+    let topic_b = create_topic(pair.b()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    pair.a()
+        .wait_for_shadow_topic(&client_a, STREAM, topic_b.id)
+        .await
+        .expect("dc-a adopts the topic of dc-b");
+    let shadow = client_a
+        .get_stream(&named(&pair.a().shadow_stream_name(STREAM)))
+        .await
+        .expect("a lookup")
+        .expect("the shadow stream");
+    let shadow = Identifier::numeric(shadow.id).expect("an id");
+    produce(&client_b, pair.b().origin(), 0..MESSAGES).await;
+    let mut consumer = geo_consumer(&client_a).await;
+    let mut read = Read::new();
+    consume(
+        &mut consumer,
+        pair.a().origin(),
+        PARTITIONS * MESSAGES,
+        &mut read,
+    )
+    .await;
+
+    client_b
+        .update_stream(
+            &named(STREAM),
+            &StreamUpdateOptions {
+                name: Some("renamed".to_owned()),
+                ..StreamUpdateOptions::default()
+            },
+        )
+        .await
+        .expect("dc-b renames the stream");
+    let deadline = Instant::now() + READ_TIMEOUT;
+    loop {
+        // The consumer follows the shadow streams only while it is polled.
+        if let Ok(item) = timeout(POLL_INTERVAL, consumer.next()).await {
+            panic!("the consumer yielded {item:?} after the rename");
+        }
+        let group = client_a
+            .get_consumer_group(&shadow, &named(TOPIC), &named(GROUP))
+            .await
+            .expect("a lookup")
+            .expect("the group of the shadow topic");
+        if group.members_count == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the consumer is still a member of the renamed shadow topic"
+        );
+    }
+    consumer.shutdown().await.expect("the consumer shuts down");
+}
+
 async fn started_pair() -> GeoClusterPair {
     let mut pair = GeoClusterPair::builder()
         .extra_env("IGGY_GEO_POSITIONS_PUBLISH_INTERVAL", "250ms")
