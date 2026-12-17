@@ -32,8 +32,6 @@ fn own_status(namespace: u64, view: u32, in_sync_nodes: u32) -> PartitionStatusE
     }
 }
 
-/// Shards report a partition only when its report changes, so a quiet one is
-/// never refreshed and must stay.
 #[test]
 fn given_outbox_reports_when_no_shard_refreshes_them_should_keep_cycling_them() {
     let outbox = PartitionStatusOutbox::default();
@@ -1039,14 +1037,22 @@ async fn given_an_isolated_learner_when_voters_answer_should_open_admission_and_
 fn given_a_new_metadata_view_when_probed_should_require_fresh_owner_confirmation() {
     let outbox = PartitionStatusOutbox::default();
     let at = Instant::now();
-    let report = own_status(1, 0, 0b11);
-    outbox.record_at(&[report], at);
+    let reports = [own_status(1, 0, 0b11), own_status(2, 0, 0b11)];
+    outbox.record_at(&reports, at);
+    assert_eq!(outbox.next_batch_at(2, at).0, reports);
     outbox.observe_probe_view(2, 0, at);
-    assert_eq!(outbox.next_batch_at(1, at).0[0].in_sync_nodes, 0);
+    let expired = outbox.next_batch_at(1, at).0;
+    assert_eq!(expired[0].namespace, reports[0].namespace);
+    assert_eq!(expired[0].in_sync_nodes, 0);
     let later = at + Duration::from_millis(1);
-    outbox.record_at(&[report], later);
+    outbox.record_at(&reports, later);
     outbox.observe_probe_view(2, 0, later);
-    assert_eq!(outbox.next_batch_at(1, later).0, [report]);
+    assert_eq!(
+        outbox.next_batch_at(1, later).0,
+        [reports[0]],
+        "reconfirmed before the cursor wraps"
+    );
+    assert_eq!(outbox.next_batch_at(1, later).0, [reports[1]]);
     outbox.observe_probe_view(3, 0, later);
     assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
 }

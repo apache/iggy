@@ -18,10 +18,12 @@
 //! Assess, roll, resume and cancel an in-place upgrade of one supervised Apache Iggy deployment.
 
 use clap::{Args, Parser, Subcommand};
+use iggy_binary_protocol::REPLICA_WIRE_REVISION;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use strum::IntoEnumIterator;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -30,8 +32,8 @@ use upgrade::assessment::{
     Assessment, AssessmentError, AssessmentRequest, Blocker, BlockerKind, BlockerOwner, NextAction,
     Supervision, assess,
 };
-use upgrade::catalog::compiled_matrix;
-use upgrade::cluster_control::{ControlError, SdkClusterControl};
+use upgrade::catalog::{CANDIDATE_SERVER_RELEASE, compiled_matrix};
+use upgrade::cluster_control::{ControlError, ControlFailure, SdkClusterControl};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence};
@@ -42,14 +44,21 @@ use upgrade::rolling::{
 };
 use upgrade::supervisor::{LocalExecutor, SelectedExecutable, Supervisor, SupervisorError};
 
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} (server {CANDIDATE_SERVER_RELEASE}, replica wire revision {REPLICA_WIRE_REVISION})",
+        env!("CARGO_PKG_VERSION")
+    )
+});
+
 const REFUSED: u8 = 4;
 const HALTED: u8 = 3;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "iggy-upgrade",
-    version,
-    about,
+    version = VERSION.as_str(),
+    about = "Assess and supervise Apache Iggy upgrades on Linux",
     after_help = "Exit codes: 0 success, 1 failure, 2 usage, 3 halted, 4 refused or cancelled execution."
 )]
 struct Cli {
@@ -185,10 +194,10 @@ async fn assess_target(
                 print(&format!("Assessment digest {digest} was journaled."))?;
             }
         }
-        Err(JournalError::Locked(_)) if arguments.json => {
+        Err(JournalError::Locked { .. }) if arguments.json => {
             eprintln!("The journal is locked. Assessment digest {digest} was not recorded.");
         }
-        Err(JournalError::Locked(_)) => print(&format!(
+        Err(JournalError::Locked { .. }) => print(&format!(
             "Assessment digest {digest}. A running plan holds the journal, so it was not journaled."
         ))?,
         Err(error) => return Err(error.into()),
@@ -234,6 +243,9 @@ async fn roll(deployment: &Deployment, arguments: RollArguments) -> Result<ExitC
 }
 
 fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
+    if !json {
+        print(&format!("Journal {}", deployment.journal.display()))?;
+    }
     let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
     let Some(plan) = state.open_plan().or_else(|| state.latest_plan()) else {
         print(if json {
@@ -260,7 +272,7 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let journal = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
         Ok((journal, _)) => journal,
-        Err(JournalError::Locked(directory)) => {
+        Err(JournalError::Locked { directory, .. }) => {
             let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
             let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
             let marker = cancel_marker(plan);
@@ -357,22 +369,34 @@ async fn assessed(
             kind: BlockerKind::ArtifactDrift,
             owner: BlockerOwner::Operator,
             subject: error.to_string(),
-            next_action: NextAction::UnifySource,
+            next_action: NextAction::ChooseAnotherRoute,
         });
     }
     for (slot, error) in &survey.missing_evidence {
-        assessment.blockers.push(Blocker {
-            kind: BlockerKind::NoExclusiveControl,
-            owner: BlockerOwner::Operator,
-            subject: format!("{slot} ({error})"),
-            next_action: NextAction::AcquireControl,
-        });
+        assessment.blockers.push(evidence_blocker(*slot, error));
     }
     Ok(Assessed {
         survey,
         target: selected,
         assessment,
     })
+}
+
+fn evidence_blocker(slot: NodeSlot, error: &ControlError) -> Blocker {
+    let (kind, next_action) = if matches!(
+        error,
+        ControlError::Evidence(ControlFailure::Supervisor(..))
+    ) {
+        (BlockerKind::NoExclusiveControl, NextAction::AcquireControl)
+    } else {
+        (BlockerKind::IncompleteObservation, NextAction::ObserveAgain)
+    };
+    Blocker {
+        kind,
+        owner: BlockerOwner::Operator,
+        subject: format!("{slot} ({error})"),
+        next_action,
+    }
 }
 
 fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandError> {
@@ -433,4 +457,36 @@ fn print(text: &str) -> Result<(), CommandError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod assessment_tests {
+    use super::*;
+
+    #[test]
+    fn given_missing_evidence_when_reporting_should_distinguish_lease_and_endpoint_failures() {
+        let slot = NodeSlot(2);
+        let lost = ControlError::Evidence(ControlFailure::Supervisor(slot, "lease".into()));
+        let lease_blocker = evidence_blocker(slot, &lost);
+        assert_eq!(lease_blocker.kind, BlockerKind::NoExclusiveControl);
+        assert_eq!(lease_blocker.next_action, NextAction::AcquireControl);
+        for failure in [
+            ControlFailure::MissingGauge(slot, "partitions_awaiting_load"),
+            ControlFailure::WrongProcess(slot, 3, 4),
+            ControlFailure::Http(Some(404), "metrics".into()),
+        ] {
+            let blocker = evidence_blocker(slot, &ControlError::Evidence(failure));
+            assert_eq!(blocker.kind, BlockerKind::IncompleteObservation);
+            assert_eq!(blocker.next_action, NextAction::ObserveAgain);
+        }
+    }
+
+    #[test]
+    fn given_version_when_requested_should_identify_the_server_and_wire_revision() {
+        let output = Cli::try_parse_from(["iggy-upgrade", "--version"])
+            .unwrap_err()
+            .to_string();
+        assert!(output.contains(CANDIDATE_SERVER_RELEASE));
+        assert!(output.contains(&format!("replica wire revision {REPLICA_WIRE_REVISION}")));
+    }
 }

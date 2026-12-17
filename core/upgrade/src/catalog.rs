@@ -20,16 +20,19 @@ use crate::matrix::{
     SupportMatrix,
 };
 use crate::release::{
-    ActivationLevel, ProtocolRange, ReleaseIdentity, ReleaseKey, SnapshotFormats, StorageMarker,
-    WireRevision,
+    ActivationLevel, CheckpointFormats, ProtocolRange, ReleaseIdentity, ReleaseKey,
+    SnapshotFormats, StorageMarker, WireRevision,
 };
 use iggy_binary_protocol::version::{
     IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, REPLICA_WIRE_REVISION, pack_protocol_version,
 };
-use semver::Version;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// The server version of this build.
+///
+/// Before bumping the server version, preserve the published candidate in
+/// [`historical_identities`] and qualify each supported restart with its own
+/// source binary and configuration in the scaling compatibility tests.
 pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.10";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
@@ -39,18 +42,24 @@ pub const CANDIDATE_SNAPSHOTS: SnapshotFormats = SnapshotFormats {
     written: 25,
     activated: 26,
 };
+/// The partition checkpoint formats this build reads and writes.
+pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
+    min_readable: 8,
+    written: 9,
+    activated: 10,
+};
 /// The release level this build activates.
 pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
 
 /// The test that restarts one stopped three-voter history through every adjacent revision.
-pub const STOPPED_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record";
+pub const STOPPED_CHAIN_EVIDENCE: &str = include_str!("stopped_chain.txt").trim_ascii_end();
 /// Preflight and restart of three stopped voters on the selected destination build.
 pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").trim_ascii_end();
 /// The test that restarts stopped revision 10 voters on a later build.
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
-    "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
+    include_str!("stopped_revision_10.txt").trim_ascii_end();
 /// The test that rolls three voters of one build through the supervisor.
-pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
+pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 
 /// The candidate build as this source tree defines it.
 ///
@@ -65,6 +74,8 @@ pub fn candidate_identity() -> Result<ReleaseIdentity, semver::Error> {
         },
         storage_marker: StorageMarker(METADATA_SEGMENTS_MARKER.to_owned()),
         snapshots: CANDIDATE_SNAPSHOTS,
+        checkpoints: CANDIDATE_CHECKPOINTS,
+        compatible_releases: BTreeSet::new(),
         client_table_magic: "ICT6".to_owned(),
         state_manifest_magic: "ISM1".to_owned(),
         activation_level: CANDIDATE_ACTIVATION_LEVEL,
@@ -94,6 +105,12 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
                 written,
                 activated,
             },
+            checkpoints: CheckpointFormats {
+                min_readable: 8,
+                written: 9,
+                activated: if level == 1 { 9 } else { 10 },
+            },
+            compatible_releases: BTreeSet::new(),
             client_table_magic: "ICT6".to_owned(),
             state_manifest_magic: "ISM1".to_owned(),
             activation_level: ActivationLevel(level),
@@ -109,6 +126,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 15, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
     ]
     .into_iter()
     .collect()
@@ -150,7 +168,12 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
-            WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
+            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.4", 17)? => {
+                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE]
+            }
+            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.9", 17)? => {
+                &[STOPPED_VOTERS_EVIDENCE]
+            }
             _ => continue,
         };
         if *from != candidate_key {
@@ -185,7 +208,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let mut identities = historical;
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);
-    SupportMatrix::new(steps, identities, BTreeMap::<Version, Vec<Version>>::new())
+    SupportMatrix::new(steps, identities)
 }
 
 /// A coordinated restart step, qualified by the tests that ran it when there are any.

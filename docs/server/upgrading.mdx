@@ -9,13 +9,13 @@ For an existing 0.10 cluster, start with [Release compatibility](#release-compat
 
 Apache Iggy 0.10.0 changes the wire protocol, data directory format and public SDK APIs. Upgrade the server and clients together.
 
-## Preserve data before the upgrade
+### Preserve data before the upgrade
 
 There is no migration from a 0.9.x data directory. Keep a backup and export messages that you need with the old server and compatible clients. Start 0.10.0 with a separate, empty data directory. Import the retained data through a compatible client. Do not point the new server at the old directory.
 
 Stop all 0.9 nodes before starting the 0.10 cluster. See [Release compatibility](#release-compatibility) for later upgrades. Keep the old deployment and its data available until you finish the cutover checks.
 
-## Upgrade clients and tools
+### Upgrade clients and tools
 
 Server 0.10.0 uses client protocol 0.12.2. The server rejects incompatible binary clients at login. Use the versions in [Server compatibility](/docs/sdk/introduction#server-compatibility). The [0.9 documentation](/docs/0.9) remains available for the old deployment.
 
@@ -23,7 +23,7 @@ Review API changes before recompiling applications. Resource creation uses typed
 
 Rust stream builders take stream and topic names, without caller-assigned IDs. Python requires Python 3.11 or later. The [SDK guides](/docs/sdk/introduction) describe the release APIs and examples.
 
-## Review server configuration
+### Review server configuration
 
 Compare your configuration with the [0.10 reference](/docs/server/configuration). Do not copy obsolete keys into the new deployment.
 
@@ -36,7 +36,7 @@ Compare your configuration with the [0.10 reference](/docs/server/configuration)
 
 New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).
 
-## Review consumer checkpoints
+### Review consumer checkpoints
 
 A checkpoint records how far a consumer processed a partition. The current poll API defaults to manual commits. Rust high-level consumers also default to manual commits, and the stream builder starts with `PollingStrategy::next()`.
 
@@ -44,7 +44,7 @@ Store offsets after processing, or select an explicit automatic commit policy. W
 
 Connector sinks use deferred polling. Replace `poll_interval` with `max_wait` and `min_count`. The runtime rejects a sink configuration that still sets `poll_interval`.
 
-## Review encryption
+### Review encryption
 
 Encryption is selected when a stream is created. Each encrypted stream has its own data key. Enabling server encryption does not encrypt an existing unencrypted stream. Keep all keys required to read retained streams and backups. See [Stream options](/docs/server/stream-options) for key creation and rotation.
 
@@ -68,7 +68,9 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.10 uses revision 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.9 uses revision 17 and server 0.10.1-edge.10 uses revision 18.
+
+No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
 
@@ -84,7 +86,15 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 
 ## Release compatibility
 
-Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker and snapshot formats. The highest activation level that a binary supports can differ from the level the cluster completed.
+Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
+
+```json
+{"format":1,"server":"0.10.1-edge.10","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}
+```
+
+The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12293`, is `client_protocol=0.12.5` in the log.
+
+The `checkpoint_*` fields refer to ICO1 partition checkpoints. Adding a compatibility field requires a new `format` number.
 
 A coordinated restart qualifies a specific source and target in that order. It does not establish that the builds can run together or that the old build can read new writes. Keep a backup of the whole cluster at one recovery point.
 
@@ -152,7 +162,9 @@ Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a s
 
 ## Storage preflight
 
-Starting with server 0.10.1-edge.10 on replica wire revision 17, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
+Starting with server 0.10.1-edge.10 on replica wire revision 18, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
+
+Exit status 1 means the check could not run to completion or refused at least one copy. Exit status 0 means the local check passed. A passing report can still list copies under `Awaiting history` or `Chain rebuild unverified`. Check those entries before restarting.
 
 Preflight checks the copies assigned by the local committed metadata. It skips learner copies staged by an open move until they join the committed replica set. The last prepare can describe a new or moved copy without showing whether the cluster committed the change. Compare the reported unproven operations and possible uninspected namespaces with the inventory taken before the stop. A successful local scan does not establish that every voter can recover.
 
@@ -160,9 +172,13 @@ Preflight leaves the stopped files unchanged. A partial write at the end of the 
 
 `Repairable by boot` lists changes the node can make locally, such as removing a stale offset marker or clamping a consumer offset beyond the recovered end. `Awaiting history` names a copy that needs a peer. Confirm that another copy has trusted history before restarting. If every replica needs a donor, waiting for state transfer cannot recover the partition.
 
-A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root may be a link to another volume. Preflight accepts hard links between log files. It refuses symbolic links and special files inside partition directories.
+For a sole copy, compare any reported superblock `commit_max` above the recovered WAL head with the partition’s earlier membership and durability policies. A copy can retain an earlier group’s commit point, and offsets can be acknowledged before a flush. Preflight refuses this gap at configuration epoch 0 when both message and consumer offset durability are persisted.
 
-Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
+A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root, stream directories and topic directories can link to other volumes. Preflight accepts hard links between log files. It refuses symbolic links and special files inside partition directories.
+
+Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store.
+
+A missing tiered chain goes under `Chain rebuild unverified` if preflight cannot read the remote objects needed to rebuild it. Verify the objects before restarting, especially for a sole copy that boot could leave offline. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
 
 ## Upgrade from replica wire revision 13 to 14
 
@@ -210,11 +226,25 @@ Revisions 16 and 17 refuse each other's replica links. Finish membership changes
 
 To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
+## Upgrade from replica wire revision 17 to 18
+
+Revision 18 adds `COPY_UNAVAILABLE` to partition heartbeat replies. A replica can decline a primary handoff while its copy remains available. The partition primary excludes a copy that cannot serve its history from the confirmed voters it reports. This change leaves the disk formats unchanged.
+
+Revisions 17 and 18 refuse each other's replica links. Finish membership changes, pause clients and stop every voter and learner. Back up all data directories and object-store roots together.
+
+Run [storage preflight](#storage-preflight) on every stopped replica with the revision 18 binary. Resolve each refusal and verify the donors and remote objects in the reports. Restart all replicas with the same revision 18 build and verify reads and writes before resuming traffic. For Kubernetes, use the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
+
+To roll back, stop every replica and restore the coordinated backup before starting revision 17. This discards writes after the backup.
+
 ## Plan and run upgrades with iggy-upgrade
+
+Build `iggy-upgrade` on Linux from the same source as the server with `cargo build --release --bin iggy-upgrade`. The binary is in `target/release`. Compare the server release and replica wire revision in `iggy-upgrade --version` with `iggy-server --build-identity`.
 
 `iggy-upgrade` supervises one deployment on one host. It starts and stops `iggy-server` itself. Disable automatic restarts in every service manager before the upgrade. Run the supervisor as the operating system user that owns the data directories. It starts each server with the user and group of its data directory and refuses the start if it cannot assume them.
 
-Keep the control journal outside every data directory. The deployment file lists the cluster user and password source, then the launch settings and addresses of each replica. Passwords come from an environment variable or a file and never appear in output.
+Run the supervisor in a session and cgroup that outlive the command. Each restarted server gets its own process group but stays in the supervisor's cgroup. A systemd unit with `KillMode=control-group`, a login session cleaned up at logout or a temporary CI job can kill every restarted replica together when the command exits.
+
+Use absolute paths for `journal` and the password file. Check the journal path printed by `status` before resuming an interrupted upgrade. Keep the control journal outside every data directory. The deployment file lists the cluster user and password source, then the launch settings and addresses of each replica. Passwords come from an environment variable or a file and never appear in output.
 
 ```toml
 journal = "/var/lib/iggy-upgrade/journal"
@@ -240,6 +270,8 @@ http = "http://10.0.0.10:3000"
 
 Add one `[[slots]]` table per replica. Pass the file before the subcommand, for example `iggy-upgrade --deployment deployment.toml status`. The supervisor clears the inherited environment. Set the server arguments and environment explicitly, including the replica ID, data directory and configuration path for each slot. The TCP endpoint must accept plain TCP. HTTP uses the system trust configuration.
 
+Set `data_directory` to the server's resolved `path`, including any `IGGY_PATH` override. Resolve relative paths from the server's working directory. Keep `--fresh`, `-f` and `--lost-voter` out of the launch arguments. If the running process still has a one-time recovery flag, complete recovery and restart it without the flag before supervision.
+
 Each slot needs a writable lease file next to its data directory. For example, the slot above uses `/var/lib/iggy/node-0.iggy-upgrade.lock`. The supervisor opens or creates the lease during assessment and passes it to the new server as standard input. Give the supervisor permission to create the file in the parent directory or provision a writable file in advance.
 
 List every `IGGY_*` environment variable set by the service manager. Use the same absolute file for `configuration` and `IGGY_CONFIG_PATH`. If you set `IGGY_PATH`, it must resolve to `data_directory` from the process working directory. Arguments are compared literally, so use the same spelling and order as the running server.
@@ -248,17 +280,20 @@ The supervisor checks visible working directories, executables and open files in
 
 `assess` and `roll` need access to `/cluster/identity`, local membership, `/stats` and the HTTP metrics endpoint on every replica. Enable `http.metrics` on each server. All TCP and HTTP endpoints must report the same cluster UID. Before opening maintenance, the supervisor checks each replica ID, process ID and partition recovery gauges. A running build without `--build-identity` blocks the roll.
 
+Read `GET /cluster/members` on the metadata primary. The supervisor checks `iggy-activation-level` and `iggy-replica-auth` against the deployment settings. A nonzero `iggy-pending-activation` identifies an unfinished activation. Wait for it to settle and reassess the deployment before starting an upgrade.
+
 | Setting | Meaning |
 | --- | --- |
-| `cluster.activation_level` | Use the latest completed release activation's `activation.target_level` from `GET /cluster/operations/{operation_id}?consistency=linearizable`. Use level 1 if no activation has ever completed. Verify the operation history before planning because the supervisor relies on this setting. |
-| `cluster.replica_auth` | Whether replica authentication is enabled. Defaults to false. |
+| `cluster.activation_level` | Expected published activation level. Use 1 until the first activation completes. |
+| `cluster.replica_auth` | Expected replica authentication setting. Defaults to false. |
 | `cluster.installed_client_protocols` | List each fixed protocol as a packed number. For clients that negotiate, give the packed login version and supported range, for example `{ registration = 12291, minimum = 12291, maximum = 12293 }` for a client that registers at 0.12.3 and can negotiate through 0.12.5. |
 | `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
-| `cluster.call_timeout_ms` | Timeout for one cluster call. Defaults to 10000 ms. |
+| `cluster.call_timeout_ms` | Timeout for one cluster call, from 100 to 3600000 ms. Defaults to 10000 ms. |
 | `cluster.metrics_path` | Set this to the server's `http.metrics.endpoint` path. Defaults to `/metrics`. |
-| `policy.poll_interval_ms` | Delay between observations. Defaults to 250 ms. While waiting for a node to rejoin, the supervisor waits at least one second between gauge checks unless the deadline comes sooner. |
-| `policy.stop_budget_ms`, `policy.rejoin_budget_ms` | Time to obtain a safe stop and to wait for rejoin. Defaults to 120000 and 300000 ms. |
-| `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request and grace period before forced termination. Defaults to 60000 and 30000 ms. |
+| `policy.poll_interval_ms` | Delay between observations, from 100 to 60000 ms. Defaults to 250 ms. While waiting for a node to rejoin, the supervisor waits at least one second between gauge checks unless the deadline comes sooner. |
+| `policy.stop_budget_ms`, `policy.rejoin_budget_ms` | Time to obtain a safe stop and to wait for rejoin, each from 1000 to 86400000 ms. Defaults to 120000 and 300000 ms. |
+| `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request, from 1000 to 86400000 ms, and grace period before forced termination, from 1000 to 3600000 ms. Defaults to 60000 and 30000 ms. |
+| `slots.http` | HTTP or HTTPS origin with a host and optional port. Omit credentials, paths, trailing slashes, queries and fragments. |
 | `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
 
 Before closing a maintenance window, the supervisor checks that the expected process returned on the assigned disk and caught up with metadata. A change of metadata primary requires a fresh observation. Before the roll finishes, every slot must report zero partitions waiting to load, recovering or holding an untrusted log. If the primary, membership or readiness changes during the final checks, let the cluster settle and run `resume` to repeat them.
@@ -271,11 +306,16 @@ A halted plan can leave a maintenance window open. Check `status`, correct the r
 
 If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
 
+If a server exits after its maintenance window closed, the final check cannot verify its recorded process. Use `cancel` to end the plan, even if every restart was dispatched. Exit code 4 means cancellation. Restore the selected build on the original disk and assess again before another roll.
+
 Use the cause and next action printed by `status` to decide how to recover.
 
 | Cause | Next action |
 | --- | --- |
 | `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker before resuming. |
+| `verification_failed` | For `fix_then_resume`, let the primary, membership and readiness settle and repeat the checks with `resume`. |
+| `stop_not_safe` | For `fix_then_resume`, disable competing restart policies before resuming. |
+| `configuration_changed` | For `fix_then_resume`, restore the configuration recorded by the plan before resuming. |
 | `stop_outcome_unknown`, `stop_failed` | `reconcile_stop_then_resume` means restore the maintenance window or confirm the slot can safely stop, stop the named process manually and verify that it exited. Then resume. |
 | `supervisor_unavailable` | `fix_then_resume` means restore process visibility and free the reported system resources before retrying. |
 | `node_did_not_return`, `another_node_lost` | `restore_node_then_resume` means return the named voter on its own disk and verify its health. |

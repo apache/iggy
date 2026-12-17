@@ -137,11 +137,32 @@ fn given_an_open_journal_when_a_second_writer_opens_it_should_be_refused() {
 
     let second = TestJournal::open(directory.path());
 
-    assert!(matches!(second, Err(JournalError::Locked(_))), "{second:?}");
+    assert!(
+        matches!(second, Err(JournalError::Locked { .. })),
+        "{second:?}"
+    );
     drop(first);
     let (third, report) = TestJournal::open(directory.path()).expect("after the first closed");
     assert_eq!(report.term, OwnerTerm(2));
     assert_eq!(third.term(), OwnerTerm(2));
+}
+
+#[test]
+fn given_a_removed_lock_file_when_resuming_should_still_exclude_a_second_writer() {
+    let directory = TempDir::new().expect("directory");
+    let (owner, _) = TestJournal::open(directory.path()).expect("writer");
+    fs::remove_file(directory.path().join(LOCK_FILE)).expect("remove marker");
+    let error = TestJournal::open(directory.path()).expect_err("second writer");
+    let JournalError::Locked { process, .. } = &error else {
+        panic!("unexpected error: {error}");
+    };
+    if let Some(pid) = process {
+        assert_eq!(*pid, std::process::id());
+        assert!(error.to_string().contains(&format!("PID {pid}")));
+    }
+    drop(owner);
+    let (_, report) = TestJournal::open(directory.path()).expect("successor");
+    assert_eq!(report.term, OwnerTerm(2));
 }
 
 #[test]
@@ -156,7 +177,7 @@ fn given_an_inherited_descriptor_when_the_owner_exits_should_release_the_writer_
     drop(inherited);
     assert!(matches!(
         TestJournal::open(directory.path()),
-        Err(JournalError::Locked(_))
+        Err(JournalError::Locked { .. })
     ));
 }
 
@@ -815,10 +836,11 @@ fn given_newer_nonempty_records_when_reopening_an_older_checkpoint_should_refuse
         b"uncommitted newer records",
     )
     .expect("records");
-    assert!(matches!(
-        TestJournal::open(directory.path()),
-        Err(JournalError::MissingRecords(_))
-    ));
+    let error = TestJournal::open(directory.path()).expect_err("newer records");
+    assert!(
+        matches!(&error, JournalError::NewerRecords(path) if *path == records_path(directory.path(), 2))
+    );
+    assert!(error.to_string().contains("records.2"));
 }
 
 #[test]

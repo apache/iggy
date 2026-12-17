@@ -207,6 +207,8 @@ pub enum ExecutorRefusal {
     VolumeHeld,
     /// The executable bytes or identity differ from the plan.
     ExecutableChanged,
+    /// The launch configuration differs from the accepted plan.
+    ConfigurationChanged,
     /// The stopped or running slot lost its assigned disk.
     WrongDisk,
     /// The executable did not start.
@@ -256,6 +258,9 @@ pub enum SupervisorError {
     /// A destructive launch flag would erase the slot.
     #[error("the launch for {0} must not use --fresh or -f")]
     FreshStart(NodeSlot),
+    /// Voter retirement requires a one-off recovery command.
+    #[error("the launch for {0} must not use --lost-voter")]
+    LostVoter(NodeSlot),
     /// The selected disk could not be verified.
     #[error(transparent)]
     DiskIdentity(#[from] SelectionError),
@@ -381,7 +386,7 @@ pub enum SupervisorError {
 /// An executor action that failed, with whether its effect may have happened.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
-    /// The action was refused or failed before any effect.
+    /// A known failure, including a process that survived both stop signals.
     #[error("{kind}: {detail}")]
     Refused {
         /// What kind of refusal.
@@ -403,6 +408,9 @@ pub trait SlotExecutor: Send + Sync {
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError>;
     /// Every process that uses the data directory of `slot`, identified.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
+    /// Compare the local storage identity with the assigned slot and disk.
+    async fn verify_disk(&self, slot: NodeSlot, disk: DiskIncarnation)
+    -> Result<(), ExecutorError>;
     /// Check the selected executable and launch inputs before stopping a slot.
     async fn verify_launch(
         &self,
@@ -474,6 +482,13 @@ impl Supervisor {
                 .any(|arg| matches!(arg.as_str(), "-f" | "--fresh"))
             {
                 return Err(SupervisorError::FreshStart(launch.slot));
+            }
+            if launch
+                .arguments
+                .iter()
+                .any(|arg| arg == "--lost-voter" || arg.starts_with("--lost-voter="))
+            {
+                return Err(SupervisorError::LostVoter(launch.slot));
             }
             for path in [
                 &launch.executable,
@@ -1166,6 +1181,18 @@ impl SlotExecutor for LocalExecutor {
             .map_err(ExecutorError::from)
     }
 
+    async fn verify_disk(
+        &self,
+        slot: NodeSlot,
+        disk: DiskIncarnation,
+    ) -> Result<(), ExecutorError> {
+        let launch = self.supervisor.launch(slot)?.clone();
+        tokio::task::spawn_blocking(move || check_disk(&launch, disk))
+            .await
+            .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+            .map_err(ExecutorError::from)
+    }
+
     async fn verify_launch(
         &self,
         slot: NodeSlot,
@@ -1577,10 +1604,11 @@ impl From<SupervisorError> for ExecutorError {
             SupervisorError::ExecutableMismatch { .. } | SupervisorError::BuildIdentity { .. } => {
                 ExecutorRefusal::ExecutableChanged
             }
+            SupervisorError::ConfigurationChanged(_) => ExecutorRefusal::ConfigurationChanged,
             SupervisorError::Spawn { .. } => ExecutorRefusal::StartFailed,
             SupervisorError::Io { .. }
             | SupervisorError::NotAbsolute(_)
-            | SupervisorError::ConfigurationChanged(_)
+            | SupervisorError::LostVoter(_)
             | SupervisorError::FreshStart(_)
             | SupervisorError::UnknownSlot(_)
             | SupervisorError::OverlappingVolumes { .. }
