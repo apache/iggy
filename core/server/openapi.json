@@ -3,7 +3,7 @@
   "info": {
     "title": "Apache Iggy HTTP API",
     "version": "0.10.1-edge.4",
-    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: either an access token from a login or refresh route, or a raw personal access token. Names and numeric IDs are both accepted wherever a path takes a stream, topic, consumer group, user or consumer. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them access tokens work only on the node that issued them, and a node that is not the primary answers 503. The web UI routes under `/ui` are not described here.",
+    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name is all digits can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` are not described here.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -11,7 +11,7 @@
   },
   "servers": [
     {
-      "url": "http://localhost:3000",
+      "url": "http://127.0.0.1:3000",
       "description": "Default address in the shipped `config.toml`."
     }
   ],
@@ -23,11 +23,11 @@
   "tags": [
     {
       "name": "System",
-      "description": "Health, statistics, options, snapshots and metrics."
+      "description": "Health, statistics, options, snapshots, metrics and the metadata change feed."
     },
     {
       "name": "Cluster",
-      "description": "Cluster topology, membership, placement and geo peers."
+      "description": "Cluster topology, membership, placement, release activations and geo origin retirement."
     },
     {
       "name": "Clients",
@@ -51,7 +51,7 @@
     },
     {
       "name": "Partitions",
-      "description": "Adding and removing a topic's partitions."
+      "description": "Listing, adding and removing a topic's partitions."
     },
     {
       "name": "Segments",
@@ -102,14 +102,14 @@
         "tags": [
           "System"
         ],
-        "description": "Unauthenticated. Answers 200 once this node's metadata is ready to serve, and 503 until then. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
+        "description": "Unauthenticated. Answers 200 while this node's metadata is ready to serve, and 503 otherwise: while it starts or catches up after a restart, during a metadata view change or state transfer, and once it starts to leave on shutdown. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
         "security": [],
         "responses": {
           "200": {
             "description": "The node's metadata is ready. The response has no body."
           },
           "503": {
-            "description": "The node's metadata is not ready yet. The response has no body."
+            "description": "The node's metadata is not ready to serve: the node is starting or catching up, in a metadata view change or state transfer, or leaving. The response has no body."
           }
         }
       }
@@ -179,7 +179,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Every option key the scope accepts.",
+            "description": "Every option key of the scope, including read-only keys the server computes, which are flagged `read_only`. Internal keys are left out.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -205,9 +205,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
           }
@@ -221,7 +218,7 @@
         "tags": [
           "System"
         ],
-        "description": "Requires the `manage_servers` permission.",
+        "description": "Requires the `manage_servers` permission. `All` must be the only entry of `snapshot_types`, or the request answers 400. A node collects one snapshot at a time: a request while another is being collected answers 400 `snapshot_file_completion_failed` (id 9000).",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
@@ -294,10 +291,10 @@
         "tags": [
           "System"
         ],
-        "description": "Registered only when `http.metrics.enabled` is true, at the path set by `http.metrics.endpoint`. `/metrics` is the default in the shipped `config.toml`. Any authenticated user gets the aggregate series. Per-topic and disk series need the `read_servers` or `manage_servers` permission.",
+        "description": "Registered only when `http.metrics.enabled` is true, at the path set by `http.metrics.endpoint`. `/metrics` is the default in the shipped `config.toml`. Any authenticated user gets the aggregate series. Per-topic and disk series need the `read_servers` or `manage_servers` permission. Per-topic series and the per-partition lag series also need `http.metrics.topic_gauges` to be true.",
         "responses": {
           "200": {
-            "description": "Metrics in the Prometheus text exposition format.",
+            "description": "Metrics in the OpenMetrics text format, which ends with `# EOF`, served as `text/plain`.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -408,6 +405,9 @@
             "$ref": "#/components/parameters/Consistency"
           },
           {
+            "$ref": "#/components/parameters/IdPageOrder"
+          },
+          {
             "$ref": "#/components/parameters/PageDescending"
           },
           {
@@ -465,7 +465,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Admits a node absent from the static roster as a nonvoting learner. The server must authenticate its replica links, or the request answers 400. A bound node keeps its slot and replica endpoint. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Admits a node absent from the static roster as a nonvoting learner. The server must authenticate its replica links, or the request answers 400. A bound node keeps its slot and replica endpoint. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 admissions. When that history is full, a new one drops the oldest admission that has expired, or that was cancelled or completed and whose `expires_at` has passed, together with its `request_id`. A retry of a dropped request is then a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. If none can be dropped, the request answers 409. A server with clustering off answers 400. `expires_at` must be later than the time the request commits and at most 7 days after it, or the request answers 400. While another admission is pending, a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`. A taken slot, a cluster with no free slot, or a replica endpoint that a roster node or an admitted node holds answers 409.",
         "requestBody": {
           "required": true,
           "content": {
@@ -488,9 +488,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/ClusterConflict"
@@ -527,6 +524,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
+          },
+          {
+            "$ref": "#/components/parameters/IdPageOrder"
+          },
+          {
+            "$ref": "#/components/parameters/AscendingOnly"
           },
           {
             "$ref": "#/components/parameters/PageLimit"
@@ -582,6 +585,12 @@
             "$ref": "#/components/parameters/Consistency"
           },
           {
+            "$ref": "#/components/parameters/IdPageOrder"
+          },
+          {
+            "$ref": "#/components/parameters/AscendingOnly"
+          },
+          {
             "$ref": "#/components/parameters/PageLimit"
           },
           {
@@ -635,6 +644,12 @@
             "$ref": "#/components/parameters/Consistency"
           },
           {
+            "$ref": "#/components/parameters/IdPageOrder"
+          },
+          {
+            "$ref": "#/components/parameters/AscendingOnly"
+          },
+          {
             "$ref": "#/components/parameters/PageLimit"
           },
           {
@@ -679,7 +694,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). Any other operation is refused. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). The ID of a move, a metadata voter change or an unknown operation answers 404. While a release activation runs, cancelling any other operation answers 409. A retry with the same `request_id` and operation returns the first result. For an admission, evacuation, redistribution, replacement or maintenance window the retry is matched whatever its `expected_revision`; for a release activation `expected_revision` must match too. The same `request_id` with other fields answers 409, and so does a new request whose `expected_revision` is stale.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OperationId"
@@ -742,7 +757,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving one partition's group to another ordered set of as many nodes. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving one partition's group to another ordered set of as many nodes. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 partition moves. When that history is full, a new one drops the oldest move that has ended and that no running placement is waiting on, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An unknown stream, topic or partition answers 404, and a partition with a pending delete answers 400 `lifecycle_busy`. `target_nodes` must hold as many nodes as the partition has now, each once, or the request answers 400, and so does a `primary_node` outside it. A target equal to the current nodes, a partition that is already moving, and a target node with no recorded disk or that a placement operation is draining answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -800,7 +815,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404. A node with no recorded disk, a node already under another evacuation, redistribution, replacement or maintenance window, and a node that a running move brings in answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -858,7 +873,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. `node_ids` must be in strictly ascending order with no repeats, or the request answers 400. A node that is not a member answers 404. A node with no recorded disk or in a retired static slot, and a node already under another placement operation, answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -916,7 +931,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A `spare_node_id` equal to `node_id` answers 400. A node that is not a member answers 404. A spare that stores a copy or sits in a retired static slot, a node with no recorded disk, and a node already under another placement operation answer 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -974,7 +989,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404, and a node already under another placement operation or that a running move brings in answers 409. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1032,7 +1047,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest confirmed change, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change or a release activation runs.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1055,9 +1070,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/ClusterConflict"
@@ -1090,7 +1102,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, a new one drops the oldest confirmed change, except the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, or a release activation runs, a new request answers 409 `cluster_operation_active`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1113,9 +1125,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/ClusterConflict"
@@ -1148,7 +1157,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. It can be cancelled with `POST /cluster/operations/{operation_id}/cancel` until the metadata primary authorises the dispatch of its group barriers. Reuse the same request on uncertain retries. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. It can be cancelled with `POST /cluster/operations/{operation_id}/cancel` until the metadata primary authorises the dispatch of its group barriers. Reuse the same request on uncertain retries. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. `target_level` must be `source_level` + 1 and at most the highest level this build supports, or the request answers 400. A `source_level` other than the current level answers 409, and so does a request while another cluster operation runs. A pending stream, topic or partition delete answers 400 `lifecycle_busy`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1171,9 +1180,6 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/ClusterConflict"
@@ -1206,7 +1212,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Retires the geo peer `origin`, a datacenter that never returns. This cluster then follows nothing of it again: its shadow topics serve what they hold until their retention removes it, and a client may delete them. A datacenter that comes back needs another origin name.",
+        "description": "Requires root or the global `manage_servers` permission. Retires the geo peer `origin`, a datacenter that never returns. This cluster then follows nothing of it again: its shadow topics serve what they hold until their retention removes it, and a client may delete them. A datacenter that comes back needs another origin name. Any valid origin name is retired, even one this cluster never followed, and a retired name can never be followed again. Retiring an origin that is already retired answers 204 and changes nothing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/GeoOrigin"
@@ -1234,7 +1240,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -1255,7 +1261,7 @@
         "tags": [
           "Clients"
         ],
-        "description": "Requires the `read_servers` or `manage_servers` permission.",
+        "description": "Requires the `read_servers` or `manage_servers` permission. Only this node's TCP, QUIC and WebSocket connections are listed: HTTP callers hold no connection and never appear. A shard that does not answer within 3 seconds is left out, and the answer is still 200.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
@@ -1263,7 +1269,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Every connected client across all shards.",
+            "description": "This node's connected clients from every shard that answered.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -1308,7 +1314,7 @@
         "tags": [
           "Clients"
         ],
-        "description": "Requires the `read_servers` or `manage_servers` permission.",
+        "description": "Requires the `read_servers` or `manage_servers` permission. A client on a shard that does not answer within 3 seconds answers 404, and so does any HTTP caller.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClientId"
@@ -1364,7 +1370,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. Wrong credentials and an inactive user are answered with 400. With external authentication enabled, an unknown username is checked with the external service: a refusal is 400, and a failed check is 503. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary.",
+        "description": "Unauthenticated. Wrong credentials, an inactive user and a user holding options this build cannot read are answered with 400. With external authentication enabled, an unknown username is checked with the external service. A refusal is 400, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service, or a request refused before the call, is 400. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary. A node that has not loaded any user yet also answers 503. The route is never forwarded: it answers from the node that receives it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1423,7 +1429,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked and stays valid until it expires. Tokens from trusted external issuers cannot be refreshed.",
+        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or, for a token exchanged from a personal access token, that token is deleted. The new token expires no later than such a personal access token. A token issued by a node that this node has not caught up with answers 503 until it does. Tokens from trusted external issuers cannot be refreshed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1482,10 +1488,10 @@
         "tags": [
           "Users"
         ],
-        "description": "Ends the server-side session for the presented credential. The bearer token itself is not revoked and stays valid until it expires.",
+        "description": "Ends the server-side session for the presented credential. The bearer token itself is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, and presenting it again opens a new session. Logout ends only the session on the node that serves it.",
         "responses": {
           "204": {
-            "description": "The session was ended.",
+            "description": "The server tried to end the session. The teardown is best effort: if it fails the answer is still 204, and the session lasts until the server expires it.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -1520,7 +1526,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Requires the `read_users` or `manage_users` permission. Without `limit` or `cursor`, the answer is every one of the users as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400.",
+        "description": "Requires the `read_users` or `manage_users` permission. Without `limit` or `cursor`, the answer is every one of the users as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400. Without `limit` or `cursor` the list is read page by page, so it is not one consistent read: a change made during it can be missed or included. A user holding a critical option this build cannot read is left out of the list.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
@@ -1599,7 +1605,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Requires the `manage_users` permission.",
+        "description": "Requires the `manage_users` permission. An option key sent at the top level instead of inside `options` answers 400 naming that key. A permission grant on a stream or topic that does not exist answers 404. A taken username answers 400. A username made only of digits that fit a u32 is read as a numeric ID in `/users/{user_id}`, so it cannot be addressed by name. `GET /users/me` always reads the caller, so a user named `me` is read by ID. `/users/login`, `/users/logout` and `/users/refresh-token` are their own routes, so users with those names are read, changed and deleted by numeric ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1672,7 +1678,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Reading your own user (by `me`, your ID or your username) needs no permission. Reading another user requires `read_users` or `manage_users`.",
+        "description": "Reading your own user (by `me`, your ID or your username) needs no permission. Reading another user requires `read_users` or `manage_users`. Reading a user that does not exist without `read_users` or `manage_users` answers 403, not 404. Address users named `login`, `logout` or `refresh-token` by numeric ID. By name, the request reaches the login, logout or token refresh route and answers 405.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserIdOrMe"
@@ -1715,6 +1721,16 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "500": {
+            "description": "The user carries a critical option this server build cannot read: `unsupported_critical_option` (id 4107).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "502": {
             "$ref": "#/components/responses/BadGateway"
           },
@@ -1732,7 +1748,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Changes the username, the status, or both. Requires the `manage_users` permission. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413.",
+        "description": "Changes the username, the status, or both. Requires the `manage_users` permission. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. Renaming root as another user, or deactivating root, answers 400 `cannot_modify_root_user`. A taken username answers 400 `user_already_exists`. Changing a user from `active` to `inactive` ends its sessions and permanently deletes all its personal access tokens. Reactivating the user does not restore them, so the user needs new tokens. Address users named `login`, `logout` or `refresh-token` by numeric ID. By name, the request reaches the login, logout or token refresh route and answers 405.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -1795,7 +1811,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Requires the `manage_users` permission.",
+        "description": "Requires the `manage_users` permission. Deleting root answers 400 `cannot_delete_user`. Deleting a user deletes its personal access tokens and ends its sessions. Address users named `login`, `logout` or `refresh-token` by numeric ID. By name, `DELETE /users/logout` ends the caller's own session and answers 204 without deleting anyone, and the other two names answer 405.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -1847,7 +1863,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Changing your own password needs no permission; changing another user's needs `manage_users`. A wrong current password is answered with 400, and an unknown user with 404.",
+        "description": "Changing your own password needs no permission; changing another user's needs `manage_users`. A wrong current password is answered with 400, and an unknown user with 404. A `manage_users` caller must still send the target's current password. A change ends all of the user's sessions and access tokens, the caller's own included. Personal access tokens keep working.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -1918,7 +1934,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Requires the `manage_users` permission.",
+        "description": "Requires the `manage_users` permission. Root's permissions cannot be changed: 400 `cannot_change_permissions`. A grant on a stream or topic that does not exist answers 404.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -2065,9 +2081,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
@@ -2130,9 +2143,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
           "502": {
             "$ref": "#/components/responses/BadGateway"
           },
@@ -2150,7 +2160,7 @@
         "tags": [
           "Personal access tokens"
         ],
-        "description": "Creates a token for the caller.",
+        "description": "Creates a token for the caller. A name the caller already uses answers 400, and so does an expiry that overflows or that would end the token no later than its creation. A caller who already holds `[personal_access_token] max_tokens_per_user` tokens (100 by default) gets 400. One whose tokens being created would reach that cap gets 503 until they finish.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2185,12 +2195,6 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/SessionConflict"
@@ -2246,9 +2250,6 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -2333,9 +2334,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
           "502": {
             "$ref": "#/components/responses/BadGateway"
           },
@@ -2346,7 +2344,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Lists only the streams that the caller can read: `read_streams` or `manage_streams`, or `read_stream` or `manage_stream` on the stream. Without `limit` or `cursor`, the answer is every one of the streams as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
+        "description": "Lists only the streams that the caller can read: `read_streams` or `manage_streams`, or `read_stream` or `manage_stream` on the stream. Without `limit` or `cursor`, the answer is every one of the streams as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400. A stream holding a critical option this build cannot read is left out of the list."
       },
       "post": {
         "operationId": "create_stream",
@@ -2392,11 +2390,8 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2417,7 +2412,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` permission."
+        "description": "Requires the global `manage_streams` permission. A name starting with `__shadow_` is kept for shadow streams and answers 400 `invalid_stream_name`. When all 1,048,576 stream IDs are taken, shadow streams included, a create answers 400 `too_many_streams`."
       }
     },
     "/streams/{stream_id}": {
@@ -2537,7 +2532,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2552,7 +2547,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413."
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. A new name starting with `__shadow_` answers 400 `invalid_stream_name`. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of anything in the stream is pending, consumer group deletes included, the update answers 400 `lifecycle_busy`."
       },
       "delete": {
         "operationId": "delete_stream",
@@ -2567,7 +2562,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The stream was deleted.",
+            "description": "The delete is committed. A stream without partitions is removed at once. A stream with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it answer 400 `lifecycle_busy`.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -2590,7 +2585,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -2602,7 +2597,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires `manage_streams`, or `manage_stream` on the stream."
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A shadow stream answers 400 `shadow_stream_read_only` until its origin is retired. While a delete of the stream, or of a topic or partitions in it, is pending, another delete answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics": {
@@ -2673,9 +2668,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
@@ -2689,7 +2681,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Lists only the topics that the caller can read, with the permissions of `GET /streams/{stream_id}/topics/{topic_id}`. A caller with no grant that reads a topic of the stream gets an empty list. Without `limit` or `cursor`, the answer is every one of the topics as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
+        "description": "Lists only the topics that the caller can read, with the permissions of `GET /streams/{stream_id}/topics/{topic_id}`. A caller with no grant that reads a topic of the stream gets an empty list. Without `limit` or `cursor`, the answer is every one of the topics as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400. An unknown stream answers 200 with an empty list. A caller whose global permissions read every topic gets 404 instead for a request with `cursor` when the stream no longer exists, and for a read without `limit` or `cursor` when the stream is deleted during the read."
       },
       "post": {
         "operationId": "create_topic",
@@ -2744,7 +2736,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2765,7 +2757,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, or `manage_stream` or `manage_topics` on the stream."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, or `manage_stream` or `manage_topics` on the stream. A shadow stream answers 400 `shadow_stream_read_only`. While a delete of the stream is pending, the create answers 400 `lifecycle_busy`. The topic gets the lowest free ID in the stream, so the ID of a deleted topic can be reused. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}": {
@@ -2840,7 +2832,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic: the global `read_streams`, `manage_streams`, `read_topics` or `manage_topics` permission, `read_stream`, `manage_stream`, `read_topics` or `manage_topics` on the stream, or `read_topic` or `manage_topic` on the topic."
+        "description": "Requires a permission that reads the topic: the global `read_streams`, `manage_streams`, `read_topics` or `manage_topics` permission, `read_stream`, `manage_stream`, `read_topics` or `manage_topics` on the stream, or `read_topic` or `manage_topic` on the topic. Query keys other than `consistency` are ignored."
       },
       "put": {
         "operationId": "update_topic",
@@ -2891,7 +2883,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -2906,7 +2898,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the update answers 400 `lifecycle_busy`."
       },
       "delete": {
         "operationId": "delete_topic",
@@ -2924,7 +2916,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The topic was deleted.",
+            "description": "The delete is committed. A topic without partitions is removed at once. A topic with partitions is removed once each of them has applied the delete. Until then it is still listed, and other changes to it answer 400 `lifecycle_busy`.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -2947,7 +2939,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -2959,7 +2951,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Deleting a topic also deletes its partitions, consumer groups and stored offsets, and removes every permission granted on it. A topic in a shadow stream answers 400 `shadow_stream_read_only` until the origin is retired. While a delete of the stream, the topic or its partitions is pending, another delete answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions": {
@@ -3087,7 +3079,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -3108,7 +3100,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`. The topic's consumer groups are rebalanced to include the new partitions. The reply waits until this node has built the new partitions it stores, at most 30 seconds from the start of the request."
       },
       "delete": {
         "operationId": "delete_partitions",
@@ -3138,7 +3130,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The partitions were removed.",
+            "description": "The delete is committed. The partitions are removed once each of them has applied it. Until then they are still listed, and other changes to the topic answer 400 `lifecycle_busy`.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -3161,7 +3153,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -3173,7 +3165,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count. Consumer groups are rebalanced off the removed partitions, and the offsets stored on them are deleted. While a delete of the stream, the topic, its partitions or one of its consumer groups is pending, the request answers 400 `lifecycle_busy`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}": {
@@ -3197,7 +3189,7 @@
             "name": "segments_count",
             "in": "query",
             "required": true,
-            "description": "Number of the oldest sealed segments to delete.",
+            "description": "Number of the oldest sealed segments to delete. 0 deletes nothing.",
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -3419,7 +3411,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-groups/{group_id}": {
@@ -3487,7 +3479,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. Query keys other than `consistency` are ignored."
       },
       "delete": {
         "operationId": "delete_cg",
@@ -3508,7 +3500,7 @@
         ],
         "responses": {
           "204": {
-            "description": "The consumer group was deleted.",
+            "description": "The delete is committed. The group is removed once each partition of the topic has applied it, and its stored offsets are removed after that.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -3531,7 +3523,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "$ref": "#/components/responses/CatalogConflict"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -3543,7 +3535,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Deleting a group drops its members and its stored offsets on every partition."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-offsets": {
@@ -3565,7 +3557,7 @@
             "name": "consumer_id",
             "in": "query",
             "required": false,
-            "description": "Consumer or group ID or name. Defaults to 1.",
+            "description": "Consumer or group ID or name. Defaults to 1. A `consumer` name is keyed by a 32-bit hash of the name, so it shares its stored offset with the numeric ID equal to that hash.",
             "schema": {
               "$ref": "#/components/schemas/Identifier"
             }
@@ -3652,7 +3644,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Waits for the partition's quorum commit before answering. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header. Offset stores queue behind other sends and offset stores of the same credential to the same partition.",
+        "description": "Requires the `poll_messages` permission for the topic. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Waits for the partition's quorum commit before answering. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated` does not wait for stable storage, and `persisted` does. The option defaults to `replicated`, but a geo topic always runs `persisted`, whatever its create named. The reply carries no `Iggy-Durability` header. Offset stores queue behind other sends and offset stores of the same credential to the same partition, and a store still queued after 10 seconds answers 503. A `consumer` name is keyed by a 32-bit hash of the name, so it shares its stored offset with the numeric ID equal to that hash. An `external_group` store answers 404 unless the topic has a consumer group with that ID or name.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3729,7 +3721,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Answers 404 when no offset has been stored for the consumer. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
+        "description": "Requires the `poll_messages` permission for the topic. On a `geo_link` topic, a group whose name starts with `__link_` is a link group, and a link group also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Answers 404 when no offset has been stored for the consumer, or when the `external_group` names no consumer group of the topic. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated` does not wait for stable storage, and `persisted` does. The option defaults to `replicated`, but a geo topic always runs `persisted`, whatever its create named. The reply carries no `Iggy-Durability` header.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3928,7 +3920,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice. Sends and offset stores of one credential to one partition run one at a time, and a write still queued after 10 seconds answers 503. An `ack=none` send keeps its place until its commit reply arrives, so it adds no throughput on one partition. Spread writes over partitions to send faster.",
+        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice. Sends and offset stores of one credential to one partition run one at a time, and a write still queued after 10 seconds answers 503. An `ack=none` send keeps its place until its commit reply arrives, so it adds no throughput on one partition. Spread writes over partitions to send faster. A send to a shadow stream, which mirrors another cluster's stream, is refused with 400 `shadow_stream_read_only`. A send to a topic with no partitions answers 400.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4043,7 +4035,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4155,11 +4147,11 @@
       },
       "post": {
         "operationId": "poll_messages_committing",
-        "summary": "Poll messages and store the offset, waiting for them to arrive",
+        "summary": "Poll messages, waiting for them to arrive, and optionally store the offset",
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll to the partition primary refuses a JSON reply above 64 MiB with 502. The primary may already have stored the offset by then, so the next poll can skip messages this caller never received. Keep `max_bytes` and message sizes well below that limit when the poll may be forwarded.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll to the partition primary refuses a JSON reply above 64 MiB with 502. The primary may already have stored the offset by then, so the next poll can skip messages this caller never received. Keep `max_bytes` and message sizes well below that limit when the poll may be forwarded.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4276,7 +4268,7 @@
         "tags": [
           "System"
         ],
-        "description": "Requires the `manage_servers` permission, whatever groups are asked for. Pages through the log of metadata changes, or through the current state of the selected groups when `from=current`, so a client can follow changes without listing resources again. Exactly one of `from` and `after` is required. Unknown, repeated or malformed query keys are refused with 400, including `consistency`.",
+        "description": "Requires the `manage_servers` permission, whatever groups are asked for. Pages through the log of metadata changes, or through the current state of the selected groups when `from=current`, so a client can follow changes without listing resources again. Exactly one of `from` and `after` is required. Unknown, repeated or malformed query keys are refused with 400, including `consistency`. `since` above `until` is refused with 400. `since`, `until` and `limit` must be plain decimals with no sign or leading zeros. The permission is checked before the query, so a caller without it gets 403 whatever the query.",
         "parameters": [
           {
             "name": "from",
@@ -4343,7 +4335,7 @@
             "description": "Only changes at or after this time, in microseconds. Not with `latest` or `current`.",
             "schema": {
               "type": "integer",
-              "format": "int64",
+              "format": "uint64",
               "minimum": 0
             }
           },
@@ -4354,7 +4346,7 @@
             "description": "Only changes at or before this time, in microseconds. Not with `latest` or `current`.",
             "schema": {
               "type": "integer",
-              "format": "int64",
+              "format": "uint64",
               "minimum": 0
             }
           },
@@ -4362,7 +4354,7 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "Page size.",
+            "description": "Most records one page holds. A page also ends after 1 MiB of records, unless its first record alone is larger, or after 65,536 examined entries. A filtered page can therefore hold no records and still set `has_more`, so keep reading while `has_more` is true.",
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -4448,7 +4440,7 @@
         "name": "user_id",
         "in": "path",
         "required": true,
-        "description": "User ID or username.",
+        "description": "User ID or username. Users named `login`, `logout` or `refresh-token` must be given by numeric ID.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4457,7 +4449,7 @@
         "name": "user_id",
         "in": "path",
         "required": true,
-        "description": "User ID or username, or `me` for the caller. A user named `me` can still be read by ID.",
+        "description": "User ID or username, or `me` for the caller. A user named `me` can still be read by ID. Users named `login`, `logout` or `refresh-token` must be given by numeric ID.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4466,7 +4458,7 @@
         "name": "consumer_id",
         "in": "path",
         "required": true,
-        "description": "Consumer ID or name. Its kind comes from the `consumer_kind` query parameter.",
+        "description": "Consumer ID or name. Its kind comes from the `consumer_kind` query parameter. A `consumer` name is keyed by a 32-bit hash of the name, so it shares its stored offset with the numeric ID equal to that hash.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4487,7 +4479,7 @@
         "name": "client_id",
         "in": "path",
         "required": true,
-        "description": "Client ID as listed by `GET /clients`.",
+        "description": "Client ID as listed by `GET /clients`: the low 32 bits of the internal ID. Two clients on different shards can share it, and then the first one found is returned.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -4499,11 +4491,11 @@
         "name": "name",
         "in": "path",
         "required": true,
-        "description": "Name of the personal access token, 3 to 30 bytes.",
+        "description": "Name of the personal access token, 1 to 255 bytes. A token created over HTTP has a name of 3 to 30 bytes, but one created over the binary protocol can have any name of 1 to 255 bytes.",
         "schema": {
           "type": "string",
-          "minLength": 3,
-          "maxLength": 30
+          "minLength": 1,
+          "maxLength": 255
         }
       },
       "OptionsScope": {
@@ -4524,7 +4516,7 @@
         "name": "consistency",
         "in": "query",
         "required": false,
-        "description": "`serializable` reads from this node's local state, which may lag the primary. It first waits for the writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
+        "description": "`serializable` reads from this node's local state, which may lag the primary. A serializable read first waits for the metadata writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. Message polls, consumer offset reads and `/snapshot` are the exception and do not wait, so right after the same user creates a topic they can answer 404 until this node applies it. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
         "schema": {
           "type": "string",
           "enum": [
@@ -4579,6 +4571,32 @@
           "default": false
         }
       },
+      "IdPageOrder": {
+        "name": "order",
+        "in": "query",
+        "required": false,
+        "description": "Only `id` is accepted: these items are ordered by numeric ID. Any other value answers 400.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "id"
+          ],
+          "default": "id"
+        }
+      },
+      "AscendingOnly": {
+        "name": "descending",
+        "in": "query",
+        "required": false,
+        "description": "Only `false` is accepted: the groups are listed in ascending order. `true` answers 400.",
+        "schema": {
+          "type": "boolean",
+          "enum": [
+            false
+          ],
+          "default": false
+        }
+      },
       "PageName": {
         "name": "name",
         "in": "query",
@@ -4606,7 +4624,7 @@
         "description": "Numeric ID of the cluster operation.",
         "schema": {
           "type": "integer",
-          "format": "int64",
+          "format": "uint64",
           "minimum": 0
         }
       },
@@ -4626,7 +4644,7 @@
         "name": "consumer_id",
         "in": "query",
         "required": false,
-        "description": "Consumer ID or name. Defaults to 1.",
+        "description": "Consumer ID or name. Defaults to 1. A `consumer` name is keyed by a 32-bit hash of the name, so it shares its stored offset with the numeric ID equal to that hash.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4664,7 +4682,12 @@
             "timestamp",
             "first",
             "last",
-            "next"
+            "next",
+            "o",
+            "t",
+            "f",
+            "l",
+            "n"
           ],
           "default": "offset"
         }
@@ -4676,7 +4699,7 @@
         "description": "Offset, or timestamp in microseconds, for the `offset` and `timestamp` kinds. Defaults to 0.",
         "schema": {
           "type": "integer",
-          "format": "int64",
+          "format": "uint64",
           "minimum": 0,
           "default": 0
         }
@@ -4685,12 +4708,23 @@
         "name": "context",
         "in": "query",
         "required": false,
-        "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":2,\"metadata_op\":3}`. The poll is refused with 400 if the partition was recreated or changed owner since, and with 503 if this node has not yet seen that context.",
+        "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":0,\"metadata_op\":3}`. An HTTP poll is never a consumer group poll, so `owner_generation` must be 0. The poll is refused with 400 if the partition was recreated since or `owner_generation` is not 0, and with 503 if this node has not yet seen that context.",
         "schema": {
           "type": "string",
           "contentMediaType": "application/json",
           "contentSchema": {
-            "$ref": "#/components/schemas/PartitionContext"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PartitionContext"
+              },
+              {
+                "properties": {
+                  "owner_generation": {
+                    "const": 0
+                  }
+                }
+              }
+            ]
           }
         }
       },
@@ -4750,7 +4784,7 @@
         "name": "request_timeout_us",
         "in": "query",
         "required": false,
-        "description": "Server-side budget for the whole request, in microseconds, from 1 to 630000000. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000.",
+        "description": "Server-side budget for the whole request, a relay to the partition primary included, in microseconds, from 1 to 630000000. The server shortens the wait so that the reply fits in the budget. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000. On a relayed `GET`, the budget ends once the primary starts its reply. The node then streams the body and cuts it only when no data arrives for 35 seconds, so a client timeout set to this budget can lose a successful reply.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -4773,12 +4807,12 @@
         "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`.",
         "schema": {
           "type": "integer",
-          "format": "int64",
+          "format": "uint64",
           "minimum": 0
         }
       },
       "IggyDurabilityCommitted": {
-        "description": "Durability the commit achieved under the topic's `durability` option. `replicated`, the default, means a quorum committed the batch without waiting for stable storage, so a power loss of that quorum, or of the only node of a single-node server, can lose it. `persisted` means the quorum's copies are on stable storage.",
+        "description": "Durability the commit achieved under the topic's `durability` option. `replicated`, the default except on a geo topic, which always runs `persisted`, means a quorum committed the batch without waiting for stable storage, so a power loss of that quorum, or of the only node of a single-node server, can lose it. `persisted` means the quorum's copies are on stable storage.",
         "schema": {
           "type": "string",
           "enum": [
@@ -4831,7 +4865,7 @@
         }
       },
       "BadRequest": {
-        "description": "The request was rejected: an invalid identifier, a failed validation, or a business error such as a duplicate name. A path or query string that cannot be parsed, or malformed JSON, is answered with a plain text body instead. A typed user header the server cannot decode is answered with 400 JSON.",
+        "description": "The request was rejected: an invalid identifier, a failed validation, or a business error such as a duplicate name. A path or query string that cannot be parsed, or malformed JSON, is answered with a plain text body instead, with three exceptions that answer JSON with code `invalid_command`: a body of `PUT /streams/{stream_id}`, `PUT /streams/{stream_id}/topics/{topic_id}` or `PUT /users/{user_id}` that cannot be read, an unknown, repeated or malformed paging key of a list route, and a wait key of a deferred poll that cannot be parsed. A typed user header the server cannot decode is answered with 400 JSON.",
         "content": {
           "application/json": {
             "schema": {
@@ -4885,6 +4919,16 @@
           }
         }
       },
+      "CatalogConflict": {
+        "description": "The server session ID minted for this credential is owned by another user, which retrying will not fix. Or a release activation is running, which holds stream, topic and partition changes, consumer group deletes and geo origin retirement: `cluster_operation_active` (id 15002). Retry that one once the activation ends.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
       "PayloadTooLarge": {
         "description": "The body is larger than `http.max_request_size`, 2 MB by default. The limit counts the JSON body, so base64 payloads reach it at about 1.5 MB of raw bytes. The body is JSON with code `payload_too_large` on message and offset routes and when the node was forwarding the request, and plain text otherwise. The connection is closed on HTTP/1.",
         "content": {
@@ -4921,7 +4965,7 @@
         }
       },
       "TooManyRequests": {
-        "description": "Too many requests in flight. A credential can have 32 sends and offset stores awaiting their reply, and 32 requests relayed to a partition primary. Wait for them to finish, then retry. An `ack=none` send keeps its slot after the 202 until its commit reply arrives or 10 seconds pass.",
+        "description": "Too many requests of one credential in flight. Three separate limits of 32 requests apply to each credential. Sends, offset stores and offset deletes awaiting their reply answer `too_many_in_flight_writes`. An `ack=none` send keeps its slot after the 202 until its commit reply arrives or 10 seconds pass. On a partition primary, deferred polls relayed to it answer `deferred_poll_capacity_exceeded`, and other requests relayed to it answer `too_many_relayed_requests`, so waiting deferred polls do not hold up relayed writes. Wait for requests in flight to finish, then retry after `Retry-After`.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -4961,7 +5005,7 @@
         }
       },
       "GatewayTimeout": {
-        "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit.",
+        "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit. A relayed `GET` of messages or an offset streams its body once the primary starts a successful reply, and the node cuts it only when no data arrives for 35 seconds. Such a body can arrive after these limits.",
         "content": {
           "application/json": {
             "schema": {
@@ -4971,7 +5015,7 @@
         }
       },
       "ClusterConflict": {
-        "description": "The cluster refused the change, for example because the membership `revision` changed since `expected_revision`, the same `request_id` came with other fields, another operation is active, or the operation already finished. Read the membership or operation again before deciding to retry. A session ID owned by another user also answers 409.",
+        "description": "The cluster refused the change, for example because the membership `revision` changed since `expected_revision`, the same `request_id` came with another action, or with another `expected_revision` for a release activation or its cancellation, another operation is active, or the operation already finished. Read the membership or operation again before deciding to retry. A session ID owned by another user also answers 409.",
         "content": {
           "application/json": {
             "schema": {
@@ -4991,7 +5035,7 @@
         }
       },
       "ClusterMutation": {
-        "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
+        "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set, while the server keeps that request. When its history is full, the server drops a finished operation together with its `request_id`. A retry of a dropped request is then a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404.",
         "headers": {
           "Iggy-View": {
             "$ref": "#/components/headers/IggyView"
@@ -5032,11 +5076,11 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 255,
-        "description": "A numeric ID or a name, 1 to 255 bytes long. A value that parses as an unsigned 32-bit integer is used as a numeric ID. Anything else is used as a name, so a resource whose name is all digits can only be addressed by its ID."
+        "description": "A numeric ID or a name, 1 to 255 bytes long. A value that parses as an unsigned 32-bit integer is used as a numeric ID. Anything else is used as a name, so a resource whose name parses as an unsigned 32-bit integer, such as `42`, `007` or `+42`, can only be addressed by its ID."
       },
       "ErrorResponse": {
         "type": "object",
-        "description": "Error body returned by every route.",
+        "description": "Error body of the errors the server raises itself. Axum's own 400, 413, 415 and 422 rejections are plain text.",
         "properties": {
           "id": {
             "type": "integer",
@@ -5070,7 +5114,7 @@
       },
       "Timestamp": {
         "type": "integer",
-        "format": "int64",
+        "format": "uint64",
         "minimum": 0,
         "description": "Microseconds since the Unix epoch."
       },
@@ -5096,7 +5140,7 @@
         "properties": {
           "value": {
             "type": "string",
-            "description": "Value as text: base64 for `raw`, `0x` and the hexadecimal IEEE 754 bits for floats, otherwise the same form a create request takes."
+            "description": "Value as text: the string itself for `string`, `true` or `false` for `bool`, base-10 text for integers, standard padded base64 for `raw`, and `0x` followed by the IEEE 754 bits in fixed-width lowercase hex for floats."
           },
           "kind": {
             "$ref": "#/components/schemas/HeaderKind"
@@ -5144,7 +5188,7 @@
           },
           "secret": {
             "type": "boolean",
-            "description": "Never returned in plain text."
+            "description": "Write-only: accepted on create and never returned."
           },
           "read_only": {
             "type": "boolean",
@@ -5202,7 +5246,7 @@
           },
           "expiry": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Expiry time in seconds since the Unix epoch."
           }
@@ -5216,11 +5260,17 @@
         "type": "object",
         "properties": {
           "username": {
-            "type": "string"
+            "type": "string",
+            "description": "Username, 3 to 50 bytes. Any other length answers 400, the same as a wrong password.",
+            "minLength": 1,
+            "maxLength": 50
           },
           "password": {
             "type": "string",
-            "format": "password"
+            "format": "password",
+            "description": "Password, 3 to 100 bytes. Any other length answers 400, the same as a wrong password.",
+            "minLength": 1,
+            "maxLength": 100
           },
           "version": {
             "type": [
@@ -5247,7 +5297,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "A current, unexpired access token issued by this server."
+            "description": "A current, unexpired access token issued by this server. An empty token, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
           }
         },
         "required": [
@@ -5260,7 +5310,7 @@
           "token": {
             "type": "string",
             "format": "password",
-            "description": "Raw personal access token."
+            "description": "Raw personal access token. The access token expires no later than the personal access token and stops working once that token is deleted. In a cluster, a token created through another node is refused with 401 until this node has applied it."
           }
         },
         "required": [
@@ -5307,8 +5357,8 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique token name, 3 to 30 bytes.",
-            "minLength": 3,
+            "description": "Token name, 3 to 30 bytes, unique among the caller's tokens.",
+            "minLength": 1,
             "maxLength": 30
           },
           "expiry": {
@@ -5395,9 +5445,9 @@
               "object",
               "null"
             ],
-            "description": "Per-topic permissions keyed by numeric topic ID. Omit or send null for none.",
+            "description": "Per-topic permissions keyed by numeric topic ID. Omit or send null for none. Keys are decimal without leading zeros and at most 4294967295.",
             "propertyNames": {
-              "pattern": "^[0-9]+$"
+              "pattern": "^(0|[1-9][0-9]{0,9})$"
             },
             "additionalProperties": {
               "$ref": "#/components/schemas/TopicPermissions"
@@ -5448,9 +5498,9 @@
               "object",
               "null"
             ],
-            "description": "Per-stream permissions keyed by numeric stream ID. Omit or send null for none.",
+            "description": "Per-stream permissions keyed by numeric stream ID. Omit or send null for none. Keys are decimal without leading zeros and at most 4294967295.",
             "propertyNames": {
-              "pattern": "^[0-9]+$"
+              "pattern": "^(0|[1-9][0-9]{0,9})$"
             },
             "additionalProperties": {
               "$ref": "#/components/schemas/StreamPermissions"
@@ -5546,14 +5596,14 @@
           "username": {
             "type": "string",
             "description": "Unique username, 3 to 50 bytes.",
-            "minLength": 3,
+            "minLength": 1,
             "maxLength": 50
           },
           "password": {
             "type": "string",
             "format": "password",
             "description": "Password, 3 to 100 bytes.",
-            "minLength": 3,
+            "minLength": 1,
             "maxLength": 100
           },
           "status": {
@@ -5572,11 +5622,12 @@
           },
           "options": {
             "type": "object",
-            "description": "Options keyed by name. `GET /options/user` lists the keys, their kinds and which can be set at create. Unknown and repeated keys are rejected.",
+            "description": "Options keyed by name. Users have no option that can be set here yet, so only `{}` is accepted.",
             "additionalProperties": {
               "$ref": "#/components/schemas/OptionInput"
             },
-            "default": {}
+            "default": {},
+            "maxProperties": 0
           }
         },
         "required": [
@@ -5587,14 +5638,16 @@
       },
       "UpdateUser": {
         "type": "object",
-        "description": "User options to change, as one flat object. Send only the keys to change. `null` keeps the current value. A body that changes nothing is refused with 400.",
+        "description": "User options to change, as one flat object. Send only the keys to change. `null` keeps the current value. A body with no keys or only `null` values is refused with 400. A body that repeats the current values answers 204.",
         "properties": {
           "username": {
             "type": [
               "string",
               "null"
             ],
-            "description": "New username, 3 to 50 bytes."
+            "description": "New username, 3 to 50 bytes.",
+            "minLength": 1,
+            "maxLength": 50
           },
           "status": {
             "oneOf": [
@@ -5605,6 +5658,14 @@
                 "type": "null"
               }
             ]
+          },
+          "reset": {
+            "type": "array",
+            "description": "Accepted for symmetry with `UpdateTopic`, but no key of this resource can be reset, so naming any key answers 400.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 0
           }
         },
         "additionalProperties": false,
@@ -5617,14 +5678,14 @@
             "type": "string",
             "format": "password",
             "description": "Current password, 3 to 100 bytes.",
-            "minLength": 3,
+            "minLength": 1,
             "maxLength": 100
           },
           "new_password": {
             "type": "string",
             "format": "password",
             "description": "New password, 3 to 100 bytes.",
-            "minLength": 3,
+            "minLength": 1,
             "maxLength": 100
           }
         },
@@ -5670,7 +5731,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "topics_count": {
@@ -5717,7 +5778,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "topics_count": {
@@ -5756,9 +5817,12 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique stream name, 1 to 255 bytes.",
+            "description": "Unique stream name, 1 to 255 bytes. A name that starts with `__shadow_` is reserved and refused with 400 `invalid_stream_name`.",
             "minLength": 1,
-            "maxLength": 255
+            "maxLength": 255,
+            "not": {
+              "pattern": "^__shadow_"
+            }
           },
           "options": {
             "type": "object",
@@ -5775,14 +5839,28 @@
       },
       "UpdateStream": {
         "type": "object",
-        "description": "Stream options to change, as one flat object. Send only the keys to change. `null` keeps the current value. A body that changes nothing is refused with 400.",
+        "description": "Stream options to change, as one flat object. Send only the keys to change. `null` keeps the current value. A body with no keys or only `null` values is refused with 400. A body that repeats the current values answers 204. A shadow stream cannot be updated: 400 `shadow_stream_read_only`.",
         "properties": {
           "name": {
             "type": [
               "string",
               "null"
             ],
-            "description": "New stream name, up to 255 bytes."
+            "description": "New stream name, 1 to 255 bytes, unique. A name that starts with `__shadow_` is reserved and refused with 400 `invalid_stream_name`.",
+            "minLength": 1,
+            "maxLength": 255,
+            "not": {
+              "type": "string",
+              "pattern": "^__shadow_"
+            }
+          },
+          "reset": {
+            "type": "array",
+            "description": "Accepted for symmetry with `UpdateTopic`, but no key of this resource can be reset, so naming any key answers 400.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 0
           }
         },
         "additionalProperties": false,
@@ -5808,7 +5886,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "partitions_count": {
@@ -5855,7 +5933,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "partitions_count": {
@@ -5909,7 +5987,7 @@
           },
           "current_offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "size": {
@@ -5917,7 +5995,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "context": {
@@ -5984,168 +6062,84 @@
         "required": [
           "name",
           "partitions_count"
-        ]
+        ],
+        "description": "Refused with 400 in a shadow stream, past `[metadata] partitions_max` partitions in the cluster, with a `replication_factor` above the node count, or with a `max_topic_size` below the segment size."
       },
       "UpdateTopic": {
         "type": "object",
-        "description": "Topic options to change, as one flat object. `GET /options/topic` lists every key and whether an update can set it; the keys here are the updatable ones. Send only the keys to change. `null` keeps the current value. A body that changes nothing is refused with 400.",
+        "description": "Topic options to change, as one flat object. `GET /options/topic` lists every key and whether an update can set it; the keys here are the updatable ones. Send only the keys to change. `null` keeps the current value. A body with no keys, only `null` values or only zero sentinels such as `\"message_expiry\": 0` is refused with 400. A body that repeats the current values answers 204. On a geo topic, only `geo_mode`, `local_retention_age`, `local_retention_size`, `read_cache_size`, `read_ahead` and the geo durations can change, and any other key is refused with 400 `option_not_updatable`. A topic in a shadow stream cannot be updated. `0` for `message_expiry`, `max_topic_size`, `local_retention_age` or `local_retention_size` leaves the value unchanged; use `reset` to return to the default.",
         "properties": {
           "name": {
             "type": [
               "string",
               "null"
             ],
-            "description": "New topic name, up to 255 bytes."
+            "description": "New topic name, 1 to 255 bytes, unique in the stream. A geo topic cannot be renamed.",
+            "minLength": 1,
+            "maxLength": 255
           },
           "message_expiry": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Message expiry in microseconds, or a humantime string such as `7 days`."
+            "description": "Message expiry in microseconds, or a humantime string such as `7 days`.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "max_topic_size": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size."
+            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "tiered_storage": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "`true` turns tiered storage on. An update never turns it off, so `false` is refused with 400. Needs an object store on every node of the cluster."
+            "description": "`true` or `\"true\"` turns tiered storage on. An update never turns it off, so `false` is refused with 400. Needs an object store on every node of the cluster.",
+            "enum": [
+              true,
+              "true",
+              null
+            ]
           },
           "local_retention_age": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "How long a tiered topic, or a geo topic in `geo` or `geo_tiered`, keeps a segment on local disk once it is uploaded, in microseconds or a humantime string such as `6h`, or `never`. A value above a finite `message_expiry` is refused. No effect without `tiered_storage` on a normal topic."
+            "description": "How long a tiered topic, or a geo topic in `geo` or `geo_tiered`, keeps a segment on local disk once it is uploaded, in microseconds or a humantime string such as `6h`, or `never_expire`. A value above a finite `message_expiry` is refused. No effect without `tiered_storage` on a normal topic.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "local_retention_size": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Topic-wide cap on the uploaded segments kept on local disk, split across all partitions, in bytes or a byte-size string such as `10 GiB`, or `unlimited`. A value above a finite `max_topic_size` is refused. No effect without `tiered_storage` on a normal topic."
+            "description": "Topic-wide cap on the uploaded segments kept on local disk, split across all partitions, in bytes or a byte-size string such as `10 GiB`, or `unlimited`. A value above a finite `max_topic_size` is refused. No effect without `tiered_storage` on a normal topic.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "geo_mode": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: switches between `geo` and `geo_tiered`. Any other switch is refused."
+            "description": "Geo topics only: switches between `geo` and `geo_tiered`. Any other switch is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "fresh_upload_interval": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: the longest time a send waits for the upload of its fresh object to start, up to 10 s."
+            "description": "Geo topics only: the longest time a send waits for the upload of its fresh object to start, up to 10 s.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "consumer_offset_upload_interval": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: the shortest time between two uploads of the positions that consumer group offset stores wait for, up to 1 s. `0` or `disabled` answers such a store at its local commit."
+            "description": "Geo topics only: the shortest time between two uploads of the positions that consumer group offset stores wait for, up to 1 s. `0` or `disabled` answers such a store at its local commit.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "positions_publish_interval": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: how often a node uploads the changed positions of its consumer groups, longer than zero."
+            "description": "Geo topics only: how often a node uploads the changed positions of its consumer groups, longer than zero.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "tombstone_grace": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: how long the tombstone and objects of the deleted topic stay in the object store, longer than zero."
+            "description": "Geo topics only: how long the tombstone and objects of the deleted topic stay in the object store, longer than zero.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "positions_resume_timeout": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: how long, after a node starts, group polls wait for the positions of the geo peers."
+            "description": "Geo topics only: how long, after a node starts, group polls wait for the positions of the geo peers.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "long_term_rewrite_max_interval": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Geo topics only: the longest wait between two rewrites of a partition's committed messages into long-term segments, at least 1 s."
+            "description": "Geo topics only: the longest wait between two rewrites of a partition's committed messages into long-term segments, at least 1 s.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "read_cache_size": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing. Any other value is at least 512 KiB, or the request is refused with 400."
+            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing. Any other value is at least 512 KiB, or the request is refused with 400.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "read_ahead": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/OptionInput"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off. Any other value is at least 128 KiB. When the topic sets both options and `read_cache_size` is not 0, `read_ahead` is at most one eighth of it. Either breach is refused with 400."
+            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off. Any other value is at least 128 KiB. When the topic sets both options and `read_cache_size` is not 0, `read_ahead` is at most one eighth of it. Either breach is refused with 400.",
+            "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "reset": {
             "type": "array",
@@ -6165,6 +6159,23 @@
         "additionalProperties": false,
         "minProperties": 1
       },
+      "OptionValueUpdate": {
+        "description": "A new option value: an unsigned integer, or text in the form a config file uses. `null` keeps the current value.",
+        "oneOf": [
+          {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          {
+            "type": "string",
+            "description": "The same form a config file uses, such as `7 days` or `1 GiB`, or a decimal integer."
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "CreatePartitions": {
         "type": "object",
         "properties": {
@@ -6178,7 +6189,8 @@
         },
         "required": [
           "partitions_count"
-        ]
+        ],
+        "description": "Refused with 400 in a shadow stream, or when the cluster would pass `[metadata] partitions_max` partitions."
       },
       "ConsumerGroup": {
         "type": "object",
@@ -6294,7 +6306,8 @@
         },
         "required": [
           "name"
-        ]
+        ],
+        "description": "A topic holds at most 1048576 consumer groups, and one more is refused with 400 `too_many_consumer_groups`. On a `geo_link` topic, a name that starts with `__link_` names a link group."
       },
       "ConsumerId": {
         "oneOf": [
@@ -6321,7 +6334,7 @@
           },
           "current_offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Current offset of the partition."
           },
@@ -6358,7 +6371,7 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "Offset to store. For a `consumer`, an offset above the partition's current offset, or any offset on an empty partition, is refused with 400 `invalid_offset`. An `external_group` may store any value. A new consumer is refused with 400 `too_many_consumer_offsets` once the partition holds `[partition] consumer_offsets_max` offsets, 4096 by default."
+            "description": "Offset to store. For a `consumer`, an offset above the partition's current offset, or any offset on an empty partition, is refused with 400 `invalid_offset`. An `external_group` may store any value. A new consumer or external group is refused with 400 `too_many_consumer_offsets` once the partition holds `[partition] consumer_offsets_max` offsets of that kind, 4096 by default. Consumers and external groups each have their own limit, and offsets that stores and auto-commit polls in progress are about to write count towards it."
           },
           "context": {
             "oneOf": [
@@ -6405,7 +6418,7 @@
           },
           "run_time": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Process run time in microseconds."
           },
@@ -6447,7 +6460,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "clients_count": {
@@ -6489,7 +6502,7 @@
           },
           "cache_metrics": {
             "type": "object",
-            "description": "Cache metrics keyed by `<stream_id>-<topic_id>-<partition_id>`.",
+            "description": "Cache metrics keyed by `<stream_id>-<topic_id>-<partition_id>`. Always empty in this release.",
             "additionalProperties": {
               "$ref": "#/components/schemas/CacheMetrics"
             }
@@ -6508,13 +6521,13 @@
           },
           "open_files_count": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "File descriptors the server process holds open, 0 when unknown. Can be up to 10 seconds old."
           },
           "open_files_limit": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Soft limit on open file descriptors, 0 when unknown."
           }
@@ -6557,12 +6570,12 @@
         "properties": {
           "hits": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "misses": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "hit_ratio": {
@@ -6605,7 +6618,7 @@
                 "All"
               ]
             },
-            "description": "What to include in the archive."
+            "description": "What to include in the archive. `All` covers every type except `Test`. A section that cannot be collected is left out of the archive. The archive describes the node that receives the request."
           }
         },
         "required": [
@@ -6667,7 +6680,8 @@
               "unreachable",
               "maintenance",
               "unknown"
-            ]
+            ],
+            "description": "This server reports `healthy` for every node, even one that is down. It is not a health check: read `GET /cluster/members` for what the answering node observed of each node."
           }
         },
         "required": [
@@ -6839,17 +6853,18 @@
           "value": {
             "type": "string",
             "contentEncoding": "base64",
-            "description": "Base64 bytes, at most 255 before encoding. For `partition_id`, the partition ID as 4 little-endian bytes. For `messages_key`, the key. May be empty only for `balanced`."
+            "description": "Base64 bytes, at most 255 before encoding. For `partition_id`, the partition ID as 4 little-endian bytes: fewer bytes are refused with 400, and bytes after the fourth are ignored. For `balanced`, the value is ignored. For `messages_key`, the key. May be empty only for `balanced`."
           }
         },
         "required": [
           "kind",
           "value"
-        ]
+        ],
+        "description": "A value that breaks these rules is refused with 400. A send to a topic without partitions is refused with 400."
       },
       "HeaderField": {
         "type": "object",
-        "description": "A typed header key or value.",
+        "description": "A typed header key or value. In a send, `value` decodes to 1 to 255 bytes, and a numeric or `bool` kind to exactly its width: 1 byte for `bool`, `int8` and `uint8`, 2 for 16-bit, 4 for 32-bit and `float32`, 8 for 64-bit and `float64`, 16 for 128-bit. Otherwise the send is refused with 400. `string` bytes are not checked as UTF-8.",
         "properties": {
           "kind": {
             "type": "string",
@@ -6925,7 +6940,7 @@
               },
               {
                 "type": "string",
-                "description": "Decimal 128-bit ID, or 32 hex digits with optional dashes (UUID form)."
+                "description": "Decimal 128-bit ID, or 32 hex digits with optional dashes (UUID form). A string that parses as decimal is read as decimal, so `00000000000000000000000000000010` is 10, not 16. Send a UUID with its dashes, or with at least one letter, to have it read as hex."
               }
             ],
             "description": "Message ID. When `id` is absent or 0, the server assigns a random UUID, so consumers read that ID rather than 0. A nonzero ID is kept as sent."
@@ -6952,16 +6967,17 @@
                 "type": "null"
               }
             ],
-            "description": "Optional user headers. In the array form, each key and value is 1 to 255 bytes, or the request is refused with 400, and the encoded headers of one message are at most 100000 bytes, or the request is refused with 422 and a plain-text body. A base64 string is stored as raw bytes without either check. Only the request body limit, `http.max_request_size` (2 MB by default), bounds it."
+            "description": "Optional user headers. In the array form, each key and value is 1 to 255 bytes, and a numeric or `bool` kind exactly its width, or the request is refused with 400, and the encoded headers of one message are at most 100000 bytes, or the request is refused with 422 and a plain-text body. A base64 string is stored as raw bytes without either check. Only the request body limit, `http.max_request_size` (2 MB by default), bounds it."
           }
         },
         "required": [
           "payload"
-        ]
+        ],
+        "description": "Other members are ignored. A header key that repeats keeps its last value. An unknown header `kind` is refused with 422. The server sets the origin timestamp when it reads the request."
       },
       "SendMessages": {
         "type": "object",
-        "description": "Only `partitioning`, `messages` and `context` are accepted. Other fields are rejected.",
+        "description": "Only `partitioning`, `messages` and `context` are accepted. Other fields are rejected. A body that does not match this shape is refused with 422 and a plain-text body. An empty `messages` array is refused with 400.",
         "properties": {
           "partitioning": {
             "$ref": "#/components/schemas/Partitioning"
@@ -7029,7 +7045,7 @@
           },
           "base_offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Offset of the first message of the batch in the partition."
           }
@@ -7051,12 +7067,12 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "Partition the messages came from. An empty batch may carry a sentinel value instead.",
+            "description": "Partition the messages came from.",
             "maximum": 4294967295
           },
           "current_offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Current offset of the partition."
           },
@@ -7119,20 +7135,20 @@
           },
           "offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "timestamp": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Server timestamp in microseconds."
           },
           "origin_timestamp": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "Client timestamp in microseconds."
+            "description": "Producer timestamp in microseconds. For a message sent over HTTP, the server sets it when it reads the request."
           },
           "user_headers_length": {
             "type": "integer",
@@ -7148,7 +7164,7 @@
           },
           "reserved": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           }
         },
@@ -7191,33 +7207,34 @@
           },
           {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+            "format": "uint64",
+            "minimum": 0
           },
           {
             "type": "string",
-            "description": "The same form a config file uses, such as `7 days` or `1 GiB`. A 64-bit value above 2^53 - 1 is sent as a decimal string."
+            "description": "The same form a config file uses, such as `7 days` or `1 GiB`. A client that cannot send a 64-bit integer exactly, such as JavaScript, can send a larger value as a decimal string."
           }
         ],
         "description": "One option value: a boolean, a non-negative integer, or a string."
       },
       "PartitionContext": {
         "type": "object",
-        "description": "Partition history a request is fenced with. Send back the context from an earlier reply so the server refuses the request if the partition was recreated or changed owner since.",
+        "description": "Partition history a request is fenced with. Send back the context from an earlier reply so the server refuses the request if the partition was recreated or changed owner since. If `metadata_op` is ahead of the serving node, the request waits and may be refused with 503 and Retry-After; retry it. A poll whose context names an earlier incarnation of the partition is refused with 400 `history_unavailable`.",
         "properties": {
           "incarnation": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "owner_generation": {
             "type": "integer",
-            "format": "int64",
-            "minimum": 0
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The consumer group owner the request was made under. Only consumer group ownership sets it: it is 0 for a single consumer, and so for every HTTP poll, where any other value answers 400."
           },
           "metadata_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           }
         },
@@ -7244,7 +7261,7 @@
           "external_group"
         ],
         "default": "consumer",
-        "description": "The kinds whose offsets can be stored or deleted. `consumer_group` is refused with 400."
+        "description": "The kinds whose offsets can be stored or deleted. `consumer_group` is refused with 400. An `external_group` offset belongs to an Iggy consumer group of the topic, so `consumer_id` must name an existing group, or the store or delete answers 404."
       },
       "PollConsumerKind": {
         "type": "string",
@@ -7284,17 +7301,17 @@
           },
           "oldest_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "retained_since": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "head_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "next": {
@@ -7302,7 +7319,7 @@
               "string",
               "null"
             ],
-            "description": "Cursor to pass as `after` for the next page. On `behind` it repeats the request's cursor. It is null on `expired` and `reset`."
+            "description": "Cursor to pass as `after` for the next page. On `behind` it repeats the request's `after` cursor, or the position held in its `current_after` token, and is null when the request had neither. It is null on `expired` and `reset`."
           },
           "has_more": {
             "type": "boolean"
@@ -7343,11 +7360,11 @@
       },
       "MetadataChangeRecord": {
         "type": "object",
-        "description": "One change. The fields of the change itself sit alongside these, and depend on `kind`. A kind this server cannot render carries its raw body as base64 in `body`.",
+        "description": "One change. The fields of the change itself sit alongside these, and depend on `kind`. A kind this server cannot render carries its raw body as base64 in `body`, and its `group` and `kind` are the numeric codes as decimal text, for example `\"9\"`.",
         "properties": {
           "op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "ordinal": {
@@ -7362,7 +7379,7 @@
           },
           "timestamp": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Microseconds since the Unix epoch."
           },
@@ -7411,7 +7428,10 @@
       },
       "ClusterRequestId": {
         "$ref": "#/components/schemas/Hex128",
-        "description": "Identity of one membership change, kept across its retries, reconnects and logins. A retry with it returns the operation the first attempt started. Never all zeros."
+        "description": "Identity of one membership change, kept across its retries, reconnects and logins. A retry with it returns the operation the first attempt started while the server keeps the request. Once the server drops a finished operation from its full history, a retry is a new request: with its original `expected_revision` it answers 409, and `GET /cluster/operations/requests/{request_id}` answers 404. All zeros answers 422 in a request body and 400 as the `request_id` path parameter.",
+        "not": {
+          "pattern": "^0{32}$"
+        }
       },
       "StorageIncarnation": {
         "$ref": "#/components/schemas/Hex128",
@@ -7426,7 +7446,7 @@
       },
       "Microseconds": {
         "type": "integer",
-        "format": "int64",
+        "format": "uint64",
         "minimum": 0,
         "description": "A duration in microseconds."
       },
@@ -7441,7 +7461,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "`cluster.name` of the answering node."
+            "description": "`cluster.name` of the answering node, or `single-node` when clustering is off or the roster is empty."
           },
           "geo_origin": {
             "oneOf": [
@@ -7480,11 +7500,13 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 255,
-            "description": "Node name."
+            "description": "Node name, 1 to 255 bytes."
           },
           "ip": {
             "type": "string",
-            "description": "The replica plane host, a literal IP address or a DNS name."
+            "description": "The replica plane host, a literal IP address or a DNS name, 1 to 255 bytes.",
+            "minLength": 1,
+            "maxLength": 255
           },
           "tcp": {
             "type": "integer",
@@ -7559,7 +7581,7 @@
           },
           "configuration_epoch": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Configuration epoch of the metadata group as the observer knows it."
           },
@@ -7698,7 +7720,7 @@
           },
           "revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The membership revision. A membership change names it as its `expected_revision`."
           },
@@ -7709,7 +7731,7 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "int64",
+                "format": "uint64",
                 "minimum": 0
               },
               {
@@ -7747,7 +7769,7 @@
                 "properties": {
                   "start_offset": {
                     "type": "integer",
-                    "format": "int64",
+                    "format": "uint64",
                     "minimum": 0,
                     "description": "Starting offset of the unreadable segment."
                   }
@@ -7798,13 +7820,13 @@
           },
           "operation_id": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The move's operation ID, 0 before it starts."
           },
           "target_epoch": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Configuration epoch that the move installs, 0 before it starts."
           },
@@ -7828,21 +7850,21 @@
           },
           "cut_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The last op of the source, 0 before the cut commits."
+            "description": "The last op of the source, 0 before the cut commits and once the move completed or was abandoned."
           },
           "confirm_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The first op of the target, 0 before it is confirmed."
+            "description": "The first op of the target, 0 before it is confirmed and once the move completed or was abandoned."
           },
           "witnesses_needed": {
             "type": "integer",
             "format": "int32",
             "minimum": 0,
-            "description": "Target witnesses the next step needs.",
+            "description": "Number of nodes in the target configuration, 0 before the move starts.",
             "maximum": 255
           },
           "witnesses_present": {
@@ -7864,7 +7886,7 @@
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "Source-only nodes that released their copy."
+            "description": "Source-only nodes that released their copy, or that a placement waived because they leave the cluster."
           },
           "store_blocker": {
             "$ref": "#/components/schemas/ClusterStoreBlocker",
@@ -7891,7 +7913,7 @@
         "properties": {
           "barrier_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Group barrier op, 0 until a barrier is recorded."
           },
@@ -7913,11 +7935,11 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0,
-            "description": "Packed stream, topic and partition key of the group."
+            "description": "Packed stream, topic and partition key of the group, or 9223372036854775808 for the metadata group in a release activation."
           },
           "created_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Metadata creation revision of the partition. It changes when a partition ID is reused."
           },
@@ -7930,7 +7952,7 @@
           },
           "commit": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Commit op of the partition group on the primary."
           },
@@ -7942,7 +7964,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "The metadata primary found no copy newer than its stale cutoff, so no member is listed as in sync until the primary reports again."
+            "description": "The metadata primary found no copy newer than its stale cutoff, or the observer holds no report for the group, so no member is listed as in sync until the primary reports again."
           },
           "movement": {
             "oneOf": [
@@ -8011,7 +8033,7 @@
               },
               "decided_op": {
                 "type": "integer",
-                "format": "int64",
+                "format": "uint64",
                 "minimum": 0,
                 "description": "The metadata op that completed the removal."
               }
@@ -8048,7 +8070,7 @@
               },
               "revision": {
                 "type": "integer",
-                "format": "int64",
+                "format": "uint64",
                 "minimum": 0,
                 "description": "The membership revision the verdict read."
               }
@@ -8083,7 +8105,7 @@
           },
           "operation_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The metadata op of the record's last change."
           },
@@ -8099,13 +8121,13 @@
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "The metadata voters the operation waits for, empty when it waits for none."
+            "description": "The voter set the operation waits for the metadata group to reach, current voters included. Empty when it waits for none."
           },
           "groups_remaining": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "Groups that still hold a copy the operation must move."
+            "description": "Copies the operation still has to move. For an evacuation or a replacement, these are the groups with a copy on the leaving node. For a redistribution, they are the copies the receiving nodes still lack of their fair share. 0 for a maintenance window and once the operation ended."
           },
           "moves_in_flight": {
             "type": "integer",
@@ -8116,25 +8138,25 @@
           },
           "moves_started": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "All moves the operation started."
           },
           "moves_completed": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Started moves that completed."
           },
           "moves_abandoned": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Started moves that ended without completing, because their partition was deleted."
           },
           "last_progress_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The metadata op of the last step the operation took."
           },
@@ -8142,14 +8164,14 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "int64",
+                "format": "uint64",
                 "minimum": 0
               },
               {
                 "type": "null"
               }
             ],
-            "description": "The namespace of the group the blocker names."
+            "description": "The namespace of the group the blocker names. 9223372036854775808 names the metadata group."
           },
           "blocked_node": {
             "oneOf": [
@@ -8216,18 +8238,15 @@
           "phase": {
             "type": "string",
             "enum": [
-              "planned",
               "staging",
               "cut_committed",
-              "confirmed",
-              "completed",
-              "abandoned"
+              "confirmed"
             ],
             "description": "The step of the change."
           },
           "target_epoch": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Configuration epoch that the change installs."
           },
@@ -8258,13 +8277,13 @@
           },
           "cut_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The last op of the source, 0 before the cut commits."
           },
           "confirm_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The first op of the target, 0 before it is confirmed."
           }
@@ -8300,13 +8319,13 @@
           },
           "incarnation": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Incarnation of that group in the frozen inventory."
           },
           "configuration_epoch": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Configuration epoch captured for the group."
           },
@@ -8348,55 +8367,55 @@
           },
           "groups_total": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Groups in the frozen inventory."
           },
           "groups_crossed": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Groups for which every participant has crossed the barrier."
           },
           "used_entries": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Activation history entries already occupied."
           },
           "reserved_entries": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Entries set aside for outstanding activation work."
           },
           "remaining_entries": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "History entries available for more work."
           },
           "used_bytes": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Upper bound on the bytes occupied by activation history."
           },
           "reserved_bytes": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Upper bound on the bytes reserved for outstanding work."
           },
           "remaining_bytes": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Capacity in bytes left after used and reserved entries."
           },
           "blocker": {
             "$ref": "#/components/schemas/ClusterActivationBlocker",
-            "description": "Participant whose readiness or durable barrier crossing is outstanding. Absent when none is."
+            "description": "Participant whose readiness or durable barrier crossing is outstanding. Absent when none is, and before dispatch is authorised when a node other than the metadata primary serves the read."
           }
         },
         "required": [
@@ -8418,7 +8437,7 @@
         "properties": {
           "operation_id": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "ID of the operation."
           },
@@ -8451,17 +8470,17 @@
               "completed",
               "abandoned"
             ],
-            "description": "Where the operation stands at the time of the read. `pending` and `bound` apply to an admission, which never reports `in_progress`. A maintenance window stays `in_progress` until it is cancelled. Only a partition move reports `abandoned`."
+            "description": "Where the operation stands at the time of the read. `pending` applies to an admission waiting for its node, and to a release activation before the metadata primary authorises the dispatch of its group barriers, while it can still be cancelled. A release activation reports `in_progress` once dispatch is authorised, and can no longer be cancelled. `bound` applies only to an admission, which never reports `in_progress`. A maintenance window stays `in_progress` until it is cancelled. Only a partition move reports `abandoned`."
           },
           "revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The membership revision now."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
-            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, or the lowest node that joins or leaves the metadata voters."
+            "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, the lowest node that joins or leaves the metadata voters, or the first voter of the frozen metadata group of a release activation."
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -8473,7 +8492,7 @@
           },
           "updated_op": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The metadata op of the operation's last change."
           },
@@ -8501,7 +8520,7 @@
               "store_duty",
               "configuration_epoch_exhausted"
             ],
-            "description": "The first thing the operation waits for. `placement` names the group or node it concerns."
+            "description": "The first thing the operation waits for. An admission reports only `awaiting_joiner`, `expired` or `none`. Partition moves, metadata voter changes and release activations always report `none`; an activation names its wait in `activation.blocker`. A placement operation read from a node that is not the metadata primary reports only `awaiting_metadata_membership` or `none`. For a placement operation, `placement.blocked_group` and `placement.blocked_node` name the group or node the blocker concerns."
           },
           "observation": {
             "$ref": "#/components/schemas/ClusterObservation"
@@ -8560,19 +8579,19 @@
         "properties": {
           "operation_id": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "ID of the operation that the request started or names."
           },
           "revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "The membership revision after the change."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
-            "description": "The slot of the operation's node."
+            "description": "The node the operation names, as `ClusterOperation.node_id` gives it, except that a change of the metadata voters names its `primary_node`."
           },
           "existing": {
             "type": "boolean",
@@ -8596,9 +8615,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "requested_slot": {
             "oneOf": [
@@ -8613,7 +8632,12 @@
           },
           "endpoint": {
             "$ref": "#/components/schemas/ClusterNodeEndpoint",
-            "description": "Addresses of the joining node. The server requires a literal `ip` other than the unspecified address, and a nonzero `replica` port."
+            "description": "Addresses of the joining node. `ip` must be a literal IP address other than the unspecified one, or a DNS name whose last label is not numeric, with no port, and `replica` must be nonzero. Any other value answers 400.",
+            "properties": {
+              "replica": {
+                "minimum": 1
+              }
+            }
           },
           "rack": {
             "oneOf": [
@@ -8626,7 +8650,7 @@
                 "type": "null"
               }
             ],
-            "description": "Rack of the node, null or absent for no rack."
+            "description": "Rack of the node, 1 to 255 bytes, or null or absent for no rack."
           },
           "grant_verifier": {
             "type": "string",
@@ -8635,7 +8659,7 @@
           },
           "expires_at": {
             "$ref": "#/components/schemas/Timestamp",
-            "description": "After this time the grant binds no disk."
+            "description": "After this time the grant binds no disk. It must be later than the time the request commits and at most seven days after it, or the request answers 400."
           }
         },
         "required": [
@@ -8656,9 +8680,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           }
         },
         "required": [
@@ -8676,9 +8700,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "stream_id": {
             "type": "integer",
@@ -8708,7 +8732,8 @@
             },
             "description": "The nodes that store the partition once the move completes, in member order, as many as it has now. Each needs its disk recorded.",
             "minItems": 1,
-            "maxItems": 32
+            "maxItems": 32,
+            "uniqueItems": true
           },
           "primary_node": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8735,9 +8760,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8760,9 +8785,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "node_ids": {
             "type": "array",
@@ -8771,7 +8796,8 @@
             },
             "description": "The nodes that receive copies, at least one, in strictly ascending order.",
             "minItems": 1,
-            "maxItems": 32
+            "maxItems": 32,
+            "uniqueItems": true
           }
         },
         "required": [
@@ -8782,7 +8808,7 @@
       },
       "ReplaceClusterNode": {
         "type": "object",
-        "description": "Move every copy of a node to a spare node.",
+        "description": "Move every copy of a node to a spare node. When the node is a metadata voter and the spare is not, the spare becomes a voter before any copy moves.",
         "properties": {
           "request_id": {
             "$ref": "#/components/schemas/ClusterRequestId",
@@ -8790,9 +8816,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8800,7 +8826,7 @@
           },
           "spare_node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
-            "description": "A reserved slot whose new disk was admitted under its own identity and stores nothing yet. It takes each copy in the same member position, and must differ from `node_id`."
+            "description": "A cluster member with a recorded disk that stores no partition copy and is in no running move, usually a slot admitted with a new disk. It takes each copy in the same member position, and must differ from `node_id`."
           }
         },
         "required": [
@@ -8820,9 +8846,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "node_id": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8845,9 +8871,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "nodes": {
             "type": "array",
@@ -8856,7 +8882,8 @@
             },
             "description": "The learners that become voters, at least one and each once, in the order they take member slots after the current voters. Each needs its disk recorded.",
             "minItems": 1,
-            "maxItems": 32
+            "maxItems": 32,
+            "uniqueItems": true
           },
           "primary_node": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8880,9 +8907,9 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A new request with a stale revision answers 409. A retry of a request that already applied is matched without it."
           },
           "node": {
             "$ref": "#/components/schemas/ClusterNodeId",
@@ -8910,22 +8937,22 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
+            "description": "The `revision` of the membership read this request follows. A stale revision answers 409, on a retry too."
           },
           "source_level": {
             "type": "integer",
             "format": "int64",
-            "minimum": 0,
+            "minimum": 1,
             "description": "The release level the cluster is expected to be at now.",
             "maximum": 4294967295
           },
           "target_level": {
             "type": "integer",
             "format": "int64",
-            "minimum": 0,
-            "description": "The release level to publish once every group crosses its barrier.",
+            "minimum": 2,
+            "description": "The release level to publish once every group crosses its barrier: `source_level` + 1, and at most the highest level this build supports.",
             "maximum": 4294967295
           }
         },
