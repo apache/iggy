@@ -95,6 +95,13 @@ describe('UpdatePermissions', () => {
       assert.deepEqual(serialized, expected);
     });
 
+    it('serializes an update without permissions as none, with no length', () => {
+      const serialized = UPDATE_PERMISSIONS.serialize({ userId: 12345 });
+      const expected = Buffer.from([1, 4, 0x39, 0x30, 0, 0, 0]);
+
+      assert.deepEqual(serialized, expected);
+    });
+
   });
 
   it('uses the update permissions command code', () => {
