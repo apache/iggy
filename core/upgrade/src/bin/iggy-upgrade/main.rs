@@ -397,6 +397,7 @@ async fn roll(deployment: &Deployment, arguments: RollArguments) -> Result<ExitC
         cluster,
         executor,
         RollingPolicy::from(deployment.policy),
+        Supervision::ExclusiveLocal,
     );
     let _: PlanGeneration = controller.accept(plan, &assessed.assessment)?;
     finish_roll(deployment, &mut controller, false).await
@@ -545,14 +546,6 @@ fn stage(arguments: &StageArguments) -> Result<ExitCode, CommandError> {
 
 fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCode, CommandError> {
     let directory = coordinated_journal(deployment);
-    if arguments.check != (arguments.slot.is_some() && arguments.executable.is_some())
-        || arguments.slot.is_some() != arguments.executable.is_some()
-    {
-        return Err(RestartError::InvalidPlan(
-            "--check, --slot and --executable must be supplied together",
-        )
-        .into());
-    }
     if let (true, Some(slot), Some(executable)) =
         (arguments.check, arguments.slot, &arguments.executable)
     {
@@ -832,7 +825,7 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         Err(JournalError::Locked(directory)) => {
             let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
             let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
-            let marker = cancel_marker(plan.generation);
+            let marker = cancel_marker(plan);
             let temp = directory.join(format!("{marker}.{}", std::process::id()));
             let mut file = fs::File::create(&temp)?;
             writeln!(file, "{}", plan.generation.0)?;
@@ -869,6 +862,11 @@ fn controller(
         cluster,
         executor,
         RollingPolicy::from(deployment.policy),
+        if deployment.restart_policies_disabled {
+            Supervision::ExclusiveLocal
+        } else {
+            Supervision::External
+        },
     ))
 }
 
@@ -906,13 +904,17 @@ async fn assessed(
         target: selected.identity.key.clone(),
         profile: deployment.profile(modes),
     };
+    let matrix = compiled_matrix()?;
+    let identity = survey
+        .check_catalog(&matrix, &selected)
+        .and_then(|()| survey.check_target(&selected));
     let mut assessment = assess(
-        &compiled_matrix()?,
+        &matrix,
         &request,
         &deployment_observation(&survey),
         &control,
     )?;
-    if let Err(error) = survey.check_target(&selected) {
+    if let Err(error) = identity {
         assessment.blockers.push(Blocker {
             kind: BlockerKind::ArtifactDrift,
             owner: BlockerOwner::Operator,

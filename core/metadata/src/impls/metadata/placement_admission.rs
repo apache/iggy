@@ -525,7 +525,12 @@ where
                         | Operation::ShadowTopic
                 )
         })?;
-        if headers.iter().any(changes_membership) {
+        // An imported topic reserves partitions under ManageClusterResolved. Other
+        // cluster changes still block placement until the roster is committed.
+        if headers
+            .iter()
+            .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))
+        {
             return Err(IggyError::TransientNotAccepted);
         }
         Ok(headers)

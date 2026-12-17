@@ -28,7 +28,9 @@ use crate::stm::result::{ApplyReply, ManageClusterResult, ReportClusterTransitio
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::StreamsInner;
 use iggy_binary_protocol::primitives::cluster::WireMigrationPhase;
-use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_CONSUMER_GROUPS;
+use iggy_binary_protocol::requests::cluster::import_catalog::{
+    MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS,
+};
 use iggy_binary_protocol::requests::cluster::{
     MIGRATION_DIGEST_SIZE, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
     WireClusterAction, WireMigrationDecision,
@@ -131,6 +133,28 @@ impl FrozenGroup {
                 .participants
                 .iter()
                 .all(|member| slot_bit(member.slot).is_some_and(|bit| self.sealed_slots & bit != 0))
+    }
+
+    pub(crate) fn record_receipt(&mut self, receipt: SealReceipt) -> Result<bool, MigrationError> {
+        let bit = self
+            .participants
+            .iter()
+            .find(|member| (member.slot, member.disk) == (receipt.slot, receipt.disk))
+            .and_then(|member| slot_bit(member.slot))
+            .ok_or(MigrationError::ReceiptMismatch)?;
+        if receipt.seal.op == 0
+            || receipt.seal.checksum == 0
+            || self.seal.is_some_and(|seal| seal != receipt.seal)
+        {
+            return Err(MigrationError::ReceiptMismatch);
+        }
+        if self.sealed_slots & bit != 0 {
+            return Ok(false);
+        }
+        self.seal = Some(receipt.seal);
+        self.producer_slots &= !bit;
+        self.sealed_slots |= bit;
+        Ok(true)
     }
 
     fn is_valid(&self) -> bool {
@@ -663,24 +687,9 @@ impl MigrationState {
             .groups
             .get_mut(&receipt.group)
             .ok_or(MigrationError::ReceiptMismatch)?;
-        let bit = group
-            .participants
-            .iter()
-            .find(|member| (member.slot, member.disk) == (receipt.slot, receipt.disk))
-            .and_then(|member| slot_bit(member.slot))
-            .ok_or(MigrationError::ReceiptMismatch)?;
-        if receipt.seal.op == 0
-            || receipt.seal.checksum == 0
-            || group.seal.is_some_and(|seal| seal != receipt.seal)
-        {
-            return Err(MigrationError::ReceiptMismatch);
-        }
-        if group.sealed_slots & bit != 0 {
+        if !group.record_receipt(receipt)? {
             return Ok(());
         }
-        group.seal = Some(receipt.seal);
-        group.producer_slots &= !bit;
-        group.sealed_slots |= bit;
         if group.all_sealed() {
             export.sealed_groups += 1;
         }
@@ -1521,8 +1530,9 @@ impl ClusterState {
         let metadata = self.frozen_metadata(roster)?;
         let static_members = static_members(roster);
         let mut groups = BTreeMap::new();
-        for (_, stream) in &streams.items {
-            if stream.shadow.is_some()
+        for (installed, (id, stream)) in streams.items.iter().enumerate() {
+            if id.saturating_sub(installed) > MAX_IMPORT_SLOT_GAP
+                || stream.shadow.is_some()
                 || !matches!(
                     StreamEncryption::from(&stream.options),
                     StreamEncryption::Plaintext

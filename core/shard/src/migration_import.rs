@@ -146,7 +146,7 @@ where
         }
         match bus_timeout(&self.bus, MIGRATION_IMPORT_TIMEOUT, answer.recv()).await {
             Some(Ok(answered)) => answered,
-            Some(Err(_)) | None => MigrationImportReply::Rejected(IggyError::TransientNotAccepted),
+            Some(Err(_)) | None => MigrationImportReply::Rejected(IggyError::TransientNotCommitted),
         }
     }
 
@@ -383,7 +383,7 @@ where
             None => Ok(Some(reply)),
             Some(Ok(message)) if message.header().status == 0 => Ok(None),
             Some(Ok(message)) => Err(IggyError::from_code(message.header().status)),
-            Some(Err(_)) => Err(IggyError::TransientNotAccepted),
+            Some(Err(_)) => Err(IggyError::TransientNotCommitted),
         }
     }
 
@@ -422,12 +422,16 @@ where
                     Err(_) => break,
                 }
             };
-            let reply = match self.admit_import_request(request).await {
-                Ok(reply) => reply,
-                Err(error) if proposed.is_empty() => {
-                    return Started::Done(MigrationImportReply::Rejected(error));
+            let reply = if let Some(request) = request {
+                match self.admit_import_request(request).await {
+                    Ok(reply) => reply,
+                    Err(error) if proposed.is_empty() => {
+                        return Started::Done(MigrationImportReply::Rejected(error));
+                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
+            } else {
+                None
             };
             proposed.push(Proposed {
                 progress: proposed.len() as u64 + 1,
@@ -462,7 +466,7 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
         let status = match prepare.reply {
             Some(reply) => reply
                 .await
-                .map_or(IggyError::TransientNotAccepted.as_code(), |reply| {
+                .map_or(IggyError::TransientNotCommitted.as_code(), |reply| {
                     reply.header().status
                 }),
             None => 0,
@@ -483,5 +487,48 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
             appended: count,
         },
         (false, None) => MigrationImportReply::Rejected(IggyError::TransientNotAccepted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn given_a_lost_prepare_reply_when_importing_should_report_an_uncertain_commit() {
+        let (sender, reply) = consensus::oneshot_channel();
+        drop(sender);
+        let prepare = Proposed {
+            progress: 1,
+            count: 1,
+            reply: Some(reply),
+        };
+        assert_eq!(
+            committed(false, vec![prepare]).await,
+            MigrationImportReply::Rejected(IggyError::TransientNotCommitted)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_durable_retry_when_a_later_commit_is_uncertain_should_count_the_durable_prefix()
+     {
+        let (sender, reply) = consensus::oneshot_channel();
+        drop(sender);
+        let proposed = vec![
+            Proposed {
+                progress: 1,
+                count: 1,
+                reply: None,
+            },
+            Proposed {
+                progress: 2,
+                count: 1,
+                reply: Some(reply),
+            },
+        ];
+        assert_eq!(
+            committed(true, proposed).await,
+            MigrationImportReply::Installed { stored: 1 }
+        );
     }
 }

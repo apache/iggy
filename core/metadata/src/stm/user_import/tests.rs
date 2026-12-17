@@ -22,6 +22,7 @@ use iggy_binary_protocol::requests::cluster::{
 };
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{Command, WireEncode, WireName, WireOptions};
+use iggy_common::TopicCreateOptions;
 use server_common::iobuf::Owned;
 
 const ROOT_HASH: &str = "root-hash";
@@ -126,6 +127,25 @@ fn given_an_installed_step_when_sending_it_again_should_change_nothing() {
             .map(|user| user.password_hash.to_string())),
         Some("first-hash".to_owned())
     );
+}
+
+#[test]
+fn given_an_installed_user_when_retrying_with_options_should_refuse_the_step() {
+    let users = users();
+    let mut step = [imported(4, "auditor", "hash", UserStatus::Active, None)];
+    assert_eq!(import(&users, &step).code, 0);
+    step[0].user.options = TopicCreateOptions {
+        replication_factor: Some(3),
+        ..TopicCreateOptions::default()
+    }
+    .to_wire()
+    .unwrap();
+    let refused = import(&users, &step);
+    assert_eq!(
+        refused.code,
+        ApplyReply::err(ManageClusterResult::InvalidCommand).code
+    );
+    assert_eq!(refused.changes, Vec::new());
 }
 
 #[test]

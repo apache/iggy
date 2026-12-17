@@ -48,7 +48,7 @@ mod tests;
 const SEGMENT_VERIFY_INTERVAL: Duration = Duration::from_hours(24);
 
 /// The most segments one job of a verify pass checks.
-const SEGMENT_VERIFY_BATCH_MAX: usize = 64;
+pub const SEGMENT_VERIFY_BATCH_MAX: usize = 64;
 
 /// The most jobs in a row that ask for a segment the store answers with a
 /// transient error. The pass then goes on without it, and asks for it once

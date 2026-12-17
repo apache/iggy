@@ -377,3 +377,34 @@ async fn given_a_log_restored_from_the_wal_when_inspecting_should_verify_its_che
     );
     assert_eq!(fixture.files(), before);
 }
+
+#[compio::test]
+async fn given_a_split_hard_link_when_the_wal_relinks_the_private_log_should_inspect_that_copy() {
+    let fixture = Fixture::new();
+    let public = PathBuf::from(fixture.messages_path(ACTIVE_START));
+    let private = public.with_file_name("segment-1-6.log");
+    let length = fs::copy(&public, &private).unwrap();
+    fs::write(&public, []).unwrap();
+    let before = fixture.files();
+    let overlay = ReadOnlyStorage::new(Path::new(&fixture.directory)).unwrap();
+    overlay.remove_file(&public).await.unwrap();
+    overlay.hard_link(&private, &public).await.unwrap();
+    let inspection = inspect_segments(
+        &fixture.config,
+        IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+        &fixture.directory,
+        false,
+        Some(SegmentPosition {
+            start_offset: ACTIVE_START,
+            length,
+            next_offset: 10,
+            first_timestamp: FIXTURE_TIMESTAMP,
+        }),
+        SegmentFiles::Logs,
+        &overlay,
+    )
+    .await
+    .unwrap();
+    assert_eq!(inspection.next_offset, Some(10));
+    assert_eq!(fixture.files(), before);
+}

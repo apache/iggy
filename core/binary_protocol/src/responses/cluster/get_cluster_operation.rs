@@ -932,6 +932,10 @@ impl WireDecode for WireMigrationStatus {
             || status.groups_sealed > status.groups_total
             || status.groups_unsealed > status.groups_total
             || status.receipts_present > status.receipts_total
+            || status.decision.is_some_and(|record| record.op == 0)
+            || status
+                .blocker
+                .is_some_and(|participant| participant.disk == 0)
         {
             return Err(WireError::Validation(Cow::Borrowed(
                 "invalid migration status",
@@ -1438,6 +1442,18 @@ mod tests {
         );
         for length in 0..encoded.len() {
             assert!(ClusterOperationResponse::decode(&encoded[..length]).is_err());
+        }
+    }
+
+    #[test]
+    fn given_an_uncommitted_decision_or_unbound_blocker_when_decoding_should_reject_the_status() {
+        let status = export().migration.unwrap();
+        let mut uncommitted = status;
+        uncommitted.decision.as_mut().unwrap().op = 0;
+        let mut unbound = status;
+        unbound.blocker.as_mut().unwrap().disk = 0;
+        for invalid in [uncommitted, unbound] {
+            assert!(WireMigrationStatus::decode_from(&invalid.to_bytes()).is_err());
         }
     }
 

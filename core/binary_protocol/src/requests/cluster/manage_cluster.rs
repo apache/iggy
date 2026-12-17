@@ -280,16 +280,7 @@ impl WireClusterAction {
     /// Whether the action controls a migration export or import.
     #[must_use]
     pub const fn is_migration(&self) -> bool {
-        matches!(
-            self,
-            Self::BeginMigration { .. }
-                | Self::SealMigration { .. }
-                | Self::DecideMigration { .. }
-                | Self::BeginImport { .. }
-                | Self::PrepareImport { .. }
-                | Self::OpenImport { .. }
-                | Self::ImportCatalog(_)
-        )
+        self.kind().is_migration()
     }
 }
 

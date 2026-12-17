@@ -462,6 +462,7 @@ impl StopScan {
             .stop_report(namespace)
             .filter(|held| {
                 !held.stale
+                    && held.report.in_sync_nodes != 0
                     && held.report.view >= partition.view_floor()
                     && held.report.created_revision == partition.created_revision
                     && held.report.configuration_epoch == partition.configuration_epoch
@@ -470,6 +471,16 @@ impl StopScan {
                         .is_some_and(|cutoff| held.received_at >= cutoff)
             });
         if let Some(held) = progress {
+            let nodes = u8::try_from(self.key.static_roster.count_ones()).unwrap_or(u8::MAX);
+            if !members.is_power_of_two()
+                && partition.primary_node(held.report.view, nodes) == Some(node)
+            {
+                return Some(blocked(
+                    WireClusterBlocker::PrimaryDuties,
+                    Some(namespace),
+                    Some(node),
+                ));
+            }
             self.oldest = Some(
                 self.oldest
                     .map_or(held.received_at, |oldest| oldest.min(held.received_at)),

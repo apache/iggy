@@ -18,12 +18,12 @@
 use super::{
     COMMIT_WALK_OPS_MAX, CommitWalkStop, IggyMetadata, StreamsFrontend, build_prepare_message,
     resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
-    resolve_update_resource,
+    resolve_update_resource, validate_partitions_limit,
 };
 use crate::stm::cluster::AdmissionState;
 use crate::stm::import::{
-    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, imported_consensus_group_ceiling,
-    set_import_assignments,
+    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, import_topic_is_retry,
+    imported_consensus_group_ceiling, set_import_assignments,
 };
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::{StateMachine, partitions_per_prepare};
@@ -233,7 +233,24 @@ where
         let mut resolved = resolve_manage_cluster(request, roster);
         if let Some(partitions_count) =
             import_partitions_to_assign(&resolved, consensus.message_bus().max_message_size())?
+            && !self
+                .mux_stm
+                .streams()
+                .read(|state| import_topic_is_retry(state, &resolved))
         {
+            let limit = self.partitions_max.get();
+            if limit != 0 {
+                let committed =
+                    u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+                validate_partitions_limit(limit, partitions_count, committed)?;
+                let pending = self.pending_partitions()?;
+                validate_partitions_limit(
+                    limit,
+                    partitions_count,
+                    committed.saturating_add(pending),
+                )
+                .map_err(|_| IggyError::TransientNotAccepted)?;
+            }
             let partitions = self.assign_partitions(
                 consensus.view(),
                 partitions_count,

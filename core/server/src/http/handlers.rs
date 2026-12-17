@@ -1598,13 +1598,9 @@ fn resolve_http_poll(
         // collapsing it into the generic 404 body told an SDK "no such
         // stream/topic" for a request whose stream and topic both
         // resolved. TCP parity: the dispatch denies typed here.
-        Err(
-            error @ (IggyError::PartitionNotFound(..)
-            | IggyError::FeatureUnavailable
-            | IggyError::ClusterOperationActive
-            | IggyError::ClusterMigrated
-            | IggyError::ClusterImportClosed),
-        ) => Err(ReadError::Rejected(error)),
+        Err(error @ (IggyError::PartitionNotFound(..) | IggyError::FeatureUnavailable)) => {
+            Err(ReadError::Rejected(error))
+        }
         // The remaining resolver failures are STM lookups that came up
         // empty (unknown stream, topic, or consumer group), so they render
         // as the legacy 404 body.

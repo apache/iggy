@@ -261,9 +261,19 @@ enum ScannedKind {
     },
 }
 
+impl ScannedKind {
+    const fn allocated_bytes(&self) -> u64 {
+        match self {
+            Self::File { length, .. } => length.div_ceil(BLOCK_BYTES).saturating_mul(BLOCK_BYTES),
+            Self::Directory => BLOCK_BYTES,
+            Self::HardLink { .. } | Self::Symlink { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Copied {
-    path: String,
+struct Copied<P = String> {
+    path: P,
     digest: Digest,
 }
 
@@ -271,6 +281,8 @@ struct Copied {
 struct CopyPlan<I = Inventory> {
     inventory: I,
     directory: (u64, u64),
+    #[serde(default)]
+    temporary: PathBuf,
 }
 
 struct Paths {
@@ -327,17 +339,10 @@ pub fn stage(
         earlier.as_ref().unwrap_or(&BTreeMap::new()),
         parent,
     )?;
-    let mut copied = if let Some(earlier) = earlier {
+    let copied = if let Some(earlier) = earlier {
         earlier
     } else {
-        fs::create_dir(&paths.staging).map_err(allocation(&paths.staging))?;
-        write_record(
-            &paths.plan,
-            &CopyPlan {
-                inventory: &inventory,
-                directory: directory_identity(&paths.staging)?,
-            },
-        )?;
+        paths.create_staging(&inventory)?;
         BTreeMap::new()
     };
     let resumed = copied.len();
@@ -346,15 +351,9 @@ pub fn stage(
     } else {
         Placement::CrossVolume
     };
-    let entries = copy_entries(&source, &paths, &inventory, &mut copied, &mut progress)?;
+    let entries = copy_entries(&source, &paths, &inventory, &copied, &mut progress)?;
     check_links(&paths.staging, &entries)?;
-    apply_owner(&paths.staging, inventory.source.owner)?;
-    fs::set_permissions(
-        &paths.staging,
-        fs::Permissions::from_mode(inventory.source.mode),
-    )
-    .map_err(io_at(&paths.staging))?;
-    sync_directories(&paths.staging, &entries)?;
+    finish_directories(&paths.staging, &inventory.source, &entries, sync_directory)?;
     let bytes = entries
         .iter()
         .map(|entry| match entry.kind {
@@ -480,7 +479,10 @@ pub(crate) fn rehearsal_copy(
         let path = target.join(&entry.path);
         let source = generation.join(&entry.path);
         match &entry.kind {
-            EntryKind::Directory => fs::create_dir(&path).map_err(allocation(&path))?,
+            EntryKind::Directory => {
+                fs::create_dir(&path).map_err(allocation(&path))?;
+                continue;
+            }
             EntryKind::File { length, .. } => {
                 let metadata = fs::symlink_metadata(&source).map_err(io_at(&source))?;
                 if !metadata.is_file()
@@ -504,9 +506,7 @@ pub(crate) fn rehearsal_copy(
         }
     }
     check_links(target, &manifest.entries)?;
-    apply_owner(target, manifest.source.owner)?;
-    fs::set_permissions(target, fs::Permissions::from_mode(manifest.source.mode))
-        .map_err(io_at(target))
+    finish_directories(target, &manifest.source, &manifest.entries, |_| Ok(()))
 }
 
 /// The manifest path of `generation`: a sibling file, so the generation holds only the copy.
@@ -580,6 +580,23 @@ impl Paths {
         Ok(paths)
     }
 
+    fn create_staging(&self, inventory: &Inventory) -> Result<(), StagingError> {
+        let parent = parent_of(&self.staging);
+        let temporary = tempfile::TempDir::new_in(parent).map_err(allocation(&self.staging))?;
+        let plan = CopyPlan {
+            inventory,
+            directory: directory_identity(temporary.path())?,
+            temporary: temporary.path().to_owned(),
+        };
+        write_record(&self.plan, &plan)?;
+        self.install_staging(&temporary.keep())
+    }
+
+    fn install_staging(&self, temporary: &Path) -> Result<(), StagingError> {
+        fs::rename(temporary, &self.staging).map_err(io_at(&self.staging))?;
+        sync_directory(parent_of(&self.staging))
+    }
+
     fn of(generation: &Path) -> Self {
         Self {
             staging: sibling(generation, ".", STAGING_SUFFIX),
@@ -628,9 +645,13 @@ fn directory_identity(path: &Path) -> Result<(u64, u64), StagingError> {
     Ok((directory.dev(), directory.ino()))
 }
 
-fn read_plan(path: &Path, directory: &Path) -> Result<CopyPlan, StagingError> {
+fn decode_plan(path: &Path) -> Result<CopyPlan, StagingError> {
     let bytes = fs::read(path).map_err(io_at(path))?;
-    let plan: CopyPlan = serde_json::from_slice(&record_bytes(path, &bytes)?)?;
+    Ok(serde_json::from_slice(&record_bytes(path, &bytes)?)?)
+}
+
+fn read_plan(path: &Path, directory: &Path) -> Result<CopyPlan, StagingError> {
+    let plan = decode_plan(path)?;
     if plan.directory != directory_identity(directory)? {
         return Err(StagingError::GenerationExists(directory.to_owned()));
     }
@@ -649,12 +670,31 @@ fn load_progress(
     inventory: &Inventory,
 ) -> Result<Option<BTreeMap<String, Digest>>, StagingError> {
     if !paths.staging.try_exists().map_err(io_at(&paths.staging))? {
-        for path in [&paths.plan, &paths.progress] {
-            if path.try_exists().map_err(io_at(path))? {
-                return Err(StagingError::GenerationExists(path.clone()));
-            }
+        if paths
+            .progress
+            .try_exists()
+            .map_err(io_at(&paths.progress))?
+        {
+            return Err(StagingError::GenerationExists(paths.progress.clone()));
         }
-        return Ok(None);
+        if !paths.plan.try_exists().map_err(io_at(&paths.plan))? {
+            return Ok(None);
+        }
+        let plan = decode_plan(&paths.plan)?;
+        if plan.inventory != *inventory {
+            return Err(StagingError::StaleManifest(paths.plan.clone()));
+        }
+        if plan.temporary.parent() != paths.staging.parent()
+            || directory_identity(&plan.temporary)? != plan.directory
+            || fs::read_dir(&plan.temporary)
+                .map_err(io_at(&plan.temporary))?
+                .next()
+                .is_some()
+        {
+            return Err(StagingError::GenerationExists(paths.staging.clone()));
+        }
+        paths.install_staging(&plan.temporary)?;
+        return Ok(Some(BTreeMap::new()));
     }
     check_plan(&paths.plan, &paths.staging, inventory)?;
     let records = match fs::read(&paths.progress) {
@@ -707,9 +747,13 @@ fn load_progress(
                     fs::remove_file(&path).map_err(io_at(&path))?;
                 }
             }
-            ScannedKind::HardLink { .. } if metadata.is_file() => {
+            ScannedKind::HardLink { target } if metadata.is_file() => {
                 // Relink to the new inode if a torn copy has to be replaced.
-                fs::remove_file(&path).map_err(io_at(&path))?;
+                if !fs::symlink_metadata(paths.staging.join(target)).is_ok_and(|original| {
+                    (original.dev(), original.ino()) == (metadata.dev(), metadata.ino())
+                }) {
+                    fs::remove_file(&path).map_err(io_at(&path))?;
+                }
             }
             ScannedKind::Directory
             | ScannedKind::File { .. }
@@ -726,15 +770,10 @@ fn check_capacity(
     copied: &BTreeMap<String, Digest>,
     parent: &Path,
 ) -> Result<(), StagingError> {
-    let allocated = |length: u64| length.div_ceil(BLOCK_BYTES).saturating_mul(BLOCK_BYTES);
     let mut total = 0_u64;
     let mut pending = 0_u64;
     for entry in &inventory.entries {
-        let bytes = match entry.kind {
-            ScannedKind::File { length, .. } => allocated(length),
-            ScannedKind::Directory => BLOCK_BYTES,
-            ScannedKind::HardLink { .. } | ScannedKind::Symlink { .. } => 0,
-        };
+        let bytes = entry.kind.allocated_bytes();
         total = total.saturating_add(bytes);
         if !copied.contains_key(&entry.path) {
             pending = pending.saturating_add(bytes);
@@ -767,7 +806,7 @@ fn copy_entries(
     source: &Path,
     paths: &Paths,
     inventory: &Inventory,
-    copied: &mut BTreeMap<String, Digest>,
+    copied: &BTreeMap<String, Digest>,
     progress: &mut impl FnMut(&ManifestEntry) -> ControlFlow<()>,
 ) -> Result<Vec<ManifestEntry>, StagingError> {
     let mut log = OpenOptions::new()
@@ -775,6 +814,7 @@ fn copy_entries(
         .append(true)
         .open(&paths.progress)
         .map_err(io_at(&paths.progress))?;
+    let mut files = copied.len();
     let mut entries = Vec::with_capacity(inventory.entries.len());
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     for scanned in &inventory.entries {
@@ -793,16 +833,16 @@ fn copy_entries(
                 } else {
                     let digest = copy_file(&from, &to, scanned, &mut buffer)?;
                     let record = encode_frame(&serde_json::to_vec(&Copied {
-                        path: scanned.path.clone(),
+                        path: &scanned.path,
                         digest,
                     })?)
                     .map_err(|_| StagingError::ManifestTooLarge(paths.progress.clone()))?;
                     log.write_all(&record)
                         .map_err(allocation(&paths.progress))?;
-                    if (copied.len() + 1).is_multiple_of(PROGRESS_SYNC_FILES) {
+                    files += 1;
+                    if files.is_multiple_of(PROGRESS_SYNC_FILES) {
                         log.sync_data().map_err(io_at(&paths.progress))?;
                     }
-                    let _: Option<Digest> = copied.insert(scanned.path.clone(), digest);
                     digest
                 };
                 EntryKind::File {
@@ -827,12 +867,8 @@ fn copy_entries(
                 }
             }
         };
-        if matches!(kind, EntryKind::Directory | EntryKind::Symlink { .. }) {
+        if matches!(kind, EntryKind::Symlink { .. }) {
             apply_owner(&to, scanned.owner)?;
-        }
-        if matches!(kind, EntryKind::Directory) {
-            fs::set_permissions(&to, fs::Permissions::from_mode(scanned.mode))
-                .map_err(io_at(&to))?;
         }
         let entry = ManifestEntry {
             path: scanned.path.clone(),
@@ -908,13 +944,23 @@ fn scanned_kind(metadata: &fs::Metadata, scanned: &ScannedEntry) -> ScannedKind 
     }
 }
 
-fn sync_directories(staging: &Path, entries: &[ManifestEntry]) -> Result<(), StagingError> {
+fn finish_directories(
+    root: &Path,
+    source: &SourceIdentity,
+    entries: &[ManifestEntry],
+    sync: impl Fn(&Path) -> Result<(), StagingError>,
+) -> Result<(), StagingError> {
+    let finish = |path: &Path, owner, mode| {
+        apply_owner(path, owner)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io_at(path))?;
+        sync(path)
+    };
     for entry in entries.iter().rev() {
         if entry.kind == EntryKind::Directory {
-            sync_directory(&staging.join(&entry.path))?;
+            finish(&root.join(&entry.path), entry.owner, entry.mode)?;
         }
     }
-    sync_directory(staging)
+    finish(root, source.owner, source.mode)
 }
 
 /// Rename the synchronized staging directory to the generation, then drop
@@ -1056,14 +1102,7 @@ fn apply_owner(path: &Path, expected: (u32, u32)) -> Result<(), StagingError> {
 pub(crate) fn backup_bytes(root: &Path) -> Result<u64, StagingError> {
     let inventory = scan(&fs::canonicalize(root).map_err(io_at(root))?)?;
     let files = inventory.entries.iter().fold(0_u64, |sum, entry| {
-        let bytes = match entry.kind {
-            ScannedKind::File { length, .. } => {
-                length.div_ceil(BLOCK_BYTES).saturating_mul(BLOCK_BYTES)
-            }
-            ScannedKind::Directory => BLOCK_BYTES,
-            ScannedKind::HardLink { .. } | ScannedKind::Symlink { .. } => 0,
-        };
-        sum.saturating_add(bytes)
+        sum.saturating_add(entry.kind.allocated_bytes())
     });
     Ok(files.saturating_add(record_space(&inventory)?))
 }

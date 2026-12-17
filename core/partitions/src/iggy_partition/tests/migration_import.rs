@@ -18,6 +18,7 @@
 use super::linked_append::{hand_over, origin_batch};
 use super::peer_log::polled;
 use super::*;
+use crate::inspection::{builtin_state_machines, recovered_import_end};
 use crate::migration_import::{ImportFenceTarget, StoredOffsets};
 use crate::partition_storage::clamp_consumer_offsets;
 use crate::{LinkedAppendError, LinkedGap};
@@ -31,7 +32,8 @@ async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_i
         .expect("register fence");
     let offset = partition
         .imported_offset_request(ConsumerKind::Consumer, 3, 37)
-        .expect("stored offset");
+        .expect("stored offset")
+        .expect("a new position");
     let (sender, answer) = consensus::oneshot_channel();
     partition.on_request(offset, Some(sender)).await;
     commit_all(&mut partition).await;
@@ -110,7 +112,8 @@ async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_an
     let (sender, refused) = consensus::oneshot_channel();
     let late = partition
         .imported_offset_request(ConsumerKind::Consumer, 3, 0)
-        .expect("offset request");
+        .expect("offset request")
+        .expect("a new position");
     partition.on_request(late, Some(sender)).await;
     assert_ne!(refused.await.expect("late reply").header().status, 0);
     for expected in [41, 42] {
@@ -260,11 +263,20 @@ async fn given_an_import_partition_when_the_import_stores_offsets_without_an_own
         (ConsumerKind::ExternalGroup, 7, 1 << 40),
         (ConsumerKind::ExternalGroup, 1, 0),
     ] {
-        let request = partition.imported_offset_request(kind, id, offset).unwrap();
+        let request = partition
+            .imported_offset_request(kind, id, offset)
+            .unwrap()
+            .expect("a new position");
         let (sender, stored) = consensus::oneshot_channel();
         partition.on_request(request, Some(sender)).await;
         commit_all(&mut partition).await;
         assert_eq!(stored.await.unwrap().header().status, 0, "{kind:?} {id}");
+        assert!(
+            partition
+                .imported_offset_request(kind, id, offset)
+                .unwrap()
+                .is_none()
+        );
     }
 
     assert_eq!(
@@ -290,7 +302,10 @@ async fn given_a_partition_without_an_import_when_the_import_stores_an_offset_sh
         ConsumerKind::Consumer,
         ConsumerKind::ExternalGroup,
     ] {
-        let request = partition.imported_offset_request(kind, 7, 0).unwrap();
+        let request = partition
+            .imported_offset_request(kind, 7, 0)
+            .unwrap()
+            .expect("a new position");
         let (sender, refused) = consensus::oneshot_channel();
         partition.on_request(request, Some(sender)).await;
 
@@ -364,8 +379,13 @@ async fn given_an_offset_pending_when_fencing_should_wait_for_the_prior_commit()
         .expect("register fence");
     let offset = partition
         .imported_offset_request(ConsumerKind::Consumer, 3, 7)
-        .expect("stored offset");
+        .expect("stored offset")
+        .expect("a new position");
     partition.on_request(offset, None).await;
+    assert!(matches!(
+        partition.imported_offset_request(ConsumerKind::Consumer, 3, 7),
+        Err(IggyError::TransientNotAccepted)
+    ));
     let target = ImportFenceTarget {
         operation_id: 17,
         namespace: partition.namespace().inner(),
@@ -407,7 +427,8 @@ async fn given_an_offset_ahead_of_new_data_when_fencing_should_refuse_the_incons
         .expect("fence machine");
     let offset = partition
         .imported_offset_request(ConsumerKind::Consumer, 3, 37)
-        .expect("offset");
+        .expect("offset")
+        .expect("a new position");
     partition.on_request(offset, None).await;
     commit_all(&mut partition).await;
     assert!(matches!(
@@ -434,4 +455,81 @@ async fn given_an_offset_ahead_of_new_data_when_fencing_should_refuse_the_incons
         IggyError::InvalidCommand.as_code()
     );
     assert_eq!(partition.import_fence(), None);
+}
+
+#[compio::test]
+async fn given_an_empty_import_when_transferring_should_keep_offsets_before_and_after_the_fence() {
+    for fenced in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let (origin, _) = recording_partition_at(0, 3);
+        let mut origin = Box::new(import_partition(origin));
+        origin.register_builtin_state_machines().unwrap();
+        origin.set_partition_dir(directory.path().to_string_lossy().into_owned());
+        for (kind, id) in [
+            (ConsumerKind::Consumer, 3),
+            (ConsumerKind::ConsumerGroup, 5),
+        ] {
+            let request = origin
+                .imported_offset_request(kind, id, 37)
+                .unwrap()
+                .expect("a new position");
+            origin.on_request(request, None).await;
+            commit_all(&mut origin).await;
+        }
+        if fenced {
+            fence_import(&mut origin, 41).await;
+        }
+        let offer = origin.state_transfer_offer(&repair_config()).await.unwrap();
+        let (receiver, _) = recording_partition_at(1, 3);
+        let mut receiver = Box::new(import_partition(receiver));
+        receiver.register_builtin_state_machines().unwrap();
+        receiver.set_partition_dir(receiver_directory.path().to_string_lossy().into_owned());
+        set_offset_dirs_under(&mut receiver, receiver_directory.path());
+        receiver
+            .install_state_transfer(
+                &repair_config(),
+                offer.commit_op,
+                Vec::new(),
+                &offer.offsets.1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            receiver.stored_offsets().consumers,
+            vec![(3, 37)],
+            "fenced {fenced}"
+        );
+        assert_eq!(
+            receiver.stored_offsets().groups,
+            vec![(5, 37)],
+            "fenced {fenced}"
+        );
+        assert_eq!(receiver.migration_end_offset(), if fenced { 41 } else { 0 });
+    }
+}
+
+#[compio::test]
+async fn given_an_import_fence_when_preflighting_should_use_only_committed_fences() {
+    let mut origin = import_partition(test_partition_with_replicas(3));
+    origin.register_builtin_state_machines().unwrap();
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: origin.namespace().inner(),
+        incarnation: origin.created_revision(),
+        configuration_epoch: origin.consensus().configuration_epoch(),
+        next_offset: 41,
+    };
+    let request = origin.import_fence_request(target, 17).unwrap();
+    origin.on_request(request, None).await;
+    let prepares = [retained_prepare(&origin, 1)];
+    commit_all(&mut origin).await;
+    let empty = builtin_state_machines().unwrap();
+    assert_eq!(recovered_import_end(&empty, &prepares, 0, 0), None);
+    assert_eq!(recovered_import_end(&empty, &prepares, 0, 1), Some(41));
+    assert_eq!(
+        recovered_import_end(origin.state_machines(), &[], 1, 1),
+        Some(41)
+    );
+    assert_eq!(recovered_import_end(&empty, &[], 0, 0), None);
 }

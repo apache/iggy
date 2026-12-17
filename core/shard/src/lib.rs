@@ -178,7 +178,9 @@ mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
 mod partition_release_activation;
-pub use partition_release_activation::enforce_published_partition_release;
+pub use partition_release_activation::{
+    enforce_published_partition_release, published_partition_release_floor,
+};
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;

@@ -167,8 +167,8 @@ where
         {
             return None;
         }
-        let (view, status, next) = self.next_report(namespace, partition, sent);
-        if view.is_some() || status.is_some() || next != sent {
+        let (view, status, _) = self.next_report(namespace, partition, sent);
+        if view.is_some() || status.is_some() {
             return None;
         }
         // Only an acting primary reports counters, once per interval.

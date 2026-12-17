@@ -18,7 +18,7 @@
 use crate::IggyPartition;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
-    SNAPSHOT_BYTES_MAX,
+    SNAPSHOT_BYTES_MAX, StateMachineSnapshot, StateMachines,
 };
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::batch::BatchHeader;
@@ -109,12 +109,29 @@ pub struct ImportFenceRecord {
     pub checksum: u128,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ImportFence {
     fenced: Option<ImportFenceRecord>,
 }
 
 impl ImportFence {
+    pub(crate) fn from_machines(machines: &StateMachines) -> Option<Self> {
+        machines
+            .machine::<Self>(MIGRATION_IMPORT_FENCE_MACHINE)
+            .copied()
+    }
+
+    pub(crate) fn from_snapshot(snapshot: &StateMachineSnapshot) -> Option<Self> {
+        let (_, bytes) = snapshot
+            .machines()
+            .find(|(id, _)| *id == MIGRATION_IMPORT_FENCE_MACHINE)?;
+        Self::decode(bytes)
+    }
+
+    pub(crate) fn next_offset(self) -> Option<u64> {
+        self.fenced.map(|record| record.target.next_offset)
+    }
+
     fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STATE_BYTES {
             return None;

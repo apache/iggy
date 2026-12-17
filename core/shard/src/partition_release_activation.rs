@@ -48,11 +48,23 @@ pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
     activation: &ActivationState,
     partition: &mut IggyPartition<B, SB>,
 ) {
-    let Some(published) = activation.published() else {
-        return;
-    };
-    let namespace = partition.consensus().group();
-    let incarnation = partition.created_revision();
+    if let Some(floor) = published_partition_release_floor(
+        activation,
+        partition.consensus().group(),
+        partition.created_revision(),
+    ) {
+        partition.enforce_release_floor(floor);
+    }
+}
+
+/// The release floor boot requires for this partition incarnation.
+#[must_use]
+pub fn published_partition_release_floor(
+    activation: &ActivationState,
+    namespace: u64,
+    incarnation: u64,
+) -> Option<PartitionReleaseFloor> {
+    let published = activation.published()?;
     let lower = ActivationGroupKey {
         namespace,
         incarnation,
@@ -68,7 +80,7 @@ pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
             published.dispatch_authorized_op,
             published.dispatch_inventory_digest,
         ) else {
-            return;
+            return None;
         };
         PartitionReleaseFloor::Crossed(DurableReleaseActivationBarrier {
             barrier: ReleaseActivationBarrier {
@@ -93,7 +105,7 @@ pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
             level: published.target_level,
         })
     };
-    partition.enforce_release_floor(floor);
+    Some(floor)
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>

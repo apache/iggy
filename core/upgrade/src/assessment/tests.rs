@@ -254,9 +254,9 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
     };
     observation.slots[2].rack = Some(1);
     observation.committed_groups = BTreeMap::from([
-        (GroupNamespace(METADATA_GROUP), 0),
-        (GroupNamespace(2), 2),
-        (GroupNamespace(3), 3),
+        (GroupNamespace(METADATA_GROUP), revision(METADATA_GROUP)),
+        (GroupNamespace(2), revision(2)),
+        (GroupNamespace(3), revision(3)),
     ]);
     observation.groups = vec![
         group(METADATA_GROUP, &[0, 1, 2], &[0, 1, 2]),
@@ -376,8 +376,8 @@ fn observation(wire: u32) -> DeploymentObservation {
         lifetime: ClusterLifetime(7),
         slots: slots(&wire_key(wire)),
         committed_groups: BTreeMap::from([
-            (GroupNamespace(METADATA_GROUP), 0),
-            (GroupNamespace(9), 9),
+            (GroupNamespace(METADATA_GROUP), revision(METADATA_GROUP)),
+            (GroupNamespace(9), revision(9)),
         ]),
         groups: vec![
             group(METADATA_GROUP, &[0, 1, 2], &[0, 1, 2]),
@@ -418,14 +418,21 @@ fn slots(release: &ReleaseKey) -> Vec<SlotObservation> {
         .collect()
 }
 
-fn group(namespace: u64, voters: &[u8], eligible: &[u8]) -> GroupEvidence {
-    GroupEvidence {
-        namespace: GroupNamespace(namespace),
+fn revision(namespace: u64) -> GroupRevision {
+    GroupRevision {
         created_revision: if namespace == METADATA_GROUP {
             0
         } else {
             namespace
         },
+        configuration_epoch: 1,
+    }
+}
+
+fn group(namespace: u64, voters: &[u8], eligible: &[u8]) -> GroupEvidence {
+    GroupEvidence {
+        namespace: GroupNamespace(namespace),
+        revision: revision(namespace),
         voters: voters.iter().copied().map(NodeSlot).collect(),
         eligible: eligible.iter().copied().map(NodeSlot).collect(),
         busy: None,
@@ -799,9 +806,11 @@ fn given_reused_partition_ids_when_reassessing_should_require_current_creation_r
         assess(&matrix, &request, evidence, &exclusive()).unwrap()
     };
     let original = assessment(&snapshot);
-    let _old = snapshot.committed_groups.insert(GroupNamespace(9), 42);
+    let _old = snapshot
+        .committed_groups
+        .insert(GroupNamespace(9), revision(42));
     assert!(!assessment(&snapshot).is_executable());
-    snapshot.groups[1].created_revision = 42;
+    snapshot.groups[1].revision.created_revision = 42;
     let current = assessment(&snapshot);
     assert!(current.is_executable());
     assert!(original.verify_unchanged(&current).is_err());
@@ -810,6 +819,142 @@ fn given_reused_partition_ids_when_reassessing_should_require_current_creation_r
         assess(&matrix, &request, &snapshot, &exclusive()),
         Err(AssessmentError::DuplicateVolume(_))
     ));
+}
+
+#[test]
+fn given_no_slots_when_assessing_should_request_another_observation() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    snapshot.slots.clear();
+    let result = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert_eq!(result.blockers[0].kind, BlockerKind::IncompleteObservation);
+    assert_eq!(result.blockers[0].next_action, NextAction::ObserveAgain);
+    assert!(!result.explain().contains("different builds"));
+}
+
+#[test]
+fn given_a_new_volume_or_binding_when_reassessing_should_require_another_plan() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let assessment = |evidence: &DeploymentObservation| {
+        assess(&matrix, &request, evidence, &exclusive()).unwrap()
+    };
+    let mut backup = snapshot.volumes[0].clone();
+    backup.volume = "/backup".to_owned();
+    snapshot.volumes.push(backup);
+    let original = assessment(&snapshot);
+    snapshot.volumes.reverse();
+    snapshot.volumes[0].available += 1;
+    original.verify_unchanged(&assessment(&snapshot)).unwrap();
+    snapshot.volumes[0].volume = "/new".to_owned();
+    let renamed = assessment(&snapshot);
+    assert!(renamed.is_executable());
+    assert!(original.verify_unchanged(&renamed).is_err());
+    assert!(snapshot.volumes[0].slots.remove(&NodeSlot(2)));
+    let rebound = assessment(&snapshot);
+    assert!(rebound.is_executable());
+    assert!(renamed.verify_unchanged(&rebound).is_err());
+}
+
+#[test]
+fn given_a_partition_voting_learner_when_assessing_should_refuse_the_report() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    snapshot.slots[2].role = SlotRole::Learner;
+    assert!(snapshot.groups[0].voters.remove(&NodeSlot(2)));
+    assert!(snapshot.groups[0].eligible.remove(&NodeSlot(2)));
+    assert!(
+        !assess(&matrix, &request, &snapshot, &exclusive())
+            .unwrap()
+            .is_executable()
+    );
+}
+
+#[test]
+fn given_an_out_of_range_slot_when_assessing_should_refuse_even_consistent_bindings() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let slot = NodeSlot(iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS);
+    let mut extra = snapshot.slots[2].clone();
+    extra.slot = slot;
+    extra.disk = DiskIncarnation(200);
+    extra.role = SlotRole::Learner;
+    let _old = snapshot
+        .recovery_point
+        .as_mut()
+        .unwrap()
+        .disks
+        .insert(slot, extra.disk);
+    assert!(snapshot.volumes[0].slots.insert(slot));
+    snapshot.slots.push(extra);
+    assert!(
+        !assess(&matrix, &request, &snapshot, &exclusive())
+            .unwrap()
+            .is_executable()
+    );
+}
+
+#[test]
+fn given_a_qualified_step_without_evidence_when_loading_should_refuse_it() {
+    let mut value = serde_json::to_value(compiled_matrix().unwrap()).unwrap();
+    value["steps"][0]["qualification"] = serde_json::json!({"qualified": {"evidence": []}});
+    assert!(serde_json::from_value::<SupportMatrix>(value).is_err());
+}
+
+#[test]
+fn given_epoch_aware_clients_when_assessing_revision_17_should_accept_the_login_flag() {
+    let matrix = compiled_matrix().unwrap();
+    let mut request = request(wire_key(17), &[StepMode::CoordinatedRestart]);
+    let protocol = pack_protocol_version(0, 12, 5);
+    let registration = protocol | iggy_binary_protocol::ROUTES_BY_EPOCH;
+    for client in [
+        ClientProtocol::Fixed(registration),
+        ClientProtocol::Negotiated {
+            registration,
+            minimum: protocol,
+            maximum: protocol,
+        },
+    ] {
+        request.profile.installed_client_protocols = BTreeSet::from([client]);
+        let result = assess(&matrix, &request, &observation(16), &exclusive()).unwrap();
+        assert!(result.is_executable(), "{}", result.explain());
+    }
+}
+
+#[test]
+fn given_a_new_configuration_epoch_when_assessing_should_refuse_stale_evidence_and_change_the_digest()
+ {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let assessment = |evidence: &DeploymentObservation| {
+        assess(&matrix, &request, evidence, &exclusive()).unwrap()
+    };
+    let original = assessment(&snapshot);
+    let partition = GroupNamespace(9);
+    snapshot
+        .committed_groups
+        .get_mut(&partition)
+        .unwrap()
+        .configuration_epoch += 1;
+    let stale = assessment(&snapshot);
+    assert!(!stale.is_executable());
+    assert!(original.verify_unchanged(&stale).is_err());
+    snapshot.groups[1].revision.configuration_epoch += 1;
+    let current = assessment(&snapshot);
+    assert!(current.is_executable());
+    assert!(stale.verify_unchanged(&current).is_err());
+    snapshot
+        .committed_groups
+        .get_mut(&partition)
+        .unwrap()
+        .created_revision = 0;
+    snapshot.groups[1].revision.created_revision = 0;
+    assert!(!assessment(&snapshot).is_executable());
 }
 
 #[test]

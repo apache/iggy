@@ -590,6 +590,12 @@ impl DurableStorage for ReadOnlyStorage {
             return Ok(());
         }
         let inode = self.inode(&source, found)?;
+        if matches!(self.find(&target)?, Found::Directory) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                target.display().to_string(),
+            ));
+        }
         // Renaming one name of a file onto another changes nothing.
         if self.same_file(&target, &inode)? {
             return Ok(());

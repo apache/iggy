@@ -24,7 +24,8 @@ use super::{
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{
-    DeploymentObservation, GroupEvidence, SlotHealth, SlotObservation, SlotRole, VolumeCapacity,
+    DeploymentObservation, GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole,
+    VolumeCapacity,
 };
 use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
@@ -53,7 +54,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{EnvFilter, Registry};
 
 const DATA_PATH_VARIABLE: &str = "IGGY_PATH";
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
@@ -430,11 +433,22 @@ impl LocalRestartExecutor {
             volume.slots.extend(slots.keys().copied());
         }
         check_paths(slots, backup)?;
+        let members = SdkClusterControl::new(
+            self.settings.endpoints.clone(),
+            self.settings.credentials.clone(),
+            self.settings.call_timeout,
+        )?
+        .members()
+        .await?;
+        let revision = GroupRevision {
+            created_revision: 0,
+            configuration_epoch: members.configuration_epoch,
+        };
         Ok(DeploymentObservation {
             lifetime,
-            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, 0)]),
+            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, revision)]),
             groups: vec![GroupEvidence {
-                created_revision: 0,
+                revision,
                 namespace: crate::rolling::METADATA_NAMESPACE,
                 voters: observed
                     .iter()
@@ -449,17 +463,11 @@ impl LocalRestartExecutor {
                 busy: None,
             }],
             slots: observed,
-            pending_operations: SdkClusterControl::new(
-                self.settings.endpoints.clone(),
-                self.settings.credentials.clone(),
-                self.settings.call_timeout,
-            )?
-            .members()
-            .await?
-            .active_operation
-            .map(|operation| operation.to_string())
-            .into_iter()
-            .collect(),
+            pending_operations: members
+                .active_operation
+                .map(|operation| operation.to_string())
+                .into_iter()
+                .collect(),
             volumes,
             recovery_point: None,
         })
@@ -693,36 +701,44 @@ impl LocalRestartExecutor {
                 }
             }
         }
-        let result = loop {
-            let result = match self
-                .observe_set(supervisor, launches, wire, processes, &mut observed)
-                .await
-            {
-                Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(additional) => {
-                    let count = message_count(&observed.sample);
-                    if !matches!(check, LedgerCheck::Stable) || previous == Some(count) {
-                        break Ok((std::mem::take(&mut observed.sample), additional));
+        let result = timeout_at(deadline, async {
+            loop {
+                if Instant::now() >= deadline {
+                    break Err(refused(ExecutorRefusal::StartFailed, last_failure.clone()));
+                }
+                let result = match self
+                    .observe_set(supervisor, launches, wire, processes, &mut observed)
+                    .await
+                {
+                    Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
+                    Err(error) => Err(error),
+                };
+                if Instant::now() >= deadline {
+                    break Err(refused(ExecutorRefusal::StartFailed, last_failure.clone()));
+                }
+                match result {
+                    Ok(additional) => {
+                        let count = message_count(&observed.sample);
+                        if !matches!(check, LedgerCheck::Stable) || previous == Some(count) {
+                            break Ok((std::mem::take(&mut observed.sample), additional));
+                        }
+                        previous = Some(count);
                     }
-                    previous = Some(count);
+                    Err(Observation::Fatal(detail)) => {
+                        break Err(refused(ExecutorRefusal::StartFailed, detail));
+                    }
+                    Err(Observation::Pending(detail)) => {
+                        previous = None;
+                        last_failure = detail;
+                    }
                 }
-                Err(Observation::Fatal(detail)) => {
-                    break Err(refused(ExecutorRefusal::StartFailed, detail));
-                }
-                Err(Observation::Pending(detail)) => {
-                    previous = None;
-                    last_failure = detail;
-                }
+                sleep(self.settings.poll_interval).await;
             }
-            if Instant::now() >= deadline {
-                break Err(refused(ExecutorRefusal::StartFailed, last_failure));
-            }
-            sleep(self.settings.poll_interval).await;
-        };
-        observed.disconnect(self.settings.call_timeout).await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(refused(ExecutorRefusal::StartFailed, last_failure)));
+        let _disconnected =
+            timeout_at(deadline, observed.disconnect(self.settings.call_timeout)).await;
         result
     }
 
@@ -1471,6 +1487,11 @@ fn check_paths(
         .chain(&backup.object_stores)
         .chain([&backup.root, &backup.rehearsal])
     {
+        if path.is_symlink() {
+            return Err(RestartError::InvalidPlan(
+                "a coordinated restart path cannot end in a symbolic link",
+            ));
+        }
         let absolute = fs::canonicalize(path).map_err(|source| RestartError::Io {
             path: path.clone(),
             source,
@@ -1511,47 +1532,58 @@ const fn unavailable(detail: String) -> ExecutorError {
 }
 
 fn resolve_environment(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
-    let directory = &launch.working_directory;
-    let path = launch.environment.get(ENV_PATH_VARIABLE).map_or_else(
-        || {
-            directory
-                .ancestors()
-                .map(|path| path.join(".env"))
-                .find(|path| path.is_file())
-        },
-        |file| Some(directory.join(file)),
-    );
-    if let Some(path) = path {
-        let invalid = || {
-            unavailable(format!(
-                "cannot resolve the environment file {} for rehearsal",
-                path.display()
-            ))
-        };
-        let contents = fs::read(&path).map_err(|_| invalid())?;
-        // dotenvy's variable expansion reads the controller environment, which differs from the launch.
-        if contents.contains(&b'$') {
-            return Err(unavailable(format!(
-                "resolve environment substitutions in {} before rehearsal",
-                path.display()
-            )));
-        }
-        for item in dotenvy::from_read_iter(contents.as_slice()) {
-            let (key, value) = item.map_err(|_| invalid())?;
-            let _resolved = launch.environment.entry(key).or_insert(value);
-        }
-        if let Some(file) = launch.environment.get(CONFIG_PATH_VARIABLE)
-            && launch.configuration.as_deref() != Some(Path::new(file))
-        {
-            return Err(unavailable(format!(
-                "declare the configuration path of {} in the deployment",
-                launch.slot
-            )));
-        }
-    }
+    launch.environment.extend(launch.file_environment()?);
     let _previous = launch
         .environment
         .insert(ENV_PATH_VARIABLE.into(), "/dev/null".into());
+    launch.configuration = launch.configuration_file()?;
+    let config = launch_config(launch)?;
+    let path = launch
+        .environment
+        .get(DATA_PATH_VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .or_else(|| config.get("path").and_then(toml::Value::as_str))
+        .unwrap_or("local_data");
+    let effective = launch.working_directory.join(path);
+    let planned = fs::canonicalize(&launch.data_directory).map_err(|error| {
+        unavailable(format!(
+            "cannot resolve data_directory for {}: {error}",
+            launch.slot
+        ))
+    })?;
+    if !fs::canonicalize(&effective).is_ok_and(|directory| directory == planned) {
+        return Err(unavailable(format!(
+            "the data path {} for {} must resolve to data_directory {}",
+            effective.display(),
+            launch.slot,
+            planned.display()
+        )));
+    }
+    let level = launch
+        .environment
+        .get("RUST_LOG")
+        .or_else(|| {
+            launch
+                .environment
+                .get("IGGY_LOGGING_LEVEL")
+                .filter(|value| !value.is_empty())
+        })
+        .map(String::as_str)
+        .or_else(|| config.get("logging")?.get("level")?.as_str())
+        .unwrap_or("info");
+    let filter = EnvFilter::try_new(level)
+        .map_err(|_| unavailable(format!("invalid logging filter for {}", launch.slot)))?;
+    let enabled = tracing::subscriber::with_default(
+        Registry::default().with(filter),
+        || tracing::event_enabled!(target: "server::boot", tracing::Level::INFO),
+    );
+    if !enabled {
+        return Err(unavailable(format!(
+            "enable INFO for server::boot on {} to verify the replica wire revision",
+            launch.slot
+        )));
+    }
     Ok(())
 }
 
@@ -1784,6 +1816,13 @@ fn clone_launches(
         .into_iter()
         .map(|mut launch| {
             resolve_environment(&mut launch)?;
+            // An absolute path prevents Figment from loading a rehearsal ancestor's config.
+            let config = launch
+                .configuration
+                .get_or_insert_with(|| PathBuf::from("/dev/null"));
+            let _original = launch
+                .environment
+                .insert(CONFIG_PATH_VARIABLE.into(), config.display().to_string());
             let directory = root.join(format!("node-{}", launch.slot.0));
             let _: Option<String> = launch.environment.insert(
                 DATA_PATH_VARIABLE.to_owned(),
@@ -1915,6 +1954,11 @@ fn validate_swaps(backup: &BackupRecord, reserve: u64) -> Result<(), RestartErro
                 StagingError::StaleManifest(staging::manifest_path(&copy.generation)).into(),
             );
         }
+        if copy.source.is_symlink() {
+            return Err(RestartError::InvalidPlan(
+                "a restore target cannot end in a symbolic link",
+            ));
+        }
         let resolved = fs::canonicalize(&copy.source).map_err(|source| RestartError::Io {
             path: copy.source.clone(),
             source,
@@ -1976,6 +2020,7 @@ pub(super) fn stage_swap(
     let backup_manifest = recorded_manifest(copy, manifest)?;
     let (staged, kept) = swap_paths(target, generation);
     let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+    check_swap_links(target, &staged, &kept)?;
     if kept.exists() && staging::verify_tree(target, &backup_manifest).is_ok() {
         return Ok(StagedSwap {
             target: target.to_owned(),
@@ -2014,12 +2059,25 @@ pub(super) fn stage_swap(
     {
         return Err(StagingError::SourceChanged(copy.to_owned()).into());
     }
+    staging::verify_tree(&staged, &backup_manifest)?;
     Ok(StagedSwap {
         target: target.to_owned(),
         staged,
         kept,
         installed: false,
     })
+}
+
+fn check_swap_links(target: &Path, staged: &Path, kept: &Path) -> Result<(), ExecutorError> {
+    for path in [target, staged, kept] {
+        if path.is_symlink() {
+            return Err(unavailable(format!(
+                "cannot swap symbolic link {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl StagedSwap {
@@ -2047,6 +2105,7 @@ impl StagedSwap {
             })
         };
         check_stopped()?;
+        check_swap_links(&target, &staged, &kept)?;
         if !installed {
             if target.exists() && !kept.exists() {
                 rename(&target, &kept)?;
@@ -2082,6 +2141,7 @@ async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, 
         .arg(PREFLIGHT_FLAG)
         .env_clear()
         .envs(&launch.environment)
+        .env(DATA_PATH_VARIABLE, &launch.data_directory)
         .current_dir(&launch.working_directory)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2236,6 +2296,52 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn given_an_implicit_configuration_when_cloning_should_pin_the_live_choice() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("node");
+        let rehearsal = root.path().join("rehearsal");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir_all(rehearsal.join("core/server")).unwrap();
+        fs::write(
+            rehearsal.join("core/server/config.toml"),
+            "[tiered_storage]\nbackend='fs'\npath='/production'",
+        )
+        .unwrap();
+        let build = PinnedBuild {
+            executable: root.path().join("server"),
+            digest: Digest::of(b"target"),
+            identity: crate::catalog::candidate_identity().unwrap(),
+            proof: IdentityProof::Reported,
+            configuration: None,
+        };
+        let launch = SlotLaunch {
+            slot: NodeSlot(0),
+            executable: build.executable.clone(),
+            data_directory: data.clone(),
+            working_directory: data,
+            log_file: root.path().join("log"),
+            environment: BTreeMap::from([(DATA_PATH_VARIABLE.into(), ".".into())]),
+            configuration: None,
+            arguments: Vec::new(),
+        };
+        let base = [launch];
+        let embedded = clone_launches(&base, &build, &rehearsal).unwrap();
+        assert_eq!(embedded[0].environment[CONFIG_PATH_VARIABLE], "/dev/null");
+        fs::create_dir_all(root.path().join("core/server")).unwrap();
+        let live = root.path().join("core/server/config.toml");
+        fs::write(&live, "[tiered_storage]\nbackend='fs'\npath='/planned'").unwrap();
+        let clones = clone_launches(&base, &build, &rehearsal).unwrap();
+        assert_eq!(
+            Path::new(&clones[0].environment[CONFIG_PATH_VARIABLE]),
+            live
+        );
+        assert_eq!(
+            configured_store(&clones[0]).unwrap(),
+            Some(PathBuf::from("/planned"))
+        );
+    }
+
+    #[test]
     fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previous_boot() {
         let directory = TempDir::new().expect("log directory");
         let log = directory.path().join("server.log");
@@ -2274,6 +2380,25 @@ mod backup_tests {
             object_stores: Vec::new(),
         };
         validate_swaps(&record, 0).unwrap();
+        let link = root.path().join("live");
+        symlink(data.join("node"), &link).unwrap();
+        let mut linked = record;
+        let linked_copy = linked.slots.get_mut(&NodeSlot(0)).unwrap();
+        linked_copy.source.clone_from(&link);
+        assert!(
+            stage_swap(
+                &linked_copy.generation,
+                linked_copy.manifest,
+                &link,
+                PlanGeneration(1),
+                0
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            validate_swaps(&linked, 0),
+            Err(RestartError::InvalidPlan(_))
+        ));
     }
 
     #[test]
@@ -2351,5 +2476,21 @@ mod backup_tests {
         let restore = stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
         assert!(matches!(restore, Err(ExecutorError::Refused { .. })));
         assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn given_extra_staged_files_when_resuming_should_refuse_before_a_swap() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let backup = root.path().join("backup");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("wal"), b"before").unwrap();
+        let copy = back_up_tree(&data, &backup, 0).unwrap();
+        let prepare = || stage_swap(&backup, copy.manifest, &data, PlanGeneration(1), 0);
+        let swap = prepare().unwrap();
+        fs::write(swap.staged.join("extra"), b"unexpected").unwrap();
+        assert!(prepare().is_err());
+        assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
+        assert!(!swap.kept.exists());
     }
 }
