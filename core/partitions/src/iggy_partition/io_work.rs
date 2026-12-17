@@ -471,6 +471,9 @@ where
                 }
                 return Ok(self.drive_quarantine_io().await);
             }
+            if !self.io_active.has_work() && !self.io_active.is_deleting() {
+                self.finish_shutdown_without_flush();
+            }
             return Ok(crate::PartitionIoStep::Pending);
         }
         if self.transition.is_some()
@@ -1436,7 +1439,7 @@ where
         match self.drain_wal_for_shutdown() {
             None => return,
             Some(Err(error)) => {
-                warn!(target: "partitions::iggy_partition", %error, "fatal partition could not drain its WAL on shutdown");
+                warn!(target: "partitions::iggy_partition", %error, "partition could not drain its WAL on shutdown");
             }
             Some(Ok(())) => {}
         }
