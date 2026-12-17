@@ -40,14 +40,13 @@ import java.util.concurrent.ConcurrentMap;
 /**
  * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
  * succeeds, before the future of the request completes. A committing read records its end the same way, before the
- * reader takes in the reply. Any thread reads the offsets, so each is set before the future that reveals it completes. A cancelled or lost committing read and a write
- * with an unknown outcome record nothing, as in the Rust SDK: the offset of their partitions stays as it was until a
- * later write or read that succeeds. A lookup of the stored offset records nothing either.
+ * reader takes in the reply. Any thread reads the offsets, so each is set before the future that reveals it completes.
+ * A cancelled or lost committing read and a write with an unknown outcome record nothing, as in the Rust SDK: the
+ * offset of their partitions stays as it was until a later write or read that succeeds. A lookup of the stored offset records nothing either.
  */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
     private final CommitPolicy commitPolicy;
-    // Written under the lock of the tracker, read without it.
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
 
     ReaderTransportWithOffsetTracker(ReaderTransport transport, CommitPolicy commitPolicy) {
@@ -65,23 +64,21 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
 
     /**
      * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
-     * offset before it. At offset 0 the server holds no offset any more. Under another policy, or for a target other
+     * offset before it. At offset 0 the server holds no offset anymore. Under another policy, or for a target other
      * than an offset, the seek wrote nothing, so nothing is recorded.
      */
     void recordMove(long partitionId, PollingStrategy target) {
         if (!(commitPolicy instanceof CommitPolicy.OnRead) || target.kind() != PollingKind.Offset) {
             return;
         }
-        synchronized (this) {
-            if (target.value().signum() > 0) {
-                storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
-            } else {
-                storedOffsets.remove(partitionId);
-            }
+        if (target.value().signum() > 0) {
+            storedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+        } else {
+            storedOffsets.remove(partitionId);
         }
     }
 
-    private synchronized void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
+    private void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
         for (FetchedMessages section : sections) {
             long partition = section.partitionId();
             if (section.recoveryOperationId().isEmpty()
@@ -102,9 +99,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
         return transport.store(partition, offset, context).whenComplete((ignored, error) -> {
             if (error == null) {
-                synchronized (this) {
-                    storedOffsets.put(partition, offset);
-                }
+                storedOffsets.put(partition, offset);
             }
         });
     }
@@ -113,9 +108,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
         return transport.delete(partition, context).whenComplete((ignored, error) -> {
             if (error == null) {
-                synchronized (this) {
-                    storedOffsets.remove(partition);
-                }
+                storedOffsets.remove(partition);
             }
         });
     }
