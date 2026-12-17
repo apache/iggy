@@ -841,3 +841,17 @@ async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_s
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_the_fresh_roster_omits_the_replica_should_reject_its_id() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    let result = fixture
+        .driver
+        .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), REPLICAS)
+        .await;
+
+    assert_eq!(result, Err(IggyError::InvalidIdentifier));
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    assert!(fixture.cluster.received(GET_STREAMS_CODE).is_empty());
+}

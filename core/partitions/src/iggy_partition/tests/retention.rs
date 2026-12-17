@@ -20,6 +20,7 @@ use message_bus::IggyMessageBus;
 use server_common::SegmentStorage;
 use std::time::Duration;
 
+use crate::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
 use crate::{
     IggyPartition, Segment, SegmentRemoval,
     iggy_partition::{
@@ -302,4 +303,29 @@ async fn removal_spends_the_per_pass_budget_and_resumes_on_the_next_pass() {
         "a run that ends on the budget has nothing left to re-stage"
     );
     assert_eq!(segments_len(&exact), 1, "only the active segment survives");
+}
+
+#[compio::test]
+async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
+    let mut partition = partition_with_sealed_run(2);
+    partition.register_builtin_state_machines().unwrap();
+    let target = MigrationSealTarget {
+        operation_id: 17,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus().configuration_epoch(),
+    };
+    let through = MESSAGES_PER_SEGMENT - 1;
+    partition.maintenance.retention = Some(through);
+    assert!(partition.retention_is_ready(through));
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .unwrap();
+    partition.on_request(seal, None).await;
+    partition.consensus().advance_commit_max(1);
+    partition.commit_journal(&super::repair_config()).await;
+    assert!(partition.migration_seal().is_some());
+    assert!(!partition.retention_is_ready(through));
+    assert_eq!(partition.maintenance.retention, None);
+    assert_eq!(partition.log.segments().len(), 3);
 }

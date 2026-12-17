@@ -75,6 +75,7 @@ fn process_crash_preserves_completed_writes_but_power_loss_requires_file_and_dir
 #[test]
 fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
     block_on(async {
+        let chain = expected_chain();
         let mut cases = 0;
         for mutation in [
             Mutation::Append,
@@ -100,10 +101,21 @@ fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
                                 storage.writeback();
                             }
                             storage.crash(crash);
-                            let recovered = PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await.unwrap_or_else(|error| {
-                                panic!("{mutation:?} cut {cut} {operation:?} {mode:?} {crash:?} writeback={writeback}: {error}");
-                            });
-                            assert_recovery(&storage, &recovered, mutation, completed).await;
+                            let case = format!(
+                                "{mutation:?} cut {cut} {operation:?} {mode:?} {crash:?} writeback={writeback}"
+                            );
+                            let recovered = PartitionPrepareJournal::open_with_storage(
+                                Path::new(WAL),
+                                42,
+                                7,
+                                storage.clone(),
+                            )
+                            .await
+                            .unwrap_or_else(|error| panic!("{case}: {error}"));
+                            assert_recovery(
+                                &storage, recovered, mutation, completed, &chain, &case,
+                            )
+                            .await;
                             cases += 1;
                         }
                     }
@@ -525,39 +537,10 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                                 refused += 1;
                             }
                             Ok(recovered) => {
-                                assert_head(&storage, &recovered, mutation, completed, &case).await;
-                                let mut surfaced = BTreeSet::new();
-                                for entry in recovered.prepares().await.unwrap() {
-                                    let header = bytemuck::checked::from_bytes::<PrepareHeader>(
-                                        &entry.as_slice()[..size_of::<PrepareHeader>()],
-                                    );
-                                    assert!(
-                                        surfaced.insert(header.op),
-                                        "{case}: duplicate op {}",
-                                        header.op
-                                    );
-                                    assert_eq!(
-                                        chain.get(&header.op).map(Vec::as_slice),
-                                        Some(entry.as_slice()),
-                                        "{case}: recovery surfaced a torn op {}",
-                                        header.op
-                                    );
-                                }
-                                let through = match mutation {
-                                    Mutation::Truncate => 2,
-                                    Mutation::Append | Mutation::CertifyView if completed => 4,
-                                    Mutation::Append
-                                    | Mutation::CertifyView
-                                    | Mutation::Checkpoint
-                                    | Mutation::CheckpointBufferedTail
-                                    | Mutation::Reset => 3,
-                                };
-                                for op in recovered.checkpoint_op() + 1..=through {
-                                    assert!(
-                                        surfaced.contains(&op),
-                                        "{case}: acknowledged op {op} disappeared"
-                                    );
-                                }
+                                assert_recovery(
+                                    &storage, recovered, mutation, completed, &chain, &case,
+                                )
+                                .await;
                             }
                         }
                         cases += 1;
@@ -570,11 +553,12 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
     });
 }
 
-async fn assert_head(
+async fn assert_recovery(
     storage: &SimStorage,
-    recovered: &PartitionPrepareJournal<SimStorage>,
+    mut recovered: PartitionPrepareJournal<SimStorage>,
     mutation: Mutation,
     completed: bool,
+    chain: &BTreeMap<u64, Vec<u8>>,
     case: &str,
 ) {
     let checkpoint = recovered.checkpoint_op();
@@ -605,23 +589,49 @@ async fn assert_head(
         valid_checkpoint && checkpoint <= recovered.head(),
         "{case}: unexpected checkpoint {checkpoint}"
     );
+    let head = recovered.head();
     match mutation {
         Mutation::Truncate => {
-            assert!([2, 3].contains(&recovered.head()), "{case}");
+            assert!([2, 3].contains(&head), "{case}");
+            if completed {
+                assert_eq!(head, 2, "{case}");
+            }
         }
         Mutation::Reset => {
-            assert!([3, 7].contains(&recovered.head()), "{case}");
+            assert!([3, 7].contains(&head), "{case}");
+            if completed {
+                assert_eq!(head, 7, "{case}");
+            }
         }
-        Mutation::Checkpoint => {
-            assert_eq!(recovered.head(), 3, "{case}");
+        Mutation::Checkpoint | Mutation::CheckpointBufferedTail => {
+            let maximum = if matches!(mutation, Mutation::Checkpoint) {
+                3
+            } else {
+                4
+            };
+            assert!((3..=maximum).contains(&head), "{case}");
+            if completed {
+                assert_eq!(checkpoint, 2, "{case}");
+            }
         }
-        Mutation::Append | Mutation::CertifyView if completed => {
-            assert_eq!(recovered.head(), 4, "{case}");
-        }
-        Mutation::Append | Mutation::CheckpointBufferedTail | Mutation::CertifyView => {
-            assert!((3..=4).contains(&recovered.head()), "{case}");
+        Mutation::Append | Mutation::CertifyView => {
+            assert!((3..=4).contains(&head), "{case}");
+            if completed || recovered.certified_log_view() == Some(2) {
+                assert_eq!(head, 4, "{case}");
+            }
+            if completed && matches!(mutation, Mutation::CertifyView) {
+                assert_eq!(recovered.certified_log_view(), Some(2), "{case}");
+            }
         }
     }
+    let entries = recovered.take_recovered_prepares();
+    let expected = chain
+        .range(checkpoint..=head)
+        .map(|(_, bytes)| bytes.as_slice());
+    assert!(
+        entries.iter().map(Message::as_slice).eq(expected),
+        "{case}: recovered prepares differ from the retained chain at checkpoint {checkpoint}, head {head}"
+    );
 }
 
 #[test]
@@ -674,6 +684,7 @@ fn given_an_unpublished_torn_append_when_reopening_should_keep_the_acknowledged_
 #[test]
 fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_acknowledged_history() {
     block_on(async {
+        let chain = expected_chain();
         let mut cases = 0;
         for mutation in [
             Mutation::Append,
@@ -720,8 +731,10 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
                                 let case = format!(
                                     "{mutation:?} cut {cut} {first:?}, second cut {second_cut} {mode:?} writeback={writeback}"
                                 );
-                                check_second_recovery(&storage, mutation, completed, &mode, &case)
-                                    .await;
+                                check_second_recovery(
+                                    &storage, mutation, completed, &mode, &chain, &case,
+                                )
+                                .await;
                                 cases += 1;
                             }
                         }
@@ -738,6 +751,7 @@ async fn check_second_recovery(
     mutation: Mutation,
     completed: bool,
     mode: &FaultMode,
+    chain: &BTreeMap<u64, Vec<u8>>,
     case: &str,
 ) {
     let path = Path::new(WAL).join(FRONTIER_FILE_NAME);
@@ -759,7 +773,7 @@ async fn check_second_recovery(
         return;
     }
     let recovered = result.unwrap_or_else(|error| panic!("{case}: {error}"));
-    assert_recovery(storage, &recovered, mutation, completed).await;
+    assert_recovery(storage, recovered, mutation, completed, chain, case).await;
 }
 
 async fn interrupted_install() -> SimStorage {
@@ -964,97 +978,6 @@ async fn mutate(
             journal.reset(7, None).await
         }
     }
-}
-
-/// The buffered record is acknowledged by nothing, so recovery may keep or drop
-/// it. Refusing the open is the failure this covers.
-fn assert_buffered_tail_checkpoint(journal: &PartitionPrepareJournal<SimStorage>, completed: bool) {
-    assert!((3..=4).contains(&journal.head()));
-    assert!([0, 2].contains(&journal.checkpoint_op()));
-    if completed {
-        assert_eq!(journal.checkpoint_op(), 2);
-    }
-}
-
-async fn assert_recovery(
-    storage: &SimStorage,
-    journal: &PartitionPrepareJournal<SimStorage>,
-    mutation: Mutation,
-    completed: bool,
-) {
-    match mutation {
-        Mutation::Append => {
-            assert!((3..=4).contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.head(), 4);
-            }
-        }
-        Mutation::CertifyView => {
-            assert!((3..=4).contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.certified_log_view(), Some(2));
-            }
-            if journal.certified_log_view() == Some(2) {
-                assert_eq!(journal.head(), 4);
-            }
-        }
-        Mutation::CheckpointBufferedTail => assert_buffered_tail_checkpoint(journal, completed),
-        Mutation::Checkpoint => {
-            assert_eq!(journal.head(), 3);
-            assert!([0, 2].contains(&journal.checkpoint_op()));
-            if journal.checkpoint_op() == 2 {
-                assert_eq!(
-                    storage
-                        .open(Path::new("/partition/materialized"), OpenMode::Read)
-                        .await
-                        .unwrap()
-                        .read(0, 3)
-                        .await
-                        .unwrap(),
-                    b"1,2"
-                );
-            }
-            if completed {
-                assert_eq!(journal.checkpoint_op(), 2);
-            }
-        }
-        Mutation::Truncate => {
-            assert!([2, 3].contains(&journal.head()));
-            if completed {
-                assert_eq!(journal.head(), 2);
-            }
-        }
-        Mutation::Reset => {
-            assert!([3, 7].contains(&journal.head()));
-            if journal.head() == 7 {
-                assert_eq!(journal.checkpoint_op(), 7);
-                assert_eq!(
-                    storage
-                        .open(Path::new("/partition/materialized"), OpenMode::Read)
-                        .await
-                        .unwrap()
-                        .read(0, 3)
-                        .await
-                        .unwrap(),
-                    b"1-7"
-                );
-            }
-            if completed {
-                assert_eq!(journal.head(), 7);
-            }
-        }
-    }
-    let entries = journal.prepares().await.unwrap();
-    assert_eq!(
-        entries.len() as u64,
-        journal.head() - journal.checkpoint_op()
-            + u64::from(
-                matches!(
-                    mutation,
-                    Mutation::Checkpoint | Mutation::CheckpointBufferedTail
-                ) && journal.checkpoint_op() > 0,
-            )
-    );
 }
 
 async fn install(

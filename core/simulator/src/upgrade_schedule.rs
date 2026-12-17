@@ -15,7 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use futures::executor::block_on;
+use partitions::PartitionPersistence;
+use server_common::send_messages::decode_prepare_slice;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use bytes::Bytes;
 use consensus::{
@@ -28,7 +33,7 @@ use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::WireNodeStop;
 use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
 use iggy_binary_protocol::{
-    AckLevel, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
+    AckLevel, Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
     Operation, PartitionContext, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
     WireIdentifier, WireName, WirePollingStrategy, result_code,
 };
@@ -49,7 +54,7 @@ use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
 use crate::client::SimClient;
-use crate::packet::PacketSimulatorOptions;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::seeds::SimSeeds;
 use crate::stale_prepare_commit_tests::{isolate, polled};
 use crate::workload::TransientRejection;
@@ -380,6 +385,42 @@ fn given_a_lagging_voter_when_the_caught_up_check_is_skipped_should_stall_the_su
         "{violation:?}"
     );
     assert_eq!(cluster.counts.planned_stops, 0, "{}", cluster.describe());
+}
+
+#[test]
+fn given_older_disks_when_counting_persisted_copies_should_ignore_the_retained_log() {
+    let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
+    let namespace = cluster.namespaces[0];
+    let earlier: Vec<_> = cluster
+        .sim
+        .replicas
+        .iter()
+        .map(|replica| replica.partition_storage.fork())
+        .collect();
+    cluster.send(namespace).expect("one more persisted send");
+    cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
+    for node in 0..NODES {
+        Fault::PowerLoss.stop(&mut cluster.sim, node);
+    }
+    assert_eq!(cluster.persisted_copies(namespace), COPIES);
+    for (node, disk) in earlier.into_iter().enumerate() {
+        cluster.sim.replicas[node].partition_storage = disk;
+        assert_eq!(
+            cluster.persisted_copies(namespace),
+            COPIES - u32::try_from(node + 1).unwrap()
+        );
+    }
+}
+
+#[test]
+fn given_one_missing_voter_when_checking_recovery_should_only_count_the_affected_voter() {
+    let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
+    cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
+    assert_eq!(cluster.await_rejoined(1).unwrap(), BTreeSet::new());
+    cluster.sim.replica_crash(2);
+    cluster.await_caught_up(&[2], SETTLE_STEPS).unwrap();
+    assert!(cluster.recovered(1));
+    assert!(!cluster.recovered(2));
 }
 
 #[test]
@@ -802,12 +843,6 @@ enum Violation {
         offset: u64,
         expected: u64,
     },
-    CommittedBytes {
-        node: u8,
-        namespace: IggyNamespace,
-        held: usize,
-        acknowledged: usize,
-    },
     OffsetMovedBackwards {
         node: u8,
         key: OffsetKey,
@@ -1037,6 +1072,9 @@ impl Cluster {
             cluster.counts.metadata_entries_cut += replica.metadata_journal.entries_lost_to_power();
         }
         cluster.trace(format!("every voter stopped by {fault:?}"));
+        if fault != Fault::ProcessTermination {
+            cluster.assert_persisted_quorum();
+        }
         for node in 0..NODES {
             cluster.note_restart_floor(node);
             Fault::restart(&mut cluster.sim, node);
@@ -1053,6 +1091,54 @@ impl Cluster {
             .await_caught_up(&[], SETTLE_STEPS)
             .unwrap_or_else(|violation| cluster.fail(&violation));
         cluster
+    }
+
+    fn assert_persisted_quorum(&self) {
+        for namespace in self.persisted_namespaces() {
+            let covered = self.persisted_copies(namespace);
+            assert!(
+                covered > COPIES / 2,
+                "{namespace:?}: only {covered} reopened WALs cover the acknowledged prefix"
+            );
+        }
+    }
+
+    fn persisted_copies(&self, namespace: IggyNamespace) -> u32 {
+        let receipts = &self.ledger.sends[&namespace];
+        let mut covered = 0;
+        for replica in &self.sim.replicas {
+            let incarnation = replica.partition_superblocks.borrow()[&namespace].0;
+            let group = namespace.inner();
+            let directory = PathBuf::from(format!(
+                "/partition-{group}-{incarnation}/prepares-{incarnation}"
+            ));
+            let (_, prepares) = block_on(PartitionPersistence::open_with_storage(
+                &directory,
+                group,
+                incarnation,
+                replica.partition_storage.fork(),
+            ))
+            .expect("reopen the crashed disk before adopting the retained log");
+            let mut expected = receipts.iter();
+            let mut matched = true;
+            for prepare in prepares
+                .iter()
+                .filter(|entry| entry.header().operation == Operation::SendMessages)
+            {
+                let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
+                for message in &batch {
+                    if let Some(receipt) = expected.next() {
+                        matched &= message.payload == receipt.payload.as_bytes()
+                            && batch.header.base_offset + u64::from(message.header.offset_delta)
+                                == receipt.offset;
+                    }
+                }
+            }
+            if matched && expected.next().is_none() {
+                covered += 1;
+            }
+        }
+        covered
     }
 
     fn leave_backup_behind(&mut self) -> u8 {
@@ -1099,7 +1185,7 @@ impl Cluster {
             delay
         };
         let down_for = faults.random_range(1..=SECOND_DOWN_STEPS);
-        if !self.recovered() {
+        if !self.recovered(victim) {
             self.counts.second_failures_during_recovery += 1;
         }
         let before = self.sim.replicas[usize::from(victim)]
@@ -1150,6 +1236,8 @@ impl Cluster {
         let network = PacketSimulatorOptions {
             node_count: NODES,
             client_count: 1,
+            // The rejoin observer runs after link filtering and before random loss.
+            packet_loss_probability: 0.0,
             seed,
             ..PacketSimulatorOptions::default()
         };
@@ -1500,10 +1588,40 @@ impl Cluster {
     }
 
     /// Wait until `node` rejoined every group as a trusted member that is
-    /// caught up. Returns the nodes that led a group as it caught up.
+    /// caught up. Returns peers that supplied records or state chunks.
     fn await_rejoined(&mut self, node: u8) -> Result<BTreeSet<u8>, Violation> {
-        self.await_caught_up(&[], SETTLE_STEPS)?;
-        let donors: BTreeSet<u8> = self.partition_primaries().into_values().collect();
+        thread_local! {
+            static DONORS: RefCell<BTreeSet<u8>> = const { RefCell::new(BTreeSet::new()) };
+        }
+        fn observe(packet: &Packet) -> bool {
+            if let ProcessId::Replica(peer) = packet.from
+                && matches!(
+                    packet.message.header().command,
+                    Command::RepairPrepare | Command::StateChunk
+                )
+            {
+                let _first = DONORS.with_borrow_mut(|donors| donors.insert(peer));
+            }
+            false
+        }
+        let peers = (0..NODES).filter(|peer| *peer != node);
+        DONORS.with_borrow_mut(BTreeSet::clear);
+        for peer in peers.clone() {
+            let filter = self
+                .sim
+                .network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(node));
+            assert!(filter.replace(observe).is_none());
+        }
+        let result = self.await_caught_up(&[], SETTLE_STEPS);
+        for peer in peers {
+            *self
+                .sim
+                .network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(node)) = None;
+        }
+        result?;
+        let donors = DONORS.take();
         self.trace(format!("node {node} rejoined from donors {donors:?}"));
         Ok(donors)
     }
@@ -1528,12 +1646,13 @@ impl Cluster {
         })
     }
 
-    fn recovered(&self) -> bool {
-        metadata_settled(&self.sim, &[])
+    fn recovered(&self, node: u8) -> bool {
+        let others: Vec<_> = (0..NODES).filter(|other| *other != node).collect();
+        metadata_settled(&self.sim, &others)
             && self
                 .namespaces
                 .iter()
-                .all(|namespace| group_settled(&self.sim, *namespace, &[]))
+                .all(|namespace| group_settled(&self.sim, *namespace, &others))
     }
 
     /// At most one node is down after any planned event.
@@ -1644,62 +1763,7 @@ impl Cluster {
                 .sends
                 .get(&namespace)
                 .map_or(&[][..], Vec::as_slice);
-            let expected: BTreeMap<&str, u64> = receipts
-                .iter()
-                .map(|receipt| (receipt.payload.as_str(), receipt.offset))
-                .collect();
-            let mut seen = BTreeSet::new();
-            for (offset, payload) in &held {
-                if !seen.insert(payload.clone()) {
-                    return Err(Violation::DuplicateSend {
-                        node,
-                        payload: payload.clone(),
-                    });
-                }
-                match expected.get(payload.as_str()) {
-                    None => {
-                        return Err(Violation::UnaccountedSend {
-                            node,
-                            payload: payload.clone(),
-                        });
-                    }
-                    Some(expected) if expected != offset => {
-                        return Err(Violation::MovedSend {
-                            node,
-                            payload: payload.clone(),
-                            offset: *offset,
-                            expected: *expected,
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
-            let kept = receipts
-                .iter()
-                .take_while(|receipt| seen.contains(&receipt.payload))
-                .count();
-            let hole = receipts[kept..]
-                .iter()
-                .any(|receipt| seen.contains(&receipt.payload));
-            if kept < receipts.len() && (kept < self.may_lose_from(namespace) || hole) {
-                return Err(Violation::LostSend {
-                    node,
-                    payload: receipts[kept].payload.clone(),
-                });
-            }
-            let held_bytes: usize = held.iter().map(|(_, payload)| payload.len()).sum();
-            let acknowledged: usize = receipts[..kept]
-                .iter()
-                .map(|receipt| receipt.payload.len())
-                .sum();
-            if held_bytes != acknowledged {
-                return Err(Violation::CommittedBytes {
-                    node,
-                    namespace,
-                    held: held_bytes,
-                    acknowledged,
-                });
-            }
+            check_prefix(node, receipts, &held, self.may_lose_from(namespace))?;
         }
         Ok(())
     }
@@ -2493,6 +2557,65 @@ fn live_partition_primary(sim: &Simulator, namespace: IggyNamespace) -> Option<u
         })
         .max()
         .map(|(_, node)| node)
+}
+
+fn check_prefix(
+    node: u8,
+    receipts: &[Receipt],
+    held: &[(u64, String)],
+    required: usize,
+) -> Result<(), Violation> {
+    let mut seen = BTreeSet::new();
+    for (index, (offset, payload)) in held.iter().enumerate() {
+        if !seen.insert(payload) {
+            return Err(Violation::DuplicateSend {
+                node,
+                payload: payload.clone(),
+            });
+        }
+        let Some(expected) = receipts.get(index) else {
+            return Err(Violation::UnaccountedSend {
+                node,
+                payload: payload.clone(),
+            });
+        };
+        if *offset != expected.offset {
+            return Err(Violation::MovedSend {
+                node,
+                payload: payload.clone(),
+                offset: *offset,
+                expected: expected.offset,
+            });
+        }
+        if *payload != expected.payload {
+            return Err(Violation::UnaccountedSend {
+                node,
+                payload: payload.clone(),
+            });
+        }
+    }
+    if held.len() < required {
+        return Err(Violation::LostSend {
+            node,
+            payload: receipts[held.len()].payload.clone(),
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn given_reordered_records_when_checking_receipts_should_reject_the_permutation() {
+    let receipts: Vec<_> = (0..3)
+        .map(|offset| Receipt {
+            offset,
+            payload: offset.to_string(),
+        })
+        .collect();
+    let held = [1, 0, 2].map(|offset| (offset, offset.to_string()));
+    assert!(matches!(
+        check_prefix(0, &receipts, &held, 3),
+        Err(Violation::MovedSend { .. })
+    ));
 }
 
 fn producer_of(namespace: IggyNamespace, sequence: u32) -> BatchProducer {

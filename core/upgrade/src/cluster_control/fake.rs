@@ -31,6 +31,8 @@ use crate::supervisor::{
 use async_trait::async_trait;
 use iggy::prelude::ClusterOperationState;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 
@@ -105,6 +107,7 @@ pub struct WorldState {
     pub most_down: usize,
     pub releases: BTreeMap<Digest, ReleaseIdentity>,
     pub source: Digest,
+    pub cancellation: Option<(Call, usize, PathBuf)>,
     faults: Vec<(Call, usize, Fault)>,
     twists: Vec<(Call, usize, Twist)>,
     calls: BTreeMap<Call, usize>,
@@ -119,6 +122,7 @@ pub struct FakeNode {
     pub process: Option<ProcessIdentity>,
     pub catching_up: u32,
     pub lost: bool,
+    pub untrusted_log: i64,
 }
 
 impl FakeNode {
@@ -164,6 +168,7 @@ impl FakeWorld {
             most_down: 0,
             releases,
             source,
+            cancellation: None,
             faults: Vec::new(),
             twists: Vec::new(),
             calls: BTreeMap::new(),
@@ -180,6 +185,7 @@ impl FakeWorld {
                     process: Some(process),
                     catching_up: 0,
                     lost: false,
+                    untrusted_log: 0,
                 },
             );
         }
@@ -222,6 +228,11 @@ impl FakeWorld {
         let count = state.calls.entry(call).or_insert(0);
         *count += 1;
         let nth = *count;
+        if let Some((when, at, marker)) = &state.cancellation
+            && (*when, *at) == (call, nth)
+        {
+            fs::write(marker, b"cancel").expect("cancel marker");
+        }
         let twists: Vec<Twist> = state
             .twists
             .iter()
@@ -386,6 +397,7 @@ impl ClusterControl for FakeWorld {
             }
         }
         Ok(MembersView {
+            configuration_epoch: 1,
             revision: MembershipRevision(state.revision),
             observer: state.primary,
             primary: true,
@@ -558,7 +570,7 @@ impl ClusterControl for FakeWorld {
             applied: MetadataPosition(state.applied - behind),
             awaiting_load: i64::from(node.catching_up > 0),
             storage_recovering: 0,
-            untrusted_log: 0,
+            untrusted_log: node.untrusted_log,
         })
     }
 }
@@ -653,6 +665,23 @@ impl SlotExecutor for FakeWorld {
             .and_then(|node| node.process)
             .into_iter()
             .collect())
+    }
+
+    async fn verify_launch(
+        &self,
+        _slot: NodeSlot,
+        selected: &SelectedExecutable,
+        configuration: Digest,
+    ) -> Result<(), ExecutorError> {
+        if self.state().releases.get(&selected.digest) != Some(&selected.identity)
+            || configuration != FAKE_CONFIGURATION
+        {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::ExecutableChanged,
+                detail: "the fake launch changed".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     async fn start(

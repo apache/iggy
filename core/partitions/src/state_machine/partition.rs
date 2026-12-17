@@ -255,14 +255,8 @@ where
     }
 
     fn queued_commands(&self) -> usize {
-        self.consensus().with_pipeline(|pipeline| {
-            pipeline
-                .pending_requests()
-                .filter(|request| {
-                    request.message.header().operation == Operation::StateMachineCommand
-                })
-                .count()
-        })
+        self.consensus()
+            .with_pipeline(consensus::LocalPipeline::queued_command_count)
     }
 
     /// Whether the committed command at `header` is held and well formed, so

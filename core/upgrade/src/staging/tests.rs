@@ -413,6 +413,7 @@ fn given_progress_left_after_publication_when_reopening_should_clean_it_up() {
         &CopyPlan {
             inventory: scan(&source).unwrap(),
             directory: directory_identity(&generation).unwrap(),
+            temporary: PathBuf::new(),
         },
     )
     .unwrap();
@@ -569,4 +570,60 @@ fn given_an_incomplete_copy_when_resuming_should_reclaim_partial_bytes_before_ch
         Err(StagingError::InsufficientSpace { .. })
     ));
     assert!(!partial.exists());
+}
+
+#[test]
+fn given_read_only_directories_when_staging_and_rehearsing_should_preserve_their_contents_and_modes()
+ {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("backup");
+    let rehearsal = root.path().join("rehearsal");
+    for directory in ["partitions/0", "partitions"] {
+        fs::set_permissions(source.join(directory), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let staged = stage(
+        &request(&source, &generation),
+        |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    verify_tree(&generation, &staged.manifest).unwrap();
+    rehearsal_copy(&generation, staged.digest, &rehearsal).unwrap();
+    verify_tree(&rehearsal, &staged.manifest).unwrap();
+
+    for tree in [source, generation, rehearsal] {
+        for directory in ["partitions", "partitions/0"] {
+            let path = tree.join(directory);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & MODE_BITS, 0o555);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn given_a_plan_written_before_rename_when_staging_should_resume_the_recorded_directory() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("copy");
+    let paths = Paths::of(&generation);
+    let temporary = TempDir::new_in(root.path()).unwrap();
+    let directory = directory_identity(temporary.path()).unwrap();
+    write_record(
+        &paths.plan,
+        &CopyPlan {
+            inventory: scan(&source).unwrap(),
+            directory,
+            temporary: temporary.path().to_owned(),
+        },
+    )
+    .unwrap();
+    let staged = stage(
+        &request(&source, &generation),
+        |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert_eq!(directory_identity(&generation).unwrap(), directory);
+    verify_tree(&generation, &staged.manifest).unwrap();
+    assert!(!paths.plan.exists() && !temporary.path().exists());
 }

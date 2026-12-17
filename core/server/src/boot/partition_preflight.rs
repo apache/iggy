@@ -40,8 +40,10 @@ use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
     builtin_state_machines, inspect_offsets, inspect_retry_checkpoint, install_backup_path,
-    prepared_data_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
+    prepared_data_end, recovered_import_end, recovered_tiered_floor, unowned_commands,
+    verify_remote_segments,
 };
+use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
@@ -57,8 +59,10 @@ use partitions::{
 use partitions::{PartitionRecoveryError, SegmentInspectionError};
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
+use std::error::Error;
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -96,19 +100,6 @@ enum Verdict {
     Deferred(&'static str),
     Fenced,
     Unmaterialized,
-}
-
-/// What the records outside a copy's directory decide.
-enum Records {
-    Settled(Verdict),
-    /// Boot loads the copy, which this disk initialized or not.
-    Initialized(bool),
-}
-
-/// Where boot finds a copy's directory.
-enum Located {
-    Settled(Verdict),
-    Present(LocatedCopy),
 }
 
 struct LocatedCopy {
@@ -151,6 +142,7 @@ struct WalFacts {
     head: u64,
     proven_commit: u64,
     tiered_floor: Option<u64>,
+    import_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
 }
@@ -161,6 +153,7 @@ struct OwnedCopy {
     runtime: PartitionRuntimeOptions,
     linked: bool,
     movement: Option<MoveRecord>,
+    release_floor: Option<PartitionReleaseFloor>,
 }
 
 /// What the inspection of every copy shares.
@@ -259,8 +252,8 @@ impl Preflight<'_> {
         machines: &mut StateMachines,
     ) -> Result<Verdict, RefusalReason> {
         let initialized = match self.records(copy).await? {
-            Records::Settled(verdict) => return Ok(verdict),
-            Records::Initialized(initialized) => initialized,
+            ControlFlow::Break(verdict) => return Ok(verdict),
+            ControlFlow::Continue(initialized) => initialized,
         };
         let placement = GroupPlacement::committed(
             &copy.metadata,
@@ -288,11 +281,11 @@ impl Preflight<'_> {
                 .await
                 .map_err(|source| RefusalReason::HistoryRecord(Box::new(source)))?;
         let located = match self.locate(copy, initialized, placement).await? {
-            Located::Settled(Verdict::Unmaterialized) if pending => {
+            ControlFlow::Break(Verdict::Unmaterialized) if pending => {
                 return Err(RefusalReason::HistoryPending);
             }
-            Located::Settled(verdict) => return Ok(verdict),
-            Located::Present(located) => located,
+            ControlFlow::Break(verdict) => return Ok(verdict),
+            ControlFlow::Continue(located) => located,
         };
         let state = self.superblock(&located.effective, copy, placement).await?;
         if initialized && keeps_chain(copy.runtime.topic) {
@@ -332,7 +325,7 @@ impl Preflight<'_> {
         let verdict = self
             .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
             .await?;
-        if pending {
+        if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
         }
         Ok(verdict)
@@ -340,18 +333,18 @@ impl Preflight<'_> {
 
     /// What the records outside the copy's directory decide about it, as boot
     /// reads them before it opens the directory.
-    async fn records(&self, copy: &OwnedCopy) -> Result<Records, RefusalReason> {
+    async fn records(&self, copy: &OwnedCopy) -> Result<ControlFlow<Verdict, bool>, RefusalReason> {
         let metadata = &copy.metadata;
         let created_revision = metadata.created_revision;
         let system_path = self.config.get_system_path();
         match partition_retirement_fence(&system_path, copy.namespace).await {
             Ok(Some(recorded)) if recorded > created_revision => {
-                return Ok(Records::Settled(Verdict::Deferred(
+                return Ok(ControlFlow::Break(Verdict::Deferred(
                     "a newer incarnation retired it",
                 )));
             }
             Ok(Some(recorded)) if recorded == created_revision => {
-                return Ok(Records::Settled(Verdict::Fenced));
+                return Ok(ControlFlow::Break(Verdict::Fenced));
             }
             Ok(_) => {}
             Err(error) => return Err(RefusalReason::RetirementFence(Box::new(error))),
@@ -362,11 +355,11 @@ impl Preflight<'_> {
         )
         .await
         {
-            Ok(Some(recorded)) if recorded.revision > created_revision => Ok(Records::Settled(
+            Ok(Some(recorded)) if recorded.revision > created_revision => Ok(ControlFlow::Break(
                 Verdict::Deferred("a newer incarnation initialized it"),
             )),
             Ok(recorded) => {
-                Ok(Records::Initialized(recorded.is_some_and(|recorded| {
+                Ok(ControlFlow::Continue(recorded.is_some_and(|recorded| {
                     recorded.revision == created_revision
                 })))
             }
@@ -381,14 +374,16 @@ impl Preflight<'_> {
         copy: &OwnedCopy,
         initialized: bool,
         placement: &GroupPlacement,
-    ) -> Result<Located, RefusalReason> {
+    ) -> Result<ControlFlow<Verdict, LocatedCopy>, RefusalReason> {
         let created_revision = copy.metadata.created_revision;
+        let joins_history = placement.replica_count() > 1 && copy.metadata.configuration_epoch != 0;
         let history_required = initialized
+            || matches!(copy.release_floor, Some(PartitionReleaseFloor::Crossed(_)))
             || placement.requires_singleton_frontier(self.topology.self_replica_id, !initialized)
             || self.dates.missing_copy_needs_recovery(
                 copy.metadata.created_op,
                 copy.metadata.created_at.as_micros(),
-                copy.metadata.replica_set(self.topology.replica_count).len(),
+                placement.replica_count(),
             );
         let directory = self.partition_directory(copy.namespace);
         if directory.is_symlink() {
@@ -400,10 +395,10 @@ impl Preflight<'_> {
             .await
             .map_err(RefusalReason::Layout)?
         {
-            return if history_required {
+            return if history_required || joins_history {
                 Err(RefusalReason::MissingCopy)
             } else {
-                Ok(Located::Settled(Verdict::Unmaterialized))
+                Ok(ControlFlow::Break(Verdict::Unmaterialized))
             };
         }
         refuse_links(&directory)?;
@@ -429,14 +424,16 @@ impl Preflight<'_> {
             })
             .map_err(RefusalReason::CreatedRevision)?;
         match marker {
-            Some(recorded) if recorded.revision < created_revision && history_required => {
+            Some(recorded)
+                if recorded.revision < created_revision && (history_required || joins_history) =>
+            {
                 Err(RefusalReason::DeletedIncarnation {
                     found: recorded.revision,
                     required: created_revision,
                 })
             }
             Some(recorded) if recorded.revision < created_revision => {
-                Ok(Located::Settled(Verdict::Repairable(
+                Ok(ControlFlow::Break(Verdict::Repairable(
                     vec![format!(
                         "remove the directory of deleted incarnation {}, and build the copy fresh",
                         recorded.revision
@@ -444,10 +441,10 @@ impl Preflight<'_> {
                     CopyFigures::default(),
                 )))
             }
-            Some(recorded) if recorded.revision > created_revision => Ok(Located::Settled(
+            Some(recorded) if recorded.revision > created_revision => Ok(ControlFlow::Break(
                 Verdict::Deferred("its directory belongs to a newer incarnation"),
             )),
-            Some(_) | None => Ok(Located::Present(LocatedCopy {
+            Some(_) | None => Ok(ControlFlow::Continue(LocatedCopy {
                 effective: if interrupted {
                     backup
                 } else {
@@ -511,6 +508,7 @@ impl Preflight<'_> {
             namespace.inner(),
             created_revision,
             checkpoint_op,
+            copy.release_floor,
             machines,
         )
         .await
@@ -521,14 +519,13 @@ impl Preflight<'_> {
         if missing {
             return Err(RefusalReason::MaterializationMissing);
         }
-        if let Some(state) = recovered
+        let required = recovered.map_or(metadata.created_view, |state| state.log_view);
+        if (recovered.is_some() || persistence.head() != 0)
             && persistence
                 .certified_log_view()
-                .is_none_or(|view| view < state.log_view)
+                .is_none_or(|view| view < required)
         {
-            return Err(RefusalReason::UncertifiedHistory {
-                required: state.log_view,
-            });
+            return Err(RefusalReason::UncertifiedHistory { required });
         }
         if let Some(command) = unowned_commands(&prepares, machines).first() {
             return Err(RefusalReason::UnsupportedCommand {
@@ -550,6 +547,7 @@ impl Preflight<'_> {
             head: persistence.head(),
             proven_commit: proven_commit.max(recovered.map_or(0, |state| state.commit_max)),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
+            import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
         })
@@ -608,6 +606,7 @@ impl Preflight<'_> {
             wal.segment_checkpoint
                 .map(|checkpoint| checkpoint.next_offset),
             wal.data_end,
+            wal.import_end,
         ]
         .into_iter()
         .flatten()
@@ -616,7 +615,10 @@ impl Preflight<'_> {
         let clamps = offsets
             .positions
             .iter()
-            .filter(|position| position.offset >= frontier)
+            .filter(|position| {
+                (!copy.runtime.migration_import || wal.import_end.is_some())
+                    && position.offset >= frontier
+            })
             .map(|position| {
                 format!(
                     "clamp or remove {} {} stored offset {} at frontier {frontier}",
@@ -863,10 +865,16 @@ impl fmt::Display for PartitionsReport {
         for (namespace, reason) in &self.awaiting {
             write!(
                 f,
-                "\n  {} (namespace {}) needs history from a peer: {reason}.",
+                "\n  {} (namespace {}) needs history from a peer: {reason}",
                 PartitionCopy(*namespace),
                 namespace.inner()
             )?;
+            let mut cause = reason.source();
+            while let Some(error) = cause {
+                write!(f, ": {error}")?;
+                cause = error.source();
+            }
+            write!(f, ".")?;
         }
         write!(f, "\nDeferred by boot: {}.", self.deferred.len())?;
         for (namespace, reason) in &self.deferred {
@@ -931,8 +939,14 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
                         .member(topology.self_replica_id)
                         .is_some()
                     {
+                        let namespace = IggyNamespace::new(stream.id, topic_id, partition.id);
                         owned.push(OwnedCopy {
-                            namespace: IggyNamespace::new(stream.id, topic_id, partition.id),
+                            namespace,
+                            release_floor: shard::published_partition_release_floor(
+                                &inner.cluster.activation,
+                                namespace.inner(),
+                                partition.created_revision,
+                            ),
                             metadata: partition.clone(),
                             runtime: inner.partition_runtime(topic, partition),
                             linked: topic.shadow.is_some_and(|shadow| shadow.is_linked()),
@@ -1010,18 +1024,22 @@ fn refuse_links(directory: &Path) -> Result<(), RefusalReason> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OwnedCopy, Preflight, RefusalReason, Verdict, builtin_state_machines, classify_history,
+        OwnedCopy, PartitionsReport, Preflight, RefusalReason, Verdict, builtin_state_machines,
+        classify_history,
     };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
     use configs::server::ServerConfig;
     use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
+    use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{IggyTimestamp, TopicRuntimeOptions};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
+    use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
     use partitions::{CREATED_REVISION_FILE, write_revision_record};
+    use server_common::Message;
     use server_common::sharding::IggyNamespace;
     use std::fs;
     use std::io;
@@ -1056,6 +1074,7 @@ mod tests {
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
+            release_floor: None,
         };
         let mut machines = builtin_state_machines().expect("the built-in machines register");
         copy.metadata.created_op = 9;
@@ -1063,6 +1082,18 @@ mod tests {
             preflight.inspect_copy(&copy, &mut machines).await,
             Ok(Verdict::Unmaterialized)
         ));
+        copy.metadata.configuration_epoch = 1;
+        copy.metadata.members = Some(ReplicaSet::all(2));
+        copy.metadata.incarnations = vec![
+            StorageIncarnation::from(1u128),
+            StorageIncarnation::from(2u128),
+        ];
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(RefusalReason::MissingCopy))
+        ));
+        copy.metadata.configuration_epoch = 0;
+        copy.metadata.incarnations.clear();
         copy.metadata.created_op = 7;
         copy.metadata.members = Some(ReplicaSet::all(1));
         assert!(matches!(
@@ -1097,6 +1128,131 @@ mod tests {
         ));
         assert_eq!(fs::read_dir(path).expect("partition directory").count(), 0);
     }
+    #[compio::test]
+    async fn given_a_moved_copy_when_an_older_directory_remains_should_require_peer_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.path = root.path().display().to_string();
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.created_op = 9;
+        metadata.configuration_epoch = 1;
+        metadata.members = Some(ReplicaSet::all(2));
+        metadata.incarnations = vec![
+            StorageIncarnation::from(1u128),
+            StorageIncarnation::from(2u128),
+        ];
+        let mut dates = StorageDates::read(&config.get_system_path()).await.unwrap();
+        dates.revision = Some(8);
+        dates.birth = Some(5);
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            root: root.path().to_path_buf(),
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        write_revision_record(&path.to_string_lossy(), CREATED_REVISION_FILE, 3)
+            .await
+            .unwrap();
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions::default().into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(
+                RefusalReason::DeletedIncarnation {
+                    found: 3,
+                    required: 4
+                }
+            ))
+        ));
+    }
+
+    #[compio::test]
+    async fn given_no_superblock_when_the_wal_is_nonempty_and_uncertified_should_require_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.path = root.path().display().to_string();
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            root: root.path().to_path_buf(),
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        let wal = path.join("prepares-4");
+        let mut journal = PartitionPrepareJournal::open(&wal, namespace.inner(), 4)
+            .await
+            .unwrap();
+        let prepare = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+            |_, header: &mut PrepareHeader| {
+                header.command = Command::Prepare;
+                header.operation = Operation::StoreConsumerOffset;
+                header.group = namespace.inner();
+                header.partition_incarnation = 4;
+                header.view = 1;
+                header.op = 1;
+                header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
+                header.checksum = header.identity_checksum();
+            },
+        );
+        journal.append(prepare.into_frozen()).await.unwrap();
+        assert!(journal.certified_log_view().is_none());
+        drop(journal);
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions::default().into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await.unwrap(),
+            Verdict::AwaitingHistory(RefusalReason::UncertifiedHistory { required: 0 })
+        ));
+    }
+
+    #[test]
+    fn given_a_bad_receipt_when_reporting_awaiting_history_should_include_the_cause() {
+        let report = PartitionsReport {
+            awaiting: vec![(
+                IggyNamespace::new(1, 1, 0),
+                RefusalReason::RetryCheckpoint {
+                    op: 4,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "receipt checkpoint checksum mismatch",
+                    ),
+                },
+            )],
+            ..Default::default()
+        };
+        assert!(
+            report
+                .to_string()
+                .contains("receipt checkpoint checksum mismatch")
+        );
+    }
+
     #[compio::test]
     async fn given_a_moved_copy_on_a_pending_disk_when_its_superblock_names_another_group_should_refuse()
      {
@@ -1156,6 +1312,7 @@ mod tests {
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
+            release_floor: None,
         };
         let mut machines = builtin_state_machines().unwrap();
         assert!(matches!(
@@ -1219,6 +1376,7 @@ mod tests {
             .into(),
             linked: false,
             movement: None,
+            release_floor: None,
         };
         let mut machines = builtin_state_machines().unwrap();
         assert!(matches!(
@@ -1309,6 +1467,7 @@ mod tests {
             runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
+            release_floor: None,
         };
         let mut machines = builtin_state_machines().unwrap();
         write_revision_record(&initialized, "history.pending", 4)

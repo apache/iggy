@@ -113,6 +113,25 @@ async fn given_an_archived_certificate_when_the_source_disappears_should_finish_
     assert!(drive(&mut journal, &mut world, false).await.is_err());
     drop(journal);
     let (mut reopened, _) = Journal::open(directory.path()).expect("resume");
+    let mut source = deployment(directory.path(), "source");
+    let mut target = deployment(directory.path(), "target");
+    for deployment in [&mut source, &mut target] {
+        deployment.cluster.replica_auth = true;
+        deployment.slots = (0..3)
+            .map(|id| {
+                let mut slot = voter(id, directory.path());
+                slot.data_directory = deployment.journal.with_extension(id.to_string());
+                slot
+            })
+            .collect();
+    }
+    let previous = reopened.state().open_plan();
+    assert!(validate_paths(&source, &target, false, previous).is_err());
+    for slot in &target.slots {
+        fs::create_dir(&slot.data_directory).unwrap();
+    }
+    validate_paths(&source, &target, false, previous).expect("only destination files are needed");
+    assert!(validate_paths(&source, &target, false, None).is_err());
     drive(&mut reopened, &mut world, false)
         .await
         .expect("select and open");
@@ -258,6 +277,13 @@ async fn given_an_archived_decision_when_both_signatures_name_one_disk_should_re
 
 #[tokio::test]
 async fn given_a_denied_capture_when_aborting_should_release_both_guards_without_a_new_capture() {
+    for refusal in [IggyError::InvalidCommand, IggyError::ClusterHistoryFull] {
+        assert_capture_refusal_releases_guards(refusal).await;
+    }
+}
+
+async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
+    let code = refusal.as_code();
     let directory = tempdir().expect("directory");
     let source = deployment(directory.path(), "source");
     let target = deployment(directory.path(), "target");
@@ -278,16 +304,18 @@ async fn given_a_denied_capture_when_aborting_should_release_both_guards_without
     )
     .expect("target");
     let mut world = Fake {
-        capture_failure: Some(IggyError::InvalidCommand),
+        capture_failure: Some(refusal),
         ..Fake::default()
     };
     assert!(matches!(
         drive(&mut journal, &mut world, false).await,
-        Err(MigrationError::Client(IggyError::InvalidCommand))
+        Err(MigrationError::Client(error)) if error.as_code() == code
     ));
-    if journal.state().open_plan().is_some() {
-        drive(&mut journal, &mut world, true).await.expect("abort");
-    }
+    drop(journal);
+    let (mut reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
+    assert!(reopened.state().open_plan().unwrap().not_started());
+    drive(&mut reopened, &mut world, true).await.expect("abort");
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
     assert_eq!(world.captures, 1);
     ensure_available(&source).expect("source");
     ensure_available(&target).expect("target");
@@ -521,7 +549,7 @@ impl World for Fake {
                 self.opens += 1;
                 Outcome::Opened
             }
-            Effect::Verify => Outcome::Verified(123),
+            Effect::Verify => Outcome::Verified(Duration::new(123, 750_000_000)),
             Effect::Retire => Outcome::Retired,
         })
     }
@@ -717,13 +745,13 @@ fn given_cryptography_enabled_in_either_configuration_when_checking_should_refus
     fs::write(&path, "[encryption]\nenabled = true").unwrap();
     slot.configuration = Some(path);
     assert!(matches!(
-        check_encryption(&slot),
+        check_configuration(&slot, live::Side::Target),
         Err(MigrationError::Encrypted(1))
     ));
     let _prior = slot
         .environment
         .insert("IGGY_ENCRYPTION_ENABLED".to_owned(), "false".to_owned());
-    check_encryption(&slot).unwrap();
+    check_configuration(&slot, live::Side::Target).unwrap();
     let runtime = directory.path().join("runtime");
     fs::create_dir(&runtime).unwrap();
     fs::write(
@@ -732,9 +760,37 @@ fn given_cryptography_enabled_in_either_configuration_when_checking_should_refus
     )
     .unwrap();
     assert!(matches!(
-        check_encryption(&slot),
+        check_configuration(&slot, live::Side::Target),
         Err(MigrationError::Encrypted(1))
     ));
+}
+
+#[test]
+fn given_disabled_source_checksums_when_checking_capture_should_refuse_the_slot() {
+    let directory = tempdir().unwrap();
+    let mut slot = voter(1, directory.path());
+    slot.data_directory = directory.path().to_owned();
+    let runtime = directory.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let running = runtime.join("current_config.toml");
+    let config = directory.path().join("core/server/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let disabled = "[partition]\nvalidate_checksum = false";
+    let enabled = "[partition]\nvalidate_checksum = true";
+    fs::write(&running, enabled).unwrap();
+    fs::write(&config, disabled).unwrap();
+    assert!(check_configuration(&slot, live::Side::Source).is_err());
+    check_configuration(&slot, live::Side::Target).unwrap();
+    let env = directory.path().join(".env");
+    fs::write(&env, "IGGY_PARTITION_VALIDATE_CHECKSUM=true").unwrap();
+    check_configuration(&slot, live::Side::Source).unwrap();
+    fs::write(&running, disabled).unwrap();
+    assert!(check_configuration(&slot, live::Side::Source).is_err());
+    fs::write(&running, enabled).unwrap();
+    let _old = slot
+        .environment
+        .insert("IGGY_PARTITION_VALIDATE_CHECKSUM".into(), "false".into());
+    assert!(check_configuration(&slot, live::Side::Source).is_err());
 }
 
 #[tokio::test]
@@ -1113,4 +1169,51 @@ async fn given_a_replaced_guard_when_replaying_a_release_should_preserve_the_new
     assert_eq!(terminal(&journal).expect("completed"), Terminal::Completed);
     assert_eq!(reopened.state().migration_guard, guard);
     assert!(ensure_available(&target).is_err());
+}
+
+#[test]
+fn given_source_configuration_inside_an_archived_disk_when_retiring_should_skip_the_old_path() {
+    let directory = tempdir().unwrap();
+    let mut source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    source.cluster.replica_auth = true;
+    source.slots = (0..3)
+        .map(|id| {
+            let mut slot = voter(id, directory.path());
+            slot.data_directory = directory.path().join(format!("data-{id}"));
+            slot.configuration = Some(slot.data_directory.join("config.toml"));
+            slot
+        })
+        .collect();
+    assert!(validate_paths(&source, &target, false, None).is_err());
+    validate_paths(&source, &target, true, None)
+        .expect("retirement can resume after the disk moved");
+    source.restart_policies_disabled = false;
+    assert!(validate_paths(&source, &target, true, None).is_err());
+}
+
+#[tokio::test]
+async fn given_a_fractional_verification_time_when_retiring_should_wait_for_the_whole_window() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .unwrap();
+    drop(journal);
+    let (mut reopened, _) = Journal::open(directory.path()).unwrap();
+    let deadline = Duration::new(153, 750_000_000);
+    assert!(matches!(
+        start_retirement(
+            &mut reopened,
+            deadline.checked_sub(Duration::from_nanos(1)).unwrap()
+        ),
+        Err(MigrationError::Window)
+    ));
+    assert!(start_retirement(&mut reopened, deadline).unwrap());
+}
+
+#[test]
+fn given_a_whole_second_verification_when_replaying_should_cover_the_truncated_fraction() {
+    let outcome = serde_json::from_str::<Outcome>(r#"{"Verified":123}"#).unwrap();
+    assert_eq!(outcome, Outcome::Verified(Duration::new(123, 999_999_999)));
 }

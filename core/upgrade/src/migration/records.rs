@@ -763,20 +763,31 @@ impl OffsetInterval {
     /// How many offsets the interval holds.
     #[must_use]
     pub const fn len(self) -> u64 {
-        (self.last.0 - self.first.0).saturating_add(1)
+        if self.is_empty() {
+            0
+        } else {
+            (self.last.0 - self.first.0).saturating_add(1)
+        }
     }
 
-    /// Whether the interval holds no offset, which never happens.
+    /// Whether the interval has reversed bounds.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        false
+        self.last.0 < self.first.0
     }
 
     /// The offset after the last one.
     ///
     /// # Errors
+    /// [`RecordError::ReversedInterval`] for reversed bounds or
     /// [`RecordError::OffsetOverflow`] when the last offset is `u64::MAX`.
     pub const fn next(self) -> Result<MessageOffset, RecordError> {
+        if self.is_empty() {
+            return Err(RecordError::ReversedInterval {
+                first: self.first.0,
+                last: self.last.0,
+            });
+        }
         match self.last.0.checked_add(1) {
             Some(next) => Ok(MessageOffset(next)),
             None => Err(RecordError::OffsetOverflow {
@@ -790,6 +801,7 @@ impl RetainedRange {
     /// The offset the next append takes.
     ///
     /// # Errors
+    /// [`RecordError::ReversedInterval`] for reversed bounds or
     /// [`RecordError::OffsetOverflow`] when the last offset is `u64::MAX`.
     pub const fn next_offset(self) -> Result<MessageOffset, RecordError> {
         match self {
@@ -1073,21 +1085,15 @@ impl Manifest {
         catalog: Catalog,
         partitions: Vec<PartitionDescriptor>,
     ) -> Result<Self, RecordError> {
-        let mut totals = catalog.totals();
-        totals.messages = saturating_total(
-            partitions
-                .iter()
-                .map(|descriptor| descriptor.retained.messages()),
-        );
         let mut manifest = Self {
             identity,
             catalog,
             partitions,
-            totals,
+            totals: ManifestTotals::default(),
             digest: Digest([0; 32]),
         };
-        manifest.digest = manifest.compute_digest();
-        manifest.validate()?;
+        manifest.totals = manifest.checked_totals()?;
+        manifest.digest = manifest.compute_digest()?;
         Ok(manifest)
     }
 
@@ -1097,26 +1103,10 @@ impl Manifest {
     /// # Errors
     /// The first violation found.
     pub fn validate(&self) -> Result<(), RecordError> {
-        let _: SchemaVersion = self.identity.schema.check()?;
-        let _: FeatureSet = FeatureSet::from_bits(self.identity.features.bits())?;
-        self.catalog.validate()?;
-        let listed = self.partitions.iter().map(|descriptor| descriptor.key);
-        if !listed.eq(self.catalog.partitions()) {
-            return Err(RecordError::DescriptorCoverage);
-        }
-        for descriptor in &self.partitions {
-            let _: MessageOffset = descriptor.retained.next_offset()?;
-        }
-        let mut expected = self.catalog.totals();
-        expected.messages = saturating_total(
-            self.partitions
-                .iter()
-                .map(|descriptor| descriptor.retained.messages()),
-        );
-        if expected != self.totals {
+        if self.checked_totals()? != self.totals {
             return Err(RecordError::TotalsMismatch { record: "manifest" });
         }
-        if self.compute_digest() != self.digest {
+        if self.compute_digest()? != self.digest {
             return Err(RecordError::DigestMismatch { record: "manifest" });
         }
         Ok(())
@@ -1178,6 +1168,24 @@ impl Manifest {
         Ok(manifest)
     }
 
+    fn checked_totals(&self) -> Result<ManifestTotals, RecordError> {
+        let _: SchemaVersion = self.identity.schema.check()?;
+        let _: FeatureSet = FeatureSet::from_bits(self.identity.features.bits())?;
+        self.catalog.validate()?;
+        let listed = self.partitions.iter().map(|descriptor| descriptor.key);
+        if !listed.eq(self.catalog.partitions()) {
+            return Err(RecordError::DescriptorCoverage);
+        }
+        let mut expected = self.catalog.totals();
+        for descriptor in &self.partitions {
+            let _: MessageOffset = descriptor.retained.next_offset()?;
+            expected.messages = expected
+                .messages
+                .saturating_add(descriptor.retained.messages());
+        }
+        Ok(expected)
+    }
+
     fn encode_body(&self, encoder: &mut Encoder) {
         encode_identity(encoder, &self.identity);
         self.catalog.encode(encoder);
@@ -1199,10 +1207,20 @@ impl Manifest {
         }
     }
 
-    fn compute_digest(&self) -> Digest {
+    fn compute_digest(&self) -> Result<Digest, RecordError> {
         let mut encoder = Encoder::new();
         self.encode_body(&mut encoder);
-        domain_digest(MANIFEST_DOMAIN, &encoder.into_bytes())
+        let body = encoder.into_bytes();
+        Self::check_size(body.len())?;
+        Ok(domain_digest(MANIFEST_DOMAIN, &body))
+    }
+
+    const fn check_size(body_bytes: usize) -> Result<(), RecordError> {
+        let length = body_bytes.saturating_add(FRAME_PREFIX_BYTES + size_of::<Digest>());
+        if length > MAX_RECORD_BYTES {
+            return Err(RecordError::RecordTooLong { length });
+        }
+        Ok(())
     }
 }
 
@@ -1635,17 +1653,12 @@ impl ChunkChain {
     /// # Errors
     /// [`RecordError::OffsetOverflow`] for a descriptor past `u64::MAX`.
     pub fn new(manifest: Digest, descriptor: &PartitionDescriptor) -> Result<Self, RecordError> {
-        Ok(Self {
+        Ok(Self::resume(
             manifest,
-            key: descriptor.key,
-            next_offset: descriptor.retained.chain_start()?,
-            accepted: Vec::new(),
-            base: genesis(manifest, descriptor.key),
-            checkpoint: 0,
-            message_root: Some(Digest([0; 32])),
-            messages: 0,
-            payload_bytes: 0,
-        })
+            descriptor.key,
+            descriptor.retained.chain_start()?,
+            Vec::new(),
+        ))
     }
 
     /// The chain resumed after `accepted` chunks whose last one ended
@@ -1847,12 +1860,9 @@ pub fn genesis(manifest: Digest, key: PartitionKey) -> Digest {
 /// The kind of the record `bytes` frame, checked with its schema and length.
 ///
 /// # Errors
-/// An unknown kind or schema, or a frame shorter than its header.
+/// An unknown kind or schema, a truncated or oversized frame, or trailing bytes.
 pub fn record_kind(bytes: &[u8]) -> Result<RecordKind, RecordError> {
-    let mut decoder = Decoder::new(bytes);
-    let kind = RecordKind::from_code(decoder.u8()?)?;
-    let _: SchemaVersion = SchemaVersion(decoder.u16()?).check()?;
-    Ok(kind)
+    read_frame(bytes).map(|(kind, _)| kind)
 }
 
 impl fmt::Display for PartitionKey {
@@ -1882,6 +1892,14 @@ fn frame(kind: RecordKind, write_body: impl FnOnce(&mut Encoder)) -> Vec<u8> {
 }
 
 fn unframe(bytes: &[u8], expected: RecordKind) -> Result<Decoder<'_>, RecordError> {
+    let (found, decoder) = read_frame(bytes)?;
+    if found != expected {
+        return Err(RecordError::UnexpectedRecordKind { expected, found });
+    }
+    Ok(decoder)
+}
+
+fn read_frame(bytes: &[u8]) -> Result<(RecordKind, Decoder<'_>), RecordError> {
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(RecordError::RecordTooLong {
             length: bytes.len(),
@@ -1890,9 +1908,6 @@ fn unframe(bytes: &[u8], expected: RecordKind) -> Result<Decoder<'_>, RecordErro
     let mut decoder = Decoder::new(bytes);
     let found = RecordKind::from_code(decoder.u8()?)?;
     let _: SchemaVersion = SchemaVersion(decoder.u16()?).check()?;
-    if found != expected {
-        return Err(RecordError::UnexpectedRecordKind { expected, found });
-    }
     let length = decoder.u32()? as usize;
     if length != decoder.remaining() {
         return Err(if length > decoder.remaining() {
@@ -1906,7 +1921,7 @@ fn unframe(bytes: &[u8], expected: RecordKind) -> Result<Decoder<'_>, RecordErro
             }
         });
     }
-    Ok(decoder)
+    Ok((found, decoder))
 }
 
 fn saturating_total(values: impl Iterator<Item = u64>) -> u64 {
@@ -1986,7 +2001,7 @@ fn decode_identity(decoder: &mut Decoder<'_>) -> Result<TransferIdentity, Record
     })
 }
 
-fn encode_key(encoder: &mut Encoder, key: PartitionKey) {
+pub(super) fn encode_key(encoder: &mut Encoder, key: PartitionKey) {
     encoder.u32(key.stream.0);
     encoder.u32(key.topic.0);
     encoder.u32(key.partition.0);

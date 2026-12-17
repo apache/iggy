@@ -19,14 +19,16 @@ use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::http::path::encode_segment;
 use async_trait::async_trait;
+use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_common::ClusterClient;
 use iggy_common::{
     ActivateRelease, AdmitClusterNode, AttestMigration, BeginImport, BeginMigration,
-    CancelClusterOperation, ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterNodeId, ClusterOperation, ClusterOperationSelector, DecideMigration,
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
-    MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
+    CancelClusterOperation, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMigrationPhase, ClusterMutation, ClusterNodeId, ClusterOperation, ClusterOperationKind,
+    ClusterOperationSelector, DecideMigration, EvacuateClusterNode, IggyError, MaintainClusterNode,
+    MigrationAttestation, MoveClusterPartition, OpenImport, PageQuery, PrepareImport,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    SealMigration,
 };
 use serde::Serialize;
 
@@ -96,10 +98,14 @@ impl ClusterClient for HttpClient {
         let mut pairs = query.http_query_pairs();
         pairs.push((CONSISTENCY_KEY, LINEARIZABLE.to_owned()));
         let response = self.get_with_query(&path, &pairs).await?;
-        response
+        let operation: ClusterOperation = response
             .json()
             .await
-            .map_err(|_| IggyError::InvalidJsonResponse)
+            .map_err(|_| IggyError::InvalidJsonResponse)?;
+        if !valid_migration_status(&operation) {
+            return Err(IggyError::InvalidJsonResponse);
+        }
+        Ok(operation)
     }
 
     async fn admit_cluster_node(
@@ -219,6 +225,9 @@ impl ClusterClient for HttpClient {
         node_id: ClusterNodeId,
         request: &AttestMigration,
     ) -> Result<MigrationAttestation, IggyError> {
+        AttestMigrationRequest::from(request)
+            .validate()
+            .map_err(|_| IggyError::InvalidCommand)?;
         let attestation: MigrationAttestation = self
             .post("/cluster/migrations/attest", request)
             .await?
@@ -227,6 +236,34 @@ impl ClusterClient for HttpClient {
             .map_err(|_| IggyError::InvalidJsonResponse)?;
         attestation.checked(node_id, request)
     }
+}
+
+fn valid_migration_status(operation: &ClusterOperation) -> bool {
+    let Some(status) = &operation.migration else {
+        return !matches!(
+            operation.kind,
+            ClusterOperationKind::MigrationExport | ClusterOperationKind::MigrationImport
+        );
+    };
+    let expected = if matches!(
+        status.phase,
+        ClusterMigrationPhase::Closed
+            | ClusterMigrationPhase::Prepared
+            | ClusterMigrationPhase::Opened
+    ) {
+        ClusterOperationKind::MigrationImport
+    } else {
+        ClusterOperationKind::MigrationExport
+    };
+    operation.kind == expected
+        && status.generation != 0
+        && status.groups_sealed <= status.groups_total
+        && status.groups_unsealed <= status.groups_total
+        && status.receipts_present <= status.receipts_total
+        && status.decision.is_none_or(|decision| decision.op != 0)
+        && status
+            .blocker
+            .is_none_or(|blocker| blocker.storage_incarnation.is_bound())
 }
 
 impl HttpClient {
@@ -454,6 +491,73 @@ mod tests {
                 client.attest_migration(node, &mismatch).await,
                 Err(IggyError::ClusterAttestationMismatch)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_invalid_attestation_request_when_sending_should_refuse_before_http() {
+        let server = ScriptedServer::start(vec![Reply::text(200, MUTATION)]).await;
+        let node = ClusterNodeId::try_from(1).unwrap();
+        for (operation_id, challenge) in [(0, [1; 32]), (1, [0; 32])] {
+            let request = AttestMigration {
+                operation_id,
+                challenge: challenge.into(),
+            };
+            assert_eq!(
+                server.client().attest_migration(node, &request).await,
+                Err(IggyError::InvalidCommand)
+            );
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_malformed_migration_status_when_reading_should_refuse_the_response() {
+        let disk = "1".repeat(32);
+        let digest = "2".repeat(64);
+        let mut status = serde_json::json!({
+            "kind":"migration_export", "operation_id":1, "request_id":disk, "state":"in_progress",
+            "revision":1, "node_id":1, "created_at":1, "expires_at":0, "updated_op":1,
+            "bound_incarnation":disk, "blocker":"none", "groups":{"items":[]},
+            "observation":{"configuration_epoch":1, "metadata_view":1, "observer":1,
+                "observer_role":"primary", "served_at":1},
+            "migration":{
+                "migration_id":disk, "peer_cluster":disk, "generation":1, "phase":"sealing",
+                "catalog_revision":1,"groups_total":1,"groups_sealed":0,"groups_unsealed":0,
+                "receipts_total":1,"receipts_present":0, "manifest":digest,"target_root":digest,
+                "evidence":digest, "blocker":{"reason":"seal","namespace":1,"incarnation":1,
+                    "configuration_epoch":1,"node_id":1,"storage_incarnation":disk}
+            }
+        });
+        let mut replies = vec![Reply::text(200, &status.to_string())];
+        for (path, value) in [
+            ("/migration/phase", serde_json::json!("opened")),
+            ("/kind", serde_json::json!("migration_import")),
+            (
+                "/migration/blocker/storage_incarnation",
+                serde_json::json!("0".repeat(32)),
+            ),
+            ("/migration", serde_json::Value::Null),
+        ] {
+            let mut invalid = status.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            replies.push(Reply::text(200, &invalid.to_string()));
+        }
+        status["migration"]["decision"] =
+            serde_json::json!({"op":0,"grant":true,"checksum":disk,"digest":digest});
+        replies.push(Reply::text(200, &status.to_string()));
+        let count = replies.len();
+        let server = ScriptedServer::start(replies).await;
+        let client = server.client();
+        for index in 0..count {
+            let result = client
+                .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+                .await;
+            if index == 0 {
+                result.expect("valid export");
+            } else {
+                assert_eq!(result, Err(IggyError::InvalidJsonResponse), "case {index}");
+            }
         }
     }
 

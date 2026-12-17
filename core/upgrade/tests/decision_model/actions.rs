@@ -125,6 +125,7 @@ pub enum Action {
     Write {
         deployment: u8,
     },
+    VerifyTarget,
     RetireSource {
         group: usize,
     },
@@ -248,6 +249,7 @@ impl Model<'_> {
                     bounded,
                 )?;
             }
+            Action::VerifyTarget => self.verify_target(&mut next)?,
             Action::RetireSource { group } => self.retire_source(&mut next, group)?,
             Action::RestartGroup { deployment, group } => {
                 self.restart_group(&mut next, deployment, group)?;
@@ -791,24 +793,32 @@ impl Model<'_> {
         Some(())
     }
 
+    fn verify_target(&self, next: &mut World) -> Option<()> {
+        let destination = next.destination();
+        require(
+            next.coordinator.up
+                && !next.coordinator.verified
+                && next.record.selection == Selection::Target
+                && self.process_up(next, destination)
+                && next.target(destination).stage == Stage::Opened
+                && (0..GROUPS).all(|group| next.group(destination, group).phase == Phase::Serving),
+        )?;
+        next.coordinator.verified = true;
+        Some(())
+    }
+
     fn retire_source(&self, next: &mut World, group: usize) -> Option<()> {
         let generation = next.generation;
         let source = next.source();
-        let destination = next.destination();
-        let selected = next.record
-            == Record {
-                selection: Selection::Target,
-                generation,
-            };
-        let verified = selected
-            && next.target(destination).stage == Stage::Opened
-            && (0..GROUPS).all(|other| next.group(destination, other).phase == Phase::Serving)
-            && next.ledger.acknowledged[next.slot()] == Some(destination);
         require(
             next.coordinator.up
-                && selected
+                && next.record
+                    == Record {
+                        selection: Selection::Target,
+                        generation,
+                    }
                 && next.group(source, group).phase == (Phase::Granted { generation })
-                && (verified || !self.guarded(Guard::RetireAfterVerification)),
+                && (next.coordinator.verified || !self.guarded(Guard::RetireAfterVerification)),
         )?;
         let state = next.group_mut(source, group);
         state.phase = Phase::Retired;
@@ -909,6 +919,7 @@ impl Model<'_> {
         }
         next.coordinator.signatures = 0;
         next.coordinator.archive = None;
+        next.coordinator.verified = false;
         next.coordinator.inferred_abort = false;
         next.coordinator.cancelled = [false; GROUPS];
         next.coordinator.dispatched = None;
@@ -964,6 +975,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::OpenGroup { .. }
         | Action::RecordGrant { .. }
         | Action::Write { .. }
+        | Action::VerifyTarget
         | Action::RetireSource { .. }
         | Action::TakeOver
         | Action::Reserve => false,
@@ -972,7 +984,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
 
 /// The attempt reached its terminal state: the source serves again after
 /// Abort with the destination staging reclaimed, or the destination serves
-/// after Grant with the source retired. Either way one write was acknowledged.
+/// after Grant with the source retired, even if clients have not written yet.
 #[must_use]
 pub fn attempt_complete(world: &World) -> bool {
     let source = world.source();
@@ -988,8 +1000,7 @@ pub fn attempt_complete(world: &World) -> bool {
                 && (0..GROUPS).all(|group| world.group(source, group).phase == Phase::Serving)
         }
         Selection::Target => {
-            written == Some(destination)
-                && world.target(destination).stage == Stage::Opened
+            world.target(destination).stage == Stage::Opened
                 && (0..GROUPS).all(|group| {
                     world.group(destination, group).phase == Phase::Serving
                         && world.group(source, group).phase == Phase::Retired
@@ -1040,6 +1051,7 @@ fn candidates(world: &World) -> Vec<Action> {
         Action::SelectTarget,
         Action::SendProof,
         Action::Open,
+        Action::VerifyTarget,
         Action::StartRestoredImage {
             disk: RESTORED_DISK,
         },
@@ -1077,6 +1089,31 @@ fn candidates(world: &World) -> Vec<Action> {
         actions.push(Action::RequestDecision { decision });
         actions.push(Action::Archive { decision });
     }
+    voter_actions(world, &mut actions);
+    for view in 0..8u8 {
+        for decision in Decision::iter() {
+            if world.metadata.prepares & prepare_bit(view, decision) != 0 {
+                for voter in 0..VOTERS {
+                    actions.push(Action::Replicate {
+                        voter,
+                        view,
+                        decision,
+                    });
+                }
+            }
+        }
+    }
+    for term in 0..STOP_SLOTS {
+        for boot in 0..STOP_SLOTS {
+            if world.network.stops & stop_bit(term, boot) != 0 {
+                actions.push(Action::DeliverStop { term, boot });
+            }
+        }
+    }
+    actions
+}
+
+fn voter_actions(world: &World, actions: &mut Vec<Action>) {
     for (voter, state) in world.metadata.voters.iter().enumerate() {
         if state.pending.is_some() {
             actions.push(Action::SyncVoter { voter });
@@ -1103,27 +1140,6 @@ fn candidates(world: &World) -> Vec<Action> {
             }
         }
     }
-    for view in 0..8u8 {
-        for decision in Decision::iter() {
-            if world.metadata.prepares & prepare_bit(view, decision) != 0 {
-                for voter in 0..VOTERS {
-                    actions.push(Action::Replicate {
-                        voter,
-                        view,
-                        decision,
-                    });
-                }
-            }
-        }
-    }
-    for term in 0..STOP_SLOTS {
-        for boot in 0..STOP_SLOTS {
-            if world.network.stops & stop_bit(term, boot) != 0 {
-                actions.push(Action::DeliverStop { term, boot });
-            }
-        }
-    }
-    actions
 }
 
 /// Recomputes which decision is durable on a write quorum of one view. Two
@@ -1178,6 +1194,7 @@ fn start_sealing(next: &mut World) -> Option<()> {
 
 fn stop_target(next: &mut World) {
     next.process.up = false;
+    next.coordinator.verified = false;
     let destination = next.destination();
     for group in 0..GROUPS {
         next.group_mut(destination, group).in_flight = None;
@@ -1345,7 +1362,7 @@ fn record_grant(next: &mut World, group: usize) -> Option<()> {
     Some(())
 }
 
-/// One write during capture and a verification write after the decision.
+/// One write during capture and an application write after the decision.
 fn write(next: &mut World, deployment: u8, capture: bool, bounded: &mut bool) -> Option<()> {
     let generation = next.generation;
     let slot = next.slot();
@@ -1384,6 +1401,10 @@ fn crash_coordinator(next: &mut World) -> Option<()> {
     require(next.coordinator.up && next.budget.coordinator_crashes > 0)?;
     next.budget.coordinator_crashes -= 1;
     next.coordinator.up = false;
+    next.coordinator.verified = false;
+    if next.coordinator.archive.is_none() {
+        next.coordinator.signatures = 0;
+    }
     next.coordinator.inferred_abort = false;
     Some(())
 }

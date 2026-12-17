@@ -825,7 +825,9 @@ where
         chunk: MaterializationChunk,
     ) -> Result<(), IggyError> {
         let index = chunk.index.ok_or(IggyError::CannotWriteToFile)?;
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &self.persistence
+            && !self.holds_log_in_memory()
+        {
             persistence.mark_segment_dirty(self.log.active_segment().start_offset);
         }
         self.log.ensure_indexes();

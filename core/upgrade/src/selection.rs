@@ -31,10 +31,8 @@ pub const STORAGE_IDENTITY_FILE: &str = "storage.identity";
 pub const SELECTOR_SUFFIX: &str = ".selector";
 /// Staging suffix while a selector is being published.
 pub const TEMPORARY_SUFFIX: &str = ".tmp";
-/// Magic of the server identity read by the start gate.
-pub const IDENTITY_MAGIC: u32 = 0x5349_444E;
-/// Identity format accepted by the start gate.
-pub const IDENTITY_VERSION: u16 = 1;
+const IDENTITY_MAGIC: u32 = 0x5349_444E;
+const IDENTITY_VERSION: u16 = 1;
 const IDENTITY_LENGTH: usize = 47;
 const IDENTITY_CHECKSUM_OFFSET: usize = IDENTITY_LENGTH - 8;
 

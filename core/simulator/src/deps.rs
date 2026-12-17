@@ -311,12 +311,15 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let _guard = JournalAccessGuard::new(&self.accessing);
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
-        self.cached.borrow_mut().retain(|op, _| !ops.contains(op));
         let doomed: Vec<u64> = headers
             .keys()
             .copied()
             .filter(|op| ops.contains(op))
             .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        self.cached.borrow_mut().clear();
         for op in &doomed {
             headers.remove(op);
             offsets.remove(op);
@@ -481,10 +484,13 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let end_op = *ops.end();
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
-        self.cached.borrow_mut().retain(|op, _| !ops.contains(op));
+        self.cached.borrow_mut().clear();
         let held = headers.len();
         headers.retain(|op, _| !ops.contains(op));
         offsets.retain(|op, _| !ops.contains(op));
+        if self.last_op.get().is_some_and(|op| ops.contains(&op)) {
+            self.last_op.set(headers.keys().copied().max());
+        }
 
         if end_op > self.snapshot_op.get() {
             self.snapshot_op.set(end_op);
@@ -520,6 +526,9 @@ impl SimJournal<MemStorage> {
         {
             self.sync_waiters.borrow_mut().clear();
             *self.sync_delay.borrow_mut() = None;
+        }
+        if self.unsynced.borrow().is_empty() && self.cached.borrow().is_empty() {
+            return;
         }
         let unsynced = std::mem::take(&mut *self.unsynced.borrow_mut());
         #[cfg(debug_assertions)]
@@ -885,6 +894,40 @@ mod recovery_tests {
             journal.crash(Crash::PowerLoss);
             assert_eq!(journal.last_op(), Some(if writeback { 2 } else { 1 }));
             assert_eq!(journal.header(2).is_some(), writeback);
+        }
+    }
+
+    #[test]
+    fn given_cached_prepares_when_rewriting_the_journal_should_persist_each_survivor() {
+        for (drain, remove, durable) in [
+            (true, 0, true),
+            (true, 1, true),
+            (false, 1, true),
+            (false, 3, false),
+        ] {
+            let journal = SimJournal::<MemStorage>::default();
+            let first = prepare(1, 0, 0);
+            let second = prepare(2, 1, first.header().checksum);
+            journal.append(first).now_or_never().unwrap().unwrap();
+            journal.hold_syncs();
+            assert!(journal.append(second.deep_copy()).now_or_never().is_none());
+            journal.crash(Crash::Process);
+            let removed = if drain {
+                journal.drain(0..=remove).now_or_never().unwrap().unwrap()
+            } else {
+                journal
+                    .remove_range(remove..=remove)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(removed, usize::from(remove == 1));
+            journal.crash(Crash::PowerLoss);
+            assert_eq!(journal.entries_lost_to_power(), usize::from(!durable));
+            assert_eq!(
+                journal.entry_sync(2).as_ref().map(Message::as_slice),
+                durable.then_some(second.as_slice())
+            );
         }
     }
 

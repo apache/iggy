@@ -361,6 +361,23 @@ wire_code_enum! {
     }
 }
 
+impl WireClusterActionKind {
+    /// Whether this action controls a migration export or import.
+    #[must_use]
+    pub const fn is_migration(self) -> bool {
+        matches!(
+            self,
+            Self::BeginMigration
+                | Self::SealMigration
+                | Self::DecideMigration
+                | Self::BeginImport
+                | Self::PrepareImport
+                | Self::OpenImport
+                | Self::ImportCatalog
+        )
+    }
+}
+
 impl WireClusterOperationKind {
     /// Whether the operation is a migration export or import.
     #[must_use]

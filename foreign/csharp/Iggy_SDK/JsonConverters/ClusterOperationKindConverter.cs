@@ -31,13 +31,13 @@ internal sealed class ClusterOperationKindConverter : JsonConverter<ClusterOpera
         {
             throw new JsonException("Invalid cluster operation kind.");
         }
-        var name = reader.GetString();
-        return Enum.GetValues<ClusterOperationKind>()
-            .FirstOrDefault(kind => JsonNamingPolicy.SnakeCaseLower.ConvertName(kind.ToString()) == name);
+        return SnakeCaseNames<ClusterOperationKind>.TryParse(reader.GetString()!, out var kind)
+            ? kind
+            : ClusterOperationKind.Unknown;
     }
 
     public override void Write(Utf8JsonWriter writer, ClusterOperationKind value, JsonSerializerOptions options)
     {
-        writer.WriteStringValue(JsonNamingPolicy.SnakeCaseLower.ConvertName(value.ToString()));
+        writer.WriteStringValue(SnakeCaseNames<ClusterOperationKind>.Name(value));
     }
 }

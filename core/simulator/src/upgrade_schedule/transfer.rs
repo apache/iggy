@@ -314,18 +314,7 @@ impl Transfer {
             Delivery::Seal => WireClusterAction::SealMigration {
                 operation_id: self.export,
             },
-            Delivery::Grant => WireClusterAction::DecideMigration {
-                operation_id: self.export,
-                decision: WireMigrationDecision::Grant {
-                    final_manifest: self
-                        .source
-                        .operation(self.export)
-                        .final_manifest()
-                        .unwrap_or([17; 32]),
-                    target_root: self.target_progress.last_digest().0,
-                    evidence: MANIFEST.0,
-                },
-            },
+            Delivery::Grant => self.grant_action(),
             Delivery::Abort => WireClusterAction::DecideMigration {
                 operation_id: self.export,
                 decision: WireMigrationDecision::Abort,
@@ -517,19 +506,86 @@ impl Transfer {
         self.assert_authority(false, false);
     }
 
+    fn grant_action(&self) -> WireClusterAction {
+        WireClusterAction::DecideMigration {
+            operation_id: self.export,
+            decision: WireMigrationDecision::Grant {
+                final_manifest: self
+                    .source
+                    .operation(self.export)
+                    .final_manifest()
+                    .unwrap_or([17; 32]),
+                target_root: self.target_progress.last_digest().0,
+                evidence: MANIFEST.0,
+            },
+        }
+    }
+
+    fn grant_across_view_change(&mut self) -> u8 {
+        let request = ManageClusterRequest {
+            request_id: self.source.request_id(),
+            expected_revision: self.source.streams().cluster_revision(),
+            action: self.grant_action(),
+        };
+        let encoded = request.to_bytes();
+        let primary = metadata_primary(&self.source.sim).expect("grant primary");
+        let client = self.source.client.client_id();
+        let message = self
+            .source
+            .client
+            .build_request(Operation::ManageCluster, &encoded);
+        let link = (ProcessId::Replica(primary), ProcessId::Client(client));
+        let drop_reply = self.source.sim.network.link_drop_packet_fn(link.0, link.1);
+        assert!(
+            drop_reply
+                .replace(|packet| packet.message.header().command == Command::Reply)
+                .is_none()
+        );
+        self.source
+            .sim
+            .submit_request(client, primary, message.into_generic());
+        self.source.await_export(self.export, ExportPhase::Granted);
+        self.check_exclusive_authority();
+        let digest = self
+            .source
+            .operation(self.export)
+            .decision_digest()
+            .expect("committed grant");
+        let lost = self.source.change_view();
+        *self.source.sim.network.link_drop_packet_fn(link.0, link.1) = None;
+        let retry = self
+            .source
+            .client
+            .build_request(Operation::ManageCluster, &encoded);
+        self.source
+            .metadata_write("replay lost grant", &retry)
+            .expect("the same grant succeeds in the new view");
+        assert_eq!(
+            self.source.operation(self.export).decision_digest(),
+            Some(digest)
+        );
+        self.check_exclusive_authority();
+        lost
+    }
+
     fn decide(&mut self, winner: Winner) {
         let (first, second, expected) = match winner {
             Winner::Grant => (Delivery::Grant, Delivery::Abort, ExportPhase::Granted),
             Winner::Abort => (Delivery::Abort, Delivery::Grant, ExportPhase::Aborted),
         };
-        self.to_source.extend([second, first.clone(), first]);
-        assert!(self.deliver_source(), "first decision, {:?}", self.trace);
-        self.source.await_export(self.export, expected);
+        self.to_source.extend([second, first.clone()]);
+        let lost = if winner == Winner::Grant {
+            self.grant_across_view_change()
+        } else {
+            self.to_source.push_back(first);
+            assert!(self.deliver_source(), "first decision, {:?}", self.trace);
+            self.source.await_export(self.export, expected);
+            self.source.change_view()
+        };
         self.delay();
         assert!(!self.deliver_source(), "the decision is immutable");
         assert!(!self.deliver_source(), "the losing decision is refused");
         assert_eq!(self.source.export_phase(self.export), expected);
-        let lost = self.source.change_view();
         for slot in (0..NODES).filter(|slot| *slot != lost) {
             let proof = self.source.attestation(self.export, slot);
             self.to_target.push_back(Delivery::Attestation(proof));

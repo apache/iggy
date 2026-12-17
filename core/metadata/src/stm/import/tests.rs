@@ -28,7 +28,7 @@ use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::{WireEncode, WireIdentifier, WireName, WireOptions};
-use iggy_common::{StreamCreateOptions, TopicType};
+use iggy_common::{Durability, StreamCreateOptions, TopicType};
 use std::collections::BTreeMap;
 
 #[test]

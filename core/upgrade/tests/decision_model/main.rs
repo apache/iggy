@@ -891,6 +891,110 @@ fn given_an_unsynced_replica_when_losing_power_should_never_count_it_toward_the_
     assert_finishes(&explore_from(&spec, &root, Stop::Never));
 }
 
+fn decision_with_one_signature(decision: Decision) -> Vec<Action> {
+    let mut trace = PREPARED.to_vec();
+    trace.extend([
+        Action::RequestDecision { decision },
+        Action::Propose { voter: 0, decision },
+        Action::Replicate {
+            voter: 1,
+            view: 0,
+            decision,
+        },
+        Action::Commit { voter: 0 },
+        Action::LearnCommit { voter: 1 },
+        Action::Apply { voter: 0 },
+        Action::Apply { voter: 1 },
+        Action::CollectSignature { voter: 0, decision },
+    ]);
+    trace
+}
+
+#[test]
+fn given_one_reply_when_the_coordinator_crashes_should_require_two_fresh_replies_and_keep_an_archive()
+ {
+    let mut spec = Spec::reference("certificate recovery");
+    spec.bounds.coordinator_crashes = 2;
+    let model = Model { spec: &spec };
+    let decision = Decision::Grant;
+    let mut trace = decision_with_one_signature(decision);
+    trace.extend([
+        Action::CrashCoordinator,
+        Action::TakeOver,
+        Action::CollectSignature { voter: 1, decision },
+    ]);
+    let resumed = scripted(&spec, &trace);
+    let archive = Action::Archive { decision };
+    assert!(model.apply(&resumed, archive, &mut false).is_none());
+    trace.extend([
+        Action::CollectSignature { voter: 0, decision },
+        archive,
+        Action::CrashCoordinator,
+        Action::TakeOver,
+        Action::SelectTarget,
+    ]);
+    let recovered = scripted(&spec, &trace);
+    assert_eq!(recovered.coordinator.archive, Some(decision));
+    assert_eq!(recovered.signers(decision, false), spec::QUORUM);
+}
+
+#[test]
+fn given_an_idle_destination_when_retiring_should_require_a_status_read_and_no_write() {
+    let mut spec = Spec::reference("idle destination");
+    spec.bounds.coordinator_crashes = 1;
+    let model = Model { spec: &spec };
+    let decision = Decision::Grant;
+    let mut trace = decision_with_one_signature(decision);
+    trace.extend([
+        Action::CollectSignature { voter: 1, decision },
+        Action::Archive { decision },
+        Action::SelectTarget,
+        Action::SendProof,
+        Action::Accept { generation: 1 },
+        Action::Open,
+        Action::OpenGroup { group: 0 },
+        Action::OpenGroup { group: 1 },
+        Action::RecordGrant { group: 0 },
+        Action::RecordGrant { group: 1 },
+    ]);
+    let opened = scripted(&spec, &trace);
+    let retire = Action::RetireSource { group: 0 };
+    assert!(model.apply(&opened, retire, &mut false).is_none());
+    let mut stale = trace.clone();
+    stale.extend([
+        Action::VerifyTarget,
+        Action::CrashCoordinator,
+        Action::TakeOver,
+    ]);
+    let recovered = scripted(&spec, &stale);
+    assert!(model.apply(&recovered, retire, &mut false).is_none());
+    let report = Explorer::from_root(&spec, &opened, Stop::Never).run();
+    assert_finishes(&report);
+    let finish = report.finish_trace.expect("idle destination can finish");
+    assert!(finish.contains(&Action::VerifyTarget));
+    assert!(
+        !finish
+            .iter()
+            .any(|action| matches!(action, Action::Write { .. }))
+    );
+    trace.extend(finish);
+    let retired = scripted(&spec, &trace);
+    assert_eq!(retired.ledger.acknowledged[retired.slot()], None);
+    assert!(model.succeeded(&retired));
+}
+
+#[test]
+fn given_a_pruned_election_when_faults_stop_should_not_count_the_bound_as_completion() {
+    let mut spec = Spec::reference("no higher views");
+    spec.bounds.voter_losses = 1;
+    let root = scripted(&spec, &[Action::LoseVoter { voter: 0 }]);
+    let report = Explorer::from_root(&spec, &root, Stop::Never).run();
+    assert_eq!(report.finished, 0);
+    assert!(report.bound_only > 0);
+    assert_eq!(report.stuck, report.states);
+    assert_eq!(report.fault_free_bound_only, report.states);
+}
+
 #[test]
 fn given_a_stopped_target_when_writing_should_not_acknowledge() {
     let mut spec = Spec::reference("target stopped after opening");

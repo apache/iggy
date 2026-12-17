@@ -49,7 +49,7 @@ use iggy_binary_protocol::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The most message bytes one import request carries.
@@ -67,7 +67,10 @@ pub struct Importer<'l, 'c> {
     manifest: &'l Manifest,
     progress_path: PathBuf,
     chains: BTreeMap<PartitionKey, ChunkChain>,
+    positions: ChunkPositions,
 }
+
+type ChunkPositions = BTreeMap<(PartitionKey, u64), u64>;
 
 const PROGRESS_VERSION: u8 = 1;
 const CHECKPOINT_CHUNKS: u64 = 16;
@@ -132,6 +135,20 @@ impl ProgressEntry {
         }
     }
 
+    const fn key(&self) -> PartitionKey {
+        PartitionKey {
+            stream: StreamId(self.stream),
+            topic: TopicId(self.topic),
+            partition: PartitionId(self.partition),
+        }
+    }
+
+    fn index(&self, positions: &mut ChunkPositions, position: u64) {
+        if self.message_root.is_none() && self.chunks == 1 {
+            let _: Option<u64> = positions.insert((self.key(), self.ordinal), position);
+        }
+    }
+
     fn apply(
         self,
         manifest: Digest,
@@ -143,11 +160,7 @@ impl ProgressEntry {
                 path: path.to_owned(),
             });
         }
-        let key = PartitionKey {
-            stream: StreamId(self.stream),
-            topic: TopicId(self.topic),
-            partition: PartitionId(self.partition),
-        };
+        let key = self.key();
         let chain = chains
             .get_mut(&key)
             .ok_or(TransferError::ForeignRecord { key })?;
@@ -189,12 +202,13 @@ impl<'l, 'c> Importer<'l, 'c> {
         progress_path: PathBuf,
     ) -> Result<Self, TransferError> {
         let mut chains = Self::initial_chains(manifest)?;
-        read_progress(&progress_path, manifest.digest, &mut chains)?;
+        let positions = read_progress(&progress_path, manifest.digest, &mut chains)?;
         Ok(Self {
             link,
             manifest,
             progress_path,
             chains,
+            positions,
         })
     }
 
@@ -206,9 +220,9 @@ impl<'l, 'c> Importer<'l, 'c> {
         let mut chains = Self::initial_chains(manifest)?;
         let digest = manifest.digest;
         let path = progress_path.clone();
-        let chains = tokio::task::spawn_blocking(move || {
-            read_progress(&path, digest, &mut chains)?;
-            Ok::<_, TransferError>(chains)
+        let (chains, positions) = tokio::task::spawn_blocking(move || {
+            let positions = read_progress(&path, digest, &mut chains)?;
+            Ok::<_, TransferError>((chains, positions))
         })
         .await
         .map_err(|error| TransferError::Progress {
@@ -220,6 +234,7 @@ impl<'l, 'c> Importer<'l, 'c> {
             manifest,
             progress_path,
             chains,
+            positions,
         })
     }
 
@@ -342,8 +357,12 @@ impl<'l, 'c> Importer<'l, 'c> {
         let path = self.progress_path.clone();
         let (manifest, key, ordinal, digest) =
             (chunk.manifest, chunk.key, chunk.ordinal, chunk.digest());
+        let position = *self
+            .positions
+            .get(&(key, ordinal))
+            .ok_or(RecordError::ConflictingDuplicate { key, ordinal })?;
         tokio::task::spawn_blocking(move || {
-            verify_saved_chunk(&path, manifest, key, ordinal, digest)
+            verify_saved_chunk(&path, position, manifest, key, ordinal, digest)
         })
         .await
         .map_err(|error| TransferError::Progress {
@@ -470,9 +489,9 @@ impl<'l, 'c> Importer<'l, 'c> {
 
     async fn persist(&mut self, entries: Vec<ProgressEntry>) -> Result<(), TransferError> {
         let path = self.progress_path.clone();
-        let committed = tokio::task::spawn_blocking(move || {
-            write_progress(&path, &entries)?;
-            Ok::<_, TransferError>(entries)
+        let (committed, positions) = tokio::task::spawn_blocking(move || {
+            let positions = write_progress(&path, &entries)?;
+            Ok::<_, TransferError>((entries, positions))
         })
         .await
         .map_err(|error| TransferError::Progress {
@@ -482,6 +501,7 @@ impl<'l, 'c> Importer<'l, 'c> {
         for entry in committed {
             entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)?;
         }
+        self.positions.extend(positions);
         Ok(())
     }
 
@@ -673,8 +693,9 @@ impl<'l, 'c> Importer<'l, 'c> {
             if stored as usize > count {
                 return Err(TransferError::UnexpectedReply { key });
             }
-            limit = stored as usize;
-            entries = &entries[limit..];
+            let accepted = stored as usize;
+            entries = &entries[accepted..];
+            limit = next_request_limit(count, accepted, REQUEST_OFFSETS);
         }
         Ok(())
     }
@@ -731,8 +752,10 @@ impl<'l, 'c> Importer<'l, 'c> {
                     offset: first.offset.0,
                 });
             }
-            limit = messages[start..end].partition_point(|message| message.offset.0 < next_offset);
-            start += limit;
+            let accepted =
+                messages[start..end].partition_point(|message| message.offset.0 < next_offset);
+            limit = next_request_limit(end - start, accepted, messages.len());
+            start += accepted;
         }
         Ok(())
     }
@@ -888,6 +911,14 @@ fn wire_name(name: &str) -> Result<WireName, TransferError> {
     WireName::new(name).map_err(|_| TransferError::Encoding { field: "name" })
 }
 
+fn next_request_limit(sent: usize, accepted: usize, maximum: usize) -> usize {
+    if accepted == sent {
+        accepted.saturating_mul(2).min(maximum)
+    } else {
+        accepted
+    }
+}
+
 /// The end of the request that starts at `start`, bounded by message count
 /// and bytes, at least one message.
 fn request_end(messages: &[ChunkMessage], start: usize) -> usize {
@@ -927,25 +958,29 @@ fn live_range(
 
 fn verify_saved_chunk(
     path: &Path,
+    position: u64,
     manifest: Digest,
     key: PartitionKey,
     ordinal: u64,
     digest: Digest,
 ) -> Result<ChunkVerdict, TransferError> {
-    let mut found = false;
-    let _progress = visit_progress(path, |entry| {
-        if entry.manifest == manifest
-            && entry.stream == key.stream.0
-            && entry.topic == key.topic.0
-            && entry.partition == key.partition.0
-            && entry.ordinal == ordinal
-            && entry.chunks == 1
-        {
-            found = entry.chunk == digest;
+    let failed = |source| TransferError::Progress {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = File::open(path).map_err(failed)?;
+    let _offset = file.seek(SeekFrom::Start(position)).map_err(failed)?;
+    let entry = read_entry(path, &mut file, &mut Vec::new())?.ok_or_else(|| {
+        TransferError::CorruptProgress {
+            path: path.to_owned(),
         }
-        Ok(())
     })?;
-    if !found {
+    if entry.manifest != manifest
+        || entry.key() != key
+        || entry.ordinal != ordinal
+        || entry.chunks != 1
+        || entry.chunk != digest
+    {
         return Err(RecordError::ConflictingDuplicate { key, ordinal }.into());
     }
     Ok(ChunkVerdict::Duplicate)
@@ -955,10 +990,12 @@ fn read_progress(
     path: &Path,
     manifest: Digest,
     chains: &mut BTreeMap<PartitionKey, ChunkChain>,
-) -> Result<(), TransferError> {
+) -> Result<ChunkPositions, TransferError> {
     let mut count = 0;
-    let (valid_bytes, torn) = visit_progress(path, |entry| {
+    let mut positions = ChunkPositions::new();
+    let (valid_bytes, torn) = visit_progress(path, |entry, position| {
         entry.apply(manifest, chains, path)?;
+        entry.index(&mut positions, position);
         count += 1;
         Ok(())
     })?;
@@ -983,19 +1020,16 @@ fn read_progress(
     {
         replace_progress(path, &snapshots(manifest, chains))?;
     }
-    Ok(())
+    Ok(positions)
 }
 
 fn visit_progress(
     path: &Path,
-    mut visit: impl FnMut(ProgressEntry) -> Result<(), TransferError>,
+    mut visit: impl FnMut(ProgressEntry, u64) -> Result<(), TransferError>,
 ) -> Result<(u64, bool), TransferError> {
     let failed = |source| TransferError::Progress {
         path: path.to_owned(),
         source,
-    };
-    let corrupt = || TransferError::CorruptProgress {
-        path: path.to_owned(),
     };
     let file = match File::open(path) {
         Ok(file) => file,
@@ -1005,40 +1039,56 @@ fn visit_progress(
     let mut reader = BufReader::new(file);
     let mut frame = Vec::new();
     let mut valid = 0;
-    loop {
-        frame.clear();
-        let header = reader
-            .by_ref()
-            .take(FRAME_HEADER_BYTES as u64)
-            .read_to_end(&mut frame)
-            .map_err(failed)?;
-        if header < FRAME_HEADER_BYTES {
-            return Ok((valid, header != 0));
-        }
-        let length = u32::from_le_bytes(frame[..LENGTH_BYTES].try_into().map_err(|_| corrupt())?);
-        if length as usize > MAX_FRAME_BYTES {
-            return Err(corrupt());
-        }
-        let _bytes = reader
-            .by_ref()
-            .take(u64::from(length))
-            .read_to_end(&mut frame)
-            .map_err(failed)?;
-        let scan = scan_frames(&frame);
-        if scan.damaged.is_some() {
-            return Err(corrupt());
-        }
-        let Some(payload) = scan.payloads.first() else {
-            return Ok((valid, true));
-        };
-        let entry =
-            serde_json::from_slice(payload).map_err(|source| TransferError::ProgressFormat {
-                path: path.to_owned(),
-                source,
-            })?;
-        visit(entry)?;
+    while let Some(entry) = read_entry(path, &mut reader, &mut frame)? {
+        visit(entry, valid)?;
         valid += frame.len() as u64;
     }
+    Ok((valid, !frame.is_empty()))
+}
+
+fn read_entry(
+    path: &Path,
+    reader: &mut impl Read,
+    frame: &mut Vec<u8>,
+) -> Result<Option<ProgressEntry>, TransferError> {
+    let failed = |source| TransferError::Progress {
+        path: path.to_owned(),
+        source,
+    };
+    let corrupt = || TransferError::CorruptProgress {
+        path: path.to_owned(),
+    };
+    frame.clear();
+    let header = reader
+        .by_ref()
+        .take(FRAME_HEADER_BYTES as u64)
+        .read_to_end(frame)
+        .map_err(failed)?;
+    if header < FRAME_HEADER_BYTES {
+        return Ok(None);
+    }
+    let length = u32::from_le_bytes(frame[..LENGTH_BYTES].try_into().map_err(|_| corrupt())?);
+    if length as usize > MAX_FRAME_BYTES {
+        return Err(corrupt());
+    }
+    let _bytes = reader
+        .by_ref()
+        .take(u64::from(length))
+        .read_to_end(frame)
+        .map_err(failed)?;
+    let scan = scan_frames(frame);
+    if scan.damaged.is_some() {
+        return Err(corrupt());
+    }
+    let Some(payload) = scan.payloads.first() else {
+        return Ok(None);
+    };
+    serde_json::from_slice(payload)
+        .map(Some)
+        .map_err(|source| TransferError::ProgressFormat {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 fn snapshots(manifest: Digest, chains: &BTreeMap<PartitionKey, ChunkChain>) -> Vec<ProgressEntry> {
@@ -1056,7 +1106,7 @@ fn replace_progress(path: &Path, entries: &[ProgressEntry]) -> Result<(), Transf
         source,
     };
     let mut file = File::create(&temp).map_err(failed)?;
-    write_frames(path, &mut file, entries)?;
+    let _positions = write_frames(path, &mut file, entries, 0)?;
     fs::rename(&temp, path).map_err(failed)?;
     sync_parent(path).map_err(failed)
 }
@@ -1069,7 +1119,7 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-fn write_progress(path: &Path, entries: &[ProgressEntry]) -> Result<(), TransferError> {
+fn write_progress(path: &Path, entries: &[ProgressEntry]) -> Result<ChunkPositions, TransferError> {
     let failed = |source| TransferError::Progress {
         path: path.to_owned(),
         source,
@@ -1079,23 +1129,25 @@ fn write_progress(path: &Path, entries: &[ProgressEntry]) -> Result<(), Transfer
         .append(true)
         .open(path)
         .map_err(failed)?;
-    let first = file.metadata().map_err(failed)?.len() == 0;
-    write_frames(path, &mut file, entries)?;
-    if first {
+    let start = file.metadata().map_err(failed)?.len();
+    let positions = write_frames(path, &mut file, entries, start)?;
+    if start == 0 {
         sync_parent(path).map_err(failed)?;
     }
-    Ok(())
+    Ok(positions)
 }
 
 fn write_frames(
     path: &Path,
     file: &mut File,
     entries: &[ProgressEntry],
-) -> Result<(), TransferError> {
+    mut position: u64,
+) -> Result<ChunkPositions, TransferError> {
     let failed = |source| TransferError::Progress {
         path: path.to_owned(),
         source,
     };
+    let mut positions = ChunkPositions::new();
     for entry in entries {
         let bytes = serde_json::to_vec(entry).map_err(|source| TransferError::ProgressFormat {
             path: path.to_owned(),
@@ -1105,8 +1157,11 @@ fn write_frames(
             path: path.to_owned(),
         })?;
         file.write_all(&frame).map_err(failed)?;
+        entry.index(&mut positions, position);
+        position += frame.len() as u64;
     }
-    file.sync_data().map_err(failed)
+    file.sync_data().map_err(failed)?;
+    Ok(positions)
 }
 
 #[cfg(test)]

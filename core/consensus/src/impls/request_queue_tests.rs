@@ -63,8 +63,10 @@ fn given_queued_commands_when_the_queue_changes_should_count_only_pending_comman
     pipeline.push_request(command(2)).unwrap();
     pipeline.push_request(command(3)).unwrap();
     assert!(pipeline.push_request(command(4)).is_err());
+    assert_eq!(pipeline.queued_command_count(), 2);
     assert!(pipeline.has_queued_commands());
     pipeline.retain_requests(|request| request.message.header().client != 2);
+    assert_eq!(pipeline.queued_command_count(), 1);
     assert!(pipeline.has_queued_commands());
     assert!(pipeline.pop_request().is_some());
     assert!(pipeline.has_queued_commands());

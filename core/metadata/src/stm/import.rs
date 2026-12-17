@@ -45,8 +45,8 @@ use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CO
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_common::wire_conversions::resource_options_from_wire;
 use iggy_common::{
-    Durability, HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions,
-    fix_options_by_mode, stream_wrap_set,
+    HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions, fix_options_by_mode,
+    stream_wrap_set,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::{IggyNamespace, MAX_STREAMS, MAX_TOPICS};
@@ -200,6 +200,12 @@ impl ClusterState {
         roster: u32,
         groups: &mut BTreeMap<ActivationGroupKey, FrozenGroup>,
     ) -> Result<(), MigrationError> {
+        if topic
+            .effective_replication_factor(None)
+            .is_some_and(|factor| factor != u32::from(IMPORT_REPLICATION_FACTOR))
+        {
+            return Err(MigrationError::ReplicationFactor);
+        }
         for partition in &topic.partitions {
             let members = partition
                 .members
@@ -242,24 +248,7 @@ impl ImportRecord {
             .groups
             .get_mut(&receipt.group)
             .ok_or(MigrationError::ReceiptMismatch)?;
-        let bit = group
-            .participants
-            .iter()
-            .find(|member| (member.slot, member.disk) == (receipt.slot, receipt.disk))
-            .and_then(|member| 1u32.checked_shl(u32::from(member.slot)))
-            .ok_or(MigrationError::ReceiptMismatch)?;
-        if receipt.seal.op == 0
-            || receipt.seal.checksum == 0
-            || group.seal.is_some_and(|fence| fence != receipt.seal)
-        {
-            return Err(MigrationError::ReceiptMismatch);
-        }
-        if group.sealed_slots & bit != 0 {
-            return Ok(false);
-        }
-        group.seal = Some(receipt.seal);
-        group.sealed_slots |= bit;
-        Ok(true)
+        group.record_receipt(receipt)
     }
 
     /// Whether every participant of every group reported the same fence.
@@ -492,43 +481,70 @@ fn install_stream(
     ))
 }
 
-fn install_topic(
-    state: &mut StreamsInner,
-    step: &WireImportTopic,
-) -> Result<Installed, ImportRefusal> {
+pub(crate) fn import_topic_is_retry(
+    state: &StreamsInner,
+    resolved: &ManageClusterResolvedRequest,
+) -> bool {
+    import_topic(resolved).is_some_and(|step| matches!(installed_topic(state, step), Ok(true)))
+}
+
+fn topic_request(step: &WireImportTopic) -> CreateTopicWithAssignmentsRequest {
+    CreateTopicWithAssignmentsRequest {
+        request: step.request.clone(),
+        derived_options: step.derived_options.clone(),
+        partitions: step.partitions.clone(),
+        initial_segments_count: 0,
+    }
+}
+
+fn installed_topic(state: &StreamsInner, step: &WireImportTopic) -> Result<bool, ImportRefusal> {
     let stream_id = step
         .request
         .stream_id
         .as_u32()
         .ok_or(ImportRefusal::Malformed)? as usize;
-    let topic_id = step.topic_id as usize;
-    let name = step.request.name.as_str();
     let stream = state
         .items
         .get(stream_id)
         .ok_or(ImportRefusal::MissingParent)?;
-    let create = CreateTopicWithAssignmentsRequest {
-        request: step.request.clone(),
-        derived_options: step.derived_options.clone(),
-        partitions: step.partitions.clone(),
-        initial_segments_count: 0,
+    let Some(existing) = stream.topics.get(step.topic_id as usize) else {
+        return Ok(false);
     };
-    if let Some(existing) = stream.topics.get(topic_id) {
-        let ControlFlow::Continue(mut options) = committed_topic_options(state, stream_id, &create)
-        else {
-            return Err(ImportRefusal::Malformed);
-        };
-        let _resolved = fix_options_by_mode(&mut options, None);
-        return if &*existing.name == name
-            && existing.created_at.as_micros() == step.created_at_us
-            && existing.partitions.len() == step.request.partitions_count as usize
-            && existing.options == options
-        {
-            Ok(Installed::Already)
-        } else {
-            Err(ImportRefusal::Occupied)
-        };
+    let ControlFlow::Continue(mut options) =
+        committed_topic_options(state, stream_id, &topic_request(step))
+    else {
+        return Err(ImportRefusal::Malformed);
+    };
+    let _resolved = fix_options_by_mode(&mut options, None);
+    if &*existing.name == step.request.name.as_str()
+        && existing.created_at.as_micros() == step.created_at_us
+        && existing.partitions.len() == step.request.partitions_count as usize
+        && existing.options == options
+    {
+        Ok(true)
+    } else {
+        Err(ImportRefusal::Occupied)
     }
+}
+
+fn install_topic(
+    state: &mut StreamsInner,
+    step: &WireImportTopic,
+) -> Result<Installed, ImportRefusal> {
+    if installed_topic(state, step)? {
+        return Ok(Installed::Already);
+    }
+    let stream_id = step
+        .request
+        .stream_id
+        .as_u32()
+        .ok_or(ImportRefusal::Malformed)? as usize;
+    let stream = state
+        .items
+        .get(stream_id)
+        .ok_or(ImportRefusal::MissingParent)?;
+    let topic_id = step.topic_id as usize;
+    let name = step.request.name.as_str();
     if !admits_slab_key(topic_id, MAX_TOPICS) {
         return Err(ImportRefusal::TopicIdOutOfRange);
     }
@@ -539,7 +555,14 @@ fn install_topic(
     if step.partitions.len() != step.request.partitions_count as usize {
         return Err(ImportRefusal::Malformed);
     }
-    if let Some(feature) = unsupported_topic_feature(&create) {
+    let create = topic_request(step);
+    let ControlFlow::Continue(options) = committed_topic_options(state, stream_id, &create) else {
+        return Err(ImportRefusal::Malformed);
+    };
+    if let Some(feature) = unsupported_topic_feature(
+        &create,
+        &TopicCreateOptions::from_resource_options(&options),
+    ) {
         return Err(ImportRefusal::Unsupported(feature));
     }
     let reply = create_topic(
@@ -559,8 +582,8 @@ fn install_topic(
 /// refuses, read from the options its create carries.
 fn unsupported_topic_feature(
     create: &CreateTopicWithAssignmentsRequest,
+    resolved: &TopicCreateOptions,
 ) -> Option<UnsupportedFeature> {
-    let explicit = &create.request.options;
     if create
         .partitions
         .iter()
@@ -568,32 +591,13 @@ fn unsupported_topic_feature(
     {
         return Some(UnsupportedFeature::ReplicationFactor);
     }
-    let explicit_options = TopicCreateOptions::parse_committed(explicit);
-    let derived_options = TopicCreateOptions::parse_committed(&create.derived_options);
-    let resolved = explicit_options.resolved_over(&derived_options);
-    let explicit_keys = resource_options_from_wire(explicit, true).ok()?;
-    let durability_of = |key: OptionKey, stated: Durability, defaulted: Durability| {
-        if explicit_keys.contains_key(&HeaderKey::from(key)) {
-            stated
-        } else {
-            defaulted
-        }
-    };
-    let durability = durability_of(
-        OptionKey::Durability,
-        explicit_options.durability,
-        derived_options.durability,
-    );
-    let consumer_offset_durability = durability_of(
-        OptionKey::ConsumerOffsetDurability,
-        explicit_options.consumer_offset_durability,
-        derived_options.consumer_offset_durability,
-    );
     if resolved.is_geo() {
         Some(UnsupportedFeature::Geo)
     } else if resolved.tiered_storage == Some(true) {
         Some(UnsupportedFeature::TieredStorage)
-    } else if !durability.is_persisted() || !consumer_offset_durability.is_persisted() {
+    } else if !resolved.durability.is_persisted()
+        || !resolved.consumer_offset_durability.is_persisted()
+    {
         Some(UnsupportedFeature::Durability)
     } else if resolved
         .replication_factor

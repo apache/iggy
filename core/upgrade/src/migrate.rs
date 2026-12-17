@@ -31,7 +31,8 @@ pub use control::{
     pending, status, summary,
 };
 use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::time::Duration;
 
 /// A migration action durably recorded before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,12 +135,26 @@ pub enum MigrationOutcome {
     Target,
     /// The destination accepted its signed opening.
     Opened,
-    /// Native verification succeeded at the given Unix time in seconds.
-    Verified(u64),
+    /// Time since the Unix epoch when native verification succeeded.
+    Verified(#[serde(deserialize_with = "verification_time")] Duration),
     /// The source disks were archived.
     Retired,
     /// Cancellation prevented a disruptive dispatch.
     Withheld,
+}
+
+fn verification_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Timestamp {
+        Exact(Duration),
+        Seconds(u64),
+    }
+    Ok(match Timestamp::deserialize(deserializer)? {
+        Timestamp::Exact(time) => time,
+        // Older journals truncated seconds. Use the latest possible instant in that second.
+        Timestamp::Seconds(seconds) => Duration::new(seconds, 999_999_999),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

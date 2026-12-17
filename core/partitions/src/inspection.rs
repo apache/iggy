@@ -18,13 +18,14 @@
 use crate::PartitionsConfig;
 use crate::iggy_partition::{ReplicatedOperation, checked_batch_last_offset};
 use crate::install_backup::BACKUP;
+use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
     load_group_offsets_with_storage,
 };
 use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
+use crate::segment_verify::{Finding, SEGMENT_VERIFY_BATCH_MAX, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, PartitionStateMachine, RegistrationError, StateMachines,
@@ -124,18 +125,53 @@ pub fn recovered_tiered_floor(
     commit: u64,
 ) -> Option<u64> {
     let mut floor = *machines.machine::<TieredFloor>(TIERED_FLOOR_MACHINE)?;
+    replay_commands(
+        &mut floor,
+        ADVANCE_TIERED_FLOOR,
+        prepares,
+        checkpoint,
+        commit,
+    );
+    floor.tiered_up_to_offset()
+}
+
+/// The imported offset frontier after replay of committed fence commands.
+#[must_use]
+pub fn recovered_import_end(
+    machines: &StateMachines,
+    prepares: &[Message<PrepareHeader>],
+    checkpoint: u64,
+    commit: u64,
+) -> Option<u64> {
+    let mut fence = ImportFence::from_machines(machines)?;
+    replay_commands(
+        &mut fence,
+        MIGRATION_IMPORT_FENCE,
+        prepares,
+        checkpoint,
+        commit,
+    );
+    fence.next_offset()
+}
+
+fn replay_commands(
+    machine: &mut impl PartitionStateMachine,
+    kind: CommandKind,
+    prepares: &[Message<PrepareHeader>],
+    checkpoint: u64,
+    commit: u64,
+) {
     for prepare in prepares {
         let header = prepare.header();
         if header.op > checkpoint
             && header.op <= commit
             && header.operation == Operation::StateMachineCommand
             && let Ok(command) = MachineCommand::decode(prepare.body())
-            && command.kind == ADVANCE_TIERED_FLOOR
+            && command.kind == kind
         {
-            let _: Applied = floor.apply(header.op, command);
+            let _: Applied = machine.apply_prepared(header, command);
         }
     }
-    floor.tiered_up_to_offset()
 }
 
 /// Every recovered command that no machine in `machines` owns.
@@ -228,26 +264,28 @@ pub async fn verify_remote_segments<S: ObjectStore>(
     prefix: ObjectPrefix,
     segments: &[SegmentRecord],
 ) -> Result<usize, RemoteMismatch> {
-    let job = SegmentVerifyJob {
-        prefix,
-        segments: segments.to_vec(),
-    };
-    let report = head_segments(store, layout, &job).await;
-    if let Some(mismatch) = report.answered.iter().find_map(|heads| {
-        finding(heads).map(|found| RemoteMismatch::Different {
-            start_offset: heads.record.start_offset,
-            finding: found,
-        })
-    }) {
-        return Err(mismatch);
+    for batch in segments.chunks(SEGMENT_VERIFY_BATCH_MAX) {
+        let job = SegmentVerifyJob {
+            prefix,
+            segments: batch.to_vec(),
+        };
+        let report = head_segments(store, layout, &job).await;
+        if let Some(mismatch) = report.answered.iter().find_map(|heads| {
+            finding(heads).map(|found| RemoteMismatch::Different {
+                start_offset: heads.record.start_offset,
+                finding: found,
+            })
+        }) {
+            return Err(mismatch);
+        }
+        if let Some(unanswered) = report.unanswered {
+            return Err(RemoteMismatch::Unavailable {
+                start_offset: unanswered.start_offset,
+                source: unanswered.error,
+            });
+        }
     }
-    if let Some(unanswered) = report.unanswered {
-        return Err(RemoteMismatch::Unavailable {
-            start_offset: unanswered.start_offset,
-            source: unanswered.error,
-        });
-    }
-    Ok(report.answered.len())
+    Ok(segments.len())
 }
 
 /// Load the stored offsets of the partition `namespace` through `storage` as

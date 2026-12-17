@@ -24,6 +24,7 @@ use crate::migration::records::{
     StreamEntry, StreamId, TopicEntry, TopicId, TransferIdentity, UserEntry, UserId, genesis,
 };
 use crate::migration::roots::{OpenPartition, RootBuilder, RootError};
+use bytes::Bytes;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use iggy::prelude::{
     ClusterClient, Consumer, ConsumerGroupClient, DEFAULT_ROOT_USER_ID, Identifier, IggyClient,
@@ -305,6 +306,26 @@ impl<'c> ClusterLink<'c> {
             step,
         }
         .to_bytes();
+        self.send_to_replicas(key, fence, rounds, |replica| {
+            self.client.send_binary_request_to_replica_once(
+                IMPORT_PARTITION_CODE,
+                payload.clone(),
+                replica,
+            )
+        })
+        .await
+    }
+
+    async fn send_to_replicas<F>(
+        &self,
+        key: PartitionKey,
+        fence: bool,
+        rounds: u32,
+        send: impl Fn(u8) -> F,
+    ) -> Result<ImportPartitionResponse, TransferError>
+    where
+        F: Future<Output = Result<Bytes, IggyError>>,
+    {
         let budget = PARTITION_REQUEST_PAUSE * PARTITION_REQUEST_ROUNDS;
         let deadline = Instant::now() + budget;
         let attempt = if rounds == 1 {
@@ -336,11 +357,7 @@ impl<'c> ClusterLink<'c> {
                 if now >= deadline {
                     return Err(last.into());
                 }
-                let call = self.client.send_binary_request_to_replica_once(
-                    IMPORT_PARTITION_CODE,
-                    payload.clone(),
-                    replica,
-                );
+                let call = send(replica);
                 match timeout_at(deadline.min(now + attempt), call)
                     .await
                     .unwrap_or(Err(IggyError::TransientNotCommitted))
@@ -364,10 +381,10 @@ impl<'c> ClusterLink<'c> {
                             let _old = leaders.remove(&key);
                         }
                         if error != IggyError::NotPrimary {
-                            // A refusal may also mean an unreachable link. Move
-                            // to the next replica after the pause.
                             last = error;
-                            break;
+                            if rounds > 1 {
+                                break;
+                            }
                         }
                     }
                     Err(error) => return Err(error.into()),
@@ -564,23 +581,20 @@ pub async fn export_manifest(
     mapping: &UserMapping,
 ) -> Result<Manifest, TransferError> {
     let catalog = read_catalog(link, CatalogSide::Source(mapping)).await?;
-    let partitions = stream::iter(catalog.partitions())
-        .map(|key| async move {
-            let next_offset = link.read_end(key).await?;
-            let retained = if next_offset == 0 {
-                RetainedRange::NeverWritten
-            } else {
-                let first = link.poll(key, PollingStrategy::first(), 1).await?;
-                retained_at(
-                    first.first().map(|message| message.offset),
-                    MessageOffset(next_offset),
-                )?
-            };
-            Ok::<_, TransferError>(PartitionDescriptor { key, retained })
-        })
-        .buffered(PARALLEL_PARTITIONS)
-        .try_collect()
-        .await?;
+    let partitions = in_catalog_order(catalog.partitions().map(|key| async move {
+        let next_offset = link.read_end(key).await?;
+        let retained = if next_offset == 0 {
+            RetainedRange::NeverWritten
+        } else {
+            let first = link.poll(key, PollingStrategy::first(), 1).await?;
+            retained_at(
+                first.first().map(|message| message.offset),
+                MessageOffset(next_offset),
+            )?
+        };
+        Ok(PartitionDescriptor { key, retained })
+    }))
+    .await?;
     Ok(Manifest::new(identity, catalog, partitions)?)
 }
 
@@ -716,6 +730,19 @@ pub(super) enum Readback {
     Fenced,
 }
 
+async fn in_catalog_order<T, F>(reads: impl Iterator<Item = F>) -> Result<Vec<T>, TransferError>
+where
+    F: Future<Output = Result<T, TransferError>>,
+{
+    let mut completed: Vec<_> = stream::iter(reads.enumerate())
+        .map(|(index, read)| async move { read.await.map(|value| (index, value)) })
+        .buffer_unordered(PARALLEL_PARTITIONS)
+        .try_collect()
+        .await?;
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(completed.into_iter().map(|(_, value)| value).collect())
+}
+
 pub(super) async fn readback(
     link: &ClusterLink<'_>,
     catalog: &Catalog,
@@ -724,8 +751,8 @@ pub(super) async fn readback(
 ) -> Result<(Digest, u64), TransferError> {
     let mut payload_bytes = 0u64;
     let mut builder = RootBuilder::new(catalog)?;
-    let mut reads = stream::iter(catalog.partitions().enumerate())
-        .map(|(index, key)| async move {
+    let partitions = in_catalog_order(catalog.partitions().enumerate().map(
+        |(index, key)| async move {
             let entry = expected
                 .map(|record| {
                     record
@@ -740,7 +767,15 @@ pub(super) async fn readback(
                 _ => None,
             };
             let (partition, bytes) = read_partition(link, key, end).await?;
-            let manifest = expected.map_or(Digest([0; 32]), |record| record.manifest);
+            Ok((partition, bytes, key, entry))
+        },
+    ))
+    .await?;
+    // Only the compact message hashes wait for earlier partitions. Bound
+    // the larger offset tables to one window while folding in catalog order.
+    let manifest = expected.map_or(Digest([0; 32]), |record| record.manifest);
+    let mut reads = stream::iter(partitions)
+        .map(|(partition, bytes, key, entry)| async move {
             let offsets = read_offsets(link, manifest, key).await?;
             if let Some(entry) = entry
                 && offsets.digest() != entry.offsets
@@ -894,6 +929,69 @@ const fn retries(error: &IggyError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_timeout_and_a_transient_refusal_when_fencing_should_try_every_replica_once() {
+        let client = IggyClient::default();
+        let link = ClusterLink {
+            client: &client,
+            replicas: vec![0, 1, 2],
+            leaders: Mutex::default(),
+            binding: MigrationBinding {
+                operation_id: 1,
+                generation: PlanGeneration(1),
+            },
+        };
+        let key = PartitionKey {
+            stream: StreamId(1),
+            topic: TopicId(1),
+            partition: PartitionId(0),
+        };
+        let tried = RefCell::new(Vec::new());
+        let reply = link
+            .send_to_replicas(key, true, 1, |replica| {
+                tried.borrow_mut().push(replica);
+                async move {
+                    match replica {
+                        0 => std::future::pending().await,
+                        1 => Err(IggyError::TransientNotAccepted),
+                        _ => Ok(ImportPartitionResponse::End { next_offset: 42 }.to_bytes()),
+                    }
+                }
+            })
+            .await;
+        assert_eq!(tried.into_inner(), [0, 1, 2]);
+        assert_eq!(
+            reply.unwrap(),
+            ImportPartitionResponse::End { next_offset: 42 }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_slow_first_partition_when_hashing_should_start_later_reads_and_preserve_order()
+    {
+        let wait = Notify::new();
+        let indices = 0..=PARALLEL_PARTITIONS;
+        let reads = indices.clone().map(|index| {
+            let wait = &wait;
+            async move {
+                if index == 0 {
+                    wait.notified().await;
+                } else if index == PARALLEL_PARTITIONS {
+                    wait.notify_one();
+                }
+                Ok(index)
+            }
+        });
+        let result = timeout(Duration::from_secs(1), in_catalog_order(reads))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, indices.collect::<Vec<_>>());
+    }
 
     #[test]
     fn given_a_first_append_after_sampling_the_end_when_exporting_should_defer_it_until_catch_up() {

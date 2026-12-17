@@ -2689,3 +2689,39 @@ async fn recover_accepts_matching_superblock_identity() {
     .unwrap();
     assert_eq!(recovered.recovered_state, Some(state));
 }
+
+#[compio::test]
+async fn given_a_solo_commit_above_the_wal_when_inspecting_should_refuse_the_gap() {
+    let directory = tempdir().unwrap();
+    let metadata_dir = directory.path().join("metadata");
+    std::fs::create_dir_all(&metadata_dir).unwrap();
+    drop(
+        PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    let state = VsrState {
+        replica_count: 1,
+        commit_max: 1,
+        ..vsr_state_with_checkpoint(0, 0)
+    };
+    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+    superblock.write(&state.to_bytes()).await.unwrap();
+    drop(superblock);
+    let failure = inspect_recovery::<TestStm>(
+        directory.path(),
+        SOLO.into(),
+        journal::prepare_journal::DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(
+            failure,
+            Some(RecoveryError::DisconnectedSoloJournal { op: 1, .. })
+        ),
+        "{failure:?}"
+    );
+}

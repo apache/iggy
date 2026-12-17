@@ -118,17 +118,27 @@ jobs:
       - name: Check the server chart Web UI image
         if: contains(steps.charts.outputs.targets, 'server-')
         env:
+          REQUESTED: ${{ inputs.tag }}
           UI_VERSION: ${{ inputs.ui_version }}
         run: |
           set -euo pipefail
-          if [[ -z "$UI_VERSION" ]]; then
-            UI_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
+          web_ui=$UI_VERSION
+          if [[ -z "$web_ui" ]]; then
+            web_ui=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
           fi
-          if [[ ! "$UI_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+          if [[ ! "$web_ui" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$web_ui" =~ ^0\.([0-4]\.|5\.0$) ]]; then
             echo "::error::Set ui_version to a stable Dioxus Web UI release after 0.5.0."
             exit 1
           fi
-          docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+          if ! docker buildx imagetools inspect "apache/iggy-web-ui:$web_ui" >/dev/null; then
+            # A staged candidate with a blank ui_version may take its Web UI from the same
+            # vote. Publish pushes that image before it packages the approved charts.
+            if [[ -z "$REQUESTED" || -n "$UI_VERSION" ]]; then
+              echo "::error::apache/iggy-web-ui:$web_ui is not published."
+              exit 1
+            fi
+            echo "::notice::Web UI $web_ui is not published yet. Release it in the same vote and add web-ui to Publish."
+          fi
 
       - name: Set up Helm
         if: steps.charts.outputs.targets != ''

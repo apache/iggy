@@ -451,6 +451,7 @@ pub struct ReconcilerCtx {
     /// The namespaces a pass must check. Ordered, so a capped pass resumes
     /// after the last namespace it checked.
     pending: RefCell<BTreeSet<IggyNamespace>>,
+    refused_targets: RefCell<BTreeSet<IggyNamespace>>,
     /// The last namespace a capped pass checked. `None` makes the next pass
     /// start a round from the first namespace.
     resume_after: Cell<Option<IggyNamespace>>,
@@ -538,6 +539,7 @@ impl ReconcilerCtx {
             resume_after: Cell::new(None),
             round_last: Cell::new(None),
             synced_revision: Cell::new(None),
+            refused_targets: RefCell::default(),
             storage_dates: Cell::new(None),
             storage_proof_failures: Cell::new(0),
             transition_reports: RefCell::new(AHashMap::new()),
@@ -587,6 +589,7 @@ impl ReconcilerCtx {
         let mut pending = self.pending.borrow_mut();
         let mut repair_only = self.repair_only.borrow_mut();
         for ns in namespaces {
+            update_refusal(self, ns);
             let _: bool = pending.insert(ns);
             let _: bool = repair_only.remove(&ns);
         }
@@ -1074,13 +1077,21 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
 fn partitions_awaiting_load(ctx: &ReconcilerCtx) -> Option<usize> {
     let partitions = ctx.shard.plane.partitions();
     // A refused copy leaves the loader queue but still owes the deployment a mount.
-    let refused = partitions
-        .tombstoned_namespaces()
-        .into_iter()
-        .filter(|namespace| committed_target(ctx, *namespace).is_some())
-        .count();
-    let count = partitions.awaiting_load_count() + refused;
+    for namespace in partitions.take_changed_tombstones() {
+        update_refusal(ctx, namespace);
+    }
+    let count = partitions.awaiting_load_count() + ctx.refused_targets.borrow().len();
     (count > 0 || ctx.synced_revision.get().is_some()).then_some(count)
+}
+
+fn update_refusal(ctx: &ReconcilerCtx, namespace: IggyNamespace) {
+    if ctx.shard.plane.partitions().is_tombstoned(&namespace)
+        && committed_target(ctx, namespace).is_some()
+    {
+        let _: bool = ctx.refused_targets.borrow_mut().insert(namespace);
+    } else {
+        let _: bool = ctx.refused_targets.borrow_mut().remove(&namespace);
+    }
 }
 
 /// Drop from the watch the copies that settled or left, and return the rest.
@@ -1346,6 +1357,10 @@ fn needs_partition_check(kind: PartitionChangeKind) -> bool {
 async fn fill_pending(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
     let started_at = Instant::now();
     add_committed_targets(ctx, trigger).await;
+    ctx.refused_targets.borrow_mut().clear();
+    for namespace in ctx.shard.plane.partitions().tombstoned_namespaces() {
+        update_refusal(ctx, namespace);
+    }
     let local: Vec<IggyNamespace> = ctx
         .shard
         .plane

@@ -19,9 +19,12 @@
 //! transfer schedules separately submit both decisions through metadata.
 
 use super::spec::Guard;
-use super::{Action, Decision, Explorer, Model, PREPARED, Spec, Stop, World, scripted};
+use super::{
+    Action, Decision, Explorer, Model, Spec, Stop, World, decision_with_one_signature, scripted,
+};
 use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
+use std::time::Duration;
 use upgrade::cluster_control::RequestKey;
 use upgrade::ids::{Digest, PlanGeneration};
 use upgrade::journal::StepNumber;
@@ -33,21 +36,7 @@ use upgrade::migrate::{
 fn given_a_decision_trace_when_replaying_should_agree_on_grant_final_and_signer_rules() {
     for decision in [Decision::Grant, Decision::Abort] {
         let spec = Spec::reference("supervisor admission");
-        let mut prefix = PREPARED.to_vec();
-        prefix.extend([
-            Action::RequestDecision { decision },
-            Action::Propose { voter: 0, decision },
-            Action::Replicate {
-                voter: 1,
-                view: 0,
-                decision,
-            },
-            Action::Commit { voter: 0 },
-            Action::LearnCommit { voter: 1 },
-            Action::Apply { voter: 0 },
-            Action::Apply { voter: 1 },
-            Action::CollectSignature { voter: 0, decision },
-        ]);
+        let prefix = decision_with_one_signature(decision);
         let root = scripted(&spec, &prefix);
         let mut history = before_attestation(decision);
         let model = Model { spec: &spec };
@@ -65,7 +54,7 @@ fn given_a_decision_trace_when_replaying_should_agree_on_grant_final_and_signer_
         assert!(model.apply(&signed, archive, &mut false).is_none());
         assert!(proof(0).validate_certificate(&history).is_err());
         if decision == Decision::Grant {
-            let mut abort = prefix.clone();
+            let mut abort = prefix;
             abort.push(Action::RequestDecision {
                 decision: Decision::Abort,
             });
@@ -116,13 +105,12 @@ fn replay(
             Action::SelectSource => record(history, Effect::SelectSource, Outcome::Source),
             Action::SelectTarget => record(history, Effect::SelectTarget, Outcome::Target),
             Action::Open => record(history, Effect::Open, Outcome::Opened),
-            Action::Write { .. }
-                if matches!(
-                    history.last().and_then(|step| step.outcome.as_ref()),
-                    Some(Outcome::Opened)
-                ) =>
-            {
-                record(history, Effect::Verify, Outcome::Verified(1));
+            Action::VerifyTarget => {
+                record(
+                    history,
+                    Effect::Verify,
+                    Outcome::Verified(Duration::from_secs(1)),
+                );
             }
             _ => {}
         }

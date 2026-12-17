@@ -100,6 +100,8 @@ growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_
 activation=cluster::release_activation
 stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
 chain=cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record
+protocol_restart=$(sed -n 's/^pub const PROTOCOL_RESTART_EVIDENCE: &str = "\(.*\)";$/\1/p' "$repo/core/upgrade/src/catalog.rs")
+test -n "$protocol_restart"
 coordinated_restore=given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup
 
 build_server() (
@@ -127,8 +129,8 @@ build_restart_tests() (
 )
 
 build_historical() {
-  local revision="$1" ref="$2" tree="$scratch/$1"
-  local output="$history/$1" target="$scratch/history-target" version
+  local revision="$1" ref="$2" key="${3:-$1}"
+  local tree="$scratch/$key" output="$history/$key" target="$scratch/history-target" version
   mkdir -p "$tree" "$output"
   if [[ ! -x "$output/iggy-server" ]] ||
     { [[ "$revision" == 10 || "$revision" == 12 ]] && [[ ! -x "$output/integration" ]]; }; then
@@ -146,6 +148,27 @@ build_historical() {
   grep -Fxq "pub const REPLICA_WIRE_REVISION: u32 = $revision;" "$tree/core/binary_protocol/src/version.rs"
   version="$("$output/iggy-server" --version)"
   report "Replica wire revision $revision: $version"
+}
+
+# Both wire 17 and wire 18 have an edge.11 build. Select by both fields
+# and let the restart test verify each binary's protocol ceiling.
+protocol_build() {
+  local release="0.10.1-edge.$1" ref
+  local wire='pub const REPLICA_WIRE_REVISION: u32 = 17;'
+  if grep -Fxq "version = \"$release\"" "$repo/core/server/Cargo.toml" &&
+    grep -Fxq "$wire" "$repo/core/binary_protocol/src/version.rs"; then
+    echo candidate
+    return
+  fi
+  while read -r ref; do
+    if git -C "$repo" show "$ref:core/server/Cargo.toml" | grep -Fx "version = \"$release\"" >/dev/null &&
+      git -C "$repo" show "$ref:core/binary_protocol/src/version.rs" | grep -Fx "$wire" >/dev/null; then
+      echo "$ref"
+      return
+    fi
+  done < <(git -C "$repo" rev-list --topo-order --full-history HEAD -- core/server/Cargo.toml core/binary_protocol/src/version.rs)
+  echo "Missing wire 17 source for $release" >&2
+  return 1
 }
 
 report() {
@@ -337,6 +360,13 @@ build_historical 8 "$revision_8"
 use_baseline 8 seed-12
 serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
 
+protocol_source=$(protocol_build 10)
+protocol_target=$(protocol_build 11)
+for build in "$protocol_source" "$protocol_target"; do
+  if [[ "$build" != candidate ]]; then
+    build_historical 17 "$build" "$build"
+  fi
+done
 rm -rf -- "$scratch/history-target"
 candidate_build="$(realpath -m "${CARGO_TARGET_DIR:-$scratch/candidate-target}")"
 candidate_target="$scratch/candidate"
@@ -373,7 +403,7 @@ select_build() {
   else
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
-    revision="$build"
+    revision="${3:-$build}"
   fi
   export "AUDIT_${side}_SERVER=$server" "AUDIT_${side}_CONFIG=$config" "AUDIT_${side}_REVISION=$revision"
 }
@@ -469,6 +499,9 @@ if [[ $passed_cases != 39 || $refused_cases != 1 ]]; then
 fi
 report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
 
+select_build OLD "$protocol_source" 17
+select_build NEW "$protocol_target" 17
+candidate_case 'Wire 17 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
 use_pair 14 15
@@ -486,8 +519,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 7 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 7 cases passed" >&2
+if [[ $evidence_cases != 8 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 8 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (7 exact test executions: one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
+report 'Upgrade evidence passed (8 exact test executions: one wire 17 protocol restart, one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'

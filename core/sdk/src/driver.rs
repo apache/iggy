@@ -725,12 +725,7 @@ impl OperationDriver {
                 Next::Pause | Next::AwaitLink(_) | Next::Again
                     if matches!(attempts, Attempts::Once) =>
                 {
-                    return Err(if call.uncertain {
-                        call.end(IggyError::TransientNotCommitted)
-                    } else {
-                        call.expire()
-                    }
-                    .into());
+                    return Err(call.expire().into());
                 }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
                 Next::Again => return Err(call.expire().into()),
@@ -1389,12 +1384,11 @@ impl OperationDriver {
         call.roster_read = self
             .discover_or_reconnect(Target::Replica(replica), &ready_links, call.deadline)
             .await?;
-        Err(if call.roster_read {
-            Next::Again
-        } else if self.links.has_replica(replica) {
-            Next::AwaitLink(ready_links)
-        } else {
-            Next::Pause
+        Err(match (call.roster_read, self.links.has_replica(replica)) {
+            (true, false) => Next::Fail(IggyError::InvalidIdentifier),
+            (true, true) => Next::Again,
+            (false, true) => Next::AwaitLink(ready_links),
+            (false, false) => Next::Pause,
         })
     }
 

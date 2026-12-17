@@ -1186,8 +1186,12 @@ impl Simulator {
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning
         // shard's inbox; the pumps drain those frames in phase 1b.
-        let packets = self.network.step();
-        for packet in &packets {
+        let mut packets = self.network.step();
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "recycle_buffer reuses the packet allocation on the next step"
+        )]
+        for packet in packets.drain(..) {
             match packet.to {
                 ProcessId::Replica(id) => {
                     if !self.crashed.contains(&id)
@@ -1208,21 +1212,18 @@ impl Simulator {
                             // here. Replica-sourced consensus frames route raw.
                             ProcessId::Client(client_id) if self.shell => {
                                 replica.shards[entry]
-                                    .deliver_client_request(client_id, packet.message.deep_copy());
+                                    .deliver_client_request(client_id, packet.message);
                             }
                             ProcessId::Client(_) => {
                                 let shard = &replica.shards[entry];
-                                shard.dispatch(stamp_metadata_watermark(shard, &packet.message));
+                                shard.dispatch(stamp_metadata_watermark(shard, packet.message));
                             }
                             ProcessId::Replica(sender) => {
                                 let shard = &replica.shards[entry];
                                 if let Some(link) = packet.link {
-                                    shard.dispatch_from_replica_link(
-                                        link,
-                                        packet.message.deep_copy(),
-                                    );
+                                    shard.dispatch_from_replica_link(link, packet.message);
                                 } else {
-                                    shard.dispatch_from_replica(sender, packet.message.deep_copy());
+                                    shard.dispatch_from_replica(sender, packet.message);
                                 }
                             }
                         }
@@ -1241,7 +1242,6 @@ impl Simulator {
                     }
                     let reply: Message<ReplyHeader> = packet
                         .message
-                        .deep_copy()
                         .try_into_typed()
                         .expect("invalid message, wrong command type for a client response");
                     client_replies.push((from, reply));
@@ -1973,9 +1973,11 @@ impl Simulator {
     /// [`Self::replica_restart`] keeps every applied message, which such a
     /// topic does not promise. A `persisted` partition keeps its log.
     ///
+    /// If only part of the applied prefix survived, the simulator resets the
+    /// partition log and WAL to zero. A peer must supply the missing history.
+    ///
     /// # Panics
-    /// As [`Self::replica_restart`], and if a WAL kept only a part of the
-    /// applied prefix, which the harness cannot cut a retained log to.
+    /// As [`Self::replica_restart`].
     pub fn replica_restart_losing_unsynced_messages(&mut self, replica_index: u8) {
         self.restart_replica(replica_index, &[], true, false);
     }
@@ -3222,21 +3224,18 @@ pub(crate) fn rebalancing_timeout_micros() -> u64 {
 /// dispatches a partition write, so the raw path stamps it on delivery.
 fn stamp_metadata_watermark(
     shard: &Replica,
-    message: &Message<GenericHeader>,
+    message: Message<GenericHeader>,
 ) -> Message<GenericHeader> {
-    match message.try_as_typed::<RoutedRequestHeader>() {
-        Ok(request) if request.header().operation.is_partition() => {
-            let watermark = shard.plane.metadata().applied_frontier().get();
-            request
-                .deep_copy()
-                .transmute_header(|header, stamped: &mut RoutedRequestHeader| {
-                    *stamped = header;
-                    stamped.metadata_watermark = watermark;
-                })
-                .into_generic()
-        }
-        _ => message.deep_copy(),
+    if let Ok(request) = message.try_as_typed::<RoutedRequestHeader>()
+        && request.header().operation.is_partition()
+    {
+        let mut header = *request.header();
+        header.metadata_watermark = shard.plane.metadata().applied_frontier().get();
+        return message
+            .transmute_header(|_, stamped: &mut RoutedRequestHeader| *stamped = header)
+            .into_generic();
     }
+    message
 }
 
 #[cfg(test)]

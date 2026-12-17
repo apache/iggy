@@ -70,7 +70,7 @@ pub enum Guard {
     AcceptAfterSelection,
     /// A repeated Grant returns the original receipt without reinstalling data. `MigrationState::operation_of_request` and the client request fingerprint.
     GrantReplayIdempotent,
-    /// The source retires only after the destination opened and served a write. The Verify and Retire steps in `migrate::live`.
+    /// The source retires only after a fresh status read confirms the destination opened. The Verify and Retire steps in `migrate::live`.
     RetireAfterVerification,
 }
 

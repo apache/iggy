@@ -78,7 +78,7 @@ impl MigrationSealTarget {
         (target.operation_id != 0 && target.namespace != METADATA_GROUP).then_some(target)
     }
 
-    fn encode(self) -> [u8; TARGET_BYTES] {
+    pub(crate) fn encode(self) -> [u8; TARGET_BYTES] {
         let mut bytes = [0; TARGET_BYTES];
         for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
             self.operation_id,

@@ -803,6 +803,12 @@ impl LocalPipeline {
     /// Whether a state machine command is parked behind the prepare queue.
     #[must_use]
     pub fn has_queued_commands(&self) -> bool {
+        self.queued_command_count() != 0
+    }
+
+    /// The number of state machine commands parked behind the prepare queue.
+    #[must_use]
+    pub fn queued_command_count(&self) -> usize {
         self.queued_commands.get().unwrap_or_else(|| {
             let count = self
                 .request_queue
@@ -811,7 +817,7 @@ impl LocalPipeline {
                 .count();
             self.queued_commands.set(Some(count));
             count
-        }) != 0
+        })
     }
 
     /// The parked requests, oldest first.

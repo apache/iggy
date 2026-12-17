@@ -166,10 +166,12 @@ pub struct Coordinator {
     pub up: bool,
     /// Owner term recorded in the journal.
     pub term: u8,
-    /// Journaled signatures, bit per voter, boot and decision.
+    /// Replies from the current attempt, durable only after archival.
     pub signatures: u32,
     /// Certificate archived outside both deployments for the current attempt.
     pub archive: Option<Decision>,
+    /// A successful status read of the opened destination by this coordinator.
+    pub verified: bool,
     /// Volatile belief drawn from a timeout. Only a disabled guard acts on it.
     pub inferred_abort: bool,
     /// Durable cancellation receipts per source group.
@@ -365,6 +367,7 @@ impl World {
                 term: 0,
                 signatures: 0,
                 archive: None,
+                verified: false,
                 inferred_abort: false,
                 cancelled: [false; GROUPS],
                 dispatched: None,

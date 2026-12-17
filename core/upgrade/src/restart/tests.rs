@@ -17,7 +17,8 @@
 
 use super::*;
 use crate::assessment::{
-    GroupEvidence, SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity,
+    GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole, Supervision,
+    VolumeCapacity,
 };
 use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
 use crate::ids::{ClusterLifetime, DiskIncarnation};
@@ -853,6 +854,10 @@ fn restart_digest() -> Digest {
 }
 
 fn restart_inputs() -> AssessmentInputs {
+    let revision = GroupRevision {
+        created_revision: 0,
+        configuration_epoch: 1,
+    };
     let voters: BTreeSet<NodeSlot> = (0..SLOTS).map(NodeSlot).collect();
     AssessmentInputs {
         request: AssessmentRequest {
@@ -879,9 +884,9 @@ fn restart_inputs() -> AssessmentInputs {
                     health: SlotHealth::Ready,
                 })
                 .collect(),
-            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, 0)]),
+            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, revision)]),
             groups: vec![GroupEvidence {
-                created_revision: 0,
+                revision,
                 namespace: crate::rolling::METADATA_NAMESPACE,
                 voters: voters.clone(),
                 eligible: voters.clone(),
@@ -1193,6 +1198,89 @@ async fn given_a_conflicting_selector_when_resuming_should_recheck_before_sampli
 }
 
 #[tokio::test]
+async fn given_a_reboot_after_verification_when_resuming_should_verify_the_new_boots() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(world.state().refuse.insert("verify".to_owned()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    assert!(world.state().refuse.remove("verify"));
+    controller.resume().unwrap();
+    let plan = controller.journal().state().open_plan().unwrap().clone();
+    controller
+        .settle(&plan, plan.outstanding().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        Progress::of(controller.journal().state().open_plan().unwrap())
+            .verified
+            .is_some()
+    );
+    drop(controller);
+
+    world.state().running.clear();
+    world.state().calls.clear();
+    let mut reopened = controller_over(&world, directory.path());
+    let RunOutcome::Completed(report) = reopened.run().await.unwrap() else {
+        panic!("restart did not resume");
+    };
+    let state = world.state();
+    assert_eq!(state.running_builds(), all_slots(target().digest));
+    assert_eq!(report.verified.processes, state.running);
+    assert_eq!(state.calls.last().map(String::as_str), Some("verify"));
+}
+
+#[tokio::test]
+async fn given_a_cancelled_restart_when_source_processes_exit_should_adopt_or_restart_them() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(world.state().refuse.insert("back_up".to_owned()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    let _cancel = controller.cancel().unwrap();
+    assert!(world.state().refuse.insert("verify".to_owned()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    drop(controller);
+
+    let replacement = world.state().spawn(NodeSlot(0), source().digest);
+    assert!(
+        world
+            .state()
+            .running
+            .insert(NodeSlot(0), replacement)
+            .is_some()
+    );
+    let exited = world.state().running.remove(&NodeSlot(1)).unwrap();
+    assert!(world.state().refuse.remove("verify"));
+    let mut reopened = controller_over(&world, directory.path());
+    reopened.resume().unwrap();
+    assert_eq!(
+        reopened.run().await.unwrap(),
+        RunOutcome::Cancelled(generation)
+    );
+    let state = world.state();
+    assert_eq!(state.running[&NodeSlot(0)], replacement);
+    assert_ne!(state.running[&NodeSlot(1)].boot, exited.boot);
+    assert_eq!(state.running_builds(), all_slots(source().digest));
+    assert_eq!(state.calls.last().map(String::as_str), Some("verify"));
+}
+
+#[tokio::test]
 async fn given_a_restored_process_that_exited_when_resuming_should_restart_it_before_verifying() {
     let world = World::new();
     let directory = TempDir::new().unwrap();
@@ -1404,10 +1492,72 @@ mod local_execution {
     fn rehearsal_settings(root: &Path) -> RestartSettings {
         let mut settings = local_settings(root);
         settings.launches[0].environment = BTreeMap::from([
+            ("IGGY_PATH".to_owned(), ".".to_owned()),
             ("IGGY_CLUSTER_NODES_0_NAME".to_owned(), "local".to_owned()),
             ("IGGY_CLUSTER_NODES_0_REPLICA_ID".to_owned(), "0".to_owned()),
         ]);
         settings
+    }
+
+    #[tokio::test]
+    async fn given_different_build_paths_when_preparing_should_refuse_before_a_stop() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("live");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(root.path().join("old")).unwrap();
+        let mut settings = rehearsal_settings(&data);
+        let launch = &mut settings.launches[0];
+        let _path = launch.environment.remove("IGGY_PATH");
+        launch.working_directory = root.path().to_owned();
+        let mut plan = restart_plan(&World::new());
+        plan.backup.rehearsal = root.path().join("rehearsal");
+        fs::create_dir(&plan.backup.rehearsal).unwrap();
+        let source = root.path().join("source.toml");
+        let target = root.path().join("target.toml");
+        plan.source.configuration = Some(source.clone());
+        plan.target.configuration = Some(target.clone());
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        for (first, second) in [("old", "live"), ("live", "old")] {
+            fs::write(&source, format!("path='{first}'")).unwrap();
+            fs::write(&target, format!("path='{second}'")).unwrap();
+            let error = executor
+                .prepare_rehearsal(&plan, PlanGeneration(1))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("data_directory"), "{error}");
+        }
+        fs::write(root.path().join(".env"), "IGGY_PATH=live").unwrap();
+        executor
+            .prepare_rehearsal(&plan, PlanGeneration(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_filtered_wire_evidence_when_preparing_should_check_both_launch_filters() {
+        let root = TempDir::new().unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.backup.rehearsal = root.path().join("rehearsal");
+        fs::create_dir(&plan.backup.rehearsal).unwrap();
+        let config = root.path().join("target.toml");
+        plan.target.configuration = Some(config.clone());
+        fs::write(&config, "[logging]\nlevel='warn'").unwrap();
+        for filter in [None, Some("info,server=error"), Some("warn,server=debug")] {
+            let mut settings = rehearsal_settings(root.path());
+            if let Some(level) = filter {
+                let _old = settings.launches[0]
+                    .environment
+                    .insert("RUST_LOG".into(), level.into());
+            }
+            let mut executor = LocalRestartExecutor::new(settings).unwrap();
+            let result = executor.prepare_rehearsal(&plan, PlanGeneration(1)).await;
+            if filter == Some("warn,server=debug") {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("INFO"), "{error}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1491,6 +1641,30 @@ mod local_execution {
             "{roster_error}"
         );
         assert!(!plan.backup.rehearsal.join("g1").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_long_poll_interval_when_waiting_for_a_set_should_stop_at_the_boot_deadline() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.poll_interval = Duration::from_secs(30);
+        let budget = settings.boot_budget;
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.canaries.clear();
+        let started = tokio::time::Instant::now();
+        let result = executor
+            .verify(&plan, &source(), &BTreeMap::new(), &Ledger::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::StartFailed,
+                ..
+            })
+        ));
+        assert!(started.elapsed() >= budget);
+        assert!(started.elapsed() <= budget + Duration::from_millis(1));
     }
 
     #[tokio::test]

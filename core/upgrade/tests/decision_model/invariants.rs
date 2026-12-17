@@ -73,6 +73,7 @@ pub enum Prerequisite {
     OpeningMissing,
     GroupNotOpened,
     GrantNotRecorded,
+    VerificationMissing,
     WriteMissing,
     SourceNotRetired,
     NextAttemptNotReserved,
@@ -335,8 +336,8 @@ fn missing_after_grant(world: &World) -> Prerequisite {
         .any(|group| matches!(world.group(source, group).phase, Phase::Sealed { .. }))
     {
         Prerequisite::GrantNotRecorded
-    } else if world.ledger.acknowledged[world.slot()].is_none() {
-        Prerequisite::WriteMissing
+    } else if !world.coordinator.verified {
+        Prerequisite::VerificationMissing
     } else {
         Prerequisite::SourceNotRetired
     }

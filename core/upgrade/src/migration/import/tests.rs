@@ -97,26 +97,42 @@ fn given_written_progress_when_reading_it_back_should_return_the_same_prefix() {
         ..first
     };
     let mut chains = chain();
-    read_progress(&path, manifest, &mut chains).unwrap();
-    write_progress(&path, &[first]).unwrap();
+    assert!(
+        read_progress(&path, manifest, &mut chains)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(write_progress(&path, &[first]).unwrap().is_empty());
     let valid = fs::metadata(&path).unwrap().len();
-    write_progress(&path, &[second]).unwrap();
+    assert!(write_progress(&path, &[second]).unwrap().is_empty());
     let full = fs::metadata(&path).unwrap().len();
     let file = File::options().write(true).open(&path).unwrap();
     file.set_len(full - 5).unwrap();
-    read_progress(&path, manifest, &mut chains).unwrap();
+    assert!(
+        read_progress(&path, manifest, &mut chains)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(fs::metadata(&path).unwrap().len(), valid);
     assert_eq!(chains[&key].next_offset(), MessageOffset(42));
-    write_progress(&path, &[second]).unwrap();
+    assert!(write_progress(&path, &[second]).unwrap().is_empty());
     let mut replayed = chain();
-    read_progress(&path, manifest, &mut replayed).unwrap();
+    assert!(
+        read_progress(&path, manifest, &mut replayed)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(replayed[&key].next_ordinal(), 2);
     assert_eq!(replayed[&key].last_digest(), second.chunk);
     assert_eq!(replayed[&key].appended(), (5, 21));
     let compact = fs::read(&path).unwrap();
     assert_eq!(scan_frames(&compact).payloads.len(), 1);
     let mut resumed = chain();
-    read_progress(&path, manifest, &mut resumed).unwrap();
+    assert!(
+        read_progress(&path, manifest, &mut resumed)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(resumed[&key].next_ordinal(), 2);
     assert_eq!(resumed[&key].appended(), (5, 21));
     assert_eq!(resumed[&key].message_root, second.message_root);
@@ -251,9 +267,13 @@ fn given_a_checkpoint_batch_when_restarting_should_recover_the_source_root_and_t
         .unwrap();
         entry.extend(&chunk).unwrap();
     }
-    write_progress(&path, &[entry]).unwrap();
+    assert!(write_progress(&path, &[entry]).unwrap().is_empty());
     let mut chains = BTreeMap::from([(key, start())]);
-    read_progress(&path, manifest, &mut chains).unwrap();
+    assert!(
+        read_progress(&path, manifest, &mut chains)
+            .unwrap()
+            .is_empty()
+    );
     let resumed = &chains[&key];
     assert_eq!(resumed.next_ordinal(), CHECKPOINT_CHUNKS);
     assert_eq!(resumed.last_digest(), entry.chunk);
@@ -293,6 +313,7 @@ fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_pre
         )])
     };
     let mut state = chains();
+    let mut written = ChunkPositions::new();
     let mut chunks = Vec::new();
     for ordinal in 0..3 {
         let chain = &state[&key];
@@ -307,7 +328,7 @@ fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_pre
         let mut entry = ProgressEntry::start(manifest, chain);
         entry.message_root = None;
         entry.extend(&chunk).expect("advance");
-        write_progress(&path, &[entry]).expect("persist");
+        written.extend(write_progress(&path, &[entry]).expect("persist"));
         entry.apply(manifest, &mut state, &path).expect("update");
         chunks.push(chunk);
     }
@@ -319,12 +340,23 @@ fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_pre
         .write_all(&[0x01, 0x02])
         .unwrap();
     let mut resumed = chains();
-    read_progress(&path, manifest, &mut resumed).expect("resume");
+    let positions = read_progress(&path, manifest, &mut resumed).expect("resume");
+    assert_eq!(positions, written);
     assert_eq!(fs::metadata(&path).unwrap().len(), complete);
     assert_eq!(resumed[&key].next_ordinal(), 3);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[FRAME_HEADER_BYTES] ^= 1;
+    fs::write(&path, bytes).unwrap();
     let resent = &mut chunks[1];
     let replay = |chunk: &MessageChunk| {
-        verify_saved_chunk(&path, manifest, key, chunk.ordinal, chunk.digest())
+        verify_saved_chunk(
+            &path,
+            positions[&(key, chunk.ordinal)],
+            manifest,
+            key,
+            chunk.ordinal,
+            chunk.digest(),
+        )
     };
     assert_eq!(replay(resent).unwrap(), ChunkVerdict::Duplicate);
     resent.previous = Digest::of(b"other");
@@ -335,4 +367,22 @@ fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_pre
             ..
         }))
     ));
+
+    assert!(matches!(
+        replay(&chunks[0]),
+        Err(TransferError::CorruptProgress { .. })
+    ));
+}
+
+#[test]
+fn given_a_partial_import_when_full_replies_resume_should_grow_back_to_the_page_limit() {
+    for maximum in [REQUEST_OFFSETS, 13] {
+        let mut limit = next_request_limit(maximum, 1, maximum);
+        assert_eq!(limit, 1);
+        for expected in [2, 4, 8, 16, 32] {
+            limit = next_request_limit(limit, limit, maximum);
+            assert_eq!(limit, expected.min(maximum));
+        }
+        assert_eq!(next_request_limit(limit, 3, maximum), 3);
+    }
 }

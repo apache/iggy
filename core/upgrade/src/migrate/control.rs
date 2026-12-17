@@ -28,7 +28,7 @@ use crate::migration::records::RecordError;
 use crate::restart::{COORDINATED_JOURNAL, CoordinatedPlan};
 use crate::rolling::RollingPlan;
 use crate::selection::{SelectionError, read_root_identity};
-use crate::supervisor::SupervisorError;
+use crate::supervisor::{SlotLaunch, SupervisorError};
 use iggy::prelude::{IggyError, MigrationDigest, MigrationId, MigrationOpening};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const POINTER: &str = "migration.guard";
 const DIRECTORY: &str = "migration";
@@ -146,6 +146,9 @@ pub enum MigrationError {
     /// Server-side encryption cannot be transferred by this profile.
     #[error("server encryption is unsupported for migration on slot {0}")]
     Encrypted(u8),
+    /// The source must verify stored batches before serving them to the exporter.
+    #[error("enable partition.validate_checksum on source slot {0} before migration")]
+    ChecksumValidation(u8),
     /// A previous transfer permanently handed writes to its destination.
     #[error(
         "migration {0} granted ownership to the destination. The source stays sealed permanently"
@@ -529,10 +532,10 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     };
     let (settings, configuration) = Settings::load(&config)?;
     let destination = Deployment::load(&settings.destination)?;
-    let retiring = matches!(action, Action::Retire)
-        || previous
-            .is_some_and(|plan| matches!(action, Action::Resume) && plan.plan.retire.is_some());
-    validate_paths(&source, &destination, retiring)?;
+    let resumed = previous.filter(|_| matches!(action, Action::Resume));
+    let retiring =
+        matches!(action, Action::Retire) || resumed.is_some_and(|plan| plan.plan.retire.is_some());
+    validate_paths(&source, &destination, retiring, resumed)?;
     let target_lock = if retiring {
         None
     } else {
@@ -561,7 +564,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
                 "the migration settings or deployment files differ from the journal",
             ));
         }
-        if matches!(action, Action::Retire) && !start_retirement(&mut journal)? {
+        if matches!(action, Action::Retire) && !start_retirement(&mut journal, now()?)? {
             return terminal(&journal);
         }
     }
@@ -597,7 +600,7 @@ fn terminal(journal: &Journal) -> Result<Terminal> {
         .ok_or(MigrationError::Pending)
 }
 
-fn start_retirement(journal: &mut Journal) -> Result<bool> {
+fn start_retirement(journal: &mut Journal, current: Duration) -> Result<bool> {
     let plan = journal
         .state()
         .latest_plan()
@@ -609,7 +612,10 @@ fn start_retirement(journal: &mut Journal) -> Result<bool> {
         .verified()
         .filter(|_| plan.terminal.is_some())
         .ok_or(MigrationError::Missing)?;
-    if now()? < verified.saturating_add(plan.plan.window) {
+    if current
+        .checked_sub(verified)
+        .is_none_or(|elapsed| elapsed < Duration::from_secs(plan.plan.window))
+    {
         return Err(MigrationError::Window);
     }
     let mut retirement = plan.plan.clone();
@@ -734,7 +740,16 @@ fn lock(deployment: &Deployment) -> Result<ControlJournal<RollingPlan>> {
     Ok(journal)
 }
 
-fn validate_paths(source: &Deployment, target: &Deployment, retiring: bool) -> Result<()> {
+fn validate_paths(
+    source: &Deployment,
+    target: &Deployment,
+    retiring: bool,
+    resumed: Option<&Plan>,
+) -> Result<()> {
+    let certified = resumed.is_some_and(|plan| {
+        plan.outcomes()
+            .any(|outcome| matches!(outcome, MigrationOutcome::Certified(_)))
+    });
     let mut trees = vec![&source.journal, &target.journal];
     for (side, deployment) in [(live::Side::Source, source), (live::Side::Target, target)] {
         trees.extend(deployment.slots.iter().map(|slot| &slot.data_directory));
@@ -761,8 +776,11 @@ fn validate_paths(source: &Deployment, target: &Deployment, retiring: bool) -> R
                 "activation level 2 is required",
             ));
         }
+        if retiring || (certified && matches!(side, live::Side::Source)) {
+            continue;
+        }
         for slot in &deployment.slots {
-            check_encryption(slot)?;
+            check_configuration(slot, side)?;
         }
     }
     for (index, path) in trees.iter().enumerate() {
@@ -779,7 +797,7 @@ fn validate_paths(source: &Deployment, target: &Deployment, retiring: bool) -> R
     Ok(())
 }
 
-fn check_encryption(slot: &deployment::SlotSettings) -> Result<()> {
+fn check_configuration(slot: &deployment::SlotSettings, side: live::Side) -> Result<()> {
     let parse = |path: &Path| -> Result<toml::Table> {
         let data = fs::read_to_string(path)?;
         toml::from_str(&data).map_err(|error| MigrationError::Configuration {
@@ -787,23 +805,33 @@ fn check_encryption(slot: &deployment::SlotSettings) -> Result<()> {
             source: Box::new(error),
         })
     };
-    let config = slot.configuration.as_deref().map(parse).transpose()?;
+    let mut launch = SlotLaunch::from(slot);
+    launch.environment.extend(launch.file_environment()?);
+    let config = launch
+        .configuration_file()?
+        .as_deref()
+        .map(parse)
+        .transpose()?;
+    let setting = |name: &str| {
+        launch
+            .environment
+            .get(name)
+            .filter(|value| !value.is_empty())
+    };
     let encrypted = |table: &toml::Table| {
         table
             .get("encryption")
             .and_then(|section| section.get("enabled"))
             .is_some_and(|value| value.as_bool() != Some(false))
     };
-    let configured = if let Some(value) = slot.environment.get("IGGY_ENCRYPTION_ENABLED") {
+    let configured = if let Some(value) = setting("IGGY_ENCRYPTION_ENABLED") {
         value
             .parse::<bool>()
             .map_err(|_| MigrationError::InvalidProfile("invalid IGGY_ENCRYPTION_ENABLED"))?
     } else {
         config.as_ref().is_some_and(encrypted)
     };
-    let runtime = slot
-        .environment
-        .get("IGGY_RUNTIME_PATH")
+    let runtime = setting("IGGY_RUNTIME_PATH")
         .map(String::as_str)
         .or_else(|| config.as_ref()?.get("runtime")?.get("path")?.as_str())
         .unwrap_or("runtime");
@@ -811,14 +839,26 @@ fn check_encryption(slot: &deployment::SlotSettings) -> Result<()> {
         .data_directory
         .join(runtime)
         .join("current_config.toml");
-    if configured || (running.try_exists()? && encrypted(&parse(&running)?)) {
+    let current = running.try_exists()?.then(|| parse(&running)).transpose()?;
+    if configured || current.as_ref().is_some_and(encrypted) {
         return Err(MigrationError::Encrypted(slot.slot));
+    }
+    if matches!(side, live::Side::Source) {
+        let checksums =
+            |table: &toml::Table| table.get("partition")?.get("validate_checksum")?.as_bool();
+        let enabled = setting("IGGY_PARTITION_VALIDATE_CHECKSUM").map_or_else(
+            || config.as_ref().and_then(checksums).unwrap_or(true),
+            |value| value.eq_ignore_ascii_case("true"),
+        );
+        if !enabled || current.as_ref().and_then(checksums) != Some(true) {
+            return Err(MigrationError::ChecksumValidation(slot.slot));
+        }
     }
     Ok(())
 }
 
-pub(super) fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+pub(super) fn now() -> Result<Duration> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
 }
 
 pub(super) fn reserve(
@@ -990,6 +1030,7 @@ pub(super) async fn drive(
                 Err(
                     error @ MigrationError::Client(
                         IggyError::InvalidCommand
+                        | IggyError::ClusterHistoryFull
                         | IggyError::InvalidReplicationFactor
                         | IggyError::ClusterMigrationProducerState
                         | IggyError::ClusterMigrationUnsupportedProfile
@@ -1056,7 +1097,7 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
-    fn verified(&self) -> Option<u64> {
+    fn verified(&self) -> Option<Duration> {
         self.outcomes().find_map(|outcome| {
             let MigrationOutcome::Verified(time) = outcome else {
                 return None;

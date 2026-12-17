@@ -22,7 +22,7 @@ use crate::state::{
     Phase, Restored, Selection, Stage, VoterStatus, World, generation_bits, group_bit, prepare_bit,
     stop_bit,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -110,6 +110,8 @@ pub struct Report {
     pub bound_only_trace: Option<Vec<Action>>,
     /// States that cannot finish once faults stop, using only non-fault steps.
     pub stuck: usize,
+    /// Of the stuck states, those with a fault-free path to a pruned action.
+    pub fault_free_bound_only: usize,
     pub stuck_trace: Option<(Prerequisite, Vec<Action>)>,
     /// Nontrivial strongly connected components of non-fault steps outside success.
     pub cycles: usize,
@@ -184,19 +186,21 @@ impl<'a> Explorer<'a> {
             offsets: vec![0],
         };
         let mut seen: StateMap<Rc<World>, u32> = StateMap::default();
-        seen.insert(Rc::clone(&root), 0);
-        let mut queue = VecDeque::from([(0u32, root)]);
+        seen.insert(root, 0);
         let mut reached: BTreeMap<Situation, usize> = BTreeMap::new();
         let mut missing: BTreeMap<Prerequisite, usize> = BTreeMap::new();
         let mut history_violation: Option<(Violation, u32)> = None;
         let mut promise_violation: Option<(Violation, u32)> = None;
         let mut incomplete = false;
         let mut expanded = 0usize;
-        while let Some((current, world)) = queue.pop_front() {
-            let current_index = current as usize;
-            self.note_situations(&world, current, &mut reached);
+        let mut cursor = 0;
+        while let Some(world) = graph.worlds.get(cursor) {
+            let current_index = cursor;
+            cursor += 1;
+            let current = u32::try_from(current_index).expect("state index fits");
+            self.note_situations(world, current, &mut reached);
             if graph.flags[current_index] & FINISHED == 0 {
-                *missing.entry(self.model.missing(&world)).or_default() += 1;
+                *missing.entry(self.model.missing(world)).or_default() += 1;
             }
             if graph.flags[current_index] & VIOLATING != 0 {
                 graph.offsets.push(graph.edges.len());
@@ -217,7 +221,12 @@ impl<'a> Explorer<'a> {
                     graph.depth[current_index]
                 );
             }
-            let expansion = self.model.expand(&world);
+            let lost = world
+                .metadata
+                .voters
+                .iter()
+                .any(|voter| voter.status == VoterStatus::Lost);
+            let expansion = self.model.expand(world);
             if expansion.bounded {
                 graph.flags[current_index] |= BOUNDED;
             }
@@ -230,22 +239,15 @@ impl<'a> Explorer<'a> {
                     seen.insert(Rc::clone(&key), id);
                     let flags =
                         self.classify(&key, &mut history_violation, &mut promise_violation, id);
-                    graph.worlds.push(Rc::clone(&key));
+                    graph.worlds.push(key);
                     graph
                         .parents
                         .push((current, u32::try_from(position).expect("fits")));
                     graph.depth.push(graph.depth[current_index] + 1);
                     graph.flags.push(flags);
-                    queue.push_back((id, key));
                     id
                 };
-                if matches!(action, Action::Archive { .. })
-                    && world
-                        .metadata
-                        .voters
-                        .iter()
-                        .any(|voter| voter.status == VoterStatus::Lost)
-                {
+                if lost && matches!(action, Action::Archive { .. }) {
                     reached
                         .entry(Situation::ArchivedWithoutLostVoter)
                         .or_insert(target as usize);
@@ -259,7 +261,6 @@ impl<'a> Explorer<'a> {
                 break;
             }
         }
-        drop(queue);
         drop(seen);
         while graph.offsets.len() < graph.parents.len() + 1 {
             graph.offsets.push(graph.edges.len());
@@ -345,6 +346,7 @@ impl<'a> Explorer<'a> {
             bound_only: 0,
             bound_only_trace: None,
             stuck: 0,
+            fault_free_bound_only: 0,
             stuck_trace: None,
             cycles: 0,
             fair_traps: 0,
@@ -479,7 +481,9 @@ impl<'a> Explorer<'a> {
         let can_finish_or_bound = reaches(graph, &all, FINISHED | BOUNDED);
         drop(all);
         let fault_free = reverse(graph, |edge| !graph.faults[edge]);
-        let fault_free_finish = reaches(graph, &fault_free, FINISHED | BOUNDED);
+        let fault_free_finish = reaches(graph, &fault_free, FINISHED);
+        let fault_free_bound = reaches(graph, &fault_free, BOUNDED);
+        drop(fault_free);
         report.finished = graph
             .flags
             .iter()
@@ -503,6 +507,7 @@ impl<'a> Explorer<'a> {
             }
             if !fault_free_finish[state] {
                 report.stuck += 1;
+                report.fault_free_bound_only += usize::from(fault_free_bound[state]);
                 if shallower(state, shallowest_stuck) {
                     shallowest_stuck = Some(state);
                 }
@@ -681,11 +686,12 @@ impl Report {
         if self.liveness {
             let _ = writeln!(
                 out,
-                "  finished {} dead_ends {} bound_only {} stuck_after_faults {} non_fault_cycles {} fair_traps {}",
+                "  finished {} dead_ends {} bound_only {} stuck_after_faults {} fault_free_bound_only {} non_fault_cycles {} fair_traps {}",
                 self.finished,
                 self.dead_ends,
                 self.bound_only,
                 self.stuck,
+                self.fault_free_bound_only,
                 self.cycles,
                 self.fair_traps
             );
