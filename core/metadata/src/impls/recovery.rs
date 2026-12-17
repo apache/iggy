@@ -699,16 +699,7 @@ where
         .filter(|header| truncate_from.is_none_or(|from| header.op < from))
         .collect();
     let prefix = replay_prefix(&headers, snapshot_op, solo);
-    let log_id = snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
-        .or_else(|| {
-            prefix
-                .headers
-                .first()
-                .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
-                .map(|header| header.checksum)
-        });
+    let log_id = inspected_log_id(snapshot.as_ref(), &prefix);
     let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
         &journal,
         &prefix,
@@ -727,6 +718,16 @@ where
         &path,
         recovered_state.as_ref(),
     )?;
+    if solo
+        && recovered_state
+            .as_ref()
+            .is_some_and(|state| state.commit_max > commit_watermark)
+    {
+        return Err(RecoveryError::DisconnectedSoloJournal {
+            path,
+            op: commit_watermark.saturating_add(1),
+        });
+    }
     let last_journaled_op = headers
         .last()
         .map(|header| header.op)
@@ -762,6 +763,18 @@ where
         truncate_from,
         unlisted_segments,
     })
+}
+
+fn inspected_log_id(snapshot: Option<&IggySnapshot>, prefix: &ReplayPrefix<'_>) -> Option<u128> {
+    snapshot
+        .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
+        .or_else(|| {
+            prefix
+                .headers
+                .first()
+                .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
+                .map(|header| header.checksum)
+        })
 }
 
 /// Recover metadata state from disk.

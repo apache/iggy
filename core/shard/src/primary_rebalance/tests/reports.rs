@@ -1034,3 +1034,50 @@ async fn given_an_isolated_learner_when_voters_answer_should_open_admission_and_
     assert_eq!(learner.reachability, PeerReachability::Unknown);
     assert!(matches!(learner.role, GroupRole::Learner { .. }));
 }
+
+#[test]
+fn given_a_new_metadata_view_when_probed_should_require_fresh_owner_confirmation() {
+    let outbox = PartitionStatusOutbox::default();
+    let at = Instant::now();
+    let report = own_status(1, 0, 0b11);
+    outbox.record_at(&[report], at);
+    outbox.observe_probe_view(2, 0, at);
+    assert_eq!(outbox.next_batch_at(1, at).0[0].in_sync_nodes, 0);
+    let later = at + Duration::from_millis(1);
+    outbox.record_at(&[report], later);
+    outbox.observe_probe_view(2, 0, later);
+    assert_eq!(outbox.next_batch_at(1, later).0, [report]);
+    outbox.observe_probe_view(3, 0, later);
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+}
+
+#[compio::test]
+async fn given_a_metadata_primary_when_retaining_should_forget_deleted_reports_without_refreshing_live_ones()
+ {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let current = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(current, 1, 0);
+    let status = PartitionStatusEntry {
+        created_revision: streams.created_revision_for_namespace(current).unwrap(),
+        ..own_status(current.inner(), 0, 0b11)
+    };
+    let removed = IggyNamespace::new(1, 1, 1);
+    let retracted = IggyNamespace::new(1, 1, 2);
+    let outbox = &shard.partition_status_outbox;
+    let now = shard.bus.monotonic_now();
+    outbox.record_at(
+        &[
+            status,
+            own_status(removed.inner(), 0, 0b11),
+            own_status(retracted.inner(), 0, 0),
+        ],
+        now,
+    );
+    shard.retain_partition_directories(now + PROBE_TIMEOUT, true);
+    assert_eq!(outbox.namespaces(), [current.inner()]);
+    assert_eq!(
+        outbox.next_batch_at(1, now + PROBE_TIMEOUT).0[0].in_sync_nodes,
+        0
+    );
+}

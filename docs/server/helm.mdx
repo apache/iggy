@@ -391,6 +391,8 @@ Preflight reads partition data one copy at a time. Estimate the time per Pod fro
 
 On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings against the snapshot and the committed metadata WAL. Check identities against the backup inventory and verify external storage separately.
 
+Compare the reports from every Pod. For each partition listed under `Awaiting history`, identify a trusted voter with the same partition incarnation and a verified copy that can supply its history. If all copies need history or you cannot confirm a donor, keep the cluster stopped and recover from a consistent backup.
+
 Once every check passes, use the installed chart and run `helm upgrade iggy "$chart" -n antithesis --reuse-values --set server.statefulSet.stopped=false`. [Verify recovery](#verify-recovery) and data before resuming writes.
 
 **On claim loss, halt maintenance and stop replacement writers.** A controller can recreate a missing PVC without running Helm. A fresh disk can serve transferred data while metadata still names the previous disk. Preserve all copies and recover the verified original disk or restore a consistent backup. Never put `--fresh`, `-f` or `--lost-voter` in the shared template. Before any rebind that deletes a PVC, verify backups and set the PV reclaim policy to `Retain`.

@@ -1442,7 +1442,7 @@ fn given_a_partial_stop_scan_when_reports_change_and_retention_runs_should_reche
     report_in_sync(&inner, GROUPS - 1, &[0, 1, 2]);
     assert_eq!(assess(&inner), None);
     let directory = inner.stats_registry.directory();
-    directory.retain_chunk(None, GROUPS, |report| report.namespace != namespace(0));
+    directory.retain_chunk(None, GROUPS, |held, _| held != namespace(0));
     assert_eq!(
         assess(&inner),
         Some(blocked(
@@ -1576,7 +1576,12 @@ fn given_a_disjoint_move_with_one_source_released_when_assessing_a_stop_should_h
     let movement = &inner.cluster.moves[&20];
     assert!(matches!(movement.phase, MovePhase::Confirmed { .. }));
     assert_eq!(movement.released_nodes, node_mask(&[0]));
-    report_in_sync(&inner, 1, &[0, 1, 2]);
+    let mut other = status(&inner, 1, &[0, 1, 2]);
+    other.view = 1;
+    inner
+        .stats_registry
+        .directory()
+        .record([other], Instant::now());
     let ready = context(0b1111);
     assert_eq!(
         assess_stop(&inner, 1, STATIC_ROSTER, 0, &ready).blocker,
@@ -1757,4 +1762,38 @@ fn given_a_newer_observed_view_when_reusing_a_clear_stop_should_wait_for_its_pri
     previous.view = 1;
     directory.record([previous], Instant::now());
     assert_eq!(assess(), None);
+}
+
+#[test]
+fn given_a_new_partition_primary_when_the_count_lags_should_block_its_stop() {
+    let inner = movable();
+    let mut report = status(&inner, 0, &[0, 1, 2]);
+    report.view = 2;
+    inner
+        .stats_registry
+        .directory()
+        .record([report], Instant::now());
+    report_in_sync(&inner, 1, &[0, 1, 2]);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &context(0b1111)).blocker,
+        Some(blocked(
+            WireClusterBlocker::PrimaryDuties,
+            Some(namespace(0)),
+            Some(2)
+        ))
+    );
+}
+
+#[test]
+fn given_a_retraction_when_all_voters_are_available_should_wait_for_a_report() {
+    let inner = movable();
+    report_in_sync(&inner, 0, &[]);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &context(0b1111)).blocker,
+        Some(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(namespace(0)),
+            None
+        ))
+    );
 }

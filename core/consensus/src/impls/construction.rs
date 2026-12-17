@@ -1429,6 +1429,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Drop every vote seated from a life of `member` this replica no longer registers.
     fn unseat_votes_of(&self, member: u8) {
+        self.commit_announcements.borrow_mut().replicas[usize::from(member)]
+            .record_service_reply(self.now_ticks(), false);
         if let Some(dvcs) = self
             .do_view_change_from_all_replicas
             .borrow_mut()
