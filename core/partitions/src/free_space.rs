@@ -258,18 +258,30 @@ pub struct TransferSlot {
 pub struct TransferSlots {
     pub(crate) capacity: usize,
     pub(crate) available: Arc<AtomicUsize>,
+    pub(crate) receivers: Arc<ShardQueue>,
     donors: Arc<[Donor; consensus::REPLICAS_MAX]>,
 }
 
 #[derive(Debug, Default)]
 struct Donor {
     active: AtomicBool,
-    waiting: Mutex<VecDeque<ShardId>>,
+    waiting: ShardQueue,
 }
 
-impl Donor {
-    fn queue(&self) -> MutexGuard<'_, VecDeque<ShardId>> {
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+#[derive(Debug, Default)]
+pub struct ShardQueue(Mutex<VecDeque<ShardId>>);
+
+impl ShardQueue {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, VecDeque<ShardId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_waiting(&self, shard: ShardId, waiting: bool) {
+        if waiting {
+            self.lock().push_back(shard);
+        } else {
+            self.lock().retain(|&id| id != shard);
+        }
     }
 }
 
@@ -280,6 +292,7 @@ impl TransferSlots {
         Self {
             capacity,
             available: Arc::new(AtomicUsize::new(capacity)),
+            receivers: Arc::default(),
             donors: Arc::new(std::array::from_fn(|_| Donor::default())),
         }
     }
@@ -289,17 +302,15 @@ impl TransferSlots {
             return true;
         };
         donor.active.load(Ordering::Relaxed)
-            || donor.queue().front().is_some_and(|&next| next != shard)
+            || donor
+                .waiting
+                .lock()
+                .front()
+                .is_some_and(|&next| next != shard)
     }
 
-    pub(crate) fn wait_for_donor(&self, node: u8, shard: ShardId) {
-        self.donors[usize::from(node)].queue().push_back(shard);
-    }
-
-    pub(crate) fn cancel_wait(&self, node: u8, shard: ShardId) {
-        self.donors[usize::from(node)]
-            .queue()
-            .retain(|&id| id != shard);
+    pub(crate) fn donor_waiters(&self, node: u8) -> &ShardQueue {
+        &self.donors[usize::from(node)].waiting
     }
 }
 
@@ -322,7 +333,7 @@ impl DonorTurn {
     ) -> Option<Rc<Self>> {
         if let Some(slots) = slots {
             let donor = slots.donors.get(usize::from(node))?;
-            let mut queue = donor.queue();
+            let mut queue = donor.waiting.lock();
             if queue.front().is_some_and(|&next| next != shard)
                 || donor.active.swap(true, Ordering::Relaxed)
             {
@@ -336,6 +347,12 @@ impl DonorTurn {
             extra_retries,
             retries: Cell::new(0),
         }))
+    }
+
+    pub(crate) fn another_shard_waits(&self) -> bool {
+        self.donors
+            .as_ref()
+            .is_some_and(|donors| !donors[usize::from(self.node)].waiting.lock().is_empty())
     }
 }
 

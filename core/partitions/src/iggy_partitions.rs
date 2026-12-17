@@ -194,6 +194,7 @@ where
     transfers_inflight: Rc<Cell<usize>>,
     transfer_sources: RefCell<BTreeMap<u8, TransferSource>>,
     transfer_waiters: RefCell<BTreeMap<IggyNamespace, TransferWaiter>>,
+    queued_for_slot: Cell<bool>,
     recovering_partitions: Cell<usize>,
     transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<TransferSlots>,
@@ -256,11 +257,7 @@ impl TransferSource {
         let ready =
             self.exclusive.is_none() && self.active.strong_count() == 0 && self.next(now).is_some();
         if ready != self.queued {
-            if ready {
-                slots.wait_for_donor(node, shard);
-            } else {
-                slots.cancel_wait(node, shard);
-            }
+            slots.donor_waiters(node).set_waiting(shard, ready);
             self.queued = ready;
         }
     }
@@ -471,9 +468,12 @@ impl LoopbackReady {
 impl<B: MessageBus, SB> Drop for IggyPartitions<B, SB> {
     fn drop(&mut self) {
         if let Some(slots) = &self.transfer_slots {
+            if self.queued_for_slot.get() {
+                slots.receivers.set_waiting(self.shard_id, false);
+            }
             for (&node, source) in self.transfer_sources.get_mut().iter() {
                 if source.queued {
-                    slots.cancel_wait(node, self.shard_id);
+                    slots.donor_waiters(node).set_waiting(self.shard_id, false);
                 }
             }
         }
@@ -531,6 +531,7 @@ where
             transfers_inflight: Rc::default(),
             transfer_sources: RefCell::default(),
             transfer_waiters: RefCell::default(),
+            queued_for_slot: Cell::default(),
             recovering_partitions: Cell::default(),
             transfer_space: None,
             transfer_slots: None,
@@ -614,7 +615,20 @@ where
         {
             return None;
         }
-        let mut slot = self.try_transfer_slot(cap)?;
+        let mut slot = {
+            // Count and take under one lock so two shards cannot both take a spare slot.
+            let receivers = self
+                .transfer_slots
+                .as_ref()
+                .map(|slots| slots.receivers.lock());
+            if let Some(queue) = &receivers {
+                let free = self.free_transfer_slots(cap);
+                if queue.len() >= free && !queue.iter().take(free).any(|&id| id == self.shard_id) {
+                    return None;
+                }
+            }
+            self.try_transfer_slot(cap)?
+        };
         slot.donor = Some(if let Some(turn) = source.exclusive.take() {
             turn
         } else {
@@ -629,7 +643,16 @@ where
             turn
         });
         source.active = Rc::downgrade(&slot.lease);
+        self.queue_for_slot(false);
         Some(slot)
+    }
+
+    fn queue_for_slot(&self, ready: bool) {
+        if let Some(slots) = &self.transfer_slots
+            && self.queued_for_slot.replace(ready) != ready
+        {
+            slots.receivers.set_waiting(self.shard_id, ready);
+        }
     }
 
     /// Wake the head of each idle source and give the oldest one the first
@@ -638,6 +661,7 @@ where
         let full = self.transfer_slots_full(cap);
         let now = self.tick_clock.now();
         let mut oldest = None;
+        let mut ready = false;
         for (&node, source) in self.transfer_sources.borrow_mut().iter_mut() {
             let Some(key @ (retry_at, namespace)) = source.next(now) else {
                 continue;
@@ -651,10 +675,12 @@ where
                 && let Some(slots) = &self.transfer_slots
             {
                 source.queue_if_ready(slots, node, self.shard_id, now);
-                if full || slots.donor_busy(node, self.shard_id) {
+                if slots.donor_busy(node, self.shard_id) {
                     continue;
                 }
-            } else if full {
+            }
+            ready = true;
+            if full {
                 continue;
             }
             self.wake_namespace(namespace);
@@ -662,6 +688,8 @@ where
                 oldest = Some(key);
             }
         }
+        // Only shards with an available donor compete for the next receive slot.
+        self.queue_for_slot(ready);
         oldest.map(|(_, namespace)| namespace)
     }
 
@@ -677,14 +705,18 @@ where
             && let Some(waiter) = self.transfer_waiter(partition)
             && waiter.node == turn.node
         {
-            // A donor can tick more slowly than this receiver. Extend the
-            // next turn by one window only if this turn made no progress.
+            // Only competing groups can renew each other's reservation on a slower donor.
             if turn.retries.get() >= reservation_window.saturating_add(turn.extra_retries) {
-                self.transfer_sources
-                    .borrow_mut()
-                    .entry(turn.node)
-                    .or_default()
-                    .extra_retries = turn.retries.get();
+                let mut sources = self.transfer_sources.borrow_mut();
+                let source = sources.entry(turn.node).or_default();
+                if source
+                    .waiting
+                    .iter()
+                    .any(|&(_, ns)| ns != partition.namespace())
+                    || turn.another_shard_waits()
+                {
+                    source.extra_retries = turn.retries.get();
+                }
                 return;
             }
             turn.retries.set(turn.retries.get() + 1);
@@ -706,6 +738,9 @@ where
             Some(waiter) => waiters.insert(namespace, waiter),
             None => waiters.remove(&namespace),
         };
+        if waiters.is_empty() {
+            self.queue_for_slot(false);
+        }
         let mut sources = self.transfer_sources.borrow_mut();
         if let Some(old) = previous {
             let source = sources.entry(old.node).or_default();
@@ -809,15 +844,18 @@ where
     /// Only `try_transfer_slot` reserves capacity.
     #[must_use]
     pub fn transfer_slots_full(&self, cap: usize) -> bool {
-        self.transfers_inflight() >= cap
-            || self
-                .transfer_space
-                .as_ref()
-                .is_some_and(|node| node.transfers_inflight() >= cap)
-            || self
-                .transfer_slots
-                .as_ref()
-                .is_some_and(|slots| slots.available.load(Ordering::Relaxed) == 0)
+        self.free_transfer_slots(cap) == 0
+    }
+
+    fn free_transfer_slots(&self, cap: usize) -> usize {
+        let mut free = cap.saturating_sub(self.transfers_inflight());
+        if let Some(node) = &self.transfer_space {
+            free = free.min(cap.saturating_sub(node.transfers_inflight()));
+        }
+        if let Some(slots) = &self.transfer_slots {
+            free = free.min(slots.available.load(Ordering::Relaxed));
+        }
+        free
     }
 
     /// A transfer slot on this shard's count, with no limit and no node

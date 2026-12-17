@@ -104,6 +104,46 @@ async fn given_repeated_refusals_when_capacity_returns_should_yield_after_a_rese
 }
 
 #[compio::test]
+async fn given_a_lone_refused_group_when_another_arrives_should_yield_after_one_window() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (owner, _sender) = receiver(&bus, &slots, 0, 1);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [first, waiting] = [1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&owner, &bus, directory.path(), first).await;
+    let window = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE;
+    let solo = window + 2;
+    for refusal in 0..=solo + window {
+        if refusal == solo {
+            arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+        }
+        let nonce = partitions
+            .peek_by_ns(&first)
+            .unwrap()
+            .transfer()
+            .unwrap()
+            .nonce;
+        owner
+            .on_message(transient_transfer_refusal(first, (REPAIR_PRIMARY, nonce)))
+            .await;
+        for _ in 0..2 {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            if refusal >= solo
+                && partitions
+                    .peek_by_ns(&waiting)
+                    .unwrap()
+                    .transfer()
+                    .is_some()
+            {
+                return;
+            }
+        }
+    }
+    panic!("a group earned a longer turn without a competing request");
+}
+
+#[compio::test]
 async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
     Box::pin(claim_free_slot(groups, 1, 1, (1, 1), false)).await;
@@ -213,6 +253,38 @@ async fn given_two_empty_groups_when_another_shard_waits_should_pass_the_donor_t
 }
 
 #[compio::test]
+async fn given_a_queued_receiver_when_two_slots_free_should_leave_one_for_another_shard() {
+    const CAP: usize = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(CAP);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+    let partitions = first.plane.partitions();
+    let held = [(); CAP].map(|()| partitions.try_transfer_slot(CAP).unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let [waiting, other] = [1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&second, &bus, directory.path(), waiting).await;
+    for _ in 0..2 {
+        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+
+    drop(held);
+    let _spare = partitions
+        .try_recovery_slot(CAP, REPAIR_NEXT_PEER, other)
+        .expect("one free slot beyond the queued receiver");
+    assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(
+        second
+            .plane
+            .partitions()
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_some()
+    );
+}
+
+#[compio::test]
 async fn given_a_queued_receiver_when_it_retires_should_release_its_place_at_the_donor() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let slots = partitions::TransferSlots::new(1);
@@ -305,7 +377,6 @@ async fn claim_free_slot(
 
 #[compio::test]
 async fn given_one_receive_slot_when_two_sources_keep_refusing_should_try_the_third_source() {
-    const MEMBERS: u8 = 4;
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     owner.set_repair_retry_ticks(1);
@@ -314,21 +385,44 @@ async fn given_one_receive_slot_when_two_sources_keep_refusing_should_try_the_th
     let _occupied: Vec<_> = (1..cap)
         .map(|_| partitions.try_transfer_slot(cap).unwrap())
         .collect();
+    try_third_source(&bus, &[&owner]).await;
+}
+
+#[compio::test]
+async fn given_one_shared_slot_when_two_sources_keep_refusing_should_try_another_shards_source() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+    try_third_source(&bus, &[&first, &second]).await;
+}
+
+async fn try_third_source(bus: &Rc<IggyMessageBus>, receivers: &[&IoTestShard]) {
+    const MEMBERS: u8 = 4;
     let directory = tempfile::tempdir().unwrap();
     let sources = [REPAIR_PRIMARY, REPAIR_NEXT_PEER, MEMBERS - 1];
     let voters = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
-    for (namespace, peer) in voters.into_iter().zip(sources) {
-        let mut backup = repairing_replica(&bus, namespace, (REPAIR_BACKUP, MEMBERS), peer, 0, 0);
+    let first = receivers[0];
+    let owners = [first, first, *receivers.last().unwrap()];
+    for ((namespace, peer), owner) in voters.into_iter().zip(sources).zip(owners) {
+        let mut backup = repairing_replica(bus, namespace, (REPAIR_BACKUP, MEMBERS), peer, 0, 0);
         mark_missing(&mut backup, directory.path()).await;
+        backup
+            .consensus()
+            .observe_primary(u32::from(MEMBERS + peer), peer);
+        assert_eq!(backup.consensus().primary_hint(), Some(peer));
         backup.schedule_transfer_rearm(peer, 0);
-        partitions.insert(namespace, backup);
+        owner.plane.partitions().insert(namespace, backup);
     }
     for _ in 0..voters.len() * 2 {
-        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        for owner in receivers {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
         let (namespace, peer, nonce) = voters
             .iter()
-            .find_map(|&ns| {
-                let session = partitions.peek_by_ns(&ns)?.transfer()?;
+            .zip(owners)
+            .find_map(|(&ns, owner)| {
+                let session = owner.plane.partitions().peek_by_ns(&ns)?.transfer()?;
                 Some((ns, session.peer, session.nonce))
             })
             .expect("one free receiver");
@@ -336,7 +430,7 @@ async fn given_one_receive_slot_when_two_sources_keep_refusing_should_try_the_th
             assert_eq!(peer, sources[2]);
             return;
         }
-        owner
+        first
             .on_message(transient_transfer_refusal(namespace, (peer, nonce)))
             .await;
     }
