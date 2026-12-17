@@ -980,7 +980,9 @@ where
             (
                 InstallPhase::Submitted(InstallFilePhase::OffsetDirectories),
                 crate::PartitionIoResult::OffsetDirectories(result),
-            ) => self.accept_offset_directories(&result),
+            ) => self
+                .accept_offset_directories(&result)
+                .inspect(|_| install.offset_dirs_changed.fill(false)),
             (
                 InstallPhase::Submitted(InstallFilePhase::RetryCheckpoint),
                 crate::PartitionIoResult::RetryCheckpoint(outcome),
@@ -2001,6 +2003,8 @@ where
         {
             pending.disposition = previous.disposition;
             pending.cleared_journal_head = previous.cleared_journal_head;
+            // A rescan cannot rediscover files the old attempt unlinked.
+            pending.offset_dirs_changed = previous.offset_dirs_changed;
             // Retain the rollback point from before either attempt mutated
             // live files. A backup already retired by the old install cannot
             // be reused and the retry must take its own.

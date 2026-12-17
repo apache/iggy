@@ -1983,7 +1983,7 @@ impl OffsetDirectoriesIoJob {
             let Some(path) = path else {
                 continue;
             };
-            match crate::state_transfer::fsync_dir(path).await {
+            match sync_offset_kind_directory(path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -2023,6 +2023,16 @@ impl OffsetDirectoriesIoJob {
         }
         result
     }
+}
+
+async fn sync_offset_kind_directory(path: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(sync) = test_file_op::take(path) {
+        return sync
+            .run(|directory| std::fs::File::open(directory)?.sync_all())
+            .await;
+    }
+    crate::state_transfer::fsync_dir(path).await
 }
 
 #[cfg(test)]

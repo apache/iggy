@@ -1654,14 +1654,21 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
     assert!(receiver.log.journal().inner.holds_op_in(2..=2));
     assert_eq!(receiver.consensus.commit_min(), 1);
 
+    let (obsolete_offset, offset_dir) = persist_obsolete_install_offset(&receiver).await;
     let bytes = offered_segment_bytes(&latest);
     let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
     receiver
         .queue_state_transfer_install(latest.commit_op, staged.clone(), &latest.offsets.1, 0)
         .unwrap();
-    Box::pin(cancel_after_journal_clear(&mut receiver, &config)).await;
+    Box::pin(cancel_after_offset_unlink(
+        &mut receiver,
+        &config,
+        &obsolete_offset,
+    ))
+    .await;
     assert_eq!(persistence.head(), 2);
     assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(!receiver.log.journal().inner.holds_op_in(2..=2));
 
     let result = Box::pin(receiver.install_state_transfer(
         &config,
@@ -1681,9 +1688,29 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
         "{result:?}"
     );
     let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
-    Box::pin(receiver.install_state_transfer(&config, latest.commit_op, staged, &latest.offsets.1))
-        .await
-        .unwrap();
+    let (started, release, finished) = crate::io::test_file_op::hold(offset_dir, 0);
+    let mut retry = Box::pin(receiver.install_state_transfer(
+        &config,
+        latest.commit_op,
+        staged,
+        &latest.offsets.1,
+    ));
+    assert!(
+        matches!(
+            futures::future::select(started, retry.as_mut()).await,
+            futures::future::Either::Left((Ok(()), _))
+        ),
+        "the retry published before syncing the previous attempt's offset unlink"
+    );
+    let backup = Path::new(&config.get_partition_path(1, 1, 0)).join(".install-backup");
+    assert!(
+        backup.exists(),
+        "the directory sync still owns the rollback point"
+    );
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    retry.await.unwrap();
+    assert!(!backup.exists());
     let offset_path = receiver
         .persisted_offset_path(ConsumerKind::Consumer, 7)
         .unwrap();
@@ -1698,9 +1725,28 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
 }
 
 #[cfg(unix)]
-async fn cancel_after_journal_clear(
+async fn persist_obsolete_install_offset(
+    receiver: &IggyPartition<RecordingBus>,
+) -> (String, String) {
+    let kind = ConsumerKind::ExternalGroup;
+    let obsolete = PendingConsumerOffsetCommit::upsert(kind, 99, 1);
+    Box::pin(receiver.persist_consumer_offset_commit(obsolete))
+        .await
+        .unwrap();
+    receiver.apply_consumer_offset_commit(obsolete);
+    let path = receiver.persisted_offset_path(kind, 99).unwrap();
+    assert!(Path::new(&path).exists());
+    (
+        path,
+        receiver.consumer_offsets_dir(kind).unwrap().to_owned(),
+    )
+}
+
+#[cfg(unix)]
+async fn cancel_after_offset_unlink(
     receiver: &mut IggyPartition<RecordingBus>,
     config: &PartitionsConfig,
+    obsolete: &str,
 ) {
     for _ in 0..64 {
         match Box::pin(receiver.drive_install_io()).await {
@@ -1713,20 +1759,20 @@ async fn cancel_after_journal_clear(
             PartitionIoStep::Progress => {}
             PartitionIoStep::Pending => compio::time::sleep(Duration::from_millis(1)).await,
             PartitionIoStep::InstallFinished { outcome, .. } => {
-                panic!("install completed before journal clear: {outcome:?}");
+                panic!("install completed before the offset unlink: {outcome:?}");
             }
             PartitionIoStep::WireActions(_)
             | PartitionIoStep::Transition(_)
             | PartitionIoStep::PrimaryTransfer(_)
             | PartitionIoStep::ViewApplied { .. }
             | PartitionIoStep::QuarantineFinished(_)
-            | PartitionIoStep::TransferReady => panic!("unexpected step before journal clear"),
+            | PartitionIoStep::TransferReady => panic!("unexpected step before the offset unlink"),
         }
-        if !receiver.log.journal().inner.holds_op_in(2..=2) {
+        if !Path::new(obsolete).exists() {
             return;
         }
     }
-    panic!("install did not clear its old journal");
+    panic!("install did not unlink the obsolete offset");
 }
 
 #[cfg(unix)]
