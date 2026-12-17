@@ -909,6 +909,8 @@ fn given_an_unconfirmed_peer_when_placing_should_prefer_a_ready_follower_even_in
     assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
     placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[2]));
     assert_eq!(select(&placement), Ok((vec![0, 2], 0)));
+    placement.observe_replicas(0, &[false, true, false], node_mask(&[0]), node_mask(&[2]));
+    assert_eq!(select(&placement), Ok((vec![0, 1], 1)));
 }
 
 #[test]
@@ -1283,6 +1285,16 @@ fn given_ready_members_without_a_cluster_majority_when_rebalancing_should_not_mo
         None,
         "two of four nodes are no majority, though both members of each group are ready"
     );
+    let ready = [true, true, false, false];
+    for (followers, unconfirmed) in [(node_mask(&[2]), 0), (0, node_mask(&[2]))] {
+        placement.observe_replicas(0, &ready, followers, unconfirmed);
+        assert!(
+            placement
+                .primary_rebalance_candidate(&streams, NODES, &ready, None, &NO_MOVES)
+                .is_none(),
+            "an unrelated voter cannot complete the majority"
+        );
+    }
 }
 
 #[test]

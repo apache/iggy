@@ -57,7 +57,7 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
-    /// Nodes known to have declined a primary only for lack of receive slots.
+    /// Voters known to be staying even though they decline new primaries.
     followers: u32,
     /// A remote refusal can also mean shutdown or incomplete recovery.
     unconfirmed: u32,
@@ -301,22 +301,21 @@ impl PlacementState {
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
-        let replica_count = usize::from(replicas);
-        let available = eligible.iter().filter(|&&available| available).count()
-            + usize::from(self.followers | self.unconfirmed != 0);
-        if available < 2 || available <= replica_count / 2 {
+        let required = (usize::from(replicas) / 2 + 1).max(2);
+        let ready = eligible.iter().filter(|&&available| available).count();
+        if ready + usize::from(self.followers | self.unconfirmed != 0) < required {
             return None;
         }
         streams.read(|inner| {
-            let replicas = node_slots(inner, replicas);
-            if eligible.len() != usize::from(replicas) {
+            let nodes = node_slots(inner, replicas);
+            if eligible.len() != usize::from(nodes) {
                 return None;
             }
             self.retire_removed(inner);
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
             if !inflight.is_empty() {
-                return self.pick(inner, replicas, eligible, after, inflight);
+                return self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
@@ -331,7 +330,7 @@ impl PlacementState {
             {
                 return *plan;
             }
-            let plan = self.pick(inner, replicas, eligible, after, inflight);
+            let plan = self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             self.last_scan = Some((inputs, plan));
             plan
         })
@@ -595,6 +594,7 @@ impl PlacementState {
         inner: &StreamsInner,
         nodes: u8,
         eligible: &[bool],
+        ready_quorum: bool,
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
@@ -642,7 +642,10 @@ impl PlacementState {
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
-                if !self.can_hand_off(source, &members, eligible) {
+                // Only the source probe can confirm the missing vote.
+                if (!ready_quorum && ready(source))
+                    || !self.can_hand_off(source, &members, eligible)
+                {
                     return None;
                 }
                 let target = members

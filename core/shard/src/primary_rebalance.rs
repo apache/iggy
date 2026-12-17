@@ -344,7 +344,7 @@ pub struct PrimaryRebalance {
     replication: PartitionReplication,
     /// The nodes the directory last narrowed in-sync reports to.
     live_nodes: u32,
-    /// The local voter can still follow while its receive slots are full.
+    /// The local voter can still follow while overloaded or out of receive slots.
     local_follower: bool,
     replication_pass: PartitionReplicationPass,
     /// When this node started coordinating `view`.
@@ -1328,7 +1328,7 @@ where
             state.keep_granted_moves();
         }
         let local_follower =
-            self.may_lead_partitions() && !state.eligible[usize::from(consensus.node_id())];
+            !self.is_leaving() && !state.eligible[usize::from(consensus.node_id())];
         if changed
             || readiness_known != state.readiness_known
             || live_nodes != state.live_nodes
@@ -1337,8 +1337,7 @@ where
             state.readiness_known = readiness_known;
             state.local_follower = local_follower;
             if readiness_known {
-                // Only this node knows that capacity was the sole reason
-                // for declining. A remote reply carries one readiness bit.
+                // A remote reply cannot distinguish overload from departure.
                 let local = 1_u32
                     .checked_shl(u32::from(consensus.node_id()))
                     .unwrap_or(0);

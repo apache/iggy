@@ -260,6 +260,27 @@ fn given_an_overloaded_peer_shard_when_this_shard_leads_should_hand_off_too() {
     assert!(shedding(&shard));
 }
 
+#[compio::test]
+async fn given_an_overloaded_coordinator_when_one_peer_declines_should_keep_the_local_follower() {
+    let (shard, _inbox) = owner();
+    let _ = arm(&shard, MovePhase::Capture);
+    let now = shard.bus.monotonic_now();
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for peer in &mut state.peers {
+            peer.heard = true;
+            peer.live_at = Some(now);
+        }
+        state.peers[usize::from(TARGET)].ready_at = None;
+    }
+    set_overloaded(&shard, true);
+    shard.tick_primary_rebalance().await;
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.readiness_known);
+    assert_eq!(state.eligible, [false, true, false]);
+    assert!(state.local_follower);
+}
+
 /// An overloaded node takes no primary: the coordinator counts itself out, a
 /// peer answers the metadata probe as not ready, and a partition refuses its
 /// probe. It still gives a partition up, and the HTTP probe still sees it
