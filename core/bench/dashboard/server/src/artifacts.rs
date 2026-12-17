@@ -20,10 +20,10 @@
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use tempfile::NamedTempFile;
+#[cfg(unix)]
+use walkdir::os::unix::MetadataExt;
 use walkdir::{DirEntry, WalkDir};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -122,7 +122,7 @@ fn build_zip(run_dir: &Path, zip_path: &Path, fingerprint: &str) -> io::Result<(
 /// Drops an entry that went away between the directory read and its use. Its parent directory
 /// changed with it, so the next fingerprint differs. A missing `run_dir` stays an error, so a
 /// deleted run never becomes an empty zip.
-fn skip_vanished<T>(result: walkdir::Result<T>) -> io::Result<Option<T>> {
+fn skip_vanished<T>(result: Result<T, walkdir::Error>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.io_error().is_some_and(|io| is_vanished(e.depth(), io)) => Ok(None),

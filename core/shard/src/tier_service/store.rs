@@ -18,6 +18,7 @@
 //! The store that the jobs of a tier service get: the provider, with the
 //! timeouts and retries that [`ObjectStore`] leaves to its caller.
 
+pub(super) mod compose;
 mod parts;
 
 use std::cell::{Cell, RefCell};
@@ -34,9 +35,9 @@ use bytes::Bytes;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::{Stream, StreamExt};
 use iggy_object_store::{
-    CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
-    ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
-    PutOptions, PutOutcome, SweptUploads, validate_metadata,
+    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout,
+    ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody,
+    PutMode, PutOptions, PutOutcome, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
@@ -52,6 +53,9 @@ const MIB: u64 = 1024 * 1024;
 /// The slowest pace at which a store is taken to copy an object inside
 /// itself, for the timeout of a server-side copy.
 const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
+
+/// How often a call that waits to retry asks whether it is still admitted.
+const ADMISSION_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How the store of a tier service treats the calls of its jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,8 +164,9 @@ pub struct StoreWriter {
     pub layout: Option<KeyLayout>,
     /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
-    /// The node's applied frontier, which refuses each put, delete and
-    /// sweep of uploads while the store writes of this node are fenced.
+    /// The node's applied frontier, which refuses each put, copy or compose
+    /// inside the store, delete and sweep of uploads while the store writes
+    /// of this node are fenced.
     /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
@@ -229,6 +234,9 @@ pub struct TierStore<S, B> {
     parts_in_flight: Slots,
     /// Whether the store refused an upload in parts, so every put goes whole.
     parts_refused: Cell<bool>,
+    /// When the store last answered that it does not implement the completion
+    /// of a compose, in microseconds of the bus.
+    composes_refused_at: Cell<Option<u64>>,
 }
 
 impl<S, B> TierStore<S, B>
@@ -255,6 +263,7 @@ where
             second_attempts: Slots::default(),
             parts_in_flight: Slots::default(),
             parts_refused: Cell::new(false),
+            composes_refused_at: Cell::new(None),
         }
     }
 
@@ -304,17 +313,19 @@ where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, ObjectStoreError>>,
     {
-        self.retried_unbounded_while(operation, target, &Cell::new(false), call)
+        self.retried_unbounded_while(operation, target, &Cell::new(false), None, call)
             .await
     }
 
     /// [`Self::retried_unbounded`] that stops once `stopped` is set, so a
-    /// call that refuses itself is not sent again.
+    /// call that refuses itself is not sent again. An error of `admits` ends
+    /// the wait for the next attempt, and the call with it.
     async fn retried_unbounded_while<T, F, Fut>(
         &self,
         operation: &'static str,
         target: &str,
         stopped: &Cell<bool>,
+        admits: Option<&dyn Fn() -> Result<(), ObjectStoreError>>,
         mut call: F,
     ) -> Result<T, ObjectStoreError>
     where
@@ -338,13 +349,78 @@ where
                         %error,
                         "tier store call failed, retrying"
                     );
-                    self.bus.sleep(delay).await;
+                    self.wait_to_retry(delay, admits).await?;
                     delay = delay.saturating_mul(2).min(self.policy.max_retry_delay);
                     attempt += 1;
                 }
                 result => return result,
             }
         }
+    }
+
+    /// Wait `delay`, or until `admits` refuses. A refusal wakes nobody, so
+    /// the wait asks every [`ADMISSION_INTERVAL`].
+    async fn wait_to_retry(
+        &self,
+        delay: Duration,
+        admits: Option<&dyn Fn() -> Result<(), ObjectStoreError>>,
+    ) -> Result<(), ObjectStoreError> {
+        let Some(admits) = admits else {
+            self.bus.sleep(delay).await;
+            return Ok(());
+        };
+        let mut left = delay;
+        while !left.is_zero() {
+            admits()?;
+            let step = left.min(ADMISSION_INTERVAL);
+            self.bus.sleep(step).await;
+            left -= step;
+        }
+        Ok(())
+    }
+
+    /// [`Self::retried`] that asks `admits` before each attempt, and ends
+    /// with its error.
+    async fn retried_admitted<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        target: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+        call: F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        let refused = Cell::new(false);
+        self.retried_unbounded_while(operation, target, &refused, Some(admits), || async {
+            admits().inspect_err(|_| refused.set(true))?;
+            self.bounded(operation, call()).await
+        })
+        .await
+    }
+
+    /// [`ObjectStore::get_range`] that asks `admits` before each attempt.
+    pub(crate) async fn get_range_admitted(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        self.retried_admitted("GET", key, admits, || {
+            self.provider.get_range(key, range.clone())
+        })
+        .await
+    }
+
+    /// [`ObjectStore::head`] that asks `admits` before each attempt.
+    pub(crate) async fn head_admitted(
+        &self,
+        key: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectMeta, ObjectStoreError> {
+        self.retried_admitted("HEAD", key, admits, || self.provider.head(key))
+            .await
     }
 
     /// One attempt at `call`, which fails as a transport error when it gets
@@ -374,6 +450,15 @@ where
                 "{operation} got no answer within {timeout:?}"
             ))),
         }
+    }
+
+    /// How long an attempt to copy `len` bytes inside the store waits. The
+    /// store copies them before it answers, so it gets the time to copy them
+    /// at [`COPY_MIN_BYTES_PER_SECOND`] on top of the request timeout.
+    const fn copy_timeout(&self, len: u64) -> Duration {
+        self.policy
+            .request_timeout
+            .saturating_add(Duration::from_secs(len.div_ceil(COPY_MIN_BYTES_PER_SECOND)))
     }
 
     /// Resolves with the timeout that ran out: `stall` while the provider
@@ -813,9 +898,6 @@ where
         .await
     }
 
-    /// The store copies the bytes before it answers, so an attempt waits
-    /// the request timeout and the time to copy `size` bytes at 16 MiB a
-    /// second.
     async fn copy_from(
         &self,
         source: &CopySource,
@@ -835,17 +917,14 @@ where
         size: u64,
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        let timeout = self
-            .policy
-            .request_timeout
-            .saturating_add(Duration::from_secs(
-                size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
-            ));
+        // The copy writes `to`, as a put does.
+        let _mutation = self.admit_mutation()?;
+        let timeout = self.copy_timeout(size);
         let refused = Cell::new(false);
         // The provider asks before each request it sends, so a copy of
         // several requests stops between them too.
         let admitted = || admits().inspect_err(|_| refused.set(true));
-        self.retried_unbounded_while("COPY", to, &refused, || async {
+        self.retried_unbounded_while("COPY", to, &refused, Some(admits), || async {
             self.bounded_by(
                 "COPY",
                 timeout,
@@ -853,6 +932,33 @@ where
                     .copy_from_admitted(source, from, to, size, &admitted),
             )
             .await
+        })
+        .await
+    }
+
+    /// Each attempt is an upload in parts of its own, whose part copies share
+    /// the slots of [`PartsPolicy::in_flight`] with the parts of the puts,
+    /// and an attempt that fails is aborted before the next one begins. A
+    /// mismatch comes from the sources, so it is not retried.
+    async fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
+        // The compose writes `to`, as a put does.
+        let _mutation = self.admit_mutation()?;
+        let compose = self.plan_compose(sources, to, len, crc32c).await?;
+        let stopped = Cell::new(false);
+        let admitted = || admits().inspect_err(|_| stopped.set(true));
+        self.retried_unbounded_while("COMPOSE", to, &stopped, Some(admits), || async {
+            let composed = self.compose_attempt(&compose, &admitted).await;
+            if let Err(ObjectStoreError::ChecksumMismatch { .. }) = composed {
+                stopped.set(true);
+            }
+            composed
         })
         .await
     }

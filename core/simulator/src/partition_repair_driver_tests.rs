@@ -246,6 +246,10 @@ pub fn cluster(seed: u64) -> (Simulator, SimClient) {
     sharded_cluster(seed, 1)
 }
 
+pub fn cluster_with_disk_io(seed: u64, disk_io: DiskIo) -> (Simulator, SimClient) {
+    ring_budget_cluster(seed, CLUSTER_REPLICAS, 1, None, disk_io)
+}
+
 /// [`cluster`] with `shards_per_replica` shards on each replica.
 pub fn sharded_cluster(seed: u64, shards_per_replica: u16) -> (Simulator, SimClient) {
     sized_cluster(seed, CLUSTER_REPLICAS, shards_per_replica)
@@ -257,7 +261,13 @@ pub fn sized_cluster(
     replica_count: u8,
     shards_per_replica: u16,
 ) -> (Simulator, SimClient) {
-    ring_budget_cluster(seed, replica_count, shards_per_replica, None)
+    ring_budget_cluster(
+        seed,
+        replica_count,
+        shards_per_replica,
+        None,
+        DiskIo::Buffered,
+    )
 }
 
 /// [`sized_cluster`] whose shards each hold their repair rings to
@@ -267,6 +277,7 @@ fn ring_budget_cluster(
     replica_count: u8,
     shards_per_replica: u16,
     repair_ring_bytes_max: Option<usize>,
+    disk_io: DiskIo,
 ) -> (Simulator, SimClient) {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
@@ -288,6 +299,7 @@ fn ring_budget_cluster(
         data_dir_root: None,
         seed_root: true,
         repair_ring_bytes_max,
+        disk_io,
         fenced_bootstrap: false,
     });
     (sim, SimClient::new(CLIENT_ID))
@@ -437,8 +449,11 @@ fn given_a_resident_prefix_when_a_later_op_is_missing_should_repair_and_drain() 
         1,
         "a later hole must still open peer repair"
     );
-    assert_eq!(requests[0].from_op, commit_min + 1);
-    assert_eq!(requests[0].to_op, OPS as u64);
+    assert_eq!(
+        (requests[0].from_op, requests[0].to_op),
+        (OPS as u64, OPS as u64),
+        "the resident prefix waits for the commit walk, not for a peer"
+    );
 
     let prepare = tests::retained_prepare(&sim, 0, namespace, OPS as u64);
     let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
@@ -492,8 +507,11 @@ fn given_a_resident_committed_window_when_an_adopted_suffix_is_missing_should_fe
         1,
         "adopted headers do not supply the missing body"
     );
-    assert_eq!(requests[0].from_op, commit_min + 1);
-    assert_eq!(requests[0].to_op, OPS as u64);
+    assert_eq!(
+        (requests[0].from_op, requests[0].to_op),
+        (OPS as u64, OPS as u64),
+        "the resident window waits for the commit walk, not for a peer"
+    );
 
     let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
     futures::executor::block_on(partition.apply_repaired_prepare(missing));
@@ -749,6 +767,12 @@ fn repair_requests(sim: &Simulator) -> Vec<RequestPreparesHeader> {
 #[test]
 fn given_a_backup_that_dropped_a_committed_prepare_when_heartbeat_advances_are_starved_should_repair_in_normal_status()
  {
+    for disk_io in DISK_MODES {
+        repair_withheld_prepare(disk_io);
+    }
+}
+
+fn repair_withheld_prepare(disk_io: DiskIo) {
     // Statics, not captures: the link hooks are bare `fn` pointers. Declared
     // inside the test because the sibling tests in this binary run in
     // parallel and would otherwise share them.
@@ -775,7 +799,7 @@ fn given_a_backup_that_dropped_a_committed_prepare_when_heartbeat_advances_are_s
         is_commit_for(packet, group)
     }
 
-    let (mut sim, client) = cluster(0x5EED_0232);
+    let (mut sim, client) = cluster_with_disk_io(0x5EED_0232, disk_io);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.init_partition(namespace);
     sim.register_client_with_primary(&client);
@@ -858,6 +882,12 @@ fn given_a_backup_that_dropped_a_committed_prepare_when_heartbeat_advances_are_s
 #[test]
 fn given_a_repair_armed_by_the_tick_driver_when_the_range_is_evicted_should_convert_to_state_transfer()
  {
+    for disk_io in DISK_MODES {
+        transfer_after_eviction(disk_io);
+    }
+}
+
+fn transfer_after_eviction(disk_io: DiskIo) {
     static GAP_NS: AtomicU64 = AtomicU64::new(0);
     static WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
 
@@ -874,7 +904,7 @@ fn given_a_repair_armed_by_the_tick_driver_when_the_range_is_evicted_should_conv
         is_commit_for(packet, group)
     }
 
-    let (mut sim, client) = cluster(0x5EED_0233);
+    let (mut sim, client) = cluster_with_disk_io(0x5EED_0233, disk_io);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.init_partition(namespace);
     sim.register_client_with_primary(&client);
@@ -988,8 +1018,13 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
     }
 
     fn lag_behind_flushed_sends(repair_ring_bytes_max: Option<usize>) -> Lag {
-        let (mut sim, client) =
-            ring_budget_cluster(0x5EED_0234, CLUSTER_REPLICAS, 1, repair_ring_bytes_max);
+        let (mut sim, client) = ring_budget_cluster(
+            0x5EED_0234,
+            CLUSTER_REPLICAS,
+            1,
+            repair_ring_bytes_max,
+            DiskIo::Buffered,
+        );
         let namespace = IggyNamespace::new(1, 1, 0);
         sim.init_partition(namespace);
         sim.register_client_with_primary(&client);

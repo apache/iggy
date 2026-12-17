@@ -25,12 +25,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use consensus::TICK_INTERVAL;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo, direct_test_supported};
 use server_common::sharding::ShardId;
 
 use crate::iggy_partition::{PartitionShutdownPhase, PendingCheckpoint};
 use crate::iggy_partitions::QUEUED_CHECKPOINTS_IN_FLIGHT_MAX;
 use crate::migration_seal::MigrationSealTarget;
-use crate::{CheckpointDelays, CheckpointTrigger, IggyPartitions, PartitionPersistence};
+use crate::{
+    CheckpointDelays, CheckpointTrigger, IggyPartitions, PartitionPersistence, RepairRingBudget,
+};
 
 /// The shipped delays.
 const IDLE_DELAY: Duration = Duration::from_secs(30);
@@ -120,10 +123,11 @@ async fn reopened_wal(
 ) -> (Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>) {
     let directory =
         Path::new(&config.get_partition_path(1, 1, 0)).join(format!("prepares-{created_revision}"));
-    PartitionPersistence::open(
+    PartitionPersistence::open_with_storage(
         &directory,
         IggyNamespace::new(1, 1, 0).inner(),
         created_revision,
+        crate::WalStorage::new(config.disk_io),
     )
     .await
     .unwrap()
@@ -136,10 +140,15 @@ fn ops_of(prepares: &[Message<PrepareHeader>]) -> Vec<u64> {
 /// Boots the partition under `config` again in the order of the server: the
 /// WAL, the receipts at its checkpoint, the segments that the WAL vouches
 /// for, then the replay of the WAL.
-async fn reboot(config: &PartitionsConfig, created_revision: u64) -> IggyPartition<RecordingBus> {
+async fn reboot(
+    config: &PartitionsConfig,
+    created_revision: u64,
+    replicas: u8,
+) -> IggyPartition<RecordingBus> {
     let directory = config.get_partition_path(1, 1, 0);
     let wal = reopened_wal(config, created_revision).await;
-    let (mut partition, _) = recording_partition_at(1, 3);
+    let (mut partition, _) = recording_partition_at(u8::from(replicas > 1), replicas);
+    partition.set_disk_io(config.disk_io);
     partition.set_partition_dir(directory.clone());
     Box::pin(partition.restore_retry_checkpoint(wal.0.checkpoint_op()))
         .await
@@ -1062,7 +1071,7 @@ async fn given_a_crash_at_any_step_of_a_queued_checkpoint_when_rebooted_should_k
             "crash at step {crash_at}"
         );
         drop(wal);
-        let rebooted = Box::pin(reboot(&config, created_revision)).await;
+        let rebooted = Box::pin(reboot(&config, created_revision, 3)).await;
         let journal = &rebooted.log.journal().inner;
         let stored: u64 = rebooted
             .log
@@ -1086,6 +1095,189 @@ async fn given_a_crash_at_any_step_of_a_queued_checkpoint_when_rebooted_should_k
         }
     }
     panic!("the checkpoint did not end in {STEPS_MAX} steps");
+}
+
+#[compio::test]
+async fn direct_floor_covers_the_padded_record_that_restores_an_inline_command() {
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.set_disk_io(DiskIo::Direct);
+    let journal = &partition.log.journal().inner;
+    let budget = Rc::new(RepairRingBudget::new(BLOCK_SIZE + BLOCK_SIZE / 2));
+    journal
+        .attach_ring_budget(budget, partition.namespace())
+        .unwrap();
+
+    let overhead = command_prepare_of(1, 0, COMMAND_KIND, &[]).as_slice().len();
+    let payload = &[0; BLOCK_SIZE][overhead..];
+    let full = command_prepare_of(1, 0, COMMAND_KIND, payload).into_frozen();
+    assert_eq!(full.len(), BLOCK_SIZE);
+    assert!(journal.append(full).await.is_err());
+    assert!(journal.repair_header(1).is_none());
+    journal
+        .append(command_prepare(1, 0, COMMAND_KIND, 1).into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn direct_floor_reserves_the_padded_record_before_a_fenced_copy_appends_an_inline_send() {
+    let root = tempfile::tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    let mut config = offsets_config(&root);
+    config.disk_io = DiskIo::Direct;
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_disk_io(config.disk_io);
+    let namespace = partition.namespace();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (wal, prepares) = reopened_wal(&config, partition.created_revision()).await;
+    assert!(wal.segment_checkpoint().is_none());
+    let journal = &mut partition.log.journal_mut().inner;
+    journal.track_replay(&wal, &prepares);
+    journal
+        .attach_ring_budget(
+            Rc::new(RepairRingBudget::new(BLOCK_SIZE + BLOCK_SIZE / 2)),
+            namespace,
+        )
+        .unwrap();
+    let overhead = checksummed_segment_prepare(1, 0, 0, &[]).as_slice().len();
+    let full = checksummed_segment_prepare(1, 0, 0, &[0; BLOCK_SIZE][overhead..]).into_frozen();
+    assert_eq!(full.len(), BLOCK_SIZE);
+    assert!(journal.append(full).await.is_err());
+    assert!(journal.repair_header(1).is_none());
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, b"small").into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn direct_floor_keeps_the_replay_budget_until_the_replacement_checkpoint_is_durable() {
+    let root = tempfile::tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    for replicas in [1, 3] {
+        for restart_before_replacement in [true, false] {
+            Box::pin(check_replay_budget(replicas, restart_before_replacement)).await;
+        }
+    }
+}
+
+async fn check_replay_budget(replicas: u8, restart_first: bool) {
+    // Two three-block prepares do not fit. One plus a single-block prepare does.
+    const LARGE: &[u8] = &[7; 2 * BLOCK_SIZE];
+    let budget = Rc::new(RepairRingBudget::new(5 * BLOCK_SIZE));
+    let root = tempfile::tempdir().unwrap();
+    let mut config = offsets_config(&root);
+    config.disk_io = DiskIo::Direct;
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut partition, _) = recording_partition_at(0, replicas);
+    partition.set_disk_io(config.disk_io);
+    partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
+    partition.log.retire_front().unwrap();
+    Box::pin(partition.install_empty_segment(&config, 0))
+        .await
+        .unwrap();
+    Box::pin(partition.open_persistence()).await.unwrap();
+    let revision = partition.created_revision();
+    let mount = |partition: &IggyPartition<RecordingBus>| {
+        let journal = &partition.log.journal().inner;
+        journal
+            .attach_ring_budget(Rc::clone(&budget), partition.namespace())
+            .unwrap();
+    };
+    mount(&partition);
+    let (other, _) = recording_partition_in(
+        IggyNamespace::new(1, 1, 1),
+        0,
+        replicas,
+        LocalPipeline::new(),
+    );
+    let other_journal = &other.log.journal().inner;
+    other_journal.set_disk_io(config.disk_io);
+    mount(&other);
+    let contender = stamped_segment_prepare_in(other.namespace(), 1, 0, 0, LARGE, 0).into_frozen();
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let mut parent = 0;
+    for (op, payload) in [(1, LARGE), (2, &b"small"[..])] {
+        let prepare = checksummed_segment_prepare(op, parent, op - 1, payload);
+        let header = *prepare.header();
+        parent = header.checksum;
+        Box::pin(partition.append_repaired_send_messages(prepare.clone()))
+            .await
+            .unwrap();
+        persistence.append(prepare.into_frozen(), true).unwrap();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        partition
+            .consensus
+            .with_pipeline_mut(|pipeline| pipeline.push(PipelineEntry::new(header)));
+        partition.consensus.sequencer().set_sequence(op);
+        partition.consensus.advance_commit_max(op);
+        Box::pin(partition.commit_journal(&config)).await;
+        assert_eq!(partition.consensus.commit_min(), op);
+        let journal = &partition.log.journal().inner;
+        assert!(journal.is_empty());
+        journal.release_ring_bodies(usize::MAX, None);
+        assert!(
+            other_journal.append(contender.clone()).await.is_err(),
+            "op {op}, replicas {replicas}"
+        );
+        if op == 1 {
+            persistence.request_checkpoint();
+            Box::pin(run_checkpoint(&mut partition, &config)).await;
+        }
+    }
+    assert_eq!(persistence.checkpoint_op(), 1);
+    if !restart_first {
+        if replicas > 1 {
+            dispatch_io(&partition);
+        }
+        let writer = hold_wal_writer(&persistence);
+        persistence.request_checkpoint();
+        Box::pin(partition.checkpoint_persistence(&config))
+            .await
+            .unwrap();
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        assert_eq!(persistence.checkpoint_op(), 1);
+        assert!(other_journal.append(contender.clone()).await.is_err());
+        writer.await;
+        Box::pin(finish_checkpoint(&mut partition, &config)).await;
+        assert_eq!(persistence.checkpoint_op(), 2);
+        other_journal.append(contender.clone()).await.unwrap();
+    }
+    drop(persistence);
+    drop(partition);
+
+    let mut restored = Box::pin(reboot(&config, revision, replicas)).await;
+    mount(&restored);
+    let journal = &restored.log.journal().inner;
+    assert_eq!(journal.repair_header(2).unwrap().checksum, parent);
+    assert_eq!(journal.repair_entry(1).is_some(), restart_first);
+    if restart_first {
+        assert!(other_journal.append(contender.clone()).await.is_err());
+        if replicas == 1 {
+            Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+            other_journal.append(contender).await.unwrap();
+        }
+    }
+}
+
+async fn replace_restored_checkpoint(
+    restored: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    restored.consensus.advance_commit_max(2);
+    Box::pin(restored.commit_journal(config)).await;
+    restored.persistence.as_ref().unwrap().request_checkpoint();
+    Box::pin(run_checkpoint(restored, config)).await;
+    assert_eq!(restored.persistence.as_ref().unwrap().checkpoint_op(), 2);
+    assert!(restored.log.journal().inner.repair_entry(1).is_none());
 }
 
 /// On the I/O lane, a commit that flushes ops below a started checkpoint

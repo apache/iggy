@@ -37,7 +37,7 @@ local_data/
                     └── {partition_id}/
                         ├── superblock.a                  # Partition consensus superblock pair
                         ├── superblock.b
-                        ├── prepares-{created_revision}/  # Prepare WAL, when a cluster topic policy is persisted
+                        ├── prepares-{created_revision}/  # Partition prepare WAL
                         ├── offsets/
                         │   ├── consumers/                # Stored offsets of individual consumers
                         │   └── groups/                   # Stored offsets of consumer groups
@@ -47,7 +47,11 @@ local_data/
                         └── 00000000000016000000.index
 ```
 
-Stream, topic, and partition ids are numeric and **0-based**. Each partition directory holds pairs of `.log` and `.index` files. The filename is the segment's start offset, zero-padded to 20 digits. Recovery can create an empty active segment at a reserved offset beyond the last stored message. Next to the segments, every partition keeps its own superblock pair (replica identity and consensus state for that partition) and an `offsets/` tree for consumer offset storage. Multi-replica partitions also keep a prepare WAL when either topic durability policy is `persisted`.
+Stream, topic, and partition ids are numeric and **0-based**. Each partition directory holds pairs of `.log` and `.index` files. The filename is the segment's start offset, zero-padded to 20 digits. Recovery can create an empty active segment at a reserved offset beyond the last stored message.
+
+Each disk-backed partition keeps its own superblock pair (replica identity and consensus state for that partition), a prepare write-ahead log (WAL) and an `offsets/` tree for consumer offset storage.
+
+When a backup already holds committed records that cannot enter its WAL, it can ask the primary to pause sends to that backup. The primary continues serving other replicas and resumes the paused one through ordered replay. The WAL budget limits admitted work. Records already in flight and records needed to complete quorum or repair can still occupy additional memory.
 
 ## Segmented log
 
@@ -56,6 +60,24 @@ Stream, topic, and partition ids are numeric and **0-based**. Each partition dir
 Each partition is a segmented log: an ordered list of **sealed** (read-only) segments plus one **active** (writable) segment. When the active segment reaches the topic's `segment_size` (default 1 GiB), it is sealed and a new active segment starts at the next offset.
 
 `segment_size` is a per-topic creation option, bounded to a 512-byte multiple between 1 MiB and 1 GiB. It's a **soft limit**: rotation fires after the append that crosses it, so the crossing batch lands whole and a sealed segment may run one batch past the configured size. `preallocate_segments` (also per topic) reserves each segment's bytes up front on filesystems that support it. See [Topic options](/docs/server/topic-options).
+
+## Disk I/O
+
+The default `[partition] disk_io = "buffered"` uses the operating system's page cache. Experimental [direct I/O](/docs/server/configuration#direct-io) uses Linux `O_DIRECT` for segment `.log` files and partition WAL data files. Indexes, WAL frontiers, consumer offsets and metadata stay buffered. Replicas can switch one at a time on restart. Both modes use the same file format and honor the same [durability policies](/docs/server/durability).
+
+The startup probe runs once, so a separate mount below the streams directory can still fail during use. Iggy reports the I/O error without falling back to buffered I/O. Avoid copying live data files with tools such as `cp` or `rsync` because buffered reads can bring those pages back into the cache.
+
+Direct writes use 4096-byte blocks. Batches still sit back to back. Only the segment at the WAL tail can have zero padding after its last record. The next append reuses that space. Before the WAL moves to another segment, Iggy truncates the previous file to its exact length and synchronizes it. Polls stop at the committed end, even when the file contains padding or uncommitted batches.
+
+For persisted sends, the server synchronizes the WAL and segment files in parallel. After both files and any new directory entries are durable, it overwrites and synchronizes one buffered frontier slot. A segment that was already synchronized when sealed skips the redundant barrier. Replicated sends keep their existing acknowledgment policy.
+
+### Reading in direct mode
+
+An offset poll can read recent committed batches from a **memory window** that spans the latest flushed batches and the resident journal. Replicated partitions reuse the bodies held for repair. A single replica keeps flushed batches for polls only. The window can shrink under memory pressure. A poll that starts before the window reads the older records from storage and continues in memory.
+
+For older records, local segment reads share the shard's [read cache](/docs/server/topic-options#read-cache) with object store reads. The cache reads ahead for sequential polls up to the committed end. It skips caching the incomplete block at the end of the active segment because the next append can change it. Setting `read_cache_size` to zero disables caching and readahead for these reads. The memory window remains available.
+
+Sequential local readers share the space for unread blocks, up to one eighth of the shard cache. As more readers become active on a shard, the server shortens their read-ahead windows to limit evictions. A poll can reuse a local read already submitted to disk. If read-ahead is still waiting for a file or memory, the poll can issue its own read immediately.
 
 ## On-disk batch format
 
@@ -111,15 +133,15 @@ The flush thresholds and completion policies are **per-topic creation options**:
 - `durability` (default `replicated`): message completion policy. `persisted` requires recoverable stable storage at the replication quorum.
 - `consumer_offset_durability` (default `replicated`): the independent policy for explicit offset stores and deletes.
 
-A full active segment also triggers an ordinary flush. These are soft limits: a flush writes whole committed batches, so the actual count or size can overshoot. Required persistence, capacity pressure, and lifecycle operations can flush below the thresholds. The settings do not define a periodic flush interval. The `MessagesWriter` uses **vectored I/O** with up to 1024 buffers per syscall, so many buffered batches can land in one write.
+A full active segment also triggers an ordinary flush. These are soft limits: a flush writes whole committed batches, so the actual count or size can overshoot. Required persistence, capacity pressure, and lifecycle operations can flush below the thresholds. The settings do not define a periodic flush interval.
 
 With `replicated`, completion does not wait for an additional stable-storage barrier. With `persisted`, a single-replica partition flushes and synchronizes committed segment state before success. A multi-replica partition instead gates the required prepare acknowledgements on recoverable WAL history, so persisted success can precede an ordinary segment flush. `messages_required_to_save=1` is not required.
 
-For multi-replica partitions, the disk prepare WAL is enabled when either policy is `persisted` and includes message payloads even if only the offset policy is persisted. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
+Under both policies, the partition WAL references message bodies in segment files and retains those files by hard link until reclamation. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
 
 ## Boot-time segment recovery
 
-At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because buffered writeback can preserve later pages before earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
+At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
 
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
 

@@ -331,7 +331,7 @@ pub fn decode_offset_record(bytes: &[u8]) -> OffsetRecord {
 /// # Errors
 /// [`IggyError`] when the directory, file, or write cannot be created or completed.
 pub async fn persist_offset(path: &str, offset: u64, persisted: bool) -> Result<(), IggyError> {
-    persist_offset_with_storage(&DiskStorage, path, offset, persisted).await
+    persist_offset_with_storage(&DiskStorage::default(), path, offset, persisted).await
 }
 
 /// Persist a consumer offset through the supplied storage backend.
@@ -472,7 +472,7 @@ async fn write_in_place<S: DurableStorage, const N: usize>(
 }
 
 async fn create_parent_dir(path: &str) -> Result<(), IggyError> {
-    create_parent_dir_with_storage(&DiskStorage, path).await
+    create_parent_dir_with_storage(&DiskStorage::default(), path).await
 }
 
 async fn create_parent_dir_with_storage<S: DurableStorage>(
@@ -492,9 +492,14 @@ async fn create_parent_dir_with_storage<S: DurableStorage>(
 pub(crate) async fn stage_offset_replacement(path: &str, offset: u64) -> Result<(), IggyError> {
     // Install can remove old files before publishing replacements. Staging
     // must survive a crash regardless of the normal consumer offset durability policy.
-    write_replacement(&DiskStorage, path, encode_offset_record(offset), true)
-        .await
-        .map(|_| ())
+    write_replacement(
+        &DiskStorage::default(),
+        path,
+        encode_offset_record(offset),
+        true,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(crate) async fn commit_offset_replacement(path: &str) -> Result<(), IggyError> {
@@ -680,7 +685,7 @@ async fn read_offset_record(path: &str) -> Result<Option<OffsetRecord>, IggyErro
 /// # Errors
 /// Returns [`IggyError::CannotDeleteConsumerOffsetFile`] if the unlink fails.
 pub async fn delete_persisted_offset(path: &str) -> Result<bool, IggyError> {
-    delete_persisted_offset_with_storage(&DiskStorage, path).await
+    delete_persisted_offset_with_storage(&DiskStorage::default(), path).await
 }
 
 /// Unlink a consumer offset through the supplied storage backend.

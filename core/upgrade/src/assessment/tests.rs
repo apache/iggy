@@ -837,8 +837,8 @@ fn given_negotiating_clients_when_assessing_revision_12_should_match_login_and_s
 
 #[test]
 fn given_wire_17_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
-    let source = ReleaseKey::parse("0.10.1-edge.5", 17).unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.6", 17).unwrap();
+    let source = ReleaseKey::parse("0.10.1-edge.10", 17).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.11", 17).unwrap();
     let matrix = compiled_matrix().unwrap();
     let from = matrix.identity(&source).unwrap();
     let to = matrix.identity(&target).unwrap();

@@ -807,6 +807,7 @@ impl Preflight<'_> {
             size_of_messages_required_to_save: IggyByteSize::from(
                 iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
             ),
+            disk_io: self.config.partition.disk_io,
             validate_checksum: self.config.partition.validate_checksum,
             segment_size: runtime.effective_segment_size(),
             preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,

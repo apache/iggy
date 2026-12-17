@@ -1054,8 +1054,7 @@ impl GeoTopicDurations {
     }
 }
 
-/// What a topic sets for the reads of its data that nodes fetch from the
-/// object store, over the server settings of the same name on each node.
+/// Topic overrides for object store reads and, in direct mode, local segment reads.
 ///
 /// Each is `None` when the topic sets none, and the node then applies its own
 /// setting. Zero is a value: it turns the setting off for the topic.

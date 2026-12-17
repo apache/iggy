@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::selector_volume_tests::modes_for;
+use journal::partition_journal::FRONTIER_FILE_NAME;
 use std::collections::BTreeMap;
 
 #[test]
@@ -92,7 +93,7 @@ fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
                             drop(journal);
                             if writeback {
@@ -135,7 +136,7 @@ fn referenced_wal_fault_sweep_preserves_bodies_through_publication_and_reclamati
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = referenced_baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate_referenced(&storage, &mut journal, mutation)
                                 .await
                                 .is_ok();
@@ -179,7 +180,7 @@ fn transfer_fault_sweep_restores_one_complete_materialization_including_the_wal(
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let (storage, mut journal) = baseline().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let completed = install(&storage, &mut journal).await.is_ok();
                     drop(journal);
                     storage.crash(crash);
@@ -391,7 +392,7 @@ fn interrupted_rollback_can_itself_restart_at_every_io_boundary() {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let storage = interrupted_install().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let _ =
                         install_backup::recover_with_storage(Path::new(DIRECTORY), &storage).await;
                     storage.crash(crash);
@@ -454,7 +455,7 @@ fn failed_durable_completion_never_releases_a_prepare_ack() {
                 persistence
                     .append(first.clone().into_frozen(), true)
                     .unwrap();
-                storage.fail_at(cut, mode);
+                storage.fail_at(cut, mode.clone());
                 assert!(persistence.start());
                 Rc::clone(&persistence).run().await;
                 assert!(persistence.failure().is_some());
@@ -668,7 +669,8 @@ fn given_an_unpublished_torn_append_when_reopening_should_keep_the_acknowledged_
 
 /// A first failure at every I/O boundary of each mutation, a power loss,
 /// then a second failure at every I/O boundary of the recovering open and
-/// another power loss. The third open still keeps the acknowledged history.
+/// another power loss. The third open must preserve acknowledged history or
+/// refuse a frontier whose installation silently wrote a partial slot.
 #[test]
 fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_acknowledged_history() {
     block_on(async {
@@ -686,7 +688,7 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
             let first_cuts = storage.trace().len();
             for cut in 0..first_cuts {
                 for first in [FaultMode::Before, FaultMode::After] {
-                    let (image, completed) = first_failure(mutation, cut, first).await;
+                    let (image, completed) = first_failure(mutation, cut, first.clone()).await;
                     let probe = image.fork();
                     drop(
                         PartitionPrepareJournal::open_with_storage(
@@ -701,7 +703,7 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
                         for mode in modes_for(operation) {
                             for writeback in [false, true] {
                                 let storage = image.fork();
-                                storage.fail_at(second_cut, mode);
+                                storage.fail_at(second_cut, mode.clone());
                                 drop(
                                     PartitionPrepareJournal::open_with_storage(
                                         Path::new(WAL),
@@ -718,15 +720,8 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
                                 let case = format!(
                                     "{mutation:?} cut {cut} {first:?}, second cut {second_cut} {mode:?} writeback={writeback}"
                                 );
-                                let recovered = PartitionPrepareJournal::open_with_storage(
-                                    Path::new(WAL),
-                                    42,
-                                    7,
-                                    storage.clone(),
-                                )
-                                .await
-                                .unwrap_or_else(|error| panic!("{case}: {error}"));
-                                assert_recovery(&storage, &recovered, mutation, completed).await;
+                                check_second_recovery(&storage, mutation, completed, &mode, &case)
+                                    .await;
                                 cases += 1;
                             }
                         }
@@ -736,6 +731,35 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
         }
         assert!(cases > 0, "no recovery was interrupted");
     });
+}
+
+async fn check_second_recovery(
+    storage: &SimStorage,
+    mutation: Mutation,
+    completed: bool,
+    mode: &FaultMode,
+    case: &str,
+) {
+    let path = Path::new(WAL).join(FRONTIER_FILE_NAME);
+    let frontier = storage.open(&path, OpenMode::Read).await.unwrap();
+    let length = frontier.length().await.unwrap();
+    let slot = PARTITION_WAL_BLOCK_SIZE as u64;
+    let result =
+        PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await;
+    if *mode == FaultMode::SilentTornWrite && length == slot + slot / 2 {
+        let Err(error) = result else {
+            panic!("{case}: accepted a partial second frontier slot");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}");
+        assert_eq!(
+            error.to_string(),
+            "unknown partition WAL frontier size",
+            "{case}"
+        );
+        return;
+    }
+    let recovered = result.unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_recovery(storage, &recovered, mutation, completed).await;
 }
 
 async fn interrupted_install() -> SimStorage {

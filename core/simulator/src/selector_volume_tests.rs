@@ -56,7 +56,7 @@ fn given_selectors_on_separate_volumes_when_any_update_operation_fails_and_machi
                             volume,
                             cut,
                             operation: *operation,
-                            mode,
+                            mode: mode.clone(),
                             crash,
                         };
                         fixture.sweep_first_failure(&first, &mut counts);
@@ -144,7 +144,7 @@ fn given_a_selector_update_without_its_file_sync_when_power_is_lost_should_repor
     );
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Failure {
     volume: usize,
     cut: usize,
@@ -317,7 +317,7 @@ impl Fixture {
             for mode in [FaultMode::Before, FaultMode::TornWrite] {
                 let retry = image.fork();
                 let mut after_failure = expected;
-                retry.storages[first.volume].fail_at(second_cut, mode);
+                retry.storages[first.volume].fail_at(second_cut, mode.clone());
                 let retried = reconcile(
                     Some(&self.newer),
                     &self.directories(),
@@ -375,7 +375,7 @@ impl Fixture {
     /// each slot must hold.
     fn fail_update(&self, first: &Failure) -> (Volumes, Option<NodeSlot>, [Expected; 3]) {
         let volumes = self.reconciled_older();
-        volumes.storages[first.volume].fail_at(first.cut, first.mode);
+        volumes.storages[first.volume].fail_at(first.cut, first.mode.clone());
         let outcome = reconcile(
             Some(&self.newer),
             &self.directories(),

@@ -1005,11 +1005,12 @@ async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires the wire 17 edge.5 and edge.6 server builds"]
-async fn given_wire_17_voters_on_edge_5_when_restarting_on_edge_6_should_reopen_all_three_disks() {
+#[ignore = "requires the wire 17 edge.10 and edge.11 server builds"]
+async fn given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks()
+{
     for (side, expected, maximum) in [
-        ("OLD", "0.10.1-edge.5", 0x3005),
-        ("NEW", "0.10.1-edge.6", 0x3006),
+        ("OLD", "0.10.1-edge.10", 0x3005),
+        ("NEW", "0.10.1-edge.11", 0x3006),
     ] {
         let build = ServerBuild::from_env(side);
         let version = Command::new(&build.executable)

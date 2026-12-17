@@ -206,7 +206,11 @@ impl ResponseBacking {
                 for fragment in fragments {
                     joined.extend_from_slice(fragment);
                 }
-                Owned::from(joined).into()
+                let mut frame = Frozen::from(Owned::from(joined));
+                if let Some(permit) = self.first().permit() {
+                    frame.hold_permit(Arc::clone(permit));
+                }
+                frame
             }
         }
     }

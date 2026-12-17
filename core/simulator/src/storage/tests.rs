@@ -21,7 +21,7 @@
 )]
 
 use super::{
-    Crash, DurableFile, DurableStorage, FaultMode, OpenMode, SimStorage, StorageOperation,
+    Crash, DurableFile, DurableStorage, FaultMode, OpenMode, SimStorage, StorageOperation, TearUnit,
 };
 use crate::packet::PacketSimulatorOptions;
 use consensus::MetadataHandle;
@@ -33,6 +33,7 @@ use journal::partition_journal::{
 };
 use journal::{DurableAppend, PartitionPrepareJournal};
 use partitions::{FileSyncBarrier, PartitionPersistence, PersistenceMetrics, install_backup};
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::{
     BATCH_MESSAGE_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
 };
@@ -51,6 +52,7 @@ use twox_hash::XxHash3_64;
 
 mod barriers;
 mod checkpoints;
+mod direct;
 mod owned_segments;
 mod recovery;
 mod sealed_segments;
@@ -176,10 +178,18 @@ fn stamped_owned_prepare(
     offset: u64,
     timestamp: u64,
 ) -> Message<PrepareHeader> {
-    let payload = vec![
-        u8::try_from(op).unwrap();
-        OWNED_BATCH_BYTES - BATCH_HEADER_SIZE - BATCH_MESSAGE_HEADER_SIZE
-    ];
+    sized_owned_prepare(op, parent, offset, timestamp, OWNED_BATCH_BYTES)
+}
+
+fn sized_owned_prepare(
+    op: u64,
+    parent: u128,
+    offset: u64,
+    timestamp: u64,
+    length: usize,
+) -> Message<PrepareHeader> {
+    let payload =
+        vec![u8::try_from(op).unwrap(); length - BATCH_HEADER_SIZE - BATCH_MESSAGE_HEADER_SIZE];
     let mut messages = IggyMessages::with_capacity(1);
     messages.push(IggyMessage {
         header: IggyMessageHeader {
@@ -199,7 +209,7 @@ fn stamped_owned_prepare(
     let mut body = vec![0; BATCH_HEADER_SIZE + batch.blob.len()];
     batch.header.encode_into(&mut body[..BATCH_HEADER_SIZE]);
     body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
-    assert_eq!(body.len(), OWNED_BATCH_BYTES);
+    assert_eq!(body.len(), length);
     prepare_with_payload(op, parent, &body).transmute_header(
         |original, header: &mut PrepareHeader| {
             *header = original;

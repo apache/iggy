@@ -187,13 +187,13 @@ jobs:
 
       # Helm chart testing
       - name: Setup Helm test tools
-        if: matrix.component == 'helm' && (matrix.task == 'validate' || matrix.task == 'smoke')
+        if: matrix.component == 'helm' || matrix.component == 'helm-release'
         uses: ./.github/actions/utils/setup-helm-tools
         with:
           install-kind: ${{ matrix.task == 'smoke' }}
           install-helm-docs: ${{ matrix.task == 'validate' }}
           install-yamllint: ${{ matrix.task == 'validate' }}
-          install-helmfmt: ${{ matrix.task == 'validate' }}
+          install-helmfmt: ${{ matrix.component == 'helm' && matrix.task == 'validate' }}
 
       - name: Restore Helm smoke runtime binaries
         id: helm-runtime
@@ -219,6 +219,10 @@ jobs:
       - name: Validate Helm chart
         if: matrix.component == 'helm' && matrix.task == 'validate'
         run: scripts/ci/test-helm.sh validate
+
+      - name: Test Helm release packages
+        if: matrix.component == 'helm-release' && matrix.task == 'validate'
+        run: python3 scripts/ci/test-helm-release.py
 
       - name: Smoke test Helm chart runtime
         if: matrix.component == 'helm' && matrix.task == 'smoke'

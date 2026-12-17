@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use server_common::send_messages::{
+    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+};
+
 use super::*;
 
 /// The origin's partition incarnation that a follower reads.
@@ -74,6 +78,21 @@ fn follow_a_peer_with(
     directory: &std::path::Path,
     manifest: &iggy_object_store::PartitionManifest,
 ) {
+    follow_a_peer_in(
+        owner,
+        directory,
+        manifest,
+        iggy_object_store::MemoryStore::new(),
+    );
+}
+
+/// [`follow_a_peer_with`], reading the origin's objects from `store`.
+fn follow_a_peer_in(
+    owner: &TestShard,
+    directory: &std::path::Path,
+    manifest: &iggy_object_store::PartitionManifest,
+    store: iggy_object_store::MemoryStore,
+) {
     let partitions = owner.plane.partitions();
     drop(partitions.remove(&namespace()));
     let consensus = consensus::VsrConsensus::new(
@@ -97,7 +116,7 @@ fn follow_a_peer_with(
     partitions.set_peer_remote_segments(vec![(
         "dc-a".to_owned(),
         Rc::new(partitions::RemoteSegments::new(
-            Rc::new(iggy_object_store::MemoryStore::new()),
+            Rc::new(store),
             iggy_object_store::KeyLayout::new("dc-a").unwrap(),
         )),
     )]);
@@ -206,4 +225,144 @@ async fn given_a_parked_read_of_a_peer_log_that_failed_without_a_trim_should_rep
         replies.try_recv(),
         Ok(PartitionReadReply::Rejected(IggyError::TieredReadFailed))
     ));
+}
+
+/// One stored batch of `count` messages of `payload_bytes` each, the first at
+/// `base_offset`.
+fn stored_batch(base_offset: u64, count: usize, payload_bytes: u32) -> Vec<u8> {
+    let mut messages = IggyMessages::with_capacity(count);
+    for _ in 0..count {
+        messages.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: payload_bytes,
+                ..Default::default()
+            },
+            payload: vec![7; payload_bytes as usize].into(),
+            user_headers: None,
+        });
+    }
+    let mut batch = SendMessagesOwned::from_messages(namespace(), &messages).unwrap();
+    batch.header.base_offset = base_offset;
+    batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
+    let mut bytes = vec![0; batch.header.total_size()];
+    batch
+        .header
+        .encode_into(&mut bytes[..iggy_binary_protocol::batch::BATCH_HEADER_SIZE]);
+    bytes[iggy_binary_protocol::batch::BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
+    bytes
+}
+
+/// Run the one read that the shard spawned and hand it to its owner.
+async fn finish_read(owner: &TestShard) {
+    let read = owner.bus.spawned_tasks.borrow_mut().pop().expect("a read");
+    read.await;
+    let completion = owner.poll_completions.try_recv().expect("a finished read");
+    owner.on_poll_completed(*completion).await;
+    owner.service_deferred_polls().await;
+}
+
+/// The mean message size says nothing of a batch far wider than it, and a
+/// follower learns its batches only from its reads. The wide batch must not
+/// be read on the budget of a small one.
+#[compio::test]
+async fn given_a_small_count_on_a_shadow_of_wide_batches_when_polled_should_read_each_within_its_reservation()
+ {
+    const MAX_BYTES: u32 = 4 << 20;
+    const WIDE_OFFSET: u64 = 8;
+    let small = stored_batch(0, usize::try_from(WIDE_OFFSET).unwrap(), 16);
+    let wide = stored_batch(WIDE_OFFSET, 1, 5 << 19);
+    let log = [small.as_slice(), wide.as_slice()].concat();
+    let mut manifest = origin_manifest(None, &[(0, WIDE_OFFSET)]);
+    manifest.segments[0].size = log.len() as u64;
+    let store = iggy_object_store::MemoryStore::new();
+    let index: Vec<u8> = [WIDE_OFFSET, 0, small.len() as u64]
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect();
+    for (object, bytes) in [
+        (iggy_object_store::SegmentObject::Log, log),
+        (iggy_object_store::SegmentObject::Index, index),
+    ] {
+        let key = iggy_object_store::KeyLayout::new("dc-a")
+            .unwrap()
+            .segment_key(&iggy_object_store::SegmentKey {
+                prefix: ORIGIN_PREFIX,
+                start_offset: 0,
+                object,
+            });
+        iggy_object_store::ObjectStore::put(
+            &store,
+            &key,
+            iggy_object_store::PutBody::from_bytes(bytes),
+            &iggy_object_store::PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let owner = owner(&["seed"]).await;
+    let directory = tempfile::tempdir().unwrap();
+    follow_a_peer_in(&owner, directory.path(), &manifest, store);
+    let poll = || {
+        let mut request = request(&owner, 1, false, false);
+        request.args.kind = PollingKind::Offset;
+        request.args.value = WIDE_OFFSET;
+        request.options.max_bytes = MAX_BYTES;
+        request
+    };
+    let reserved = || owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed);
+    let store_deadline = |id| owner.deferred_polls.state.borrow().waiters[&id].store_deadline;
+
+    let first = submit(&owner, poll()).await;
+    assert_eq!(reserved(), READ_BUDGET_PARTS * READ_PART_MIN_BYTES);
+    let deadline = store_deadline(1);
+    assert!(deadline.is_some());
+    Box::pin(finish_read(&owner)).await;
+    pending(&first);
+    assert_eq!(
+        reserved(),
+        READ_BUDGET_PARTS * MAX_BYTES as usize,
+        "the read that met the wide batch starts again with the whole reservation"
+    );
+    assert_eq!(
+        store_deadline(1),
+        deadline,
+        "both reads share one storage deadline"
+    );
+    Box::pin(finish_read(&owner)).await;
+    assert_eq!(offsets(&first), [WIDE_OFFSET]);
+    assert_eq!(reserved(), 0);
+
+    let second = submit(&owner, poll()).await;
+    let held = server_common::iobuf::Frozen::<4096>::allocation_size(
+        size_of::<iggy_binary_protocol::PrepareHeader>() + wide.len(),
+    );
+    assert_eq!(reserved(), READ_BUDGET_PARTS * held.unwrap());
+    Box::pin(finish_read(&owner)).await;
+    assert_eq!(offsets(&second), [WIDE_OFFSET]);
+}
+
+/// A timestamp poll can hold batches that end before its first match, on
+/// every poll, so a count of one message says too little of its read.
+#[compio::test]
+async fn given_a_small_count_from_a_timestamp_when_polled_should_reserve_its_max_bytes() {
+    const MAX_BYTES: u32 = 4 << 20;
+    for (kind, part) in [
+        (PollingKind::Offset, READ_PART_MIN_BYTES),
+        (PollingKind::Timestamp, MAX_BYTES as usize),
+    ] {
+        let owner = owner(&["seed"]).await;
+        let directory = tempfile::tempdir().unwrap();
+        follow_a_peer(&owner, directory.path());
+        let mut request = request(&owner, 1, false, false);
+        request.args.kind = kind;
+        request.options.max_bytes = MAX_BYTES;
+
+        pending(&submit(&owner, request).await);
+
+        assert_eq!(
+            owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed),
+            READ_BUDGET_PARTS * part,
+            "{kind:?}"
+        );
+    }
 }
