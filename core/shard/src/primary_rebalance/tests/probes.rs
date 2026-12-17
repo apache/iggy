@@ -26,6 +26,7 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
         "metadata view",
         "namespace",
         "incarnation",
+        "configuration",
         "partition view",
         "commit",
         "target",
@@ -39,6 +40,7 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
             "metadata view" => reply.view += 1,
             "namespace" => reply.namespace += 1,
             "incarnation" => reply.created_revision += 1,
+            "configuration" => reply.configuration_epoch += 1,
             "partition view" => reply.partition_view += 1,
             "commit" => reply.commit += 1,
             "target" => reply.replica = 0,
@@ -72,6 +74,51 @@ async fn given_pending_target_probe_when_reply_is_stale_or_mismatched_should_not
                 .is_some_and(|pending| pending.phase == MovePhase::Probe)
         );
     }
+}
+
+#[compio::test]
+async fn given_four_voters_when_only_the_target_confirms_should_wait_for_a_partition_quorum() {
+    const VOTERS: u8 = 4;
+    const WITNESS: u8 = 1;
+    const OFFLINE: u8 = 3;
+    let (shard, inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let source = arm(&shard, MovePhase::Capture);
+    assert_eq!(source.replica, 0);
+    shard.primary_rebalance.borrow_mut().eligible[usize::from(OFFLINE)] = false;
+    shard.on_primary_rebalance(source, Vec::new()).await;
+    let mut reply = shard.bus.sent.borrow()[0].1;
+    assert!(shard.bus.sent.borrow().iter().any(|(node, probe)| {
+        *node == WITNESS && probe.kind == PrimaryRebalanceKind::PartitionProbe
+    }));
+    reply.kind = PrimaryRebalanceKind::PartitionReply;
+    reply.replica = TARGET;
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        inbox.try_recv().is_err(),
+        "a duplicate cannot complete the quorum"
+    );
+    reply.replica = WITNESS;
+    reply.ready = 0;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        inbox.try_recv().is_err(),
+        "metadata alone cannot confirm the partition"
+    );
+    reply.ready = 1;
+    let mut stale = reply;
+    stale.partition_view += 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    assert!(inbox.try_recv().is_err());
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    let ShardFrame::Lifecycle(LifecycleFrame::PrimaryRebalance(frame)) = inbox.try_recv().unwrap()
+    else {
+        panic!("expected a local grant");
+    };
+    assert!(
+        matches!(*frame, LocalRebalance::Wire(grant) if grant.kind == PrimaryRebalanceKind::PrimaryTransfer && grant.target == TARGET)
+    );
 }
 
 #[compio::test]
@@ -741,6 +788,7 @@ async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_tho
             state.pending.insert(
                 view.namespace,
                 PendingMove {
+                    confirmed: 0,
                     plan: PartitionPrimaryTransfer {
                         namespace: view.namespace,
                         created_revision: view.created_revision,
@@ -792,6 +840,7 @@ fn given_moves_to_several_failed_targets_when_they_are_canceled_should_keep_the_
         state.pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     namespace,
                     target: partition % REPLICAS,
@@ -864,6 +913,7 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
         let _ = state.pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     view: target_view,
                     target: SOURCE,
@@ -931,6 +981,7 @@ async fn given_a_watched_move_when_a_later_move_of_the_partition_fails_should_st
         let _: Option<PendingMove> = shard.primary_rebalance.borrow_mut().pending.insert(
             namespace,
             PendingMove {
+                confirmed: 0,
                 plan: PartitionPrimaryTransfer {
                     view: target_view,
                     target: SOURCE,

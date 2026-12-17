@@ -22,7 +22,7 @@ use crate::stm::stream::{
     Partition, PartitionChangeKind, Streams, StreamsInner, find_partition, primary_of,
 };
 use ahash::AHashMap;
-use consensus::{ReplicaSet, quorum_view_change};
+use consensus::{ReplicaSet, quorum_replication, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
@@ -446,6 +446,14 @@ impl PlacementState {
                     )
                 })
                 .ok_or(IggyError::TransientNotAccepted)?;
+            // A remote refusal can mean either a full receiver or a node
+            // leaving. A rack preference cannot decide the write quorum.
+            if members.len() < quorum_replication(factor)
+                && !ready(follower)
+                && self.followers & node_mask(&[follower]) == 0
+            {
+                return Err(IggyError::TransientNotAccepted);
+            }
             let _: u8 = candidates.swap_remove(index);
             used_racks.extend(rack(follower));
             members.push(follower);

@@ -908,9 +908,27 @@ fn given_an_unconfirmed_peer_when_placing_should_prefer_a_ready_follower_even_in
     placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]));
     assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
     placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[2]));
-    assert_eq!(select(&placement), Ok((vec![0, 2], 0)));
+    assert_eq!(select(&placement), Err(IggyError::TransientNotAccepted));
     placement.observe_replicas(0, &[false, true, false], node_mask(&[0]), node_mask(&[2]));
     assert_eq!(select(&placement), Ok((vec![0, 1], 1)));
+}
+
+#[test]
+fn given_two_declining_peers_when_a_write_needs_one_should_wait_for_confirmation() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
+    let mut counts = PlacementCounts::new(3);
+    placement.observe_replicas(0, &[true, false, false], 0, node_mask(&[1, 2]));
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(counts.replicas, [0; 3]);
+    placement.observe_replicas(0, &[true, true, false], 0, node_mask(&[2]));
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![0, 1], 0))
+    );
 }
 
 #[test]

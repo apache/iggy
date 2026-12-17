@@ -7,7 +7,7 @@ A primary orders writes for one consensus group. Iggy has one metadata group and
 
 ## Place partition primaries
 
-New partitions spread their primaries across eligible nodes. The metadata primary also rebalances existing primaries one at a time. This restores the distribution after changes such as a failed node returning. Each partition still has one primary at a time, and its messages retain a partition-local order.
+New partitions spread their primaries across eligible nodes. The metadata primary also rebalances existing primaries after changes such as a failed node returning. Before granting a move, it checks that the target holds the source's committed messages and that a view-change quorum has confirmed the same partition and view. Each partition still has one primary at a time, and its messages retain a partition-local order.
 
 A node that runs too late to lead hands off its partition primaries and takes none until it recovered. A node that took a moved primary and lost it, or stopped answering as ready within the next 4 minutes, gets further moves only after a growing wait. A node that lost a primary in a view change that no move planned, for example when its backups stopped hearing it, gets no moves for 4 minutes. See [Overloaded nodes](/docs/clustering/configuration#overloaded-nodes).
 
@@ -36,6 +36,8 @@ default_replication_factor = 3
 This configuration requires at least three cluster nodes. A topic can override it at creation. Increasing the number of partitions does not change the factor.
 
 A factor of one provides no replica redundancy. A factor of two stops writes when either copy is unavailable. With three copies, the partition can tolerate one unavailable replica. See [Durability](/docs/clustering/durability) for the quorum rules and persistence policies.
+
+For an explicit replication factor, placement waits for enough confirmed copies to accept writes. A peer can decline primaries because it is recovering or shutting down. If a write quorum depends on such a peer, the coordinator returns `TransientNotAccepted` until it can confirm enough copies.
 
 ## Route clients
 

@@ -37,7 +37,7 @@ use crate::{
 };
 use consensus::{
     Consensus, GroupRole, HeartbeatSchedule, Learner, MetadataHandle, PartitionsHandle,
-    QUORUM_REPLICATION_MAX, ReplicaSet, Status, VsrConsensus,
+    QUORUM_REPLICATION_MAX, ReplicaSet, Status, VsrConsensus, quorum_view_change,
 };
 pub use iggy_binary_protocol::primitives::cluster::WireReachability as PeerReachability;
 use iggy_binary_protocol::primitives::partition_status::{
@@ -582,6 +582,8 @@ struct StatusCursors {
 }
 
 struct PendingMove {
+    /// Partition members that confirmed the captured prefix, by node id.
+    confirmed: u32,
     plan: PartitionPrimaryTransfer,
     probe: PrimaryRebalanceHeader,
     phase: MovePhase,
@@ -890,6 +892,7 @@ impl PrimaryRebalance {
                         && now.duration_since(pending.since) <= PROBE_TIMEOUT
                         && pending.probe.nonce == header.nonce
                         && pending.probe.created_revision == header.created_revision
+                        && pending.probe.configuration_epoch == header.configuration_epoch
                         && pending.probe.partition_view == header.partition_view
                         && (phase == MovePhase::Capture || pending.probe.commit == header.commit)
                 })
@@ -1795,6 +1798,7 @@ where
                 let _: Option<PendingMove> = state.pending.insert(
                     plan.namespace,
                     PendingMove {
+                        confirmed: 0,
                         plan,
                         probe,
                         phase: MovePhase::Capture,
@@ -2204,8 +2208,27 @@ where
         }
     }
 
-    /// The source's reply to the capture of a planned move: probe the target
-    /// at the captured commit, or drop the move when the source is not ready.
+    fn move_members(&self, header: &PrimaryRebalanceHeader) -> Option<(ReplicaSet, u8)> {
+        let metadata = self.plane.metadata();
+        let nodes = metadata.consensus.as_ref()?.replica_count();
+        metadata.mux_stm.streams().with_committed_partition(
+            IggyNamespace::from_raw(header.namespace),
+            |partition| {
+                if partition.created_revision != header.created_revision
+                    || partition.configuration_epoch != header.configuration_epoch
+                {
+                    return None;
+                }
+                Some((
+                    partition.replica_set(nodes),
+                    partition.primary_node(header.partition_view, nodes)?,
+                ))
+            },
+        )?
+    }
+
+    /// A source and target suffice for a small group. Wider groups need
+    /// fresh evidence from additional voters in this partition's view.
     async fn on_source_rebalance_reply(
         &self,
         consensus: &VsrConsensus<B>,
@@ -2215,15 +2238,19 @@ where
         if !consensus.is_primary() || !consensus_ready(consensus) {
             return;
         }
-        let outgoing = {
+        let (target, probe, members) = {
             let mut state = self.primary_rebalance.borrow_mut();
-            if !state.matches_pending(&header, MovePhase::Capture, now)
-                || Some(header.replica)
-                    != self.partition_primary_node(header.namespace, header.partition_view)
-            {
+            if !state.matches_pending(&header, MovePhase::Capture, now) {
                 return;
             }
             let namespace = IggyNamespace::from_raw(header.namespace);
+            let Some((members, source)) = self.move_members(&header) else {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            };
+            if header.replica != source {
+                return;
+            }
             if header.ready == 0 {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
@@ -2233,16 +2260,24 @@ where
             };
             pending.probe.commit = header.commit;
             pending.probe.kind = PrimaryRebalanceKind::PartitionProbe;
+            pending.confirmed = 1_u32 << header.replica;
             pending.phase = MovePhase::Probe;
             pending.since = now;
-            (pending.plan.target, pending.probe)
+            (pending.plan.target, pending.probe, members)
         };
         // A probe the bus refused expires with its move after `PROBE_TIMEOUT`.
-        let _: bool = self.send_rebalance(outgoing.0, outgoing.1, &[]).await;
+        let _: bool = self.send_rebalance(target, probe, &[]).await;
+        if quorum_view_change(members.len()) > 2 {
+            for &node in members.nodes() {
+                if node != target && node != header.replica {
+                    let _: bool = self.send_rebalance(node, probe, &[]).await;
+                }
+            }
+        }
     }
 
-    /// The target's reply to the probe of a planned move: grant the source
-    /// the transfer, or drop the move when the target is not ready.
+    /// Only distinct confirmations for the same capture count. A refusal
+    /// from a non-target still leaves other voters able to form a quorum.
     async fn on_partition_rebalance_reply(
         &self,
         consensus: &VsrConsensus<B>,
@@ -2255,33 +2290,43 @@ where
         let outgoing = {
             let mut state = self.primary_rebalance.borrow_mut();
             let namespace = IggyNamespace::from_raw(header.namespace);
-            if !state.matches_pending(&header, MovePhase::Probe, now)
-                || state
-                    .pending
-                    .get(&namespace)
-                    .is_none_or(|pending| pending.plan.target != header.replica)
-            {
+            if !state.matches_pending(&header, MovePhase::Probe, now) {
                 return;
             }
-            if header.ready == 0 || !self.target_still_ready(&state, consensus, header.replica, now)
-            {
-                let _: Option<PendingMove> = state.pending.remove(&namespace);
-                return;
-            }
-            let Some(source) = state
-                .pending
-                .get(&namespace)
-                .filter(|pending| self.planned_view_current(&pending.plan))
-                .and_then(|pending| {
-                    self.partition_primary_node(header.namespace, pending.plan.view)
-                })
-            else {
+            let Some((members, source)) = self.move_members(&header) else {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             };
+            let Some(target) = state
+                .pending
+                .get(&namespace)
+                .map(|pending| pending.plan.target)
+            else {
+                return;
+            };
+            let quorum = quorum_view_change(members.len());
+            if members.member(header.replica).is_none()
+                || (header.replica != target && (header.ready == 0 || quorum <= 2))
+            {
+                return;
+            }
+            if header.ready == 0 || !self.target_still_ready(&state, consensus, target, now) {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            }
             let Some(pending) = state.pending.get_mut(&namespace) else {
                 return;
             };
+            pending.confirmed |= 1_u32 << header.replica;
+            if pending.confirmed & (1_u32 << target) == 0
+                || (pending.confirmed.count_ones() as usize) < quorum
+            {
+                return;
+            }
+            if !self.planned_view_current(&pending.plan) {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            }
             pending.probe.kind = PrimaryRebalanceKind::PrimaryTransfer;
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
