@@ -482,7 +482,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 Action::Stop(slot) => self.stop(slot).await?,
                 Action::Start(slot) => self.start(slot).await?,
                 Action::Rejoin(slot) => self.rejoin(slot).await?,
-                Action::Close(slot) => self.close(slot).await?,
+                Action::Close(slot) => self.close_within(slot, None).await?,
                 Action::Finish => self.finish_plan(&plan).await?,
             }
         }
@@ -494,12 +494,22 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             IntendedEffect::StopProcess => self.settle_stop(intent, true).await,
             IntendedEffect::StartProcess { .. } => self.settle_start(intent, true).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
-            IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
+            IntendedEffect::CloseMaintenance => {
+                self.close_within(intent.target.slot, Some(intent)).await
+            }
         }
     }
 
     async fn finish_plan(&mut self, plan: &PlanState<RollingPlan>) -> Result<(), RollingError> {
         if !plan.cancel_requested {
+            let planned = plan.plan.lifetime.ok_or(InvalidPlan::MissingLifetime)?;
+            let lifetime = self.cluster.lifetime().await?;
+            if lifetime != planned {
+                return Err(ControlError::Refused(ControlFailure::WrongCluster(
+                    planned.0, lifetime.0,
+                ))
+                .into());
+            }
             let members = self.cluster.members().await?;
             if let Some(Gate::Halt(cause, choice, detail)) = roster_gate(plan, &members) {
                 return self.halt(None, cause, choice, detail);
@@ -514,14 +524,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     .member(slot)
                     .is_none_or(|member| member.health != NodeHealth::Ready)
                     || self.executor.probe(&process).await? != ProcessState::Running
-                    || self.cluster.process_id(slot).await? != process.pid.0
+                    || self
+                        .settled_evidence(plan, &members, &process)
+                        .await
+                        .is_err()
                 {
                     return self.halt(
                         Some(slot),
                         RecoveryCause::NodeDidNotReturn,
                         RecoveryChoice::RestoreNodeThenResume,
                         format!(
-                            "{slot} is not ready with the expected process {}",
+                            "{slot} lacks settled partition and metadata evidence for the expected process {}",
                             process.pid.0
                         ),
                     );
@@ -529,6 +542,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 if let Err(error) = self.executor.verify_started(&process, disk).await {
                     return self.supervisor_halt(slot, &error);
                 }
+            }
+            if !members.primary || self.cluster.members().await? != members {
+                return self.halt(
+                    None,
+                    RecoveryCause::VerificationFailed,
+                    RecoveryChoice::FixThenResume,
+                    "the primary, membership or readiness changed during final checks".to_owned(),
+                );
             }
         }
         let generation = plan.generation;
@@ -903,15 +924,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         let plan = self.open_plan()?;
         let slot = intent.target.slot;
         let process = current_process(&plan, slot)?;
-        if intent.target.boot != Some(process.boot) {
-            return Err(RollingError::IncompleteStep(
-                "a stop names the current boot",
-            ));
-        }
-        let operation = intent
-            .expected
-            .operation
-            .ok_or(RollingError::IncompleteStep("a stop names its window"))?;
+        let operation = Self::stop_window(intent, &process)?;
         let deadline = Instant::now() + self.policy.request_budget;
         loop {
             match self.executor.probe(&process).await {
@@ -929,6 +942,11 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     continue;
                 }
                 Err(error) => return self.supervisor_halt(slot, &error),
+            }
+            if uncertain && self.take_cancel_marker()? {
+                return self
+                    .observe_cancelled_stop(intent, &process, deadline)
+                    .await;
             }
             if uncertain && !self.may_stop(&plan, &process).await? {
                 return Ok(());
@@ -980,6 +998,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             if !uncertain && self.cancel_before_stop(intent)? {
                 return Ok(());
             }
+            if uncertain && self.take_cancel_marker()? {
+                continue;
+            }
             if self.dispatch_stop(intent, &process).await? {
                 return Ok(());
             }
@@ -994,6 +1015,51 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             uncertain = true;
             self.pause().await;
         }
+    }
+
+    fn stop_window(
+        intent: &StepIntent,
+        process: &ProcessIdentity,
+    ) -> Result<OperationId, RollingError> {
+        if intent.target.boot != Some(process.boot) {
+            return Err(RollingError::IncompleteStep(
+                "a stop names the current boot",
+            ));
+        }
+        intent
+            .expected
+            .operation
+            .ok_or(RollingError::IncompleteStep("a stop names its window"))
+    }
+
+    async fn observe_cancelled_stop(
+        &mut self,
+        intent: &StepIntent,
+        process: &ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<(), RollingError> {
+        let slot = process.slot;
+        let observe = async {
+            loop {
+                match self.executor.probe(process).await {
+                    Ok(ProcessState::Exited) => return self.stopped(intent, false, true),
+                    Ok(ProcessState::Running) | Err(ExecutorError::Uncertain(_)) => {
+                        self.pause().await;
+                    }
+                    Err(error) => return self.supervisor_halt(slot, &error),
+                }
+            }
+        };
+        tokio::time::timeout_at(deadline, observe)
+            .await
+            .unwrap_or_else(|_| {
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::StopOutcomeUnknown,
+                    RecoveryChoice::ReconcileStopThenResume,
+                    format!("cancelled while the stop of {slot} may still be in flight"),
+                )
+            })
     }
 
     fn cancel_before_stop(&mut self, intent: &StepIntent) -> Result<bool, RollingError> {
@@ -1355,7 +1421,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 }
                 Err(missing) => missing,
             };
-            if missing.wrong_disk || Instant::now() >= deadline {
+            if missing.wrong_disk || missing.retry_after.is_zero() || Instant::now() >= deadline {
                 return self.halt_rejoin(slot, missing);
             }
             tracing::debug!(
@@ -1412,6 +1478,12 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             .members()
             .await
             .map_err(|error| missing(error.to_string()))?;
+        if let Some(Gate::Halt(_, _, reason)) = roster_gate(plan, &members) {
+            return Err(Missing {
+                retry_after: Duration::ZERO,
+                ..missing(reason)
+            });
+        }
         let member = members
             .member(slot)
             .ok_or_else(|| missing(format!("the members list no {slot}")))?;
@@ -1449,30 +1521,62 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                         ..
                     }
                 ),
-                retry_after,
+                retry_after: if matches!(error, ExecutorError::Refused { .. }) {
+                    Duration::ZERO
+                } else {
+                    retry_after
+                },
                 ..missing(error.to_string())
             })?;
-        let floor = match (intent.expected.observer, intent.expected.applied_floor) {
-            (Some(observer), Some(floor)) if observer == members.observer => floor,
-            _ => self
-                .cluster
-                .applied_position(members.observer)
-                .await
-                .map_err(|error| missing(error.to_string()))?,
+        self.settled_evidence(plan, &members, process).await
+    }
+
+    async fn settled_evidence(
+        &self,
+        plan: &PlanState<RollingPlan>,
+        members: &MembersView,
+        process: &ProcessIdentity,
+    ) -> Result<StepOutcome, Missing> {
+        let slot = process.slot;
+        let retry_after = self.policy.poll_interval.max(GAUGE_POLL_INTERVAL);
+        let missing = |reason| Missing {
+            reason,
+            other_lost: None,
+            wrong_disk: false,
+            retry_after,
         };
+        let observed = self
+            .cluster
+            .applied_position(members.observer)
+            .await
+            .map_err(|error| missing(error.to_string()))?;
+        let floor = slot_progress(plan, slot)
+            .floor
+            .map_or(observed, |(_, previous)| previous.max(observed));
         let evidence = self
             .cluster
             .rejoin_evidence(slot, floor, process.pid.0)
             .await
             .map_err(|error| Missing {
-                retry_after,
+                retry_after: if matches!(
+                    error,
+                    ControlError::Evidence(ControlFailure::WrongProcess(..))
+                        | ControlError::Refused(_)
+                ) {
+                    Duration::ZERO
+                } else {
+                    retry_after
+                },
                 ..missing(error.to_string())
             })?;
         if evidence.process_id != process.pid.0 {
-            return Err(missing(format!(
-                "process {} answered for {slot}, the supervisor started {}",
-                evidence.process_id, process.pid.0
-            )));
+            return Err(Missing {
+                retry_after: Duration::ZERO,
+                ..missing(format!(
+                    "process {} answered for {slot}, the supervisor started {}",
+                    evidence.process_id, process.pid.0
+                ))
+            });
         }
         if evidence.applied < floor {
             return Err(missing(format!(
@@ -1494,6 +1598,30 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             metadata_view: members.metadata_view,
             applied: evidence.applied,
         })
+    }
+
+    async fn close_within(
+        &mut self,
+        slot: NodeSlot,
+        pending: Option<&StepIntent>,
+    ) -> Result<(), RollingError> {
+        let budget = self.policy.request_budget;
+        let close = async {
+            match pending {
+                Some(intent) => self.settle_close(intent).await,
+                None => self.close(slot).await,
+            }
+        };
+        tokio::time::timeout(budget, close)
+            .await
+            .unwrap_or_else(|_| {
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::ClusterUnreachable,
+                    RecoveryChoice::RestoreConnectivityThenResume,
+                    format!("could not confirm maintenance close on {slot} within {budget:?}"),
+                )
+            })
     }
 
     async fn close(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
@@ -1581,7 +1709,15 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     if slot_progress(&plan, slot).started.is_some()
                         && let Err(missing) = self.rejoin_check(&plan, intent, &process).await
                     {
-                        return self.halt_rejoin(slot, missing);
+                        if missing.wrong_disk
+                            || missing.retry_after.is_zero()
+                            || missing.other_lost.is_some()
+                            || Instant::now() >= deadline
+                        {
+                            return self.halt_rejoin(slot, missing);
+                        }
+                        tokio::time::sleep(missing.retry_after).await;
+                        continue;
                     }
                     match self
                         .cluster
@@ -1630,6 +1766,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         intent: &StepIntent,
     ) -> Result<(), RollingError> {
         let slot = intent.target.slot;
+        if slot_progress(plan, slot).started.is_none() {
+            return self.halt(
+                Some(slot),
+                RecoveryCause::NodeDidNotReturn,
+                RecoveryChoice::RestoreNodeThenResume,
+                format!(
+                    "original boot {:?} disappeared before closing window {:?} on {slot}",
+                    intent.target.boot, intent.expected.operation
+                ),
+            );
+        }
         let repeated = plan.steps.iter().any(|step| {
             step.intent.target.slot == slot
                 && step.intent.effect == IntendedEffect::CloseMaintenance
@@ -2096,15 +2243,21 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
                 progress.phase = Phase::Started;
                 progress.started = Some(*process);
             }
-            Some(StepOutcome::Rejoined { .. }) => progress.phase = Phase::Rejoined,
+            Some(StepOutcome::Rejoined {
+                observer, applied, ..
+            }) => {
+                progress.phase = Phase::Rejoined;
+                progress.floor = Some((*observer, *applied));
+            }
             Some(StepOutcome::MaintenanceClosed { .. }) => progress.phase = Phase::Closed,
             Some(StepOutcome::Withheld {
                 reason: WithheldReason::StartFailed,
                 ..
-            }) if matches!(
-                step.intent.effect,
-                IntendedEffect::AwaitRejoin | IntendedEffect::CloseMaintenance
-            ) =>
+            }) if progress.started.is_some()
+                && matches!(
+                    step.intent.effect,
+                    IntendedEffect::AwaitRejoin | IntendedEffect::CloseMaintenance
+                ) =>
             {
                 // The started process exited, so the slot is down again and the next start repairs forward.
                 progress.phase = Phase::Stopped;

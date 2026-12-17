@@ -47,6 +47,7 @@ pub struct FakeWorld {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Call {
     Members,
+    Evidence,
     Operation,
     Open,
     Cancel,
@@ -123,6 +124,8 @@ pub struct FakeNode {
     pub catching_up: u32,
     pub lost: bool,
     pub untrusted_log: i64,
+    pub awaiting_load: i64,
+    pub storage_recovering: i64,
 }
 
 impl FakeNode {
@@ -186,6 +189,8 @@ impl FakeWorld {
                     catching_up: 0,
                     lost: false,
                     untrusted_log: 0,
+                    awaiting_load: 0,
+                    storage_recovering: 0,
                 },
             );
         }
@@ -210,6 +215,12 @@ impl FakeWorld {
 
     pub fn twist(&self, call: Call, nth: usize, twist: Twist) {
         self.state().twists.push((call, nth, twist));
+    }
+
+    pub fn twist_next(&self, call: Call, twist: Twist) {
+        let mut state = self.state();
+        let next = state.calls.get(&call).copied().unwrap_or_default() + 1;
+        state.twists.push((call, next, twist));
     }
 
     /// Change the world now.
@@ -555,6 +566,7 @@ impl ClusterControl for FakeWorld {
     }
 
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
+        let _fault = self.enter(Call::Evidence);
         let state = self.state();
         let node = state
             .nodes
@@ -568,8 +580,8 @@ impl ClusterControl for FakeWorld {
         Ok(NodeEvidence {
             process_id: process.pid.0,
             applied: MetadataPosition(state.applied - behind),
-            awaiting_load: i64::from(node.catching_up > 0),
-            storage_recovering: 0,
+            awaiting_load: node.awaiting_load + i64::from(node.catching_up > 0),
+            storage_recovering: node.storage_recovering,
             untrusted_log: node.untrusted_log,
         })
     }

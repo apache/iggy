@@ -834,28 +834,44 @@ impl Supervisor {
     /// # Errors
     /// Returns the failure to read the process tables.
     pub fn occupants(&self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, SupervisorError> {
-        let mut identities = Vec::new();
-        for pid in self.volume_holders(slot)? {
-            let launch = self.launch(slot)?;
-            let Some(configuration) = observed_configuration(launch, pid)? else {
-                let path = proc_path(pid, "comm");
-                let command = match fs::read_to_string(&path) {
-                    Ok(comm) => comm.trim_end().to_owned(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(io_at(&path)(error)),
-                };
-                return Err(SupervisorError::ForeignOccupant {
-                    slot,
-                    pid: pid.0,
-                    command,
-                });
-            };
-            let identity = self
-                .identify(slot, pid, configuration)?
-                .ok_or(SupervisorError::IdentityMismatch { slot, pid: pid.0 })?;
-            identities.push(identity);
+        let launch = self.launch(slot)?;
+        let mut rescans = 0;
+        'scan: loop {
+            let mut identities = Vec::new();
+            for pid in self.volume_holders(slot)? {
+                let mismatch = || SupervisorError::IdentityMismatch { slot, pid: pid.0 };
+                let before = stat_of(pid)?.filter(|stat| !stat.zombie);
+                let result = (|| {
+                    let Some(configuration) = observed_configuration(launch, pid)? else {
+                        let path = proc_path(pid, "comm");
+                        let command = fs::read(&path).map_err(io_at(&path))?;
+                        return Err(SupervisorError::ForeignOccupant {
+                            slot,
+                            pid: pid.0,
+                            command: String::from_utf8_lossy(&command).trim_end().to_owned(),
+                        });
+                    };
+                    self.identify(slot, pid, configuration)?
+                        .ok_or_else(mismatch)
+                })();
+                let after = stat_of(pid)?.filter(|stat| !stat.zombie);
+                match (before, after) {
+                    (Some(first), Some(last)) if first.start == last.start => {
+                        let identity = result?;
+                        if identity.start != first.start {
+                            return Err(mismatch());
+                        }
+                        identities.push(identity);
+                    }
+                    (_, None) if rescans < 2 => {
+                        rescans += 1;
+                        continue 'scan;
+                    }
+                    _ => return Err(mismatch()),
+                }
+            }
+            return Ok(identities);
         }
-        Ok(identities)
     }
 
     /// The processes whose working directory, executable or open files lie
@@ -879,16 +895,28 @@ impl Supervisor {
                 continue;
             };
             let base = entry.path();
-            let in_volume = match holds_volume(&base, volume) {
-                Ok(held) => held,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    if inaccessible_server(ProcessId(pid), &self.launch(slot)?.executable)? {
-                        return Err(io_at(&base)(error));
+            let mut retries = 0;
+            let in_volume = loop {
+                match holds_volume(&base, volume) {
+                    Ok(held) => break held,
+                    Err(error)
+                        if process_missing(&error)
+                            && stat_of(ProcessId(pid))?.is_none_or(|stat| stat.zombie) =>
+                    {
+                        break false;
                     }
-                    continue;
+                    Err(error) if process_missing(&error) && retries < 3 => {
+                        retries += 1;
+                        std::thread::yield_now();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        if inaccessible_server(ProcessId(pid), &self.launch(slot)?.executable)? {
+                            return Err(io_at(&base)(error));
+                        }
+                        break false;
+                    }
+                    Err(error) => return Err(io_at(&base)(error)),
                 }
-                Err(error) => return Err(io_at(&base)(error)),
             };
             if in_volume && stat_of(ProcessId(pid))?.is_some_and(|stat| !stat.zombie) {
                 holders.push(ProcessId(pid));
@@ -1330,19 +1358,26 @@ fn identity_output(
 
 fn inaccessible_server(pid: ProcessId, executable: &Path) -> Result<bool, SupervisorError> {
     let path = proc_path(pid, "comm");
-    let command = match fs::read_to_string(&path) {
+    let command = match fs::read(&path) {
         Ok(command) => command,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if process_missing(&error) && stat_of(pid)?.is_none() => return Ok(false),
         Err(error) => return Err(io_at(&path)(error)),
     };
-    let name = command.trim_end();
+    Ok(server_name(&command, executable) && stat_of(pid)?.is_some_and(|stat| !stat.zombie))
+}
+
+fn server_name(command: &[u8], executable: &Path) -> bool {
+    let name = command.strip_suffix(b"\n").unwrap_or(command);
     let executable = executable
         .file_name()
-        .and_then(|file_name| file_name.to_str())
-        .unwrap_or("iggy-server");
-    // A zombie has closed every descriptor, but /proc can still deny access to its fd directory.
-    Ok((name == "iggy-server" || executable.starts_with(name))
-        && !stat_of(pid)?.is_some_and(|stat| stat.zombie))
+        .unwrap_or_default()
+        .as_encoded_bytes();
+    name == b"iggy-server" || (!name.is_empty() && name == &executable[..executable.len().min(15)])
+}
+
+fn process_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
@@ -1382,6 +1417,22 @@ fn verify_inherited_lease(
     launch: &SlotLaunch,
     process: &ProcessIdentity,
 ) -> Result<(), SupervisorError> {
+    let pidfd = pidfd_of(process.pid)?;
+    let live = || -> Result<bool, SupervisorError> {
+        Ok(
+            stat_of(process.pid)?.is_some_and(|stat| !stat.zombie && stat.start == process.start)
+                && !wait_readable(&pidfd, Duration::ZERO, process.pid)?,
+        )
+    };
+    if process.kernel_boot != kernel_boot()?
+        || !live()?
+        || process.boot != boot_identity(process.kernel_boot, process.pid, process.start)
+    {
+        return Err(SupervisorError::IdentityMismatch {
+            slot: launch.slot,
+            pid: process.pid.0,
+        });
+    }
     let path = lease_path(launch);
     let held = fs::metadata(&path).map_err(io_at(&path))?;
     let stdin = proc_path(process.pid, "fd/0");
@@ -1392,6 +1443,7 @@ fn verify_inherited_lease(
         && descriptor.lines().any(|line| {
             line.starts_with("lock:") && line.contains("FLOCK") && line.contains("WRITE")
         })
+        && live()?
     {
         Ok(())
     } else {
@@ -1608,12 +1660,12 @@ pub fn kernel_boot() -> Result<KernelBoot, SupervisorError> {
 
 fn stat_of(pid: ProcessId) -> Result<Option<Stat>, SupervisorError> {
     let path = proc_path(pid, "stat");
-    let text = match fs::read_to_string(&path) {
+    let text = match fs::read(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if process_missing(&error) => return Ok(None),
         Err(error) => return Err(io_at(&path)(error)),
     };
-    parse_stat(&text)
+    parse_stat(&String::from_utf8_lossy(&text))
         .map(Some)
         .ok_or(SupervisorError::Parse(path))
 }
