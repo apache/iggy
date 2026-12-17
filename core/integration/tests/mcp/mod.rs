@@ -323,6 +323,29 @@ async fn should_report_unknown_tool_as_json_rpc_error(harness: &TestHarness) {
     );
 }
 
+#[iggy_harness(server(mcp))]
+async fn should_refuse_zero_count_without_offset_recovery(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    for (strategy, auto_commit) in [("next", false), ("offset", true)] {
+        let arguments = json!({
+            "stream_id": seeds::names::STREAM,
+            "topic_id": seeds::names::TOPIC,
+            "strategy": strategy,
+            "auto_commit": auto_commit,
+            "count": 0,
+        });
+        let params = CallToolRequestParams::new("poll_messages")
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+        let result = client.call_tool(params).await;
+
+        let error = tool_error(&result).expect("Expected a rejected poll");
+        assert_eq!(error["code"], "invalid_messages_count", "{error}");
+        assert_eq!(error["outcome"], "failed", "{error}");
+        assert!(error.get("recovery").is_none(), "{error}");
+    }
+}
+
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
 async fn should_refuse_unknown_polling_strategy_and_partitioning(harness: &TestHarness) {
     let client = harness.mcp_client().await.expect("MCP client required");
@@ -346,6 +369,25 @@ async fn should_refuse_unknown_polling_strategy_and_partitioning(harness: &TestH
             }),
             "Unknown partitioning 'keys'",
         ),
+        (
+            "poll_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "strategy": "x".repeat(8192),
+            }),
+            "...'. Use one of 'offset'",
+        ),
+        (
+            "send_messages",
+            json!({
+                "stream_id": seeds::names::STREAM,
+                "topic_id": seeds::names::TOPIC,
+                "partitioning": "x".repeat(8192),
+                "messages": [{"payload": "test"}],
+            }),
+            "...'. Use one of 'balanced'",
+        ),
     ] {
         let params = CallToolRequestParams::new(method)
             .with_arguments(arguments.as_object().expect("Tool arguments").clone());
@@ -359,7 +401,7 @@ async fn should_refuse_unknown_polling_strategy_and_partitioning(harness: &TestH
         assert!(
             error["message"]
                 .as_str()
-                .is_some_and(|message| message.starts_with(expected)),
+                .is_some_and(|message| message.contains(expected)),
             "{method}: {error}"
         );
     }
@@ -922,6 +964,14 @@ async fn should_refuse_snapshot_with_unknown_compression_or_type() {
             json!({"types": ["process_list", "everything"]}),
             "Failed to parse snapshot type",
         ),
+        (
+            json!({"compression": "x".repeat(8192)}),
+            ".... Use one of 'stored'",
+        ),
+        (
+            json!({"types": ["x".repeat(8192)]}),
+            ".... Use any of 'filesystem_overview'",
+        ),
     ] {
         let params = CallToolRequestParams::new("snapshot")
             .with_arguments(arguments.as_object().expect("Tool arguments").clone());
@@ -929,7 +979,7 @@ async fn should_refuse_snapshot_with_unknown_compression_or_type() {
         let result = client.call_tool(params).await;
 
         assert!(
-            tool_error_message(&result).is_some_and(|message| message.starts_with(expected)),
+            tool_error_message(&result).is_some_and(|message| message.contains(expected)),
             "{arguments}: {result:?}"
         );
     }

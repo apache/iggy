@@ -16,7 +16,7 @@
 // under the License.
 
 use ::configs::ConfigurationError;
-use iggy::prelude::IggyError;
+use iggy::prelude::{CommitPolicy, IggyError};
 use rmcp::{
     handler::server::tool::IntoCallToolResult,
     model::{CallToolResponse, CallToolResult, ErrorData},
@@ -132,6 +132,34 @@ impl ToolError {
         Self::refused("permission_denied", message.into())
     }
 
+    /// A failed `poll_messages` call. With [`CommitPolicy::OnRead`], the server stores the
+    /// offset before it answers, so a reply that the SDK cannot decode may leave the stored
+    /// offset past messages the caller never received, and a retry from `next` would skip them.
+    pub fn from_poll(error: IggyError, commit: CommitPolicy) -> Self {
+        // The errors of a reply that arrived but does not decode. The caller validates the poll
+        // options first, because they also fail with InvalidMessagesCount before sending.
+        let undecoded = matches!(
+            error,
+            IggyError::InvalidNumberEncoding
+                | IggyError::CannotReadMessagePayload
+                | IggyError::InvalidMessagesCount
+        );
+        if commit != CommitPolicy::OnRead || !undecoded {
+            return Self::from(error);
+        }
+        Self::Failed(ToolFailure {
+            code: error.as_string(),
+            id: Some(error.as_code()),
+            message: bounded(error.to_string()),
+            outcome: Outcome::Uncertain,
+            operation_id: None,
+            recovery: Some(
+                "The server may have stored the consumer offset past the messages of a reply that did not decode. Before polling again, call store_consumer_offset with the offset of the last message you processed from this partition. If you processed none, store the offset that get_consumer_offset returned before this poll, or call delete_consumer_offset to replay the partition from its first message."
+                    .to_owned(),
+            ),
+        })
+    }
+
     fn refused(code: &'static str, message: String) -> Self {
         Self::Failed(ToolFailure {
             code,
@@ -201,22 +229,21 @@ impl IntoCallToolResult for ToolError {
         let failure = match self {
             // The agent receives the failure and can act on it, so it is no fault of this server.
             Self::Failed(failure) => {
+                // The message stays out of the log, because it can echo an argument of the caller.
                 let operation_id = failure.operation_id.as_deref();
                 match failure.outcome {
                     Outcome::Failed => info!(
                         code = failure.code,
                         outcome = ?failure.outcome,
                         operation_id,
-                        "{}",
-                        failure.message
+                        "Tool call failed"
                     ),
                     // A write in doubt can need an operator, unlike a call that applied nothing.
                     Outcome::Uncertain | Outcome::Blocked => warn!(
                         code = failure.code,
                         outcome = ?failure.outcome,
                         operation_id,
-                        "{}",
-                        failure.message
+                        "Tool call failed"
                     ),
                 }
                 failure
@@ -246,6 +273,9 @@ fn bounded(mut message: String) -> String {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use tracing::Level;
 
     #[test]
     fn given_refused_call_when_reporting_should_return_failed_tool_result() {
@@ -330,6 +360,68 @@ mod tests {
     }
 
     #[test]
+    fn given_committing_poll_when_reply_does_not_decode_should_report_uncertain() {
+        for error in [
+            IggyError::InvalidNumberEncoding,
+            IggyError::CannotReadMessagePayload,
+            IggyError::InvalidMessagesCount,
+        ] {
+            let code = error.as_string();
+
+            let committing =
+                structured_content(ToolError::from_poll(error.clone(), CommitPolicy::OnRead));
+            let manual = structured_content(ToolError::from_poll(error, CommitPolicy::Manual));
+
+            assert_eq!(committing["code"], code, "{committing}");
+            assert_eq!(committing["outcome"], "uncertain", "{committing}");
+            assert!(
+                committing["recovery"]
+                    .as_str()
+                    .is_some_and(|recovery| recovery.contains("store_consumer_offset")),
+                "{committing}"
+            );
+            assert_eq!(manual["outcome"], "failed", "{manual}");
+            assert!(manual.get("recovery").is_none(), "{manual}");
+        }
+        let refused = structured_content(ToolError::from_poll(
+            IggyError::InvalidCommand,
+            CommitPolicy::OnRead,
+        ));
+        assert_eq!(refused["outcome"], "failed", "{refused}");
+    }
+
+    #[test]
+    fn given_rejected_argument_when_reporting_should_log_code_without_message() {
+        let argument = "caller-argument";
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .with_max_level(Level::INFO)
+            .with_ansi(false)
+            .finish();
+
+        let reported = tracing::subscriber::with_default(subscriber, || {
+            structured_content(ToolError::invalid_argument(format!(
+                "Unknown polling strategy '{argument}'"
+            )))
+        });
+
+        let logged = log.text();
+        assert!(logged.contains("code=\"invalid_argument\""), "{logged}");
+        assert!(logged.contains("outcome=Failed"), "{logged}");
+        assert!(!logged.contains(argument), "{logged}");
+        assert!(
+            reported["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(argument)),
+            "{reported}"
+        );
+    }
+
+    #[test]
     fn given_oversized_message_when_reporting_should_bound_it_at_a_char_boundary() {
         // A two-byte char at the limit proves that the cut keeps valid UTF-8.
         let argument = "é".repeat(MAX_MESSAGE_BYTES);
@@ -356,8 +448,8 @@ mod tests {
         assert!(matches!(reported, Err(error) if error == fault));
     }
 
-    fn structured_content(error: IggyError) -> Value {
-        let reported = tool_result(ToolError::from(error));
+    fn structured_content(error: impl Into<ToolError>) -> Value {
+        let reported = tool_result(error.into());
         assert_eq!(reported.is_error, Some(true));
         reported.structured_content.expect("structured content")
     }
@@ -366,6 +458,26 @@ mod tests {
         match error.into_call_tool_result() {
             Ok(CallToolResponse::Complete(result)) => result,
             other => panic!("Expected a complete tool result, got {other:?}"),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log lock")).into_owned()
+        }
+    }
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 }

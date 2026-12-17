@@ -158,6 +158,12 @@ consumer offset, so a lost reply leaves it uncertain too. Its error carries
 until `abandon_operation` releases it. `resolve_operation` cannot prove such a
 poll and keeps it uncertain. After the abandon, the stored offset stays unknown.
 
+If the reply of such a poll arrives but does not decode, the error is also
+`uncertain`, but it has no `operation_id`. Before polling again, call
+`store_consumer_offset` with the offset of the last message you processed. See
+[Tool errors](https://iggy.apache.org/docs/ai/mcp#tool-errors) for the case
+where you processed none.
+
 ## Systemd integration
 
 Build with the `systemd` feature to enable systemd readiness and watchdog notifications:

@@ -218,7 +218,11 @@ A failed call returns a tool result with `isError: true`, so the client gives th
 
 Arguments that do not match the input schema of the tool, such as a missing required argument, return a tool result with `isError: true` that holds only a text message in `content`, without `structuredContent`. An unknown tool and a fault of the MCP server return a JSON-RPC error.
 
-An unknown `strategy` of `poll_messages`, `partitioning` of `send_messages`, or `compression` or type of `snapshot` returns an `invalid_argument` error.
+An unknown `strategy` of `poll_messages`, `partitioning` of `send_messages`, or `compression` or type of `snapshot` returns an `invalid_argument` error. The message echoes at most 128 bytes of the unknown value, followed by the valid values.
+
+A `poll_messages` call with `auto_commit` or the `next` strategy stores the consumer offset on the server before the server answers. If the reply then does not decode, the result is `uncertain` and keeps the code of the decode error, such as `cannot_read_message_payload`. Before polling again, store the offset of the last message you processed from that partition with `store_consumer_offset`, or the next poll skips those messages. If you processed none, store the offset that `get_consumer_offset` returned before this poll, or call `delete_consumer_offset` to replay the partition from its first message.
+
+The MCP server logs `code`, `outcome` and `operation_id` of a failed call. It does not log `message`, because a message can echo an argument of the call.
 
 ## Resource options
 

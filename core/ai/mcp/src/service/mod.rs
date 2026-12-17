@@ -41,7 +41,7 @@ use rmcp::{
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::fmt::Display;
+use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +53,9 @@ mod requests;
 const OPERATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// An omitted `partition_id` reads partition 0, as the server does for a standalone consumer.
 const DEFAULT_PARTITION_ID: u32 = 0;
+/// The longest argument an error echoes, so a long one cannot push the valid choices that
+/// follow it past the message limit.
+const MAX_ECHOED_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct IggyService {
@@ -424,7 +427,8 @@ impl IggyService {
             )),
             Some(unknown) => {
                 return Err(ToolError::invalid_argument(format!(
-                    "Unknown polling strategy '{unknown}'. Use one of 'offset', 'first', 'last', 'next' or 'timestamp'."
+                    "Unknown polling strategy '{}'. Use one of 'offset', 'first', 'last', 'next' or 'timestamp'.",
+                    Truncated(unknown)
                 )));
             }
         };
@@ -435,6 +439,13 @@ impl IggyService {
             CommitPolicy::Manual
         };
 
+        let options = PollOptions {
+            count,
+            commit,
+            ..PollOptions::default()
+        };
+        // InvalidMessagesCount can also mean a malformed reply after an offset commit.
+        options.validate()?;
         request(
             self.client
                 .poll_messages(
@@ -443,13 +454,10 @@ impl IggyService {
                     partition_id.unwrap_or(DEFAULT_PARTITION_ID),
                     &self.consumer,
                     &strategy,
-                    PollOptions {
-                        count,
-                        commit,
-                        ..PollOptions::default()
-                    },
+                    options,
                 )
-                .await,
+                .await
+                .map_err(|error| ToolError::from_poll(error, commit)),
         )
     }
 
@@ -489,7 +497,8 @@ impl IggyService {
             Some("partition") => Partitioning::partition_id(partition_id.unwrap_or(0)),
             Some(unknown) => {
                 return Err(ToolError::invalid_argument(format!(
-                    "Unknown partitioning '{unknown}'. Use one of 'balanced', 'key' or 'partition'."
+                    "Unknown partitioning '{}'. Use one of 'balanced', 'key' or 'partition'.",
+                    Truncated(unknown)
                 )));
             }
         };
@@ -621,9 +630,10 @@ impl IggyService {
         self.permissions.ensure_admin()?;
         let compression = compression
             .map(|compression| {
-                compression.parse().map_err(|error: String| {
+                compression.parse().map_err(|_: String| {
                     ToolError::invalid_argument(format!(
-                        "Failed to parse snapshot compression. {error}. Use one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma' or 'xz'."
+                        "Failed to parse snapshot compression. Invalid compression type: {}. Use one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma' or 'xz'.",
+                        Truncated(&compression)
                     ))
                 })
             })
@@ -633,9 +643,10 @@ impl IggyService {
             .into_iter()
             .flatten()
             .map(|snapshot_type| {
-                snapshot_type.parse().map_err(|error: String| {
+                snapshot_type.parse().map_err(|_: String| {
                     ToolError::invalid_argument(format!(
-                        "Failed to parse snapshot type. {error}. Use any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config' or 'all'."
+                        "Failed to parse snapshot type. Invalid snapshot type: {}. Use any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config' or 'all'.",
+                        Truncated(&snapshot_type)
                     ))
                 })
             })
@@ -1241,11 +1252,32 @@ fn page_query(page: PageParams) -> Result<PageQuery, ToolError> {
     })
 }
 
-fn request(result: Result<impl Sized + Serialize, IggyError>) -> Result<CallToolResult, ToolError> {
+fn request<E>(result: Result<impl Sized + Serialize, E>) -> Result<CallToolResult, ToolError>
+where
+    ToolError: From<E>,
+{
     // A result that does not serialize is a fault of this server, and the Iggy
     // call already succeeded, so it is not reported as a failed call.
     let content = ContentBlock::json(result?).map_err(ToolError::Internal)?;
     Ok(CallToolResult::success(vec![content]))
+}
+
+/// An argument cut at [`MAX_ECHOED_BYTES`] on a char boundary, with `...` after a cut.
+/// Formatting it never copies more than the limit.
+struct Truncated<'a>(&'a str);
+
+impl Display for Truncated<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let Self(text) = *self;
+        if text.len() <= MAX_ECHOED_BYTES {
+            return formatter.write_str(text);
+        }
+        write!(
+            formatter,
+            "{}...",
+            &text[..text.floor_char_boundary(MAX_ECHOED_BYTES)]
+        )
+    }
 }
 
 fn operation_id_value(value: &str) -> Result<u64, ToolError> {
