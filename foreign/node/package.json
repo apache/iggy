@@ -57,7 +57,7 @@
     "@commitlint/config-conventional": "21.3.0",
     "@swc-node/register": "1.12.1",
     "@types/debug": "4.1.13",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "c8": "^12.0.0",
     "husky": "9.1.7",
     "typescript": "6.0.3",
