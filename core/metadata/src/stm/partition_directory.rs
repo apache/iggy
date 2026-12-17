@@ -138,9 +138,23 @@ impl PartitionDirectory {
         reports: impl IntoIterator<Item = PartitionStatusEntry>,
         now: Instant,
     ) -> Vec<PartitionStatusEntry> {
+        let mut accepted = Vec::new();
+        self.update(reports, now, |report| accepted.push(report));
+        accepted
+    }
+
+    pub(crate) fn record_local(&self, reports: &[PartitionStatusEntry], now: Instant) {
+        self.update(reports.iter().copied(), now, |_| {});
+    }
+
+    fn update(
+        &self,
+        reports: impl IntoIterator<Item = PartitionStatusEntry>,
+        now: Instant,
+        mut accept: impl FnMut(PartitionStatusEntry),
+    ) {
         let mut entries = self.lock();
         let mut changes = self.changes();
-        let mut accepted = Vec::new();
         for report in reports {
             if let Some(required) = changes.awaiting_view.get(&report.namespace) {
                 if (
@@ -153,8 +167,16 @@ impl PartitionDirectory {
                 }
                 let _removed = changes.awaiting_view.remove(&report.namespace);
             }
-            let known = entries.get(&report.namespace);
-            let replace = known.is_none_or(|known| {
+            let mut known = entries.get_mut(&report.namespace);
+            if let Some(known) = known.as_deref_mut()
+                && known.report == report
+                && !known.stale
+            {
+                known.received_at = now;
+                accept(report);
+                continue;
+            }
+            let replace = known.as_deref().is_none_or(|known| {
                 (
                     report.created_revision,
                     report.configuration_epoch,
@@ -193,12 +215,11 @@ impl PartitionDirectory {
                 if moved {
                     changes.mark(report.namespace);
                 }
-                accepted.push(report);
+                accept(report);
             }
         }
         drop(changes);
         drop(entries);
-        accepted
     }
 
     pub(crate) fn require_view(
@@ -535,6 +556,20 @@ mod tests {
             [2, 1],
             "a retired report leaves the change log"
         );
+    }
+
+    #[test]
+    fn given_an_unchanged_local_report_when_confirmed_should_refresh_age_without_a_change() {
+        let directory = PartitionDirectory::default();
+        let at = Instant::now();
+        let later = at + Duration::from_secs(1);
+        let status = report(7, 1, 4);
+        directory.record_local(&[status], at);
+        let seen = directory.last_change();
+        directory.record_local(&[status], later);
+        assert_eq!(directory.last_change(), seen);
+        assert_eq!(directory.stop_report(7).unwrap().received_at, later);
+        assert_eq!(directory.record([status], later), [status]);
     }
 
     #[test]

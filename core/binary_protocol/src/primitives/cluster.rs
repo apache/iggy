@@ -175,7 +175,7 @@ wire_code_enum! {
         NoEligibleDestination = 8,
         /// The step would leave the named group below its failure margin.
         FailureBudget = 9,
-        /// Another operation or a pending delete holds the named group.
+        /// Another operation holds the group, or the stop scan needs time or a fresh report and names no node.
         GroupBusy = 10,
         /// The metadata voters have not reached the set the operation needs.
         AwaitingMetadataMembership = 11,
@@ -187,7 +187,7 @@ wire_code_enum! {
         HistoryFull = 14,
         /// The named node still leads partitions.
         PrimaryDuties = 15,
-        /// The named voter is unavailable.
+        /// The named voter is unavailable or its partition copy has not been confirmed in sync.
         UnavailableVoter = 16,
         /// Stopping the node breaks the single rack tolerance of the named
         /// group.

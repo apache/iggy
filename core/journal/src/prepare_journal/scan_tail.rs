@@ -68,7 +68,7 @@ impl TailHandling<'_> {
             Self::Inspect(report) => {
                 let trailing = repairable_tail_len(storage, pos, reason).await?;
                 **report = Some(format!(
-                    "Boot will truncate the metadata WAL at byte {pos} ({trailing} trailing bytes): {reason}."
+                    "Boot would truncate the metadata WAL at byte {pos} ({trailing} trailing bytes): {reason}."
                 ));
                 Ok(())
             }

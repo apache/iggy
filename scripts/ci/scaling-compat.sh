@@ -37,28 +37,6 @@ case "$partition" in
     ;;
 esac
 
-cache_key="$(
-  {
-    rustc -vV
-    printf '%s\n' "$partition"
-    cat "${BASH_SOURCE[0]}"
-  } | sha256sum | cut -d' ' -f1
-)"
-if [[ "$#" == 1 && "$1" == "--cache-key" ]]; then
-  echo "$cache_key"
-  exit 0
-fi
-
-cargo_options=(--locked)
-if [[ "${1:-}" == "--offline" ]]; then
-  cargo_options+=(--offline)
-  shift
-fi
-if [[ $# != 0 ]]; then
-  echo "Usage: $0 [--offline | --cache-key]" >&2
-  exit 2
-fi
-
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
 pending=()
 cleanup() {
@@ -85,7 +63,6 @@ trap 'exit 129' HUP
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_TERM_COLOR=never
 export IGGY_TEST_LOGS_DIR="$scratch/test_logs"
-history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 export IGGY_LOGGING_LEVEL=info
 unset RUST_LOG
 
@@ -169,6 +146,29 @@ settle_source_segments() {
     drop(client);\n    harness.restart_cluster().await.unwrap();\n    let client = harness.tcp_root_client().await.unwrap();' "$test_source"
 }
 
+cache_key="$(
+  {
+    rustc -vV
+    declare -p "${!revision_@}"
+    declare -f build_server build_tests build_historical settle_source_segments
+  } | sha256sum | cut -d' ' -f1
+)"
+if [[ "$#" == 1 && "$1" == "--cache-key" ]]; then
+  echo "$cache_key"
+  exit 0
+fi
+
+cargo_options=(--locked)
+if [[ "${1:-}" == "--offline" ]]; then
+  cargo_options+=(--offline)
+  shift
+fi
+if [[ $# != 0 ]]; then
+  echo "Usage: $0 [--offline | --cache-key]" >&2
+  exit 2
+fi
+
+history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 passed_cases=0
 refused_cases=0
 
