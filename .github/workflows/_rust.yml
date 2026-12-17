@@ -37,7 +37,7 @@ permissions:
 
 jobs:
   checks:
-    name: ${{ matrix.task }}
+    name: ${{ matrix.partition && format('{0} ({1})', matrix.task, matrix.partition) || matrix.task }}
     if: ${{ fromJSON(inputs.plan).checks[0] != null }}
     strategy:
       fail-fast: true
@@ -94,6 +94,8 @@ jobs:
         uses: ./.github/actions/rust/pre-merge
         with:
           task: ${{ matrix.task }}
+          partition: ${{ matrix.task == 'miri' && matrix.partition || '' }}
+          partitions: ${{ matrix.partitions }}
           component: ${{ matrix.component }}
           stack-base: ${{ inputs.stack-base }}
 
@@ -106,6 +108,8 @@ jobs:
       - name: Identify historical scaling builds
         if: matrix.task == 'test-scaling-compat'
         id: scaling
+        env:
+          SCALING_COMPAT_PARTITION: ${{ matrix.partition }}
         run: |
           key=$(./scripts/ci/scaling-compat.sh --cache-key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -124,13 +128,14 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           SCALING_COMPAT_CACHE: ${{ runner.temp }}/scaling-history
+          SCALING_COMPAT_PARTITION: ${{ matrix.partition }}
         run: ./scripts/ci/scaling-compat.sh
 
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.component }}-${{ matrix.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ matrix.component }}-${{ matrix.task }}${{ matrix.partition && format('-{0}', matrix.partition) || '' }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/**
           if-no-files-found: ignore
           retention-days: 7

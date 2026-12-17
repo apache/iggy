@@ -435,6 +435,8 @@ struct WorldState {
     crash: Option<(usize, Moment)>,
     calls: Vec<String>,
     next_pid: u32,
+    extra: Option<ProcessIdentity>,
+    hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,15 +569,39 @@ impl WorldState {
 
 #[async_trait]
 impl RestartExecutor for FakeExecutor {
+    async fn prepare_rehearsal(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        _generation: PlanGeneration,
+    ) -> Result<(), ExecutorError> {
+        let state = self.world.state();
+        if state.refuse.contains("before stop") && state.calls.iter().any(|call| call == "sample") {
+            return Err(ExecutorError::Uncertain("membership changed".into()));
+        }
+        drop(state);
+        Ok(())
+    }
+
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
-        Ok(self
-            .world
-            .state()
+        let state = self.world.state();
+        if state.hidden {
+            return Ok(Vec::new());
+        }
+        Ok(state
             .running
             .get(&slot)
             .copied()
             .into_iter()
+            .chain(state.extra.filter(|process| process.slot == slot))
             .collect())
+    }
+
+    async fn exited(
+        &mut self,
+        process: &ProcessIdentity,
+        _pending_stop: bool,
+    ) -> Result<bool, ExecutorError> {
+        Ok(self.world.state().running.get(&process.slot) != Some(process))
     }
 
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
@@ -1214,7 +1240,7 @@ async fn given_a_reboot_after_verification_when_resuming_should_verify_the_new_b
     controller.resume().unwrap();
     let plan = controller.journal().state().open_plan().unwrap().clone();
     controller
-        .settle(&plan, plan.outstanding().unwrap())
+        .settle(&plan, plan.outstanding().unwrap(), false)
         .await
         .unwrap();
     assert!(
@@ -1489,6 +1515,66 @@ mod local_execution {
         ));
     }
 
+    #[tokio::test]
+    async fn given_a_store_holder_when_backing_up_should_leave_the_entire_set_untouched() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let store = root.path().join("store");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&store).unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.slots.retain(|slot, _| *slot == NodeSlot(0));
+        plan.slots
+            .get_mut(&NodeSlot(0))
+            .unwrap()
+            .data_directory
+            .clone_from(&data);
+        plan.backup.root = root.path().join("backup");
+        plan.backup.rehearsal = root.path().join("rehearsal");
+        fs::create_dir(&plan.backup.rehearsal).unwrap();
+        plan.backup.object_stores = vec![store.clone()];
+        let mut executor = LocalRestartExecutor::new(local_settings(&data)).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&store)
+            .spawn()
+            .unwrap();
+        let result = executor.back_up(&plan, PlanGeneration(1)).await;
+        child.kill().unwrap();
+        let _status = child.wait().unwrap();
+        assert!(matches!(
+            result,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::VolumeHeld,
+                ..
+            })
+        ));
+        assert!(!plan.backup.root.join("g1/node-0").exists());
+        let held = store.join("segment");
+        fs::write(&held, b"segment").unwrap();
+        let mut reader = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(File::open(&held).unwrap())
+            .spawn()
+            .unwrap();
+        let held_result = executor.back_up(&plan, PlanGeneration(1)).await;
+        reader.kill().unwrap();
+        let _reader_status = reader.wait().unwrap();
+        assert!(matches!(
+            held_result,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::VolumeHeld,
+                ..
+            })
+        ));
+        let backup = executor.back_up(&plan, PlanGeneration(1)).await.unwrap();
+        assert_eq!(backup.object_stores.len(), 1);
+        assert_eq!(
+            fs::read(backup.object_stores[0].generation.join("segment")).unwrap(),
+            b"segment"
+        );
+    }
+
     fn rehearsal_settings(root: &Path) -> RestartSettings {
         let mut settings = local_settings(root);
         settings.launches[0].environment = BTreeMap::from([
@@ -1500,7 +1586,7 @@ mod local_execution {
     }
 
     #[tokio::test]
-    async fn given_different_build_paths_when_preparing_should_refuse_before_a_stop() {
+    async fn given_an_injected_data_path_when_preparing_should_override_both_configurations() {
         let root = TempDir::new().unwrap();
         let data = root.path().join("live");
         fs::create_dir(&data).unwrap();
@@ -1516,20 +1602,17 @@ mod local_execution {
         let target = root.path().join("target.toml");
         plan.source.configuration = Some(source.clone());
         plan.target.configuration = Some(target.clone());
-        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let executor = LocalRestartExecutor::new(settings).unwrap();
         for (first, second) in [("old", "live"), ("live", "old")] {
             fs::write(&source, format!("path='{first}'")).unwrap();
             fs::write(&target, format!("path='{second}'")).unwrap();
-            let error = executor
-                .prepare_rehearsal(&plan, PlanGeneration(1))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("data_directory"), "{error}");
+            executor
+                .prepare_workspace(&plan, PlanGeneration(1))
+                .unwrap();
         }
-        fs::write(root.path().join(".env"), "IGGY_PATH=live").unwrap();
+        fs::write(root.path().join(".env"), "IGGY_PATH=old").unwrap();
         executor
-            .prepare_rehearsal(&plan, PlanGeneration(1))
-            .await
+            .prepare_workspace(&plan, PlanGeneration(1))
             .unwrap();
     }
 
@@ -1549,8 +1632,8 @@ mod local_execution {
                     .environment
                     .insert("RUST_LOG".into(), level.into());
             }
-            let mut executor = LocalRestartExecutor::new(settings).unwrap();
-            let result = executor.prepare_rehearsal(&plan, PlanGeneration(1)).await;
+            let executor = LocalRestartExecutor::new(settings).unwrap();
+            let result = executor.prepare_workspace(&plan, PlanGeneration(1));
             if filter == Some("warn,server=debug") {
                 result.unwrap();
             } else {
@@ -1572,8 +1655,7 @@ mod local_execution {
         let mut executor = LocalRestartExecutor::new(rehearsal_settings(root.path())).unwrap();
         assert!(
             executor
-                .prepare_rehearsal(&plan, PlanGeneration(1))
-                .await
+                .prepare_workspace(&plan, PlanGeneration(1))
                 .is_err()
         );
         assert!(
@@ -1584,8 +1666,8 @@ mod local_execution {
         );
         assert_eq!(fs::read(original).unwrap(), b"unrelated");
         let generation = PlanGeneration(2);
-        executor.prepare_rehearsal(&plan, generation).await.unwrap();
-        executor.prepare_rehearsal(&plan, generation).await.unwrap();
+        executor.prepare_workspace(&plan, generation).unwrap();
+        executor.prepare_workspace(&plan, generation).unwrap();
         plan.target.digest = Digest::of(b"other build");
         assert!(executor.clear_clones(&plan, generation).await.is_err());
     }
@@ -1690,4 +1772,169 @@ mod local_execution {
         let pid = fs::read_to_string(root.path().join("pid")).unwrap();
         assert!(!Path::new("/proc").join(pid.trim()).exists());
     }
+}
+
+#[tokio::test]
+async fn given_a_pending_stop_when_cancelling_should_wait_for_proof_and_never_resignal() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(world.state().refuse.insert("stop 0".into()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    drop(controller);
+    assert!(world.state().refuse.remove("stop 0"));
+    world.state().calls.clear();
+    let original = world.state().running[&NodeSlot(0)];
+    let replacement = world.state().spawn(NodeSlot(0), source().digest);
+    for (running, hidden, extra) in [
+        (original, false, None),
+        (original, true, None),
+        (original, false, Some(replacement)),
+        (replacement, false, None),
+        (original, false, None),
+    ] {
+        {
+            let mut state = world.state();
+            let _old = state.running.insert(NodeSlot(0), running);
+            state.hidden = hidden;
+            state.extra = extra;
+        }
+        let mut reopened = controller_over(&world, directory.path());
+        assert_eq!(reopened.cancel().unwrap(), generation);
+        assert!(matches!(
+            reopened.run().await.unwrap(),
+            RunOutcome::Halted(_)
+        ));
+        assert!(matches!(
+            reopened
+                .journal()
+                .state()
+                .open_plan()
+                .unwrap()
+                .outstanding()
+                .unwrap()
+                .effect,
+            IntendedEffect::StopProcess
+        ));
+        assert_eq!(world.state().calls, Vec::<String>::new());
+    }
+    let _exited = world.state().running.remove(&NodeSlot(0));
+    let mut reopened = controller_over(&world, directory.path());
+    assert_eq!(reopened.cancel().unwrap(), generation);
+    assert_eq!(
+        reopened.run().await.unwrap(),
+        RunOutcome::Cancelled(generation)
+    );
+    let state = world.state();
+    assert_eq!(state.running_builds(), all_slots(source().digest));
+    assert_ne!(state.running[&NodeSlot(0)], original);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("start "))
+            .count(),
+        1
+    );
+    assert!(!state.calls.iter().any(|call| call.starts_with("stop ")));
+    assert_eq!(state.calls.last().unwrap(), "verify");
+}
+
+#[tokio::test]
+async fn given_two_occupants_when_stopping_should_refuse_before_signalling() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    let extra = world.state().spawn(NodeSlot(0), source().digest);
+    world.state().extra = Some(extra);
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    assert!(
+        !world
+            .state()
+            .calls
+            .iter()
+            .any(|call| call.starts_with("stop "))
+    );
+}
+
+#[tokio::test]
+async fn given_a_failed_first_stop_check_when_cancelling_should_leave_every_replica_running() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    let original = world.state().running.clone();
+    assert!(world.state().refuse.insert("before stop".into()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    drop(controller);
+    let mut resumed = controller_over(&world, directory.path());
+    assert_eq!(resumed.cancel().unwrap(), generation);
+    assert_eq!(
+        resumed.run().await.unwrap(),
+        RunOutcome::Cancelled(generation)
+    );
+    let state = world.state();
+    assert_eq!(state.running, original);
+    assert!(!state.calls.iter().any(|call| call.starts_with("stop ")));
+    drop(state);
+}
+
+#[tokio::test]
+async fn given_a_pending_first_stop_when_checks_fail_on_resume_should_keep_the_intent() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(world.state().refuse.insert("stop 0".into()));
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    drop(controller);
+    assert!(world.state().refuse.remove("stop 0"));
+    assert!(world.state().refuse.insert("before stop".into()));
+    let mut resumed = controller_over(&world, directory.path());
+    resumed.resume().unwrap();
+    assert!(matches!(
+        resumed.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    let outstanding = resumed.journal().state().open_plan().unwrap().outstanding();
+    assert!(matches!(
+        outstanding.map(|intent| intent.effect),
+        Some(IntendedEffect::StopProcess)
+    ));
+    let _cancel = resumed.cancel().unwrap();
+    assert!(matches!(
+        resumed.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    assert_eq!(
+        world
+            .state()
+            .calls
+            .iter()
+            .filter(|call| *call == "stop 0")
+            .count(),
+        1
+    );
 }

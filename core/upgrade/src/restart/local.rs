@@ -16,6 +16,11 @@
 // under the License.
 
 mod canaries;
+mod observation;
+mod swap;
+
+pub(super) use self::swap::stage_swap;
+use self::swap::{Capacity, check_quiescent, swap_paths, validate_swaps};
 
 use self::canaries::Observations;
 use super::{
@@ -23,11 +28,8 @@ use super::{
     Ledger, LedgerEntry, PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartError,
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
-use crate::assessment::{
-    DeploymentObservation, GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole,
-    VolumeCapacity,
-};
-use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use crate::assessment::{DeploymentObservation, VolumeCapacity};
+use crate::cluster_control::{ClusterEndpoint, Credentials};
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{IntendedEffect, PlanState};
 use crate::selection::{
@@ -252,6 +254,11 @@ impl LocalRestartExecutor {
                     pid: foreign.pid.0,
                 });
             }
+            if occupants.len() > 1 {
+                return Err(RestartError::InvalidPlan(
+                    "multiple processes occupy a restart volume",
+                ));
+            }
             let planned = PlannedSlot {
                 root: read_root_identity(&launch.data_directory)?,
                 process: occupants.first().copied(),
@@ -391,86 +398,25 @@ impl LocalRestartExecutor {
         backup: &BackupSettings,
     ) -> Result<DeploymentObservation, RestartError> {
         self.check_rehearsal(source, target, backup)?;
-        let mut observed = Vec::with_capacity(slots.len());
         let mut bytes = 0_u64;
-        for (slot, planned) in slots {
-            bytes = bytes.saturating_add(staging::backup_bytes(&planned.data_directory)?);
-            let endpoint = self
-                .settings
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.slot == *slot)
-                .and_then(|endpoint| endpoint.http.clone());
-            let answering = match (planned.process, endpoint) {
-                (Some(process), Some(endpoint)) => self
-                    .process_id(&endpoint)
-                    .await
-                    .is_ok_and(|pid| pid == process.pid.0),
-                (Some(_) | None, _) => false,
-            };
-            observed.push(SlotObservation {
-                slot: *slot,
-                disk: planned.root.disk,
-                release: Some(source.identity.key.clone()),
-                executable: planned
-                    .process
-                    .map_or(source.digest, |process| process.executable),
-                configuration: planned.source_configuration,
-                role: SlotRole::Voter,
-                rack: None,
-                health: if answering {
-                    SlotHealth::Ready
-                } else {
-                    SlotHealth::Unreachable
-                },
-            });
+        for planned in slots.values() {
+            bytes = bytes
+                .checked_add(staging::backup_bytes(&planned.data_directory)?)
+                .ok_or_else(swap::overflow)?;
         }
         for store in &backup.object_stores {
-            bytes = bytes.saturating_add(staging::backup_bytes(store)?);
+            bytes = bytes
+                .checked_add(staging::backup_bytes(store)?)
+                .ok_or_else(swap::overflow)?;
         }
         let mut volumes = backup_capacity(backup, bytes, slots.len())?;
         for volume in &mut volumes {
             volume.slots.extend(slots.keys().copied());
         }
         check_paths(slots, backup)?;
-        let members = SdkClusterControl::new(
-            self.settings.endpoints.clone(),
-            self.settings.credentials.clone(),
-            self.settings.call_timeout,
-        )?
-        .members()
-        .await?;
-        let revision = GroupRevision {
-            created_revision: 0,
-            configuration_epoch: members.configuration_epoch,
-        };
-        Ok(DeploymentObservation {
-            lifetime,
-            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, revision)]),
-            groups: vec![GroupEvidence {
-                revision,
-                namespace: crate::rolling::METADATA_NAMESPACE,
-                voters: observed
-                    .iter()
-                    .filter(|slot| slot.role == SlotRole::Voter)
-                    .map(|slot| slot.slot)
-                    .collect(),
-                eligible: observed
-                    .iter()
-                    .filter(|slot| slot.role == SlotRole::Voter && slot.health == SlotHealth::Ready)
-                    .map(|slot| slot.slot)
-                    .collect(),
-                busy: None,
-            }],
-            slots: observed,
-            pending_operations: members
-                .active_operation
-                .map(|operation| operation.to_string())
-                .into_iter()
-                .collect(),
-            volumes,
-            recovery_point: None,
-        })
+        let mut observation = self.observe_cluster(lifetime, slots, source).await?;
+        observation.volumes = volumes;
+        Ok(observation)
     }
 
     fn restore_occupant(
@@ -501,6 +447,16 @@ impl LocalRestartExecutor {
             ));
         }
         Ok(occupants.first().copied())
+    }
+
+    pub(in crate::restart) fn prepare_workspace(
+        &self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+    ) -> Result<(), ExecutorError> {
+        self.check_rehearsal(&plan.source, &plan.target, &plan.backup)?;
+        let root = rehearsal_root(plan, generation);
+        reserve_rehearsal(&root, plan)
     }
 
     fn check_rehearsal(
@@ -626,7 +582,11 @@ impl LocalRestartExecutor {
         let templates = clone_launches(&self.settings.launches, build, root)?;
         let source = backup.clone();
         let directory = root.to_path_buf();
-        let reserve = plan.backup.reserve;
+        let reserve = plan
+            .backup
+            .reserve
+            .checked_add(swap::growth(plan)?)
+            .ok_or_else(swap::overflow)?;
         tokio::task::spawn_blocking(move || {
             prepare_clones(&templates, &source, &directory, reserve)
         })
@@ -935,9 +895,25 @@ impl RestartExecutor for LocalRestartExecutor {
         plan: &CoordinatedPlan,
         generation: PlanGeneration,
     ) -> Result<(), ExecutorError> {
-        self.check_rehearsal(&plan.source, &plan.target, &plan.backup)?;
-        let root = rehearsal_root(plan, generation);
-        reserve_rehearsal(&root, plan)?;
+        self.prepare_workspace(plan, generation)?;
+        let accepted = &plan
+            .assessment
+            .as_ref()
+            .ok_or_else(|| unavailable("no restart assessment".into()))?
+            .observation;
+        let current = self
+            .observe_cluster(accepted.lifetime, &plan.slots, &plan.source)
+            .await
+            .map_err(|error| unavailable(error.to_string()))?;
+        if current.slots != accepted.slots
+            || current.groups != accepted.groups
+            || current.committed_groups != accepted.committed_groups
+            || !current.pending_operations.is_empty()
+        {
+            return Err(unavailable(
+                "membership, placement or readiness changed since assessment".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -972,8 +948,45 @@ impl RestartExecutor for LocalRestartExecutor {
         &mut self,
         slot: NodeSlot,
         build: &PinnedBuild,
+        selected: Option<&Selection>,
     ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
-        Ok(self.supervisor_for(build)?.occupants(slot)?)
+        let supervisor = self.supervisor_for(build)?;
+        let occupants = supervisor.occupants(slot)?;
+        if let (Some(selection), [process]) = (selected, occupants.as_slice()) {
+            selection
+                .check_launch(
+                    slot,
+                    build.digest,
+                    supervisor.configuration_digest(slot)?,
+                    &mut FileSelectors,
+                )
+                .map_err(|error| refused(ExecutorRefusal::StartFailed, error.to_string()))?;
+            let launch = supervisor.launch(slot)?;
+            if selection.slots[&slot].data_directory != launch.data_directory
+                || process.configuration != selection.slots[&slot].configuration
+                || process.executable != build.digest
+            {
+                return Err(refused(
+                    ExecutorRefusal::IdentityMismatch,
+                    format!("the occupant of {slot} differs from the selected launch"),
+                ));
+            }
+            crate::supervisor::verify_inherited_lease(launch, process)?;
+            let log =
+                fs::metadata(&launch.log_file).map_err(|error| unavailable(error.to_string()))?;
+            let stdout = fs::metadata(format!("/proc/{}/fd/1", process.pid.0))
+                .map_err(|error| unavailable(error.to_string()))?;
+            if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino())
+                || logged_wire(&launch.log_file) != Some(build.identity.key.wire.0)
+                || supervisor.probe(process)? != ProcessState::Running
+            {
+                return Err(refused(
+                    ExecutorRefusal::IdentityMismatch,
+                    format!("cannot verify boot log and process lifetime for {slot}"),
+                ));
+            }
+        }
+        Ok(occupants)
     }
 
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
@@ -982,8 +995,24 @@ impl RestartExecutor for LocalRestartExecutor {
             .await
     }
 
-    async fn exited(&mut self, process: &ProcessIdentity) -> Result<bool, ExecutorError> {
-        Ok(self.control.probe(process)? == ProcessState::Exited)
+    async fn exited(
+        &mut self,
+        process: &ProcessIdentity,
+        pending_stop: bool,
+    ) -> Result<bool, ExecutorError> {
+        let deadline = Instant::now() + self.settings.grace;
+        while self.control.probe(process)? == ProcessState::Running {
+            if !pending_stop || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(
+                self.settings
+                    .poll_interval
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        }
+        Ok(true)
     }
 
     async fn sample(&mut self, canaries: &[Canary]) -> Result<Ledger, ExecutorError> {
@@ -1013,14 +1042,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 format!("cannot create {}: {error}", root.display()),
             )
         })?;
-        for slot in plan.slots.keys() {
-            if !self.control.volume_holders(*slot)?.is_empty() {
-                return Err(refused(
-                    ExecutorRefusal::VolumeHeld,
-                    format!("{slot} is still in use, a backup needs every slot stopped"),
-                ));
-            }
-        }
+        check_quiescent(plan, None)?;
         let mut slots = BTreeMap::new();
         let mut object_stores = Vec::with_capacity(plan.backup.object_stores.len());
         let reserve = plan.backup.reserve;
@@ -1047,7 +1069,19 @@ impl RestartExecutor for LocalRestartExecutor {
                         )
                     }),
             );
-        let copies = run_file_jobs(jobs.collect(), move |(slot, source, target)| {
+        let jobs: Vec<_> = jobs.collect();
+        let mut capacity = Capacity::default();
+        for (_, source, target) in &jobs {
+            capacity.include(&root, staging::remaining_bytes(source, target)?, reserve)?;
+        }
+        let clones = jobs.iter().try_fold(0_u64, |total, (_, source, _)| {
+            total
+                .checked_add(staging::tree_bytes(source)?)
+                .ok_or_else(swap::overflow)
+        })?;
+        capacity.include(&plan.backup.rehearsal, clones, reserve)?;
+        capacity.include(&plan.backup.rehearsal, swap::growth(plan)?, reserve)?;
+        let copies = run_file_jobs(jobs, move |(slot, source, target)| {
             Ok((slot, back_up_tree(&source, &target, reserve)?))
         })
         .await?;
@@ -1058,6 +1092,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 object_stores.push(copy);
             }
         }
+        check_quiescent(plan, None)?;
         let point = recovery_point(&slots, &object_stores);
         tracing::info!(
             generation = generation.0,
@@ -1229,17 +1264,9 @@ impl RestartExecutor for LocalRestartExecutor {
                 "disable automatic restarts before restoring a backup".into(),
             ));
         }
-        let check_stopped = |slot| {
-            let holders = self.control.volume_holders(slot)?;
-            if holders.is_empty() {
-                Ok(())
-            } else {
-                Err(refused(
-                    ExecutorRefusal::VolumeHeld,
-                    format!("{slot} is in use by {holders:?} during restore"),
-                ))
-            }
-        };
+        let check_stopped = || check_quiescent(plan, Some(generation));
+        check_stopped()?;
+        swap::check_remaining(&recovery.backup, generation, plan.backup.reserve)?;
         let mut superseded = BTreeMap::new();
         let mut object_stores = Vec::with_capacity(recovery.backup.object_stores.len());
         let reserve = plan.backup.reserve;
@@ -1268,12 +1295,14 @@ impl RestartExecutor for LocalRestartExecutor {
             ))
         })
         .await?;
+        for (_, swap) in &swaps {
+            swap.verify()?;
+        }
         for (slot, swap) in swaps {
+            let kept = swap.install(check_stopped)?;
             if let Some(slot) = slot {
-                let kept = swap.install(|| check_stopped(slot))?;
                 let _previous = superseded.insert(slot, kept);
             } else {
-                let kept = swap.install(|| self.control.slots().try_for_each(check_stopped))?;
                 object_stores.push(kept);
             }
         }
@@ -1402,7 +1431,9 @@ fn prepare_clones(
         .slots
         .values()
         .chain(&backup.object_stores)
-        .fold(reserve, |total, copy| total.saturating_add(copy.bytes));
+        .try_fold(reserve, |total, copy| {
+            total.checked_add(copy.bytes).ok_or_else(swap::overflow)
+        })?;
     let available = fs2::available_space(root)
         .map_err(|source| refused(ExecutorRefusal::Unavailable, source.to_string()))?;
     if required > available {
@@ -1532,6 +1563,10 @@ const fn unavailable(detail: String) -> ExecutorError {
 }
 
 fn resolve_environment(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
+    let _path = launch
+        .environment
+        .entry(DATA_PATH_VARIABLE.into())
+        .or_insert_with(|| launch.data_directory.display().to_string());
     launch.environment.extend(launch.file_environment()?);
     let _previous = launch
         .environment
@@ -1600,6 +1635,36 @@ fn launch_config(launch: &SlotLaunch) -> Result<toml::Table, ExecutorError> {
         .map_err(|_| unavailable(format!("invalid server configuration for {}", launch.slot)))
 }
 
+fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), ExecutorError> {
+    for (transport, variable) in [
+        ("http", "IGGY_HTTP_TLS_ENABLED"),
+        ("tcp", "IGGY_TCP_TLS_ENABLED"),
+    ] {
+        let tls = launch.environment.get(variable).map_or_else(
+            || {
+                config
+                    .get(transport)
+                    .and_then(|section| section.get("tls"))
+                    .and_then(|tls| tls.get("enabled"))
+                    .is_some_and(|value| value.as_bool() != Some(false))
+            },
+            |value| !value.eq_ignore_ascii_case("false"),
+        );
+        if tls {
+            return Err(unavailable(format!(
+                "cannot verify {} over {} during rehearsal",
+                launch.slot,
+                if transport == "http" {
+                    "HTTPS"
+                } else {
+                    "TCP with TLS"
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn rehearsal_roster(
     launch: &SlotLaunch,
     mut slots: BTreeSet<NodeSlot>,
@@ -1617,22 +1682,7 @@ fn rehearsal_roster(
             )));
         }
     }
-    let https = launch.environment.get("IGGY_HTTP_TLS_ENABLED").map_or_else(
-        || {
-            config
-                .get("http")
-                .and_then(|http| http.get("tls"))
-                .and_then(|tls| tls.get("enabled"))
-                .is_some_and(|value| value.as_bool() != Some(false))
-        },
-        |value| !value.eq_ignore_ascii_case("false"),
-    );
-    if https {
-        return Err(unavailable(format!(
-            "cannot verify {} over HTTPS during rehearsal",
-            launch.slot
-        )));
-    }
+    check_transports(launch, &config)?;
     if config
         .get("geo")
         .and_then(|geo| geo.get("peers"))
@@ -1712,6 +1762,7 @@ fn isolate_nodes(launch: &mut SlotLaunch, ports: &Ports) -> Result<(), ExecutorE
         "IGGY_HTTP_ADDRESS".into(),
         format!("127.0.0.1:{}", own.http),
     );
+    let _telemetry = env.insert("IGGY_TELEMETRY_ENABLED".into(), "false".into());
     let _quic = env.insert("IGGY_QUIC_ENABLED".into(), "false".into());
     let _ws = env.insert("IGGY_WEBSOCKET_ENABLED".into(), "false".into());
     for (index, node) in roster.into_iter().enumerate() {
@@ -1943,195 +1994,6 @@ fn back_up_tree(
         manifest: staged.digest,
         bytes: staged.manifest.bytes,
     })
-}
-
-fn validate_swaps(backup: &BackupRecord, reserve: u64) -> Result<(), RestartError> {
-    let mut required = BTreeMap::<u64, u64>::new();
-    for copy in backup.slots.values().chain(&backup.object_stores) {
-        let (manifest, digest) = staging::verify_generation(&copy.generation)?;
-        if digest != copy.manifest {
-            return Err(
-                StagingError::StaleManifest(staging::manifest_path(&copy.generation)).into(),
-            );
-        }
-        if copy.source.is_symlink() {
-            return Err(RestartError::InvalidPlan(
-                "a restore target cannot end in a symbolic link",
-            ));
-        }
-        let resolved = fs::canonicalize(&copy.source).map_err(|source| RestartError::Io {
-            path: copy.source.clone(),
-            source,
-        })?;
-        if manifest.source.path != resolved {
-            return Err(RestartError::RestorePathChanged {
-                recorded: manifest.source.path,
-                resolved,
-            });
-        }
-        let parent = copy.source.parent().ok_or(RestartError::InvalidPlan(
-            "the restore cannot swap a filesystem root",
-        ))?;
-        let io_error = |source| RestartError::Io {
-            path: copy.source.clone(),
-            source,
-        };
-        let device = fs::metadata(parent).map_err(io_error)?.dev();
-        if fs::metadata(&copy.source).map_err(io_error)?.dev() != device {
-            return Err(RestartError::InvalidPlan(
-                "the restore cannot swap a mount point",
-            ));
-        }
-        let bytes = required.entry(device).or_insert(reserve);
-        *bytes = bytes.saturating_add(staging::backup_bytes(&copy.generation)?);
-        if *bytes > fs2::available_space(parent).map_err(io_error)? {
-            return Err(RestartError::InvalidPlan(
-                "insufficient free space on the restore volume",
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(super) struct StagedSwap {
-    target: PathBuf,
-    kept: PathBuf,
-    staged: PathBuf,
-    installed: bool,
-}
-
-fn swap_paths(target: &Path, generation: PlanGeneration) -> (PathBuf, PathBuf) {
-    let name = target
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let parent = target.parent().unwrap_or_else(|| Path::new("/"));
-    let staged = parent.join(format!("{name}.restore-g{}", generation.0));
-    let kept = parent.join(format!("{name}.superseded-g{}", generation.0));
-    (staged, kept)
-}
-
-pub(super) fn stage_swap(
-    copy: &Path,
-    manifest: Digest,
-    target: &Path,
-    generation: PlanGeneration,
-    reserve: u64,
-) -> Result<StagedSwap, ExecutorError> {
-    let backup_manifest = recorded_manifest(copy, manifest)?;
-    let (staged, kept) = swap_paths(target, generation);
-    let parent = target.parent().unwrap_or_else(|| Path::new("/"));
-    check_swap_links(target, &staged, &kept)?;
-    if kept.exists() && staging::verify_tree(target, &backup_manifest).is_ok() {
-        return Ok(StagedSwap {
-            target: target.to_owned(),
-            staged,
-            kept,
-            installed: true,
-        });
-    }
-    if target.exists() {
-        let mounted = fs::metadata(target)
-            .and_then(|own| fs::metadata(parent).map(|above| own.dev() != above.dev()))
-            .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
-        if mounted {
-            return Err(refused(
-                ExecutorRefusal::Unavailable,
-                format!(
-                    "{} is a mount point, a restore cannot swap it",
-                    target.display()
-                ),
-            ));
-        }
-    }
-    let prepared = staging::stage(
-        &StagingRequest {
-            source: copy.to_path_buf(),
-            generation: staged.clone(),
-            reserve,
-            quota: None,
-        },
-        |_| ControlFlow::Continue(()),
-    )?;
-    if prepared.manifest.entries != backup_manifest.entries
-        || prepared.manifest.source.mode != backup_manifest.source.mode
-        || prepared.manifest.source.owner != backup_manifest.source.owner
-        || prepared.manifest.bytes != backup_manifest.bytes
-    {
-        return Err(StagingError::SourceChanged(copy.to_owned()).into());
-    }
-    staging::verify_tree(&staged, &backup_manifest)?;
-    Ok(StagedSwap {
-        target: target.to_owned(),
-        staged,
-        kept,
-        installed: false,
-    })
-}
-
-fn check_swap_links(target: &Path, staged: &Path, kept: &Path) -> Result<(), ExecutorError> {
-    for path in [target, staged, kept] {
-        if path.is_symlink() {
-            return Err(unavailable(format!(
-                "cannot swap symbolic link {}",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-impl StagedSwap {
-    pub(super) fn install(
-        self,
-        check_stopped: impl FnOnce() -> Result<(), ExecutorError>,
-    ) -> Result<PathBuf, ExecutorError> {
-        let Self {
-            target,
-            staged,
-            kept,
-            installed,
-        } = self;
-        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
-        let rename = |from: &Path, to: &Path| {
-            fs::rename(from, to).map_err(|error| {
-                refused(
-                    ExecutorRefusal::Unavailable,
-                    format!(
-                        "cannot rename {} to {}: {error}",
-                        from.display(),
-                        to.display()
-                    ),
-                )
-            })
-        };
-        check_stopped()?;
-        check_swap_links(&target, &staged, &kept)?;
-        if !installed {
-            if target.exists() && !kept.exists() {
-                rename(&target, &kept)?;
-            }
-            rename(&staged, &target)?;
-        }
-        finish_swap(parent, &staged)?;
-        Ok(kept)
-    }
-}
-
-fn finish_swap(parent: &Path, staged: &Path) -> Result<(), ExecutorError> {
-    let staged_manifest = staging::manifest_path(staged);
-    match fs::remove_file(&staged_manifest) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            return Err(refused(
-                ExecutorRefusal::Unavailable,
-                format!("cannot remove {}: {error}", staged_manifest.display()),
-            ));
-        }
-        Ok(()) | Err(_) => {}
-    }
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
-    Ok(())
 }
 
 async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, ExecutorError> {
@@ -2492,5 +2354,86 @@ mod backup_tests {
         assert!(prepare().is_err());
         assert_eq!(fs::read(data.join("wal")).unwrap(), b"before");
         assert!(!swap.kept.exists());
+    }
+
+    #[test]
+    fn given_a_recreated_target_when_installing_should_preserve_both_directories() {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("data");
+        let backup = root.path().join("backup");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("wal"), b"cutoff").unwrap();
+        let copy = back_up_tree(&target, &backup, 0).unwrap();
+        fs::write(target.join("wal"), b"later").unwrap();
+        let prepare = || stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0);
+        let swap = prepare().unwrap();
+        let kept = swap.kept.clone();
+        let staged = swap.staged.clone();
+        fs::rename(&target, &kept).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(swap.install(|| Ok(())).is_err());
+        assert!(prepare().is_err());
+        assert_eq!(fs::read(kept.join("wal")).unwrap(), b"later");
+        assert_eq!(fs::read(staged.join("wal")).unwrap(), b"cutoff");
+        assert!(!target.join("wal").exists());
+        fs::write(target.join("unexpected"), b"foreign").unwrap();
+        assert!(prepare().is_err());
+        fs::remove_dir_all(&target).unwrap();
+        for _ in 0..2 {
+            assert_eq!(prepare().unwrap().install(|| Ok(())).unwrap(), kept);
+        }
+        assert_eq!(fs::read(target.join("wal")).unwrap(), b"cutoff");
+    }
+
+    #[test]
+    fn given_staged_corruption_when_installing_should_keep_the_original() {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("data");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("wal"), b"cutoff").unwrap();
+        let backup = root.path().join("backup");
+        let copy = back_up_tree(&target, &backup, 0).unwrap();
+        fs::write(target.join("wal"), b"later").unwrap();
+        let swap = stage_swap(&backup, copy.manifest, &target, PlanGeneration(1), 0).unwrap();
+        fs::write(swap.staged.join("wal"), b"change").unwrap();
+        assert!(swap.install(|| Ok(())).is_err());
+        assert_eq!(fs::read(target.join("wal")).unwrap(), b"later");
+    }
+
+    #[test]
+    fn given_conflicting_settings_when_rehearsing_should_honor_the_child_environment() {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join("config.toml");
+        fs::write(
+            &config,
+            "[[cluster.nodes]]\nname='file'\nreplica_id=0\n[tcp.tls]\nenabled=true",
+        )
+        .unwrap();
+        fs::write(root.path().join(".env"), "IGGY_PATH=wrong\nIGGY_TCP_TLS_ENABLED=false\nIGGY_TCP_TLS_ENABLED=true\nIGGY_TELEMETRY_ENABLED=true\n").unwrap();
+        let mut launch = SlotLaunch {
+            slot: NodeSlot(0),
+            executable: root.path().join("server"),
+            data_directory: root.path().to_owned(),
+            working_directory: root.path().to_owned(),
+            log_file: root.path().join("log"),
+            environment: BTreeMap::new(),
+            configuration: Some(config),
+            arguments: Vec::new(),
+        };
+        let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
+        let mut clone = launch.clone();
+        resolve_environment(&mut clone).unwrap();
+        assert_eq!(clone.environment["IGGY_TCP_TLS_ENABLED"], "false");
+        assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "true");
+        isolate_nodes(&mut clone, &ports).unwrap();
+        assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "false");
+        assert!(launch.environment.is_empty());
+        let _explicit = launch
+            .environment
+            .insert("IGGY_TCP_TLS_ENABLED".to_owned(), "true".to_owned());
+        resolve_environment(&mut launch).unwrap();
+        assert!(isolate_nodes(&mut launch, &ports).is_err());
+        let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
+        assert!(isolate_nodes(&mut launch, &ports).is_err());
     }
 }

@@ -686,7 +686,7 @@ Admission requires `manage_servers` before checking the cluster configuration an
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 
-A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release. Every grant expires within 7 days of its admission, so a full history has room again once its oldest unbound grant expires.
+A bound admission keeps the slot and replica endpoint until evacuation or replacement releases that disk. A delegated object namespace can still reserve a slot after removal. Wait for the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) and use a fresh admission for a new disk.
 
 #### Migration status and requests
 
@@ -748,5 +748,14 @@ reply: [kind:1][result]
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
 A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
+
+The Ed25519 signature for OpenImport covers the ASCII domain `apache.iggy migration opening v1` without a terminator. Append the following fields in order. Encode each integer as unsigned and little-endian.
+
+```text
+[migration_id:16][generation:8][source_cluster:16][target_cluster:16][manifest:32]
+[operation_id:8][target_root:32][evidence:32]
+```
+
+Use the distinct, nonzero cluster UIDs from GetClusterIdentity (19). The operation ID belongs to the destination import. Here `evidence` is the verified decision digest of the source grant. The OpenImport action still carries only the operation ID, evidence and signature.
 
 This server returns `FeatureUnavailable` (5) for migration requests.

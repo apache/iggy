@@ -272,6 +272,8 @@ pub struct MigrationOpening {
     pub generation: u64,
     /// Lifetime of the exporting cluster.
     pub source_cluster: ClusterUid,
+    /// Lifetime of the importing cluster.
+    pub target_cluster: ClusterUid,
     /// Digest supplied when the import began.
     pub manifest: MigrationDigest,
     /// Destination operation that installed the catalog.
@@ -301,6 +303,9 @@ impl MigrationOpening {
     /// # Errors
     /// Returns `InvalidConfiguration` for an unusable seed.
     pub fn sign(&self, seed: &[u8; 32]) -> Result<MigrationSignature, IggyError> {
+        if !self.distinct_clusters() {
+            return Err(IggyError::InvalidConfiguration);
+        }
         let signature = Self::key(seed)?.sign(&self.statement());
         signature
             .as_ref()
@@ -312,7 +317,8 @@ impl MigrationOpening {
     /// Verify the supervisor's authorization against the key stored at import creation.
     #[must_use]
     pub fn verify(&self, key: MigrationDigest, signature: MigrationSignature) -> bool {
-        !key.is_zero()
+        self.distinct_clusters()
+            && !key.is_zero()
             && UnparsedPublicKey::new(&ED25519, key.as_bytes())
                 .verify(&self.statement(), &signature.0)
                 .is_ok()
@@ -325,12 +331,19 @@ impl MigrationOpening {
         Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| IggyError::InvalidConfiguration)
     }
 
+    fn distinct_clusters(&self) -> bool {
+        u128::from(self.source_cluster) != 0
+            && u128::from(self.target_cluster) != 0
+            && self.source_cluster != self.target_cluster
+    }
+
     fn statement(&self) -> Vec<u8> {
         [
             b"apache.iggy migration opening v1".as_slice(),
             &u128::from(self.migration_id).to_le_bytes(),
             &self.generation.to_le_bytes(),
             &u128::from(self.source_cluster).to_le_bytes(),
+            &u128::from(self.target_cluster).to_le_bytes(),
             self.manifest.as_bytes(),
             &self.operation_id.to_le_bytes(),
             self.target_root.as_bytes(),
@@ -813,6 +826,7 @@ mod tests {
             migration_id: MigrationId::try_from(9).expect("migration"),
             generation: 1,
             source_cluster: 7u128.into(),
+            target_cluster: 8u128.into(),
             manifest: [5; 32].into(),
             operation_id: 3,
             target_root: [4; 32].into(),
@@ -828,8 +842,41 @@ mod tests {
         let json = serde_json::to_string(&request).expect("serialize");
         let decoded: OpenImport = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, request);
+        assert_eq!(
+            hex::encode(statement.statement()),
+            "6170616368652e69676779206d6967726174696f6e206f70656e696e6720763109000000000000000000000000000000010000000000000007000000000000000000000000000000080000000000000000000000000000000505050505050505050505050505050505050505050505050505050505050505030000000000000004040404040404040404040404040404040404040404040404040404040404040202020202020202020202020202020202020202020202020202020202020202"
+        );
         assert!(statement.verify(key, decoded.signature));
+        assert!(!statement.verify(
+            MigrationOpening::verification_key(&[7; 32]).unwrap(),
+            decoded.signature
+        ));
+        assert!(!statement.verify(key, [0; 64].into()));
+        for target in [0u128, 7] {
+            let invalid = MigrationOpening {
+                target_cluster: target.into(),
+                ..statement
+            };
+            assert!(invalid.sign(&seed).is_err());
+            assert!(!invalid.verify(key, decoded.signature));
+        }
         for other in [
+            MigrationOpening {
+                target_cluster: 12u128.into(),
+                ..statement
+            },
+            MigrationOpening {
+                manifest: [6; 32].into(),
+                ..statement
+            },
+            MigrationOpening {
+                target_root: [6; 32].into(),
+                ..statement
+            },
+            MigrationOpening {
+                evidence: [6; 32].into(),
+                ..statement
+            },
             MigrationOpening {
                 migration_id: MigrationId::try_from(10).expect("migration"),
                 ..statement
