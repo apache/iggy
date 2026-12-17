@@ -76,10 +76,8 @@ export class Client extends CommandAPI {
   destroy(): Promise<void> {
     if (this.destroying) return this.destroyPromise;
     this.destroying = true;
-    try { this.events.destroy(); }
-    catch (error) { this.rejectDestroy(error); }
     // Wait for both clients even when one fails, so that `end` never precedes a socket closure.
-    void Promise.allSettled([this.events.ended, this.destroyProvidedClient()]).then((results) => {
+    void Promise.allSettled([this.destroyEvents(), this.destroyProvidedClient()]).then((results) => {
       const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
       this.finishDestroy(failed ? () => this.rejectDestroy(failed.reason) : this.resolveDestroy);
     });
@@ -102,11 +100,22 @@ export class Client extends CommandAPI {
     return [this.events, event === 'error' ? 'connectionError' : event];
   }
 
+  private async destroyEvents(): Promise<void> {
+    try {
+      this.events.destroy();
+    } finally {
+      await this.events.ended;
+    }
+  }
+
   private async destroyProvidedClient(): Promise<void> {
     const client = await this.clientProvider();
     if (client === this.events) return;
-    await client.destroy();
-    if (client instanceof CommandResponseStream) await client.ended;
+    try {
+      await client.destroy();
+    } finally {
+      if (client instanceof CommandResponseStream) await client.ended;
+    }
   }
 
   private bindListener<E extends keyof ClientEventMap>(listener: (this: this, ...args: ClientEventMap[E]) => void) {

@@ -255,6 +255,55 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('rejects destruction only after both clients have closed when a raw reset listener throws', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const raw = await client.clientProvider();
+    const failure = new Error('reset listener failed');
+    const order: string[] = [];
+    try {
+      await client.system.ping();
+      const socket = raw.getReadStream() as Socket;
+      socket.once('close', () => order.push('close'));
+      client.on('end', () => order.push('public end'));
+      raw.once('sessionReset', () => { throw failure; });
+      await assert.rejects(client.destroy(), (error) => error === failure);
+      order.push('rejected');
+      assert.deepEqual(order, ['close', 'public end', 'rejected']);
+    } finally {
+      raw.destroy();
+      await server.close();
+    }
+  });
+
+  it('waits for a replacement client to close when its reset listener throws', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const original = await client.clientProvider();
+    const replacement = new CommandResponseStream(config);
+    const failure = new Error('replacement reset listener failed');
+    const order: string[] = [];
+    try {
+      await client.system.ping();
+      client.clientProvider = async () => replacement;
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      const socket = replacement.getReadStream() as Socket;
+      const destroySocket = socket.destroy.bind(socket);
+      socket.destroy = (error?: Error) => { setTimeout(() => destroySocket(error), 25); return socket; };
+      socket.once('close', () => order.push('close'));
+      client.on('end', () => order.push('public end'));
+      replacement.once('sessionReset', () => { throw failure; });
+      await assert.rejects(client.destroy(), (error) => error === failure);
+      order.push('rejected');
+      assert.deepEqual(order, ['close', 'public end', 'rejected']);
+    } finally {
+      original.destroy();
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
   it('delivers connected before connect resolves, so disconnect cannot overtake it', async () => {
     const server = await startServer();
     const client = new Client(clientConfig(server.server));
