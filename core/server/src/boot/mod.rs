@@ -25,6 +25,7 @@
 
 mod credentials;
 mod fd_limit;
+mod fresh;
 mod handoff;
 pub(crate) mod ipc;
 mod learners;
@@ -119,7 +120,6 @@ use metadata::{AppliedFrontier, ReplicaIdentity};
 use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
-use server_common::fs_utils::run_blocking;
 use server_common::log::{Logging, LoggingSettings, TelemetrySettings};
 use server_common::sharding::IggyNamespace;
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
@@ -268,7 +268,7 @@ pub async fn prepare_runtime_dirs(
         .await
         .map_err(ServerError::DiskIoProbe)?;
     if fresh {
-        wipe_system_path(config).await?;
+        fresh::wipe_system_path(config).await?;
     }
     if format == Some(STORAGE_FORMAT) {
         // The boot that published this marker can have stopped between the
@@ -391,50 +391,6 @@ fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
             path: system_path.join(STORAGE_FORMAT_FILE),
             source,
         })
-}
-
-/// Keep the data directory itself, which can be a mount point.
-async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
-    let path = PathBuf::from(config.get_system_path());
-    let resolved = match path.canonicalize() {
-        Ok(directory) => directory,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(ServerError::FreshWipeFailed { path, source }),
-    };
-    if resolved.parent().is_none() {
-        return Err(ServerError::FreshWipeFailed {
-            path: resolved,
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to clear the filesystem root",
-            ),
-        });
-    }
-
-    if config.cluster.enabled {
-        warn!(
-            path = %resolved.display(),
-            "--fresh wipes only this replica; recovery after erasing its entire metadata \
-             directory is outside the automatic recovery guarantee. Wiping a quorum \
-             destroys committed data. Do not keep --fresh in a restart service command"
-        );
-    }
-
-    warn!(path = %resolved.display(), "--fresh: deleting ALL contents of the system path");
-    // A full walk would hold the paths of every segment of every partition.
-    run_blocking("iggy-fresh", move || {
-        for entry in std::fs::read_dir(resolved)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|source| ServerError::FreshWipeFailed { path, source })
 }
 
 /// Spawn the multi-shard `server` runtime.
@@ -2679,51 +2635,6 @@ const fn operation_triggers_partition_reconcile(op: Operation) -> bool {
 mod tests {
     use super::*;
     use configs::cluster::ClusterCoordinatorConfig;
-    use std::os::unix::fs::{MetadataExt, symlink};
-
-    #[compio::test]
-    async fn given_a_custom_data_path_when_starting_fresh_should_clear_only_its_contents() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("data");
-        let config = ServerConfig {
-            path: root.to_string_lossy().into_owned(),
-            ..ServerConfig::default()
-        };
-        wipe_system_path(&config).await.unwrap();
-        assert!(!root.exists());
-
-        let external = directory.path().join("outside");
-        std::fs::create_dir(&external).unwrap();
-        std::fs::write(external.join("keep"), b"keep").unwrap();
-        std::fs::create_dir_all(root.join("streams/nested")).unwrap();
-        std::fs::write(root.join("streams/nested/log"), b"messages").unwrap();
-        std::fs::write(root.join(".hidden"), b"state").unwrap();
-        symlink(&external, root.join("link")).unwrap();
-        symlink(&external, root.join("streams/link")).unwrap();
-        let opened = std::fs::File::open(&root).unwrap();
-        wipe_system_path(&config).await.unwrap();
-        assert_eq!(
-            opened.metadata().unwrap().ino(),
-            root.metadata().unwrap().ino()
-        );
-        assert!(root.read_dir().unwrap().next().is_none());
-        assert_eq!(std::fs::read(external.join("keep")).unwrap(), b"keep");
-        wipe_system_path(&config).await.unwrap();
-    }
-
-    #[compio::test]
-    async fn given_a_file_as_the_data_path_when_starting_fresh_should_fail_without_removing_it() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let config = ServerConfig {
-            path: file.path().to_string_lossy().into_owned(),
-            ..ServerConfig::default()
-        };
-        assert!(matches!(
-            wipe_system_path(&config).await,
-            Err(ServerError::FreshWipeFailed { .. })
-        ));
-        assert!(file.path().is_file());
-    }
 
     /// The two crates keep their own copy of the bounds, and they must not
     /// drift apart.
