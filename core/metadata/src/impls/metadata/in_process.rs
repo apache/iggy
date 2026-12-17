@@ -1128,7 +1128,7 @@ where
             | ShadowTopicRequest::FollowSuccessor { .. }
             | ShadowTopicRequest::SetGeoMode { .. }
             | ShadowTopicRequest::StartTiering { .. }
-            | ShadowTopicRequest::ProveTopic { .. }
+            | ShadowTopicRequest::ProveTopics { .. }
             | ShadowTopicRequest::FinishRecovery { .. } => return Ok(()),
         };
         let members = replication_factor.map_or(0, usize::from);

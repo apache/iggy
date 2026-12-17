@@ -1825,7 +1825,7 @@ mod tests {
                 | ShadowTopicRequest::FollowSuccessor { .. }
                 | ShadowTopicRequest::SetGeoMode { .. }
                 | ShadowTopicRequest::StartTiering { .. }
-                | ShadowTopicRequest::ProveTopic { .. }
+                | ShadowTopicRequest::ProveTopics { .. }
                 | ShadowTopicRequest::FinishRecovery { .. }
                 | ShadowTopicRequest::AddPartitions { .. }) => {
                     panic!("a restore of a topic: {other:?}")

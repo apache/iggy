@@ -392,13 +392,17 @@ where
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
-        GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
-            ClusterIdentityResponse {
-                predecessors: recovered_predecessors(shard),
-                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
-            }
-            .to_bytes(),
-        )),
+        GET_CLUSTER_IDENTITY_CODE => {
+            let (predecessors, restored_revision) = recovered_predecessors(shard);
+            Ok(NonReplicatedResponse::Bytes(
+                ClusterIdentityResponse {
+                    predecessors,
+                    restored_revision,
+                    ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
+                }
+                .to_bytes(),
+            ))
+        }
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_stats_response(shard, clients_count)?.to_bytes(),
         )),

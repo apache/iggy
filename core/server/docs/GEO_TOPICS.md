@@ -2074,10 +2074,13 @@ only one of its durations that the object records, and its `read_cache_size` and
 from its topic object. It keeps its mode, `geo`, `geo_tiered` or `geo_link`, and is `persisted`
 as every geo topic is, although its topic object records no durability. Its segment size is the
 node's. A `geo_link` topic that did not tier left nothing in the bucket, so the recovery does not
-restore it. The peers that pulled it keep their shadow topics and warn about each. The link moves
-no messages and no positions for such a shadow topic, and local reads go on. It is removed as
-after a delete once the rebuilt cluster gives its topic id to a new topic, so copy what it holds
-before you create topics there.
+restore it. Neither does it restore one that turned `tiered_storage` on shortly before the disks
+were lost, when the bucket did not hold its topic object yet. The peers that pulled such a topic
+keep their shadow topics and warn about each. The link moves no messages and no positions for such
+a shadow topic, and local reads go on. It is removed as after a delete once the rebuilt cluster
+gives its topic id to a new topic of any kind, or once the bucket holds a tombstone of the topic,
+so copy what it holds before you create topics there. When you delete a restored topic on the
+rebuilt cluster before a peer listed it there, that peer keeps its shadow topic the same way.
 
 Nothing else comes back from the bucket: consumer offsets, consumer groups, users and
 permissions, normal topics, and the idempotent producer state of the published messages are
@@ -2179,7 +2182,9 @@ peer logs it.
 
 A peer that pulls the `geo_link` topics over the link learns of the rebuilt cluster from the
 link itself. The rebuilt cluster answers the link's identity check with its own `cluster_uid`
-and the clusters it recovered, which its metadata records on each restored topic. A cluster
+and, once the recovery is done, the clusters it recovered and the revision that the recovery ended
+at. A topic above that revision is a new one, also when it has the id and the revision of a topic
+that the recovery could not restore. A cluster
 restored from a copy of the bucket, such as a recovery drill that the link can reach, answers
 the same way, so that answer alone proves nothing. A link that expects one of those clusters
 takes the rebuilt one as its successor only with a proof:
@@ -2582,7 +2587,8 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   that lost every disk restores what the long-term segments and the proofs hold, and reports the
   rest as lost without counting it.
 - **A `geo_link` topic without `tiered_storage` is not recovered.** A cluster that lost every disk
-  gets it back only by hand, from the shadow topic of a peer.
+  gets it back only by hand, from the shadow topic of a peer. The same holds for a topic whose
+  object the bucket did not hold yet.
 - **A `geo_link` recovery waits for every linked peer.** A
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It

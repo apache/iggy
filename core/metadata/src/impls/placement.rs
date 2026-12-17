@@ -499,7 +499,7 @@ impl PlacementState {
                     | ShadowTopicRequest::FollowSuccessor { .. }
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
-                    | ShadowTopicRequest::ProveTopic { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
                     | ShadowTopicRequest::FinishRecovery { .. } => Vec::new(),
                 }
             }

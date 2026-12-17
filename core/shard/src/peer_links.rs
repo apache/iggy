@@ -453,7 +453,17 @@ pub struct VerifiedLink {
     link: PeerLink,
     session: PeerSession,
     cluster_uid: u128,
-    predecessors: Rc<[u128]>,
+    recovery: Rc<PeerRecovery>,
+}
+
+/// What the peer's cluster says of the origin recoveries it made.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PeerRecovery {
+    /// The clusters that it succeeds.
+    pub predecessors: Vec<u128>,
+    /// The highest revision that a topic it restored can have, see
+    /// [`ClusterIdentityResponse::restored_revision`].
+    pub restored_revision: Option<u64>,
 }
 
 impl VerifiedLink {
@@ -481,11 +491,12 @@ impl VerifiedLink {
         self.cluster_uid
     }
 
-    /// The clusters that the peer took back in an origin recovery, which the
-    /// peer's `cluster_uid` succeeds.
+    /// The origin recoveries of the peer, as its identity named them when
+    /// this session was checked. One that ended since is not in it, see
+    /// [`PeerLinks::check_again`].
     #[must_use]
-    pub fn predecessors(&self) -> &[u128] {
-        &self.predecessors
+    pub fn recovery(&self) -> &PeerRecovery {
+        &self.recovery
     }
 
     /// Whether the link still holds the session that was checked. A caller
@@ -551,8 +562,8 @@ struct LinkedPeer {
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
     checked: Cell<Option<(PeerSession, u128)>>,
-    /// The predecessors that the last check that passed read.
-    predecessors: RefCell<Rc<[u128]>>,
+    /// The recoveries that the last check that passed read.
+    recovery: RefCell<Rc<PeerRecovery>>,
     /// One check at a time. The others wait for its verdict.
     checking: futures::lock::Mutex<()>,
     /// The version of the addresses that built no link, so the log names
@@ -584,7 +595,7 @@ impl PeerLinks {
                     accepted_successor: peer.accepted_successor,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
-                    predecessors: RefCell::new(Rc::from([])),
+                    recovery: RefCell::new(Rc::default()),
                     checking: futures::lock::Mutex::new(()),
                     unbuildable: Cell::new(None),
                 })
@@ -690,6 +701,19 @@ impl PeerLinks {
         Err(self.failed(peer, LinkError::ConnectionLost))
     }
 
+    /// [`Self::verified`] with a new identity check, whatever the last one
+    /// said: a cluster can finish an origin recovery after the link checked
+    /// it, in the same session.
+    ///
+    /// # Errors
+    /// As [`Self::verified`].
+    pub async fn check_again(&self, origin: &str) -> Result<VerifiedLink, LinkUnusable> {
+        if let Some(peer) = self.peer(origin) {
+            peer.checked.set(None);
+        }
+        self.verified(origin).await
+    }
+
     /// Report that a call through the link to `origin` failed with `error`,
     /// so the node's status of the link follows what its users see. An
     /// error that says nothing of the link, such as a refusal of one
@@ -716,7 +740,7 @@ impl PeerLinks {
                 link: link.clone(),
                 session,
                 cluster_uid,
-                predecessors: Rc::clone(&peer.predecessors.borrow()),
+                recovery: Rc::clone(&peer.recovery.borrow()),
             },
         )
     }
@@ -730,15 +754,18 @@ impl PeerLinks {
     ) -> Result<VerifiedLink, LinkUnusable> {
         let expected = peer.status.get().cluster_uid;
         let cluster_uid = self.admit_identity(peer, expected, identity)?;
-        let predecessors: Rc<[u128]> = Rc::from(identity.predecessors.as_slice());
-        *peer.predecessors.borrow_mut() = Rc::clone(&predecessors);
+        let recovery = Rc::new(PeerRecovery {
+            predecessors: identity.predecessors.clone(),
+            restored_revision: identity.restored_revision,
+        });
+        *peer.recovery.borrow_mut() = Rc::clone(&recovery);
         peer.checked.set(Some((session, cluster_uid)));
         self.transition(peer, LinkState::Connected, &identity.name);
         Ok(VerifiedLink {
             link,
             session,
             cluster_uid,
-            predecessors,
+            recovery,
         })
     }
 
@@ -998,6 +1025,7 @@ mod tests {
             geo_origin: origin.to_owned(),
             cluster_uid,
             predecessors: Vec::new(),
+            restored_revision: None,
         }
     }
 

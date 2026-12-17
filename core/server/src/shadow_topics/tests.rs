@@ -67,6 +67,8 @@ fn object(key: TopicKey, stream_name: &str, published_at: u64) -> TopicObject {
 fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, PeerView> {
     let view = PeerView {
         predecessors: Vec::new(),
+        restored_revision: None,
+        reused: BTreeSet::new(),
         accepted_successor: None,
         share: Share::All,
         can_tier: false,
@@ -145,7 +147,7 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         | ShadowTopicRequest::FollowSuccessor { .. }
         | ShadowTopicRequest::SetGeoMode { .. }
         | ShadowTopicRequest::StartTiering { .. }
-        | ShadowTopicRequest::ProveTopic { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
         | ShadowTopicRequest::FinishRecovery { .. }
         | ShadowTopicRequest::RestorePartitions { .. } => {}
     }

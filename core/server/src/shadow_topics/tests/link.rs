@@ -49,6 +49,8 @@ fn link_view(
 ) -> BTreeMap<String, PeerView> {
     let view = PeerView {
         predecessors: Vec::new(),
+        restored_revision: None,
+        reused: BTreeSet::new(),
         accepted_successor: None,
         share: Share::Linked { with_store },
         can_tier: false,
@@ -342,6 +344,8 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
         Ok(LinkListing {
             cluster_uid: PEER_CLUSTER,
             predecessors: Vec::new(),
+            restored_revision: None,
+            reused: BTreeSet::new(),
             topics: vec![linked(recreated_key())],
             tiered: BTreeSet::from([recreated_key()]),
             gone,
@@ -521,13 +525,164 @@ fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep
 
     apply(
         &mut inner,
-        &ShadowTopicRequest::ProveTopic { target: followed },
+        &ShadowTopicRequest::ProveTopics {
+            source: followed.source,
+            topics: vec![ProvenTopic {
+                stream_id,
+                topic_id: followed.topic_id,
+                created_revision: followed.created_revision,
+            }],
+        },
     );
     assert_eq!(
         proposal(&inner, &NO_VIEWS, &gone(Vec::new()), NOW),
         detach,
         "the cluster held the topic, so someone deleted it there"
     );
+}
+
+/// The shadow stream of the peer, followed to the successor, with a topic
+/// that tiers in the peer when `tiers`.
+fn followed_unproven(tiers: bool) -> (StreamsInner, ShadowTopicTarget) {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    if tiers {
+        apply(
+            &mut inner,
+            &ShadowTopicRequest::StartTiering {
+                target: target(stream_id),
+                here: false,
+            },
+        );
+    }
+    apply(
+        &mut inner,
+        &ShadowTopicRequest::FollowSuccessor {
+            source: ShadowStream {
+                stream_id: 0,
+                ..source()
+            },
+            successor: OTHER_CLUSTER,
+        },
+    );
+    let followed = ShadowTopicTarget {
+        source: ShadowStream {
+            cluster_uid: OTHER_CLUSTER,
+            ..source()
+        },
+        ..target(stream_id)
+    };
+    (inner, followed)
+}
+
+/// The successor's store and link, where both lack the peer's topic.
+fn successor_without_the_topic() -> (BTreeMap<String, PeerView>, BTreeMap<String, PeerView>) {
+    let mut stores = store_view_beside_a_link([]);
+    stores.get_mut(PEER).unwrap().cluster_uid = Some(OTHER_CLUSTER);
+    let mut links = link_view([], &[(key(), NOW)], true);
+    let link = links.get_mut(PEER).unwrap();
+    link.cluster_uid = Some(OTHER_CLUSTER);
+    link.predecessors = vec![PEER_CLUSTER];
+    link.restored_revision = Some(key().created_revision);
+    (stores, links)
+}
+
+/// The peer can lose its disks after it turned tiering on and before its
+/// store held the object of the topic.
+#[test]
+fn given_a_recovered_peer_that_lacks_a_tiered_topic_when_planning_should_keep_the_shadow_until_it_is_known_gone()
+ {
+    let (inner, followed) = followed_unproven(true);
+    let detach = Some(ShadowTopicRequest::DetachTopic {
+        target: followed,
+        deleted_at: NOW,
+    });
+    let (stores, links) = successor_without_the_topic();
+    assert_eq!(proposal(&inner, &stores, &links, NOW), None);
+
+    let (_, mut reusing) = successor_without_the_topic();
+    let _: bool = reusing.get_mut(PEER).unwrap().reused.insert(key());
+    assert_eq!(
+        proposal(&inner, &stores, &reusing, NOW),
+        detach,
+        "a topic of another mode took the id, which only the link saw"
+    );
+
+    let mut deleted = store_view_beside_a_link([TopicObject {
+        state: TopicState::Tombstone { deleted_at: 1 },
+        ..linked(key())
+    }]);
+    deleted.get_mut(PEER).unwrap().cluster_uid = Some(OTHER_CLUSTER);
+    assert_eq!(proposal(&inner, &deleted, &links, NOW), detach);
+
+    let mut store_only = view([]);
+    store_only.get_mut(PEER).unwrap().cluster_uid = Some(OTHER_CLUSTER);
+    note_absences(&inner, &mut store_only, NOW);
+    assert_eq!(
+        proposal(
+            &inner,
+            &store_only,
+            &NO_VIEWS,
+            NOW + micros(ABSENCE_CONFIRM) + 1
+        ),
+        None,
+        "a node that only reads the store keeps it as well"
+    );
+}
+
+/// A successor whose clock runs behind can create a topic under the id and
+/// the revision of one that the recovery lost.
+#[test]
+fn given_a_successor_that_lists_the_key_of_an_unproven_topic_when_planning_should_prove_only_a_restored_one()
+ {
+    let (inner, followed) = followed_unproven(false);
+    let planned = |restored_revision| {
+        let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+        links.get_mut(PEER).unwrap().restored_revision = restored_revision;
+        proposal(&inner, &NO_VIEWS, &links, NOW)
+    };
+    let revision = key().created_revision;
+
+    assert!(matches!(
+        planned(Some(revision)),
+        Some(ShadowTopicRequest::ProveTopics { topics, .. }) if topics.len() == 1
+    ));
+    assert_eq!(
+        planned(Some(revision - 1)),
+        Some(ShadowTopicRequest::DetachTopic {
+            target: followed,
+            deleted_at: NOW,
+        }),
+        "created since the recovery"
+    );
+    assert_eq!(planned(None), None, "the peer does not say");
+}
+
+/// A node that lost the link reads what the store kept of an older topic.
+#[test]
+fn given_an_older_object_under_the_ids_of_an_untiered_shadow_when_only_the_store_is_read_should_keep_the_shadow()
+ {
+    let (inner, _) = adopted_over_the_link();
+    let older = TopicKey {
+        created_revision: key().created_revision - 1,
+        ..key()
+    };
+    let foreign = TopicObject {
+        origin: "dc-z".to_owned(),
+        ..linked(recreated_key())
+    };
+    for object in [linked(older), foreign] {
+        let mut stores = view([object]);
+        note_absences(&inner, &mut stores, NOW);
+        assert_eq!(
+            proposal(
+                &inner,
+                &stores,
+                &NO_VIEWS,
+                NOW + micros(ABSENCE_CONFIRM) + 1
+            ),
+            None
+        );
+    }
 }
 
 /// Before the shadows follow the successor, its store alone can prove the
@@ -776,6 +931,7 @@ fn successor_view(
     for view in links.values_mut() {
         view.cluster_uid = Some(cluster_uid);
         view.predecessors = predecessors.to_vec();
+        view.restored_revision = Some(key().created_revision);
         view.accepted_successor = accepted;
     }
     links
@@ -811,7 +967,7 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
     );
     let prove = proposal(&inner, &NO_VIEWS, &links, NOW).unwrap();
     assert!(
-        matches!(prove, ShadowTopicRequest::ProveTopic { .. }),
+        matches!(prove, ShadowTopicRequest::ProveTopics { .. }),
         "{prove:?}"
     );
     apply(&mut inner, &prove);

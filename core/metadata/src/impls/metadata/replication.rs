@@ -641,7 +641,7 @@ where
                     | ShadowTopicRequest::FollowSuccessor { .. }
                     | ShadowTopicRequest::SetGeoMode { .. }
                     | ShadowTopicRequest::StartTiering { .. }
-                    | ShadowTopicRequest::ProveTopic { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
                     | ShadowTopicRequest::FinishRecovery { .. } => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions

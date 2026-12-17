@@ -669,6 +669,7 @@ pub mod selection_fixtures {
                         }),
                         retention: ShadowRetention::default(),
                         geo_mode: GeoMode::Geo,
+                        origin_tiers: false,
                     },
                 );
             }

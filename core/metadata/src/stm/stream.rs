@@ -158,7 +158,9 @@ pub struct PartitionSnapshot {
     #[serde(default)]
     pub transition: Option<u64>,
     /// `#[serde(default)]` so older snapshots restore as never trimmed at 0.
-    #[serde(default)]
+    /// Left out while unset, so a build without the field still reads the
+    /// partition: only a field at the end can be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_offset_deleted: bool,
 }
 
@@ -1471,6 +1473,9 @@ define_state! {
         /// The clusters whose geo topics a recovery restored, kept after
         /// those topics are gone.
         pub predecessors: BTreeSet<u128>,
+        /// The revision that the last origin recovery of this cluster ended
+        /// at. A geo topic above it was created since, not restored.
+        pub restored_revision: Option<u64>,
         /// Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         /// Locations are (stream, topic, group, member); never persisted.
@@ -2408,6 +2413,11 @@ pub struct StreamsSnapshot {
     /// of it.
     #[serde(default)]
     pub predecessors: BTreeSet<u128>,
+    /// The revision that the last origin recovery ended at, `None` without
+    /// one and in a section of an earlier format. Left out while unset, as
+    /// [`PartitionSnapshot::first_offset_deleted`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_revision: Option<u64>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -2446,6 +2456,7 @@ pub struct StreamsCapture {
     cluster: ClusterState,
     pub(crate) segments: Vec<StreamSegmentRef>,
     predecessors: BTreeSet<u128>,
+    restored_revision: Option<u64>,
 }
 
 impl StreamsInner {
@@ -2473,6 +2484,7 @@ impl StreamsInner {
             cluster: self.cluster.clone(),
             segments: Vec::new(),
             predecessors: self.predecessors.clone(),
+            restored_revision: self.restored_revision,
         }
     }
 
@@ -2508,7 +2520,8 @@ impl Streams {
     }
 }
 
-/// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
+/// The length of the msgpack array a [`StreamsSnapshot`] encodes as without
+/// a restored revision.
 const STREAMS_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
@@ -2521,7 +2534,7 @@ const KEYED_FIELDS: usize = 2;
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
 /// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
-/// membership, the segment list and the predecessors.
+/// membership, the segment list, the predecessors and the restored revision.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2540,6 +2553,7 @@ pub(crate) struct StreamsEncoder {
     /// One entry for each segment file, so the last step writes them whole.
     segments: Vec<StreamSegmentRef>,
     predecessors: BTreeSet<u128>,
+    restored_revision: Option<u64>,
     headers_written: bool,
 }
 
@@ -2554,6 +2568,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             cluster: capture.cluster,
             segments: capture.segments,
             predecessors: capture.predecessors,
+            restored_revision: capture.restored_revision,
             headers_written: false,
         }
     }
@@ -2563,7 +2578,8 @@ impl StreamsEncoder {
     /// Append the next step to `out` and return whether steps remain.
     pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
         if !self.headers_written {
-            encode_array_len(out, STREAMS_SNAPSHOT_FIELDS)?;
+            let restored = usize::from(self.restored_revision.is_some());
+            encode_array_len(out, STREAMS_SNAPSHOT_FIELDS + restored)?;
             encode_array_len(out, self.streams.len())?;
             self.headers_written = true;
             return Ok(true);
@@ -2589,6 +2605,9 @@ impl StreamsEncoder {
         encode_value(out, &self.cluster)?;
         encode_value(out, &self.segments)?;
         encode_value(out, &self.predecessors)?;
+        if let Some(restored_revision) = self.restored_revision {
+            encode_value(out, &restored_revision)?;
+        }
         Ok(false)
     }
 }
@@ -2884,6 +2903,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             cluster: capture.cluster,
             segments: capture.segments,
             predecessors: capture.predecessors,
+            restored_revision: capture.restored_revision,
         }
     }
 }
@@ -3205,6 +3225,7 @@ impl StreamsInner {
             retired_origins: snapshot.retired_origins,
             cluster: snapshot.cluster,
             predecessors: snapshot.predecessors,
+            restored_revision: snapshot.restored_revision,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

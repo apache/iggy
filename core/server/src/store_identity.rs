@@ -256,8 +256,11 @@ where
 
 /// The clusters whose geo topics a recovery restored into committed
 /// metadata, each once, in ascending order: the ones this cluster succeeded
-/// in an origin recovery, also after those topics are gone.
-pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+/// in an origin recovery, also after those topics are gone. With the revision
+/// that the last of these recoveries ended at.
+pub fn recovered_predecessors<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+) -> (Vec<u128>, Option<u64>)
 where
     B: ShellBus,
     SB: SuperblockStore,
@@ -267,7 +270,7 @@ where
         .metadata()
         .mux_stm
         .streams()
-        .read(predecessors_of)
+        .read(|inner| (predecessors_of(inner), inner.restored_revision))
 }
 
 fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {

@@ -94,6 +94,7 @@ fn adopted(inner: &mut StreamsInner, mode: GeoMode) -> u32 {
         }),
         retention: PEER_RETENTION,
         geo_mode: mode,
+        origin_tiers: false,
     };
     assert_eq!(apply_at(inner, 2, &adopt), 0);
     stream_id

@@ -242,6 +242,7 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
         unproven: false,
     });
     topic.recovered_from = Some(u128::MAX);
+    topic.partitions[0].first_offset_deleted = true;
     inner.retired_origins.insert(
         "ap".to_owned(),
         RetiredOrigin {
@@ -250,6 +251,7 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
         },
     );
     inner.predecessors.insert(u128::MAX);
+    inner.restored_revision = Some(19);
     let streams = Streams::from(inner);
     let snapshot = streams.to_snapshot();
 

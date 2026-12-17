@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_str, read_u8, read_u32_le, read_u128_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_str, read_u8, read_u32_le, read_u64_le, read_u128_le,
+};
 use bytes::{BufMut, BytesMut};
 
 /// `GetClusterIdentity` response: what tells this cluster apart from every
@@ -27,11 +29,13 @@ use bytes::{BufMut, BytesMut};
 /// [name_len:4 LE][name:N][geo_origin_len:4 LE][geo_origin:N]
 /// [has_cluster_uid:1][cluster_uid:16 LE]
 /// [predecessor_count:4 LE][predecessor:16 LE]*
+/// [restored_revision:8 LE]?
 /// ```
 ///
 /// `cluster_uid` is on the wire in both cases, and zero when
 /// `has_cluster_uid` is 0. A reply that ends after `cluster_uid` names no
-/// predecessor.
+/// predecessor, and one that ends after the predecessors no
+/// `restored_revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterIdentityResponse {
     /// `cluster.name` of the answering node.
@@ -45,6 +49,10 @@ pub struct ClusterIdentityResponse {
     /// cluster took back in an origin recovery. A peer that followed one of
     /// them follows this cluster as its successor.
     pub predecessors: Vec<u128>,
+    /// The highest revision that a topic which the last origin recovery
+    /// restored can have. The cluster created every `geo_link` topic above
+    /// it since. `None` when no recovery says it.
+    pub restored_revision: Option<u64>,
 }
 
 // name_len + geo_origin_len + has_cluster_uid + cluster_uid + predecessor_count
@@ -55,7 +63,11 @@ pub const MAX_PREDECESSORS: usize = 1024;
 
 impl WireEncode for ClusterIdentityResponse {
     fn encoded_size(&self) -> usize {
-        FIXED_SIZE + self.name.len() + self.geo_origin.len() + self.predecessors.len() * 16
+        FIXED_SIZE
+            + self.name.len()
+            + self.geo_origin.len()
+            + self.predecessors.len() * 16
+            + self.restored_revision.map_or(0, |_| 8)
     }
 
     #[expect(
@@ -72,6 +84,9 @@ impl WireEncode for ClusterIdentityResponse {
         buf.put_u32_le(self.predecessors.len() as u32);
         for predecessor in &self.predecessors {
             buf.put_u128_le(*predecessor);
+        }
+        if let Some(restored_revision) = self.restored_revision {
+            buf.put_u64_le(restored_revision);
         }
     }
 }
@@ -112,6 +127,11 @@ impl WireDecode for ClusterIdentityResponse {
                 pos += 16;
             }
         }
+        let mut restored_revision = None;
+        if buf.len() > pos {
+            restored_revision = Some(read_u64_le(buf, pos)?);
+            pos += 8;
+        }
 
         Ok((
             Self {
@@ -119,6 +139,7 @@ impl WireDecode for ClusterIdentityResponse {
                 geo_origin,
                 cluster_uid: has_cluster_uid.then_some(cluster_uid),
                 predecessors,
+                restored_revision,
             },
             pos,
         ))
@@ -135,6 +156,7 @@ mod tests {
             geo_origin: "dc-a".to_owned(),
             cluster_uid,
             predecessors: Vec::new(),
+            restored_revision: None,
         }
     }
 
@@ -149,9 +171,11 @@ mod tests {
                 geo_origin: String::new(),
                 cluster_uid: None,
                 predecessors: Vec::new(),
+                restored_revision: Some(0),
             },
             ClusterIdentityResponse {
                 predecessors: vec![7, u128::MAX],
+                restored_revision: Some(u64::MAX),
                 ..identity(Some(9))
             },
         ] {
@@ -170,11 +194,13 @@ mod tests {
             geo_origin: "dc".to_owned(),
             cluster_uid: Some(0x0102),
             predecessors: vec![3],
+            restored_revision: Some(4),
         };
         let mut expected = vec![1, 0, 0, 0, b'c', 2, 0, 0, 0, b'd', b'c', 1, 2, 1];
         expected.extend_from_slice(&[0; 14]);
         expected.extend_from_slice(&[1, 0, 0, 0, 3]);
         expected.extend_from_slice(&[0; 15]);
+        expected.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(response.to_bytes().as_ref(), expected.as_slice());
     }
 
