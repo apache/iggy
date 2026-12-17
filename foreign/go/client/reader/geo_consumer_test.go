@@ -200,7 +200,7 @@ func (c *fakeCatalog) shadowStreams(context.Context) ([]shadowStream, error) {
 	}
 	shadows := []shadowStream{{id: 99, name: "__shadow_dc-z_invoices", origin: "dc-z"}}
 	for origin := range c.shadows {
-		shadows = append(shadows, shadowStream{id: c.streamIDs[origin], name: shadowOf(origin), origin: origin})
+		shadows = append(shadows, shadowStream{id: c.streamIDs[origin], name: shadowStreamPrefix + origin + "_" + c.local.names.stream, origin: origin})
 	}
 	return shadows, nil
 }
@@ -473,6 +473,24 @@ func TestIggyGeoConsumer_FollowsARenameOfTheTopic(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, shutdowns := old.counts()
 	assert.Equal(t, 1, shutdowns)
+}
+
+func TestIggyGeoConsumer_OpensAShadowStreamThatBothClustersRenamedAgain(t *testing.T) {
+	old := newFakeLog()
+	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": old})
+	consumer := startGeo(t, catalog, GeoSourcesBoth)
+	awaitOrigins(t, consumer, "local", "dc-b")
+
+	left := 0
+	catalog.change(func() {
+		catalog.local.names.stream = "invoices"
+		catalog.shadows["dc-b"] = newFakeLog(1)
+		catalog.onOpen = func() { _, _, _, left = old.counts() }
+	})
+
+	_, err := nextGeo(t, consumer)
+	require.NoError(t, err)
+	assert.Equal(t, 1, left, "the old reader left its group before the new one joined")
 }
 
 func TestIggyGeoConsumer_CommitsAndMarksInTheTopicThatHandedTheMessageOver(t *testing.T) {

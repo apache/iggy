@@ -64,7 +64,8 @@ public actor IggyGeoConsumer: AsyncSequence {
     private struct Log {
         let token = GeoLogToken()
         let origin: GeoOrigin
-        /// The name of the stream, which follows a rename.
+        /// The name of the stream. That of the stream of the consumer
+        /// follows a rename.
         var stream: String
         let topic: String
         /// The id of a shadow stream and its topic, nil for the topic in this
@@ -126,6 +127,9 @@ public actor IggyGeoConsumer: AsyncSequence {
     private var joining: Set<UInt32> = []
     private var removing: Set<UInt32> = []
     private var refused: [UInt32: Refusal] = [:]
+    /// Whether a log, an error or the shutdown changed since ``next()`` last
+    /// started to look at the logs.
+    private var hasChanged = false
     private var changed: AsyncStream<Void>.Continuation?
 
     init(name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool, logger: Logger) {
@@ -232,7 +236,7 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     private func drain() async {
-        changed?.yield()
+        signalChange()
         if let initialization {
             _ = try? await initialization.value
         }
@@ -275,15 +279,19 @@ public actor IggyGeoConsumer: AsyncSequence {
         defer { pause() }
         while !isShutDown {
             try Task.checkCancellation()
-            // Set before the logs are looked at, so no change is lost while
-            // that suspends.
-            let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            changed = wakeup
-            defer { changed = nil }
+            // Cleared before the logs are looked at, so no change is lost
+            // while that suspends.
+            hasChanged = false
             if let received = try await take() {
                 return received
             }
             demand()
+            guard !hasChanged else {
+                continue
+            }
+            let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            changed = wakeup
+            defer { changed = nil }
             for await _ in wakeups {
                 break
             }
@@ -350,7 +358,7 @@ public actor IggyGeoConsumer: AsyncSequence {
                 }
                 let (resumes, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
                 logs[index].resume = resume
-                changed?.yield()
+                signalChange()
                 for await _ in resumes {
                     break
                 }
@@ -509,7 +517,9 @@ public actor IggyGeoConsumer: AsyncSequence {
             guard let opening = log.shadow else {
                 continue
             }
-            guard let shadow = found[opening.streamID], log.origin == .shadow(shadow.origin) else {
+            // The rejoin check of the reader knows the stream by the name that
+            // it opened, so a renamed stream needs a new reader.
+            guard let shadow = found[opening.streamID], log.origin == .shadow(shadow.origin), shadow.name.hasSameBytes(as: log.stream) else {
                 drop(log.token)
                 continue
             }
@@ -517,7 +527,6 @@ public actor IggyGeoConsumer: AsyncSequence {
             guard let index = position(of: log.token) else {
                 continue
             }
-            logs[index].stream = shadow.name
             // A reader that owns no partition never reads, so only a check
             // finds that its topic is gone while another topic keeps the
             // shadow stream.
@@ -622,7 +631,7 @@ public actor IggyGeoConsumer: AsyncSequence {
         } else if reports, let missing = logs[index].missing {
             logs[index].missing = nil
             logs[index].failure = missing
-            changed?.yield()
+            signalChange()
         }
     }
 
@@ -645,7 +654,7 @@ public actor IggyGeoConsumer: AsyncSequence {
         log.demand?.cancel()
         log.resume?.yield()
         // A scan that this changes can have skipped a topic with a message.
-        changed?.yield()
+        signalChange()
         if lastHanded?.token === token {
             lastHanded?.isDropped = true
             if let shadow = log.shadow {
@@ -687,9 +696,14 @@ public actor IggyGeoConsumer: AsyncSequence {
         logs.firstIndex { $0.token === token }
     }
 
+    private func signalChange() {
+        hasChanged = true
+        changed?.yield()
+    }
+
     private func report(_ error: GeoReadError) {
         errors.append(error)
-        changed?.yield()
+        signalChange()
     }
 
     private func metadata(error: any Error) -> Logger.Metadata {

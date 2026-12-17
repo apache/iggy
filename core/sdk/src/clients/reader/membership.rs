@@ -79,6 +79,15 @@ impl Membership {
         let _: &RejoinCheck = self.rejoin_check.get_or_init(|| check);
     }
 
+    /// Whether the group was joined before and no checked join followed the loss of that
+    /// membership. A join with a lost reply can have landed in another topic, so a read before
+    /// the check could return the messages of that topic.
+    pub(crate) fn awaits_check(&self) -> bool {
+        self.rejoin_check.get().is_some()
+            && self.joined_before.load(ORDERING)
+            && !self.joined.load(ORDERING)
+    }
+
     /// Joins the group unless the member already joined in this session. A server treats a
     /// second join from the same session as a no-op. So a create or a join with an unknown
     /// outcome is abandoned at once: the next join looks the group up and joins again, which
@@ -269,5 +278,9 @@ mod tests {
 
         assert_eq!(cluster.count(JOIN_CONSUMER_GROUP_CODE), 0);
         assert!(!membership.joined.load(ORDERING));
+        assert!(
+            membership.awaits_check(),
+            "no read may start before a join passes its check"
+        );
     }
 }

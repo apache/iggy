@@ -3565,6 +3565,49 @@ describe('partition reader', () => {
     });
   }
 
+  it('starts no read until a rejoin passed its check', async () => {
+    const topic = new FakeTopic(0n);
+    topic.assigned = [1];
+    const client = topic.client();
+    let checks = 0;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 5
+    }, async () => {
+      checks += 1;
+      if (checks > 1) await released;
+    });
+    try {
+      await once(topic.emitter, 'synced');
+      topic.forgottenRefusal = CONSUMER_GROUP_MEMBER_NOT_FOUND;
+      await waitFor(() => checks === 2, 'the second join was not checked');
+      const reads = topic.reads.length;
+      topic.limit = 2n;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual([topic.joins.length, topic.reads.length], [2, reads]);
+      release();
+      assert.deepEqual(offsets([await reader.next({ signal: AbortSignal.timeout(2_000) })]), [0n, 1n]);
+    } finally {
+      release();
+      await reader.close();
+    }
+  });
+
+  it('opens a group consumer as the callback of a map, which passes an index too, and joins again', async () => {
+    const topic = new FakeTopic(0n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const requests = [{ name: 'readers', streamId: 1, topicId: 2, createGroup: false }];
+    const [consumer] = await Promise.all(requests.map(openConsumerGroup(async () => client)));
+    try {
+      topic.emitter.emit('sessionReset');
+      await waitFor(() => topic.joins.length === 2, 'the member did not join again');
+    } finally {
+      await consumer.shutdown();
+    }
+  });
+
   it('joins again and syncs at once when a read finds the member gone, without waiting for the pause', async () => {
     const topic = new FakeTopic(0n);
     topic.assigned = [1];

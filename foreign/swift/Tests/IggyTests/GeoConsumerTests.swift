@@ -115,9 +115,9 @@ private actor FakeCatalog: GeoCatalog {
     private static let shadowID: UInt32 = 7
 
     private let local: FakeLog
-    private let stream: String
+    private var stream: String
     /// The name of the stream in the names of its shadows.
-    private let shadowedStream: String
+    private var shadowedStream: String
     private let isGeo: Bool
     private let shadowOrigin: String?
     private var shadows: [String: FakeLog]
@@ -150,6 +150,13 @@ private actor FakeCatalog: GeoCatalog {
 
     func rename(topic: String, shadow origin: String, _ log: FakeLog) {
         self.topic = topic
+        shadows[origin] = log
+    }
+
+    /// Renames the stream in both clusters.
+    func rename(stream: String, shadow origin: String, _ log: FakeLog) {
+        self.stream = stream
+        shadowedStream = stream
         shadows[origin] = log
     }
 
@@ -471,6 +478,20 @@ struct GeoConsumerTests {
 
         #expect(try await receive(consumer).origin == .shadow("dc-b"))
         #expect(await old.shutdowns == 1)
+        await consumer.shutdown()
+    }
+
+    @Test func opensAShadowStreamThatBothClustersRenamedAgain() async throws {
+        let old = FakeLog()
+        let catalog = FakeCatalog(shadows: ["dc-b": old])
+        let consumer = try await start(catalog)
+        #expect(await reads(consumer, [.local, .shadow("dc-b")]))
+
+        await catalog.rename(stream: "invoices", shadow: "dc-b", FakeLog([.message(1)]))
+
+        #expect(try await receive(consumer).origin == .shadow("dc-b"))
+        #expect(await old.shutdowns == 1)
+        #expect(await catalog.opened == 2)
         await consumer.shutdown()
     }
 

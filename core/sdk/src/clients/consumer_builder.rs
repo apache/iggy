@@ -23,8 +23,8 @@ use crate::clients::reader_builder::{
 use crate::prelude::IggyConsumer;
 use iggy_common::locking::IggyRwLock;
 use iggy_common::{
-    Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration, NonZeroIggyDuration,
-    PollOptions, PollingStrategy,
+    CommitPolicy, Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration,
+    NonZeroIggyDuration, PollOptions, PollingStrategy,
 };
 use std::sync::Arc;
 
@@ -264,6 +264,10 @@ impl IggyConsumerBuilder {
 
     pub(crate) fn is_group(&self) -> bool {
         self.consumer.kind == ConsumerKind::ConsumerGroup
+    }
+
+    pub(crate) fn commits_on_read(&self) -> bool {
+        self.poll_options.commit == CommitPolicy::OnRead
     }
 
     /// Builds the consumer.

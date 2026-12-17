@@ -343,11 +343,15 @@ type PartitionReader struct {
 	serves          uint64
 	reads           int
 	refreshing      bool
-	refreshAt       time.Time
-	lastGen         uint64
-	uncounted       *uncounted
-	retiring        []iggcon.Checkpoint
-	closed          bool
+	// unchecked is set from a lost membership until a join passes the rejoin
+	// check. A join with a lost reply can have landed in another topic, so no
+	// read starts meanwhile.
+	unchecked bool
+	refreshAt time.Time
+	lastGen   uint64
+	uncounted *uncounted
+	retiring  []iggcon.Checkpoint
+	closed    bool
 	// singleReads are the reads in flight of one partition alone: of a gap, of
 	// a section that did not decode, and the polls that find the offset of a
 	// timestamp or Last position.
@@ -1037,12 +1041,14 @@ func (r *PartitionReader) pump() time.Duration {
 		r.inFlight.Add(1)
 		go r.regroupPartitions(ids)
 	}
-	// These reads commit nothing, so they go without demand. All reads go on
-	// with the last good groups while a lookup runs or after it failed.
-	r.readSinglesLocked(now)
-	// Under OnRead each read stores its batch, so the reads go only on demand.
-	if len(r.groups) > 0 && (!r.onRead || (r.waiting > 0 && len(r.queue) == 0)) {
-		r.readGroupsLocked(now)
+	if !r.unchecked {
+		// These reads commit nothing, so they go without demand. All reads go on
+		// with the last good groups while a lookup runs or after it failed.
+		r.readSinglesLocked(now)
+		// Under OnRead each read stores its batch, so the reads go only on demand.
+		if len(r.groups) > 0 && (!r.onRead || (r.waiting > 0 && len(r.queue) == 0)) {
+			r.readGroupsLocked(now)
+		}
 	}
 	wait := r.config.retryInterval
 	// A sync or a lookup in flight wakes the loop when it ends.
@@ -2226,20 +2232,39 @@ func (r *PartitionReader) regroupPartitions(ids []uint32) {
 
 func (r *PartitionReader) refreshAssignment() {
 	defer r.inFlight.Done()
-	assignment, err := r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
-	lost := err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
+	var assignment *iggcon.ConsumerGroupAssignment
+	var err error
+	r.mu.Lock()
+	lost := r.unchecked
+	r.mu.Unlock()
+	if !lost {
+		assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
+		lost = err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
+	}
+	checked := false
 	if lost {
+		if r.config.rejoinCheck != nil {
+			r.mu.Lock()
+			r.unchecked = true
+			r.mu.Unlock()
+		}
 		if err = r.rejoin(); err == nil {
+			checked = true
 			assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 		} else {
 			// A join with an unknown outcome blocks the metadata writes of the
 			// client, also those of the application. The next sync shows whether
-			// it landed. If it did not, the reader joins again.
+			// it landed. If it did not, the reader joins again. With a rejoin
+			// check it joins again in any case, and the server takes a second
+			// join of the same session as a no-op.
 			r.abandonUncertain(err)
 		}
 	}
 	r.mu.Lock()
 	r.refreshing = false
+	if checked {
+		r.unchecked = false
+	}
 	if lost {
 		r.loseOwnersLocked()
 		r.joined = true

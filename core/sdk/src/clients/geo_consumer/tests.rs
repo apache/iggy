@@ -45,6 +45,7 @@ use tokio::time::{sleep, timeout};
 use super::{
     Committer, GeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
     ListingCache, LocalTopic, LogCatalog, LogConsumer, ShadowStream, ShadowTopic, TopicNames,
+    shadow_stream_name,
 };
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::consumer::ReceivedMessage;
@@ -797,6 +798,66 @@ async fn given_a_stream_renamed_after_init_when_the_next_search_runs_should_read
     assert!(catalog.log(&old).is_shut_down());
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_both_streams_renamed_when_the_next_search_runs_should_join_again_only_after_the_old_consumer_left()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+    let gate = old.hold_shutdown();
+    catalog.rename_streams("invoices");
+    let renamed = shadow_stream_name(DC_B, "invoices");
+    catalog.queue(&renamed, 0, 0..1);
+
+    assert!(timeout(INTERVAL * 3, consumer.next()).await.is_err());
+    assert_eq!(
+        catalog.attempts_of(&renamed),
+        0,
+        "joined before the old one left"
+    );
+    gate.open();
+    let message = next_message(&mut consumer).await;
+
+    assert!(old.is_shut_down());
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert_eq!(catalog.opens_of(&renamed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_renamed_in_both_clusters_when_the_next_search_runs_should_open_it_again() {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let old = catalog.log(&shadow);
+
+    catalog.world().topic_name = Some("refunds".to_owned());
+    catalog.queue(&shadow, 0, 0..1);
+    let message = next_message(&mut consumer).await;
+
+    assert_eq!(message.origin.name(), Some(DC_B));
+    assert!(old.is_shut_down());
+    assert_eq!(catalog.opens_of(&shadow), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stream_renamed_while_a_shadow_joins_when_the_join_ends_should_close_its_consumer_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let gate = catalog.hold_opens(&old);
+    catalog.queue(&old, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    catalog.rename_stream("invoices");
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+
+    gate.open();
+    let read = timeout(INTERVAL * 2, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&old).is_shut_down());
+}
+
 #[tokio::test]
 async fn given_a_shadow_still_joining_when_shutting_down_should_shut_down_the_joined_consumers_without_waiting_for_it()
  {
@@ -1102,6 +1163,8 @@ struct World {
     holds_gates: HashMap<String, Arc<Gate>>,
     /// The name of the stream of the consumer, `STREAM` when `None`.
     stream_name: Option<String>,
+    /// The name of the topic in every stream, `TOPIC` when `None`.
+    topic_name: Option<String>,
     /// Set when the stream of the consumer is a shadow stream of this origin.
     local_shadow_origin: Option<String>,
     /// Set when the topic of the consumer is a normal topic.
@@ -1148,6 +1211,7 @@ impl FakeCatalog {
             Identifier::named(TOPIC).unwrap(),
             sources,
             interval,
+            true,
             Arc::new(self.clone()),
         )
     }
@@ -1191,13 +1255,23 @@ impl FakeCatalog {
     }
 
     fn names(&self) -> TopicNames {
+        let world = self.world();
         TopicNames {
-            stream: self
-                .world()
-                .stream_name
-                .clone()
-                .unwrap_or_else(|| STREAM.to_owned()),
-            topic: TOPIC.to_owned(),
+            stream: world.stream_name.as_deref().unwrap_or(STREAM).to_owned(),
+            topic: world.topic_name.as_deref().unwrap_or(TOPIC).to_owned(),
+        }
+    }
+
+    /// Renames the stream of the consumer and each of its shadow streams, which keep their ids.
+    fn rename_streams(&self, name: &str) {
+        let mut world = self.world();
+        world.stream_name = Some(name.to_owned());
+        for index in 0..world.shadows.len() {
+            let renamed = shadow_stream_name(&world.shadows[index].origin, name);
+            let old = std::mem::replace(&mut world.shadows[index].name, renamed.clone());
+            if world.holding.remove(&old) {
+                world.holding.insert(renamed);
+            }
         }
     }
 
@@ -1211,7 +1285,9 @@ impl FakeCatalog {
     fn add_shadow_of(&self, origin: &str, stream: &str) -> String {
         let name = format!("__shadow_{origin}_{stream}");
         let mut world = self.world();
-        let id = u32::try_from(world.shadows.len()).expect("a stream id");
+        let id = (0..u32::MAX)
+            .find(|id| world.shadows.iter().all(|shadow| shadow.id != *id))
+            .expect("a free stream id");
         world.shadows.push(ShadowStream {
             id,
             name: name.clone(),
@@ -1321,7 +1397,8 @@ impl FakeCatalog {
 
     fn topic_of(&self, stream: &str, topic: &str) -> Option<ShadowTopic> {
         let world = self.world();
-        (topic == TOPIC && world.holding.contains(stream)).then(|| ShadowTopic {
+        let name = world.topic_name.as_deref().unwrap_or(TOPIC);
+        (topic == name && world.holding.contains(stream)).then(|| ShadowTopic {
             id: 0,
             created_at: world
                 .replaced

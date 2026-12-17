@@ -1192,7 +1192,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
     // The server answers a sync of a member that it does not know with an empty body, so it joins again.
     if (!assignment) {
+      // No read starts until the join passed its check.
+      this.memberLost = true;
       await this.join();
+      this.memberLost = false;
       this.resync = true;
       assignment = await syncGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
       // A failed sync waits for the retry interval, so a member that the server forgets again does not loop on joins.

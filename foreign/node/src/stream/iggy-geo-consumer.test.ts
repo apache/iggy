@@ -129,6 +129,7 @@ class FakeCatalog implements GeoCatalog {
   geo = true;
   shadowOrigin: string | null = null;
   topic = 'payments';
+  stream = 'orders';
   topicGone = false;
   createdAt = 0;
   opened = 0;
@@ -143,7 +144,7 @@ class FakeCatalog implements GeoCatalog {
   }
 
   async findNames() {
-    return { stream: 'orders', topic: this.topic };
+    return { stream: this.stream, topic: this.topic };
   }
 
   async findLocal() {
@@ -158,7 +159,7 @@ class FakeCatalog implements GeoCatalog {
     if (this.listError) throw this.listError;
     return [
       { id: 99, name: '__shadow_dc-z_invoices', origin: 'dc-z' },
-      ...[...this.shadows.keys()].map((origin) => ({ id: SHADOW_ID, name: `__shadow_${origin}_orders`, origin }))
+      ...[...this.shadows.keys()].map((origin) => ({ id: SHADOW_ID, name: `__shadow_${origin}_${this.stream}`, origin }))
     ];
   }
 
@@ -422,6 +423,20 @@ describe('IggyGeoConsumer', () => {
 
     assert.equal((await receive(consumer, 1)).length, 1);
     assert.equal(old.shutdowns, 1);
+  });
+
+  it('opens a shadow stream that both clusters renamed again, once its old consumer left', async () => {
+    const old = new FakeLog();
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': old });
+    const { consumer, origins } = await open(catalog);
+    await until(() => origins().length === 2);
+
+    catalog.onOpen = () => assert.equal(old.shutdowns, 1);
+    catalog.shadows.set('dc-b', new FakeLog(1));
+    catalog.stream = 'invoices';
+
+    assert.equal((await receive(consumer, 1)).length, 1);
+    assert.equal(catalog.opened, 2);
   });
 
   it('commits and marks in the topic that handed the message over', async () => {

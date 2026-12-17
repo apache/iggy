@@ -495,13 +495,15 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                 continue;
             }
 
-            if (!found.TryGetValue(streamId, out var shadow) || shadow.Origin != log.Origin.Name)
+            // The rejoin check of the reader knows the stream by the name that it opened, so a renamed stream needs a
+            // new reader.
+            if (!found.TryGetValue(streamId, out var shadow) || shadow.Origin != log.Origin.Name ||
+                shadow.Name != log.Stream)
             {
                 Drop(log);
                 continue;
             }
 
-            log.Stream = shadow.Name;
             opened.Add(streamId);
             // A reader that owns no partition never reads, so only a check finds that its topic is gone while another
             // topic keeps the shadow stream.
@@ -1126,7 +1128,7 @@ internal sealed class GeoLog(
     /// <summary>Ends the reading of the log. Null once that ended.</summary>
     internal CancellationTokenSource? Stop;
 
-    /// <summary>The name of the stream, which follows a rename.</summary>
+    /// <summary>The name of the stream. That of the stream of the consumer follows a rename.</summary>
     internal string Stream = names.Stream;
 
     internal Task<CancellationTokenSource?> Park()

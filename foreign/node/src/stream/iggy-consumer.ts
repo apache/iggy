@@ -284,8 +284,17 @@ export const openConsumer = (getClient: ClientProvider) =>
       streamId, topicId, consumer: { kind: ConsumerKind.Single, id: name }, partitions, start, options
     }), afterOf(options), onError);
 
-/** Opens a member of the consumer group `name`, created when it is missing. */
-export const openConsumerGroup = (getClient: ClientProvider) =>
+/**
+ * Opens a member of the consumer group `name`, created when it is missing. `map` passes an index as the second argument
+ * of its callback, so the hook stays out of the public function.
+ */
+export const openConsumerGroup = (getClient: ClientProvider) => {
+  const open = openCheckedConsumerGroup(getClient);
+  return (request: ConsumerGroupRequest): Promise<IggyConsumer> => open(request);
+};
+
+/** @internal As `openConsumerGroup`, with a check that runs before and after each join that follows the first one. */
+export const openCheckedConsumerGroup = (getClient: ClientProvider) =>
   async ({
     name, streamId, topicId, start, options, onError, createGroup = true
   }: ConsumerGroupRequest, rejoinCheck?: () => Promise<void>): Promise<IggyConsumer> => {

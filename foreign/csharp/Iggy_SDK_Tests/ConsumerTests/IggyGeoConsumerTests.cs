@@ -280,6 +280,23 @@ public sealed class IggyGeoConsumerTests
     }
 
     [Fact]
+    public async Task given_both_streams_renamed_when_searching_should_open_the_shadow_again_once_its_old_consumer_left()
+    {
+        var old = new FakeLog();
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = old } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+
+        var left = 0;
+        catalog.OnOpen = () => left = old.Shutdowns;
+        catalog.Shadows["dc-b"] = new FakeLog(1);
+        catalog.Stream = "invoices";
+
+        Assert.Single(await ReceiveAsync(consumer, 1));
+        Assert.Equal((1, 2), (left, catalog.Opened));
+    }
+
+    [Fact]
     public async Task given_a_message_of_a_shadow_when_committing_should_use_the_topic_that_handed_it_over()
     {
         var catalog = new FakeCatalog { Shadows = { ["dc-b"] = new FakeLog(1) } };
@@ -626,10 +643,11 @@ public sealed class IggyGeoConsumerTests
         internal Exception? OpenError { get; set; }
         internal string? ShadowOrigin { get; init; }
         internal ConcurrentDictionary<string, FakeLog> Shadows { get; } = new();
+        internal string Stream { get; set; } = "orders";
         internal string Topic { get; set; } = "payments";
         internal bool TopicGone { get; set; }
 
-        private GeoTopicNames Names => new("orders", Topic);
+        private GeoTopicNames Names => new(Stream, Topic);
 
         public Task ConnectAsync(CancellationToken token)
         {
@@ -658,7 +676,7 @@ public sealed class IggyGeoConsumerTests
                 : Task.FromResult<IReadOnlyList<ShadowStream>>(
                 [
                     new ShadowStream(99, "__shadow_dc-z_invoices", "dc-z"),
-                    .. Shadows.Keys.Select(origin => new ShadowStream(SHADOW_ID, $"__shadow_{origin}_orders", origin))
+                    .. Shadows.Keys.Select(origin => new ShadowStream(SHADOW_ID, $"__shadow_{origin}_{Stream}", origin))
                 ]);
         }
 

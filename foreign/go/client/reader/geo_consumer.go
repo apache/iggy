@@ -210,8 +210,8 @@ type geoLog struct {
 	run    context.Context
 	stop   context.CancelFunc
 
-	// stream names the stream in errors, and topic is the name that the log was
-	// opened under. Both streams follow a rename.
+	// stream and topic are the names that the log was opened under. The stream
+	// of the local log follows a rename.
 	stream   string
 	streamID uint32
 	topic    string
@@ -554,11 +554,12 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 			continue
 		}
 		shadow := listed[log.streamID]
-		if shadow.origin != log.origin.name {
+		// The rejoin check of the reader knows the stream by the name that it
+		// opened, so a renamed stream needs a new reader.
+		if shadow.origin != log.origin.name || shadow.name != log.stream {
 			g.dropLocked(log)
 			continue
 		}
-		log.stream = shadow.name
 		opened[log.streamID] = true
 		// A reader that owns no partition never reads, so only a check finds
 		// that its topic is gone while another topic keeps the shadow stream.

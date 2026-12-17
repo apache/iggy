@@ -27,7 +27,7 @@ import { getStream } from '../wire/stream/get-stream.command.js';
 import { getStreamsPage } from '../wire/stream/get-streams.command.js';
 import { getTopic } from '../wire/topic/get-topic.command.js';
 import { TopicType } from '../wire/topic/topic.utils.js';
-import { isRetried, openConsumerGroup, type ConsumerGroupRequest, type ConsumerMessage } from './iggy-consumer.js';
+import { isRetried, openCheckedConsumerGroup, type ConsumerGroupRequest, type ConsumerMessage } from './iggy-consumer.js';
 import { PartitionReader, ReadError, resolvers } from './partition-reader.js';
 
 /** How often a geo consumer looks for shadow topics by default, in milliseconds. */
@@ -161,7 +161,7 @@ type GeoLog = {
   /** The identity of the log, which a checkpoint refers to without keeping the consumer alive. */
   readonly token: object,
   readonly origin: GeoOrigin,
-  /** The name of the stream, which follows a rename. */
+  /** The name of the stream. That of the stream of the consumer follows a rename. */
   stream: string,
   /** The id of a shadow stream and its topic, undefined for the topic in this cluster. */
   readonly shadow?: { readonly streamId: number, readonly topic: ShadowTopic },
@@ -369,11 +369,12 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     for (const log of [...this.logs]) {
       if (!log.shadow) continue;
       const shadow = listed.get(log.shadow.streamId);
-      if (shadow?.origin !== nameOf(log.origin)) {
+      // The rejoin check of the reader knows the stream by the name that it opened, so a renamed stream needs a new
+      // reader.
+      if (shadow?.origin !== nameOf(log.origin) || shadow.name !== log.stream) {
         this.drop(log);
         continue;
       }
-      log.stream = shadow.name;
       opened.add(shadow.id);
       // A reader that owns no partition never reads, so only a check finds that its topic is gone while another topic
       // keeps the shadow stream.
@@ -641,7 +642,7 @@ const isMissing = (error: unknown): boolean => {
 
 const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest): GeoCatalog => {
   const { name, streamId, topicId, start, options, createGroup } = request;
-  const open = openConsumerGroup(getClient);
+  const open = openCheckedConsumerGroup(getClient);
   const stream = async () => {
     const found = await getStream(getClient)({ streamId });
     if (!found) throw responseError(0, STREAM_ID_NOT_FOUND, String(streamId));

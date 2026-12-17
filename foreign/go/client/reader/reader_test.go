@@ -2507,6 +2507,68 @@ func TestPartitionReader_LeavesATopicThatWasReplacedDuringARejoin(t *testing.T) 
 	}, testTimeout, 5*time.Millisecond, "the reader joins again and leaves")
 }
 
+// The rejoin lands in a topic that took the id, and its reply is lost. The
+// reader must not take the assignment of that topic, nor read it.
+func TestPartitionReader_ReadsNothingOfATopicThatWasReplacedDuringAnUncertainRejoin(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	reader := memberWith(t, client, nil, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			return ierror.ErrTopicIdNotFound
+		}
+	})
+	rejoinUncertainly(t, client)
+
+	require.Eventually(t, func() bool { return checks.Load() > 2 }, testTimeout, 5*time.Millisecond,
+		"the reader checks the topic again before each later join")
+
+	assert.Empty(t, reader.Partitions(), "the assignment of the other topic waits for the check")
+	select {
+	case read := <-client.reads:
+		t.Fatalf("read partitions %v of a topic that no check passed", partitionsOf(read))
+	case <-time.After(5 * testRetryInterval):
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	assert.Equal(t, []string{"join", "join"}, client.membership)
+}
+
+// A partition that the member keeps must not read either until the join after
+// a lost session passed its check.
+func TestPartitionReader_PausesItsReadsUntilARejoinPassesTheCheck(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	release := make(chan struct{})
+	memberWith(t, client, []uint32{1}, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(ctx context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	first := client.nextRead(t)
+	rejoinUncertainly(t, client)
+	require.Eventually(t, func() bool { return checks.Load() > 1 }, testTimeout, 5*time.Millisecond, "the second join is checked")
+	first.answer(section(1, 0))
+
+	select {
+	case <-client.reads:
+		t.Fatal("a read started before the check passed")
+	case <-time.After(5 * testRetryInterval):
+	}
+	close(release)
+	client.nextRead(t)
+}
+
 // rejoinUncertainly makes a sync of a group reader after its first one miss
 // the member, as after a lost session. The reader joins again, and that join
 // applies with an unknown outcome.

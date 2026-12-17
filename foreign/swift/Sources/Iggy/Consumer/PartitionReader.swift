@@ -270,6 +270,10 @@ public actor PartitionReader: AsyncSequence {
     /// numeric id while the client had no session.
     private let rejoinCheck: (@Sendable () async throws -> Void)?
     private var hasJoined = false
+    /// Set from the start of a join that needs the check until one passes it.
+    /// A join with a lost reply can have landed in another topic, so no read
+    /// starts meanwhile.
+    private var isUnchecked = false
     /// The session of the last join of the reader. For a member that the
     /// application joins, the last session that ``prepare()`` saw.
     private var joinedSessionScope: UInt64?
@@ -1074,6 +1078,7 @@ public actor PartitionReader: AsyncSequence {
             return
         }
         let check = hasJoined ? rejoinCheck : nil
+        isUnchecked = check != nil
         try await check?()
         do {
             if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
@@ -1102,6 +1107,7 @@ public actor PartitionReader: AsyncSequence {
             throw error
         }
         hasJoined = true
+        isUnchecked = false
         joinedGroup = true
         joinedSessionScope = client.core.groupState.sessionScope
         assignmentSyncPause = nil
@@ -1636,6 +1642,9 @@ public actor PartitionReader: AsyncSequence {
         // A sync can move the assignment, so the lookup groups what it left.
         if needsRegroup, !fetchGroups.isEmpty, assignmentSync == nil {
             lookUpGroups()
+        }
+        guard !isUnchecked else {
+            return
         }
         let now = ContinuousClock.now
         pausedUntil = pausedUntil.filter { $0.value > now }
