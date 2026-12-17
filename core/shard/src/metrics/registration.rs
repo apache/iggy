@@ -42,6 +42,8 @@ impl ShardMetrics {
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
+        self.catch_up.register(registry);
+        self.prepare_receipts.register(registry);
         self.register_partition_io(registry);
 
         registry.register(
@@ -68,6 +70,11 @@ impl ShardMetrics {
             "pump_tick_lateness_seconds",
             "how late each consensus tick of the message pump ran after its timer was due",
             self.pump_tick_lateness.clone(),
+        );
+        registry.register(
+            "pump_overloaded",
+            "1 while the message pump of this shard runs too late for the node to lead partitions",
+            self.placement.pump_overloaded.clone(),
         );
         self.register_cache_reads(registry);
         self.register_remote_reads(registry);
@@ -918,8 +925,23 @@ impl ShardMetrics {
         );
         registry.register(
             "geo_peer_copied_bytes",
-            "Bytes of the .log and .index objects of the geo peer that the copies here stored",
+            "Bytes of the .log and .index objects that the copies here read from the geo peer's store",
             self.geo_peer_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_segments",
+            "Merged segments of the geo peer whose .log the copies here joined from their own objects inside the store",
+            self.geo_peer_composed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_bytes",
+            "Bytes of the .log objects that the copies here joined from their own objects",
+            self.geo_peer_composed_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_compose_fallbacks",
+            "Merged segments of the geo peer that the copies here copied from the peer's store although they held segments it was merged of, by reason",
+            self.geo_peer_compose_fallbacks_total.clone(),
         );
         registry.register(
             "geo_peer_copy_failures",

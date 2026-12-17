@@ -46,8 +46,8 @@ use message_bus::IggyMessageBus;
 use partitions::{
     ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
     ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
-    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, ReadCache, ReadCacheSettings,
-    RemoteSegments,
+    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, LONG_TERM_SEGMENT_BYTES,
+    ReadCache, ReadCacheSettings, RemoteSegments,
 };
 use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
@@ -382,6 +382,19 @@ where
         config.fresh_upload_interval.get_duration(),
         usize::try_from(config.jobs.fresh_uploads).unwrap_or(usize::MAX),
     );
+    // The manifests, the topic objects, the long-term segments and the peer
+    // copies that stream through the node put in the same job class. A paced
+    // upload holds its slot for long, so it leaves them a slot and bytes.
+    shard.set_segment_upload_limits(
+        usize::try_from(config.jobs.uploads)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1),
+        config
+            .jobs
+            .upload_bytes
+            .as_bytes_u64()
+            .saturating_sub(LONG_TERM_SEGMENT_BYTES as u64),
+    );
     shard.set_long_term_backlog_limit(config.long_term_backlog_limit.as_bytes_u64());
     shard.set_rewrite_store_on_node(config.backend == TieredStorageBackend::Fs);
     shard.set_fresh_pending_bytes(
@@ -408,7 +421,10 @@ where
         .applied_frontier()
         .set_tiered_storage_ready(true);
     TierHandlers::new(
-        Rc::new(ExecutorUploader::new(service.clone(), layout.clone())),
+        Rc::new(
+            ExecutorUploader::new(service.clone(), layout.clone())
+                .with_pace(shard.segment_upload_pace()),
+        ),
         Rc::new(ExecutorDeleter::new(service.clone(), layout.clone())),
         Rc::new(ExecutorManifestPublisher::new(
             service.clone(),
@@ -461,6 +477,7 @@ pub fn service_config(config: &TieredStorageConfig) -> TierServiceConfig {
         speculative_fetch: limits(jobs.speculative_fetches, Some(jobs.speculative_fetch_bytes)),
         delete: limits(jobs.deletes, None),
         housekeeping: limits(jobs.housekeeping, None),
+        peer_copy: limits(jobs.peer_copies, None),
         calls: StoreCallPolicy {
             request_timeout: config.request_timeout.get_duration(),
             progress_timeout,
@@ -736,6 +753,20 @@ mod tests {
         assert_eq!(
             service_config(&TieredStorageConfig::default()),
             TierServiceConfig::default()
+        );
+    }
+
+    #[test]
+    fn given_peer_copies_when_mapping_should_give_the_class_of_peer_copies_that_many_jobs() {
+        let mut config = TieredStorageConfig::default();
+        config.jobs.peer_copies = 32;
+
+        assert_eq!(
+            service_config(&config).peer_copy,
+            ClassLimits {
+                jobs: 32,
+                bytes: None
+            }
         );
     }
 

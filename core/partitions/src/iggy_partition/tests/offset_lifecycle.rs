@@ -568,8 +568,9 @@ async fn given_in_flight_sealed_poll_when_state_is_installed_should_wipe_its_rea
         next_segment: None,
         cut: false,
         deadline: None,
+        request_deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {

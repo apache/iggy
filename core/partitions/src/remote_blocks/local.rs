@@ -168,7 +168,7 @@ impl LocalFile {
             .checked_add(length as u64)
             .filter(|end| *end <= segment.committed)
             .ok_or(DiskFault::Unreadable)?;
-        let settings = policy.current();
+        let settings = policy.current(None);
         if settings.left_shard() {
             return Err(DiskFault::Retryable);
         }
@@ -365,7 +365,7 @@ impl Flight {
         let mut ahead = self.cache.fetching_ahead.borrow_mut();
         for index in start..end {
             if let Some(slot) = ahead.get_mut(&self.object.block(index, block_bytes)) {
-                *slot = AheadFetch::Submitted;
+                *slot = AheadFetch::Submitted(None);
             }
         }
         Some(start..end)

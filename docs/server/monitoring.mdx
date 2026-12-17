@@ -39,6 +39,13 @@ Each shard also exports its own lower-level metrics, labelled `shard="<id>"`. Th
 curl -s -H "Authorization: Bearer <token>" http://localhost:3000/metrics | grep '^# HELP'
 ```
 
+Two series show whether deferred reads, such as the fetches of the SDK readers, wait for room in `sharding.deferred_poll_max_inflight_bytes`:
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
+| `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
+
 Direct I/O and object store reads share one cache per shard. The local counters distinguish reads from disk, cache hits and the first use of data fetched ahead. A request can share a disk read with another poll, so requested bytes and device traffic can differ.
 
 | Metric | Type | What it counts |
@@ -83,6 +90,16 @@ The direct I/O series below cover all partitions on a shard. Compare `direct_io_
 | `direct_io_padding_total` | counter | Padding bytes written at segment tails |
 | `direct_io_cached_pages_total` | counter | Unexpected cached pages at segment roll |
 | `direct_io_repair_read_bytes_total` | counter | Logical bytes read from local segments to restore released prepare bodies for repair |
+
+In a cluster, each shard counts what it receives as a backup to keep up with its partitions. The `delivery` label is `live` for prepares that the primary replicated or replayed, and `repair` for prepares that a peer sent for a pull repair. A duplicate is a prepare for an op the shard had already applied or held, so a growing share of duplicate bytes means that a backup fetched ops twice:
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `partition_prepares_received_total` | counter | Partition prepares that the shard received as a backup, by `delivery` |
+| `partition_prepare_bytes_received_total` | counter | Bytes of those prepares, by `delivery` |
+| `partition_duplicate_prepares_received_total` | counter | Prepares for an op that the shard had already applied or held, by `delivery` |
+| `partition_duplicate_prepare_bytes_received_total` | counter | Bytes of those duplicate prepares, by `delivery` |
+| `partition_state_transfer_bytes_received_total` | counter | Bytes of partition state transfer that the shard received, which replaces repair when the ops a backup lacks are no longer in the log |
 
 ## What to alert on
 

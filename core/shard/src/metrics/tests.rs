@@ -485,3 +485,52 @@ fn unknown_label_set_falls_back_to_family() {
         .get();
     assert_eq!(from_family, 1);
 }
+
+#[test]
+fn given_prepares_a_backup_held_already_when_scraping_should_count_them_apart_by_delivery() {
+    let metrics = ShardMetrics::for_shard();
+    metrics.record_partition_prepare_received(PrepareDelivery::Live, 100, false);
+    metrics.record_partition_prepare_received(PrepareDelivery::Repair, 40, true);
+    metrics.record_partition_prepare_received(PrepareDelivery::Repair, 60, false);
+    metrics.record_partition_state_chunk_received(4096);
+    let mut registry = Registry::default();
+    metrics.register(&mut registry);
+    let mut buffer = String::new();
+    prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+
+    for expected in [
+        r#"partition_prepares_received_total{delivery="live"} 1"#,
+        r#"partition_prepares_received_total{delivery="repair"} 2"#,
+        r#"partition_prepare_bytes_received_total{delivery="repair"} 100"#,
+        r#"partition_duplicate_prepares_received_total{delivery="live"} 0"#,
+        r#"partition_duplicate_prepare_bytes_received_total{delivery="repair"} 40"#,
+        "partition_state_transfer_bytes_received_total 4096",
+    ] {
+        assert!(
+            buffer.lines().any(|line| line == expected),
+            "{expected} in {buffer}"
+        );
+    }
+}
+
+#[test]
+fn given_composed_and_fallen_back_merges_when_scraping_should_count_them_apart_per_peer() {
+    let metrics = ShardMetrics::for_shard();
+    metrics.record_peer_composed("east", 2, 3_000);
+    metrics.record_peer_composed("east", 0, 0);
+    metrics.record_peer_compose_fallback("east", "unsupported");
+    metrics.record_peer_compose_fallback("east", "unsupported");
+    metrics.record_peer_compose_fallback("east", "check");
+    let scrape = metrics.scrape();
+    for series in [
+        "geo_peer_composed_segments_total{origin=\"east\"} 2",
+        "geo_peer_composed_bytes_total{origin=\"east\"} 3000",
+        "geo_peer_compose_fallbacks_total{origin=\"east\",reason=\"unsupported\"} 2",
+        "geo_peer_compose_fallbacks_total{origin=\"east\",reason=\"check\"} 1",
+    ] {
+        assert!(
+            scrape.lines().any(|line| line == series),
+            "{series} is not in the scrape:\n{scrape}"
+        );
+    }
+}

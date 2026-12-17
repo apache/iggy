@@ -54,6 +54,7 @@ use iggy_common::ConsumerKind;
 use partitions::CheckpointTrigger;
 use server_common::sharding::IggyNamespace;
 
+mod catch_up;
 mod durability;
 mod link_holds;
 pub(crate) use link_holds::LinkHoldLabel;
@@ -62,6 +63,8 @@ pub(crate) use link_pulls::LinkedPartitionLabel;
 mod long_term;
 mod object_store;
 mod partition_state;
+mod prepare_receipts;
+pub use prepare_receipts::PrepareDelivery;
 mod registration;
 
 /// Label for `frame_drops_total`.
@@ -498,6 +501,7 @@ impl TierStoreCounters {
 pub(crate) struct DeferredPollMetrics {
     pub pending: Gauge,
     pub inflight_bytes: Gauge,
+    pub read_waits: Counter,
     pub rejected: Counter,
     pub failed: Counter,
     pub cancelled: Counter,
@@ -519,6 +523,11 @@ impl DeferredPollMetrics {
             "deferred_poll_inflight_bytes",
             "reserved bytes for running or queued deferred reads",
             self.inflight_bytes.clone(),
+        );
+        registry.register(
+            "deferred_poll_read_waits",
+            "deferred reads that waited for room in the bytes of running deferred reads",
+            self.read_waits.clone(),
         );
         registry.register(
             "deferred_poll_rejected",
@@ -605,6 +614,10 @@ pub struct ShardMetrics {
     /// What the positions of the peers keep of the `geo_link` partitions
     /// led here.
     link_holds: link_holds::LinkHoldMetrics,
+    /// Primaries this node lost, and the traffic its replicas catch up with.
+    catch_up: catch_up::CatchUpMetrics,
+    /// The prepares and state this node's backups received to catch up.
+    prepare_receipts: prepare_receipts::PrepareReceiptMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -872,8 +885,19 @@ pub struct ShardMetrics {
     /// Per geo peer, the segments that the copies here stored in the
     /// node's own store.
     geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
-    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    /// Per geo peer, the bytes of their `.log` and `.index` objects that
+    /// the copies read from the peer's store, inside the store or through
+    /// the node.
     geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the merged segments whose `.log` the copies here
+    /// joined from their own objects inside the store.
+    geo_peer_composed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those `.log` objects.
+    geo_peer_composed_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the merged segments that the copies here
+    /// copied from the peer's store, although they listed segments it was
+    /// merged of.
+    geo_peer_compose_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
     /// Per geo peer, the copy passes that stopped early.
     geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that waited too long for their copy and
@@ -958,6 +982,8 @@ impl ShardMetrics {
             deferred_polls: DeferredPollMetrics::default(),
             link_pulls: link_pulls::LinkPullMetrics::default(),
             link_holds: link_holds::LinkHoldMetrics::default(),
+            catch_up: catch_up::CatchUpMetrics::default(),
+            prepare_receipts: prepare_receipts::PrepareReceiptMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
@@ -1142,6 +1168,9 @@ impl ShardMetrics {
             geo_peer_positions_adopted_total: Family::default(),
             geo_peer_copied_segments_total: Family::default(),
             geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_composed_segments_total: Family::default(),
+            geo_peer_composed_bytes_total: Family::default(),
+            geo_peer_compose_fallbacks_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
             geo_peer_copy_exposed_segments_total: Family::default(),
             geo_peer_server_side_copies_total: Family::default(),

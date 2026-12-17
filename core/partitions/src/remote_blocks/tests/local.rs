@@ -60,7 +60,7 @@ async fn open_file(
 
 async fn wait_for_ahead(cache: &ReadCache) {
     compio::time::timeout(Duration::from_secs(5), async {
-        while cache.ahead_fetches.get() != 0 {
+        while cache.ahead_fetches(OWN_STORE) != 0 {
             settle().await;
         }
     })
@@ -240,6 +240,7 @@ async fn given_a_forgotten_block_when_retried_should_retire_only_the_original_fl
         reading: cache.reading(owner, &PartitionReadSettings::SHARD).unwrap(),
         object,
         fetched,
+        ahead_service: OWN_STORE,
     };
     let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
     let mut senders = senders.into_iter();
@@ -803,13 +804,14 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
             .keys(object, PAGE)
             .map(|key| (key, AheadFetch::Queued)),
     );
-    cache.ahead_fetches.set(1);
+    cache.ahead_fetches.borrow_mut().insert(OWN_STORE, 1);
     let flight = Flight {
         cache: Rc::clone(&cache),
         kind: FetchKind::Ahead,
         reading,
         object,
         fetched,
+        ahead_service: OWN_STORE,
     };
     let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
     let mut senders = std::iter::empty();
@@ -827,7 +829,7 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
     assert!(
         !matches!(
             cache.fetching_ahead.borrow().get(&object.block(0, PAGE)),
-            Some(AheadFetch::Submitted)
+            Some(AheadFetch::Submitted(None))
         ),
         "read-ahead reread the block that demand filled"
     );

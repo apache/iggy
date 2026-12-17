@@ -22,6 +22,7 @@ use super::{
 };
 use partitions::state_transfer::TransferPeer;
 
+use crate::metrics::PrepareDelivery;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use consensus::{
     Consensus, DvcHeaderKind, Pipeline, RepairEvidence, ReplicationSend, Sequencer, Status,
@@ -635,6 +636,11 @@ where
             );
             return;
         }
+        self.metrics.record_partition_prepare_received(
+            PrepareDelivery::Repair,
+            u64::from(header.size),
+            partition.holds_prepare(&header),
+        );
         let closes_proof_gap = partition
             .consensus()
             .view_log_repair_op()
@@ -1282,17 +1288,28 @@ where
                 })
                 .or_else(|| partition.next_proof_walk_pull())
                 .or_else(|| partition.next_floor_pull());
+            let flow_replays = self
+                .plane
+                .inner()
+                .1
+                .0
+                .primary_replays_missing_ops(IggyNamespace::from_raw(header.group), partition);
             let next = pull_from.and_then(|from_op| {
-                if !partition.repair_fetch_ready() {
+                // The stall retry pulls the window once the flow of the
+                // primary stops bringing it.
+                if !partition.repair_fetch_ready() || flow_replays {
                     partition.repair_mut()?.requested_from = None;
                     return None;
                 }
                 let live = partition.repair_mut()?;
                 live.from_op = from_op;
                 live.requested_from = Some(from_op);
+                live.idle_ticks = 0;
                 Some((live.peer, live.nonce, from_op, live.fetch_to_op))
             });
             if let Some((peer, nonce, from_op, to_op)) = next {
+                partition.note_repair_request();
+                let to_op = partition.repair_request_to_op(from_op, to_op);
                 self.send_request_prepares(
                     partition.consensus(),
                     PreparesRequest {
@@ -1302,7 +1319,7 @@ where
                         to_op,
                         namespace: header.group,
                         partition_incarnation: partition.created_revision(),
-                        held_below_hole: partition.note_proof_walk_request(),
+                        held_below_hole: partition.note_requested_ops(from_op, to_op),
                     },
                 )
                 .await;

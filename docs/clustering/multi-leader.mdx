@@ -9,6 +9,8 @@ A primary orders writes for one consensus group. Iggy has one metadata group and
 
 New partitions spread their primaries across eligible nodes. The metadata primary also rebalances existing primaries one at a time. This restores the distribution after changes such as a failed node returning. Each partition still has one primary at a time, and its messages retain a partition-local order.
 
+A node that runs too late to lead hands off its partition primaries and takes none until it recovered. A node that took a moved primary and lost it, or stopped answering as ready within the next 4 minutes, gets further moves only after a growing wait. A node that lost a primary in a view change that no move planned, for example when its backups stopped hearing it, gets no moves for 4 minutes. See [Overloaded nodes](/docs/clustering/configuration#overloaded-nodes).
+
 ```mermaid
 flowchart LR
     C[Client] --> M[Metadata primary]
