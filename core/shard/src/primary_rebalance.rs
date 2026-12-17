@@ -998,7 +998,7 @@ where
             } => mem::take(handed_off),
             PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
         };
-        let remaining: Vec<_> = self.plane.partitions().namespaces().copied().collect();
+        let remaining = self.local_primaries();
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
             answers_due_at: self.heartbeat_answers_due_at(&remaining),

@@ -282,8 +282,13 @@ fn given_a_sleeping_backup_when_counting_handoffs_should_leave_it_asleep() {
     let (shard, _inbox) = owner();
     let backup = IggyNamespace::new(1, 1, 0);
     insert_partition(&shard, backup, 1);
-    insert_led_partition(&shard, IggyNamespace::new(1, 1, 1));
+    let primary = IggyNamespace::new(1, 1, 1);
+    insert_led_partition(&shard, primary);
     shard.begin_primary_handoff();
+    assert!(matches!(
+        &*shard.primary_handoff.borrow(),
+        PrimaryHandoff::Walking { remaining, .. } if remaining == &[primary]
+    ));
     answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
     let partitions = shard.plane.partitions();
     send_to_sleep(&shard, &[backup]);
