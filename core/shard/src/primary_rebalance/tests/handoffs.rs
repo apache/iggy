@@ -1223,6 +1223,7 @@ async fn given_a_node_that_leaves_when_asked_for_readiness_should_refuse() {
     coordinator.tick_primary_rebalance().await;
     assert!(coordinator.primary_rebalance.borrow().eligible[0]);
     coordinator.begin_primary_handoff();
+    assert!(!coordinator.primary_rebalance.borrow().eligible[0]);
     coordinator.tick_primary_rebalance().await;
     assert!(
         !coordinator.primary_rebalance.borrow().eligible[0],

@@ -987,7 +987,14 @@ where
     /// A node that leaves gives up the partitions this shard leads before its
     /// bus shuts down, so that no group waits for a heartbeat timeout. The
     /// pump does the work on its ticks, see `tick_primary_handoff`.
-    pub fn begin_primary_handoff(&self) {
+    pub fn begin_primary_handoff(&self)
+    where
+        B: 'static,
+        MJ: JournalHandle,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        T: ShardsTable,
+    {
         let mut handoff = self.primary_handoff.borrow_mut();
         let handed_off = match &mut *handoff {
             PrimaryHandoff::Walking {
@@ -1001,8 +1008,6 @@ where
             } => mem::take(handed_off),
             PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
         };
-        // A target can reply before the next tick withdraws our witness vote.
-        self.primary_rebalance.borrow_mut().keep_granted_moves();
         let remaining = self.local_primaries();
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
@@ -1013,6 +1018,30 @@ where
             leaving: 0,
             answers: HeartbeatAnswers::default(),
         };
+        drop(handoff);
+
+        // A create or a target's reply can arrive before the next tick.
+        let mut state = self.primary_rebalance.borrow_mut();
+        let metadata = self.plane.metadata();
+        if let Some(consensus) = metadata.consensus.as_ref()
+            && state.view == Some(consensus.view())
+            && let Some(local) = state.eligible.get_mut(usize::from(consensus.node_id()))
+        {
+            *local = false;
+            let known = state.readiness_known;
+            let live = state.live_nodes;
+            self.update_placement_readiness(
+                &mut state,
+                consensus,
+                self.bus.monotonic_now(),
+                true,
+                known,
+                live,
+            );
+        } else {
+            state.keep_granted_moves();
+            metadata.observe_replica_readiness(&[], 0, 0);
+        }
     }
 
     /// The tick by which every peer had the time to answer a heartbeat that

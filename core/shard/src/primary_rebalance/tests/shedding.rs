@@ -303,6 +303,12 @@ async fn given_an_overloaded_coordinator_when_one_peer_declines_should_keep_the_
     assert!(state.readiness_known);
     assert_eq!(state.eligible, [false, true, false]);
     assert!(state.local_follower);
+    drop(state);
+
+    shard.begin_primary_handoff();
+    let leaving = shard.primary_rebalance.borrow();
+    assert_eq!(leaving.eligible, [false, true, false]);
+    assert!(!leaving.local_follower);
 }
 
 /// An overloaded node takes no primary: the coordinator counts itself out, a

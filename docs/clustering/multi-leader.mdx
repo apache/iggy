@@ -37,7 +37,7 @@ This configuration requires at least three cluster nodes. A topic can override i
 
 A factor of one provides no replica redundancy. A factor of two stops writes when either copy is unavailable. With three copies, the partition can tolerate one unavailable replica. See [Durability](/docs/clustering/durability) for the quorum rules and persistence policies.
 
-When creating a topic, the coordinator checks the write quorum for the requested replication factor or the cluster default if you omit it. When adding partitions, it uses the topic's stored factor when available. A peer can decline primaries because it is recovering or shutting down. If a write quorum depends on such a peer, the coordinator returns `TransientNotAccepted` until it can confirm enough copies.
+When creating a topic, the coordinator checks the write quorum for the requested replication factor or the cluster default if you omit it. When adding partitions, it uses the topic's stored factor when available. A peer can decline primaries because it is recovering or shutting down. As soon as the coordinator starts handing off its primaries for shutdown, it stops counting its own copy toward the write quorum for new partitions. If it cannot confirm enough copies, it returns `TransientNotAccepted`.
 
 ## Route clients
 
