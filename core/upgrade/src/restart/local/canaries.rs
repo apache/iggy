@@ -17,12 +17,14 @@
 
 use super::{
     Canary, CanaryLedger, ClusterEndpoint, Digest, Ledger, LedgerCheck, LedgerEntry,
-    LocalRestartExecutor, NodeSlot, Observation,
+    LocalRestartExecutor, NodeSlot, Observation, RestartError, unavailable,
 };
+use crate::cluster_control::{ClusterControl, SdkClusterControl};
 use crate::journal::MAX_FRAME_BYTES;
 use iggy::prelude::{
-    Client, Consumer, Identifier, IdentityInfo, IggyError, MessageClient, PollOptions,
-    PollingStrategy, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, UserClient,
+    Client, Consumer, Identifier, IdentityInfo, IggyError, IggyExpiry, MessageClient, PollOptions,
+    PollingStrategy, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, TopicClient,
+    UserClient,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +74,8 @@ enum ReadError {
     Oversized,
     #[error("the history of {0} differs from the observed prefix")]
     HistoryChanged(Canary),
+    #[error("canary {0} must use a topic whose messages never expire")]
+    Expiring(Canary),
 }
 
 impl EncodedSize {
@@ -159,7 +163,56 @@ impl Observations {
     }
 }
 
+fn check_expiry(canary: &Canary, expiry: IggyExpiry) -> Result<(), ReadError> {
+    if expiry == IggyExpiry::NeverExpire {
+        Ok(())
+    } else {
+        Err(ReadError::Expiring(canary.clone()))
+    }
+}
+
 impl LocalRestartExecutor {
+    /// Verify that retention cannot remove a canary during a stopped upgrade.
+    ///
+    /// # Errors
+    /// Refuses unobservable or expiring topics before accepting a restart.
+    pub async fn validate_canaries(&self, canaries: &[Canary]) -> Result<(), RestartError> {
+        if canaries.is_empty() {
+            return Ok(());
+        }
+        let control = SdkClusterControl::new(
+            self.settings.endpoints.clone(),
+            self.settings.credentials.clone(),
+            self.settings.call_timeout,
+        )?;
+        let primary = control.members().await?.observer;
+        let endpoint = self
+            .settings
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.slot == primary)
+            .ok_or(RestartError::InvalidPlan(
+                "missing metadata primary endpoint",
+            ))?;
+        let client = control.session(endpoint).await?;
+        for canary in canaries {
+            self.check_topic(&client, canary)
+                .await
+                .map_err(|error| unavailable(format!("cannot verify canary {canary}: {error}")))?;
+        }
+        Ok(())
+    }
+
+    async fn check_topic(&self, client: &TcpClient, canary: &Canary) -> Result<(), ReadError> {
+        let stream = Identifier::named(&canary.stream)?;
+        let topic = Identifier::named(&canary.topic)?;
+        let details = self
+            .canary_call(client.get_topic(&stream, &topic))
+            .await?
+            .ok_or(IggyError::InvalidIdentifier)?;
+        check_expiry(canary, details.resolved_options().message_expiry)
+    }
+
     pub(super) async fn read_ledger(
         &self,
         canaries: &[Canary],
@@ -208,7 +261,7 @@ impl LocalRestartExecutor {
                         observed.reset();
                         return Err(Observation::Pending(error.to_string()));
                     }
-                    ReadError::Codec(_) | ReadError::Oversized => {
+                    ReadError::Codec(_) | ReadError::Oversized | ReadError::Expiring(_) => {
                         return Err(Observation::Fatal(error.to_string()));
                     }
                 }
@@ -268,6 +321,9 @@ impl LocalRestartExecutor {
         histories.resize(partitions.len(), Boundary::default());
         for (index, (partition, cursor)) in partitions.iter_mut().zip(histories).enumerate() {
             let canary = &partition.canary;
+            if expected.is_none() {
+                self.check_topic(client, canary).await?;
+            }
             let number = canary.partition;
             let prefix = expected.and_then(|ledger| ledger.partitions.get(index));
             let stream = Identifier::named(&canary.stream)?;
@@ -329,6 +385,17 @@ impl LocalRestartExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_canary_when_checking_expiry_should_require_a_permanent_history() {
+        let canary = partition().canary;
+        check_expiry(&canary, IggyExpiry::NeverExpire).unwrap();
+        for expiry in [IggyExpiry::from(1_000_000_u64), IggyExpiry::ServerDefault] {
+            assert!(
+                matches!(check_expiry(&canary, expiry), Err(ReadError::Expiring(found)) if found == canary)
+            );
+        }
+    }
 
     fn partition() -> CanaryLedger {
         CanaryLedger {

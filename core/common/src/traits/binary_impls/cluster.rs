@@ -36,7 +36,7 @@ use iggy_binary_protocol::codes::{
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::requests::cluster::{
     AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
-    ManageClusterRequest,
+    ManageClusterRequest, WireClusterAction,
 };
 use iggy_binary_protocol::requests::system::{
     GetClusterIdentityRequest, GetClusterMetadataRequest, RetireGeoOriginRequest,
@@ -47,6 +47,9 @@ use iggy_binary_protocol::responses::cluster::{
 };
 use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
+use iggy_binary_protocol::version::{
+    MIGRATION_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
+};
 
 #[async_trait::async_trait]
 impl<B: BinaryClient> ClusterClient for B {
@@ -243,6 +246,7 @@ impl<B: BinaryClient> ClusterClient for B {
         fail_if_not_authenticated(self).await?;
         let wire = AttestMigrationRequest::from(request);
         wire.validate().map_err(|_| IggyError::InvalidCommand)?;
+        require_protocol(self, MIGRATION_PROTOCOL)?;
         let response = self
             .send_raw_to_replica(ATTEST_MIGRATION_CODE, wire.to_bytes(), u8::from(node_id))
             .await?;
@@ -265,10 +269,23 @@ async fn manage_cluster<B: BinaryClient>(
     client: &B,
     request: &ManageClusterRequest,
 ) -> Result<ClusterMutation, IggyError> {
+    if request.action.is_migration() {
+        require_protocol(client, MIGRATION_PROTOCOL)?;
+    } else if matches!(request.action, WireClusterAction::ActivateRelease { .. }) {
+        require_protocol(client, RELEASE_ACTIVATION_PROTOCOL)?;
+    }
     let response = client
         .send_raw_with_response(MANAGE_CLUSTER_CODE, request.to_bytes())
         .await?;
     ClusterMutation::try_from(super::decode_response::<ManageClusterResponse>(&response)?)
+}
+
+fn require_protocol(client: &impl BinaryClient, minimum: u32) -> Result<(), IggyError> {
+    let negotiated = client.sdk_version_info()?.protocol_version & !ROUTES_BY_EPOCH;
+    if negotiated < minimum {
+        return Err(IggyError::FeatureUnavailable);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,8 +312,16 @@ mod attestation_tests {
             challenge: [8; 32].into(),
         };
         let valid = read_attestation(&reply, node, &request).unwrap();
+        assert_eq!(u128::from(valid.storage_incarnation), 2);
+        let json = serde_json::to_value(valid).unwrap();
+        assert_eq!(
+            json["storage_incarnation"],
+            "00000000000000000000000000000002"
+        );
+        assert!(json.get("disk").is_none());
+        assert_eq!(MigrationAttestationResponse::from(valid).to_bytes(), reply);
         let mut invalid = valid;
-        invalid.disk = 0u128.into();
+        invalid.storage_incarnation = 0u128.into();
         assert!(invalid.checked(node, &request).is_err());
         let mut undecided = valid;
         undecided.decision_op = 0;

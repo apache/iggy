@@ -240,7 +240,9 @@ To roll back, stop every replica and restore the coordinated backup before start
 
 Server 0.10.1-edge.10 and 0.10.1-edge.11 use replica wire revision 18. They advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. `iggy-upgrade` qualifies the coordinated restart from 0.10.1-edge.10 to 0.10.1-edge.11 only at activation level 1.
 
-Pause clients and stop all replicas. Back up every replica and every object store root at the same recovery point. A tiered segment may exist only in the object store. Run storage preflight on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. Existing clients can keep using the commands supported by their negotiated version.
+Finish membership changes, pause clients and stop every voter and learner. Back up every replica and every object store root at the same recovery point. A tiered segment may exist only in the object store. Run [storage preflight](#storage-preflight) on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. For Kubernetes, use the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
+
+Existing clients can keep using the commands supported by their negotiated version.
 
 To roll back, stop every replica and restore all replica directories and object store roots from that recovery point before starting 0.10.1-edge.10.
 
@@ -331,6 +333,9 @@ Use the cause and next action printed by `status` to decide how to recover.
 | `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
 | `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
 | `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
+| `backup_failed`, `rehearsal_failed`, `preflight_refused` | For `fix_then_resume_or_cancel`, correct the reported disk, capacity or configuration issue. Resume the restart or cancel to return to the source before selection. |
+| `selection_unresolved` | For `reconcile_selection_then_resume`, keep all slots stopped, resolve the selector conflict, run `select` and resume. |
+| `restore_failed` | For `fix_then_resume`, keep the backup, staged and superseded directories intact. Correct the reported problem and run `restore --resume`. |
 | `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
 A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
@@ -342,10 +347,10 @@ A successful command exits with 0. A command failure returns 1, argument errors 
 | `restart --target <path> --backup <dir> --rehearsal <dir>` | Stops every slot, backs up every data directory and each `--object-store` root at one recovery point, rehearses the target on isolated copies, preflights every disk with the target, records the selection, starts every slot on the target and verifies the build, the wire revision and the `--canary` partitions. |
 | `stage --source <dir> --into <dir>` | Copies a stopped tree byte for byte into a new generation directory with a manifest. |
 | `select` | Reconciles every slot's selector with the journal. With `--check --slot N --executable <path>` it only answers whether a service manager may start that executable now. |
-| `restore --backup <dir>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the restored cutoff for each selected canary and a lower bound on observed losses. Unobserved writes can also be lost. |
+| `restore --backup <dir> --generation <N>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the restored cutoff for each selected canary and a lower bound on observed losses. Unobserved writes can also be lost. |
 | `status [--json]`, `resume`, `cancel` | Show the open or latest plan and its steps for each journal, continue the open plan after recovery, or cancel it where that is still legal. `restart` takes `--resume` and `--cancel` for its own plan. |
 
-Pass `--json` to `assess` or `status` for machine-readable output. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
+Pass `--json` to `assess` or `status` for machine-readable output. The status object always contains `rolling` and `coordinated`. Each field is the open or latest plan for that journal, or `null` when it has no plans. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
 
 After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
 
@@ -353,7 +358,15 @@ Every step is written to the journal before it runs, so a crash of the superviso
 
 ### Coordinated recovery
 
-Finish membership changes, pause clients and prevent reconnects before starting a coordinated restart. Keep them paused through verification. Downtime includes backup, rehearsal on the source and target, preflight and startup. Reserve room for the copies with `--reserve` and allow for per-slot growth with `--growth-allowance`, both in bytes.
+Finish membership changes, pause clients and prevent reconnects before starting a coordinated restart. Keep them paused through verification. Downtime grows with the total size of the data directories and object stores. Allow time for backup, rehearsal on the source and target, preflight, startup and verification. Use `--reserve` for the bytes to leave free on each filesystem and `--growth-allowance` for the bytes each replica or store copy may grow.
+
+For example, the following restart samples partition 0 of topic `paid` in stream `orders`. The deployment uses a filesystem store at `/mnt/iggy-store`. Keep the backup and rehearsal directories outside the live storage trees.
+
+```bash
+iggy-upgrade --deployment deployment.toml restart --target /opt/iggy/target/iggy-server --backup /backup/iggy --rehearsal /scratch/iggy --canary orders/paid/0 --object-store /mnt/iggy-store
+```
+
+The restart creates its own recovery point. If the coordinated journal contains a large plan or checkpoint, keep its `payload.*` files with the journal. Missing or changed payloads prevent recovery.
 
 List every voter and learner in the deployment. Each slot needs one running process on the expected disk. Give the supervisor access to the full catalog, partition routes and statistics. The supervisor reads membership from the metadata primary and compares two inventories of the partitions. It asks the assigned replicas for each partition's route. If reports disagree about a partition or its primary, wait for the cluster to settle before retrying.
 
@@ -361,7 +374,9 @@ For a declared historical build in the catalog through replica wire revision 16,
 
 A learner, a partially bound roster or a newer build requires bound disk IDs. Keep each original data directory on its assigned slot. The supervisor also needs the release headers from the metadata primary in these cases. A tested stopped restart from 0.10.1-edge.9 does not establish that the supervisor can assess a running edge.9 deployment.
 
-Select each canary partition once. The serialized canary ledger is limited to 8 MiB. If it is larger, choose smaller partitions before restarting. A restore keeps the original cutoff even if a later sample exceeds this limit or a canary is no longer readable. The report explains why the number of discarded messages is unknown.
+Select each canary partition once and use topics whose messages never expire. Expiry can remove the start of the sampled history during the outage. A restore refuses a nonempty canary cutoff without evidence that expiry was disabled.
+
+The serialized canary ledger is limited to 8 MiB. If it is larger, choose smaller partitions before restarting. A restore keeps the original cutoff even if a later sample exceeds this limit or a canary is no longer readable. The report explains why the number of discarded messages is unknown.
 
 Rehearsal requires the target copies to serve the exact stopped history. On the live set, verification also accepts new messages after that history and reports their count. A missing or changed message in the original history still blocks completion.
 
@@ -371,11 +386,15 @@ The effective data path for both builds must resolve to the slot's `data_directo
 
 Rehearsal uses the same configuration file as the live launch, including a discovered `core/server/config.toml`. Both builds must log `server::boot` at `INFO` or more verbosely so the supervisor can verify the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order.
 
-Rehearsal runs copies on private loopback addresses with telemetry disabled. The live configuration stays unchanged. Both builds need a static roster, plain HTTP and TCP, no geo peers and a backup for each filesystem store. The supervisor refuses stored formation records and unsupported object stores.
+Rehearsal uses private loopback addresses, writes logs inside each clone and disables telemetry. The live configuration stays unchanged. Both builds need a static roster, plain HTTP and TCP, no geo peers and a backup for each filesystem store. The supervisor refuses stored formation, bootstrap or join records, including `join.record`, and unsupported object stores.
 
 Use `IGGY_ENV_PATH` to select an environment file or let the supervisor discover `.env`. If a key appears twice in that file, the first value applies. Resolve substitutions before rehearsal. Declare `IGGY_CONFIG_PATH` in the slot if you use it.
 
 Before switching builds, save the original deployment file, executable, configuration and environment files for each recovery point. Use that saved deployment file for `restore`, even after updating the active deployment to use the target configuration. Restore the original environment settings first. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
+
+Pass the configured filesystem root to `--object-store`. The supervisor backs up and restores the cluster prefix under that root. Other clusters can use separate sibling prefixes. A nested foreign claim, a missing prefix or an unrelated root blocks the restart.
+
+A local backup can use reflinks. Its files can share physical blocks with the live data, so a damaged block can affect both copies. Keep an independent backup on separate storage for media failure.
 
 Keep other processes out of the replica directories and filesystem stores. Check the combined space for all copies on each filesystem. Count the reserve once per filesystem. A plan can run out of space if another process uses the space before the copy starts.
 
@@ -383,21 +402,29 @@ Local copies preserve permissions, ownership, internal relative links and hard l
 
 On Linux the destination filesystem assigns its own SELinux labels. Staging refuses other extended attributes, including ACLs. The supervisor checks the data directories, object stores, backup root and rehearsal root before stopping the cluster.
 
-Restore swaps directories by renaming them within the parent filesystem. A data directory that is itself a mount point cannot be swapped. The backup directory holds the recovery record `g<N>.recovery`. Select it with `restore --backup <dir> --generation <N>`.
+Restore swaps directories within each parent filesystem. The parent must support `RENAME_NOREPLACE` and have space to stage the replacement while retaining the original. Neither a data directory nor the cluster prefix can itself be a mount point. The filesystem store root can be a mount point. The supervisor checks these requirements before the first stop and rechecks capacity before selecting the target.
+
+The backup directory holds the recovery record `g<N>.recovery`. **Restoring discards writes after its cutoff.** Check the record path, generation, modification age and sampled offsets. When a slot is running, specify `--generation`. If every slot is stopped, omitting it selects the highest numbered generation. A cancelled restart can leave a recovery record.
+
+For example, to return every slot to the backup recorded by generation 7, use the saved deployment for that generation.
+
+```bash
+iggy-upgrade --deployment deployment.toml restore --backup /backup/iggy --generation 7
+```
 
 Disable automatic restarts and keep all slot paths unchanged until the restart or restore finishes. Use the same settings on resume. Once the supervisor records its first stop or directory swap intent, the restore can only resume. It cannot be cancelled even if no process was running at the start. The supervisor checks for new occupants before replacing a data directory.
 
-After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue a restart with `restart --resume` and a restore with `restore --resume`. Keep superseded directories until you verify the restored cluster. If a different directory appears at a restore path, preserve both copies. Resolve the conflict before you resume. A matching installation can survive an interrupted rename.
+After a target fails to start or verify, restore can replace the halted restart with its recorded backup. This restore cannot be cancelled, even before its first stop. Continue a restart with `restart --resume` and a restore with `restore --resume`. Keep superseded directories until you verify the restored cluster. If a different directory appears at a restore path, preserve both copies. Resolve the conflict before you resume. A matching installation can survive an interrupted rename.
 
-If you cancel a restart while a stop is pending, the supervisor waits for the original process to exit. It sends no new stop signal after cancellation. A confirmed exit allows recovery under the original selection. If the outcome stays uncertain, preserve the journal and resolve the pending stop before you resume.
+The supervisor checks the deployment before the first stop. If that check fails, you can cancel without stopping a voter. During cancellation, the supervisor withholds a prepared stop when the journal proves that dispatch was never authorized and the original process is still the sole occupant.
 
-The supervisor checks the deployment before recording the first stop. If that check fails, you can cancel without stopping a voter. If the journal already shows a pending stop, cancellation waits for proof that the original process exited. A failed check after recovery cannot rule out an earlier shutdown request.
+If dispatch may have occurred, cancellation waits for proof that the original process exited. It sends no new stop signal. Preserve the journal and reconcile the pending stop before resuming. A failed check after recovery cannot rule out an earlier shutdown request.
 
 A cancellation retains the backup directory. If no recovery record exists, inspect the reported generation directory after the plan ends and remove abandoned copies only after confirming the source is serving.
 
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 
-After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during a partially installed restore. If a coordinated controller is still running, stop it before requesting `restart --cancel`. Once the new target has been selected, repair forward or restore the coordinated backup.
+After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during a partially installed restore. If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
 
 ## Check the cutover
 

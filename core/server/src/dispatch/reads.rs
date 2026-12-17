@@ -87,6 +87,7 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -506,13 +507,17 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
         ATTEST_MIGRATION_CODE | IMPORT_PARTITION_CODE => {
-            send_non_replicated_deny(
-                shard,
-                &request,
-                origin,
-                IggyError::FeatureUnavailable.as_code(),
-            )
-            .await;
+            let error = authorize_attached(attachment, shard.bus.realtime_micros(), || {
+                authorize_uid(shard, user_id, |permissions, user| {
+                    if code == IMPORT_PARTITION_CODE && user != DEFAULT_ROOT_USER_ID {
+                        return Err(IggyError::Unauthorized);
+                    }
+                    permissions.manage_cluster(user)
+                })
+            })
+            .err()
+            .unwrap_or(IggyError::FeatureUnavailable);
+            send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(

@@ -685,6 +685,11 @@ const _: () = assert!(
         == partitions::DEFAULT_CONSUMER_OFFSETS_MAX
 );
 const _: () = assert!(
+    configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
+        <= iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS,
+    "raise MAX_IMPORT_OFFSETS before raising PARTITION_CONSUMER_OFFSETS_CEILING"
+);
+const _: () = assert!(
     4 * configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
         <= partitions::CONSUMER_OFFSETS_ENTRIES_MAX as usize,
     "four ceilings fill the transfer decoder's entry budget exactly, with no headroom left; raise \

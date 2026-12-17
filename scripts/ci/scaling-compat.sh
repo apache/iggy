@@ -40,34 +40,17 @@ case "$partition" in
     ;;
 esac
 
-# Both wire 18 and wire 19 have an edge.11 build. Select by both fields
-# and let the restart test verify each binary's protocol ceiling.
-protocol_build() {
-  local release="0.10.1-edge.$1" ref
-  local wire='pub const REPLICA_WIRE_REVISION: u32 = 18;'
-  if grep -Fxq "version = \"$release\"" "$repo/core/server/Cargo.toml" &&
-    grep -Fxq "$wire" "$repo/core/binary_protocol/src/version.rs"; then
-    echo candidate
-    return
-  fi
-  while read -r ref; do
-    if git -C "$repo" show "$ref:core/server/Cargo.toml" | grep -Fx "version = \"$release\"" >/dev/null &&
-      git -C "$repo" show "$ref:core/binary_protocol/src/version.rs" | grep -Fx "$wire" >/dev/null &&
-      git -C "$repo" show "$ref:core/server/src/build_identity.rs" 2>/dev/null | grep -F 'pub checkpoint_written: u8,' >/dev/null &&
-      ! git -C "$repo" show "$ref:core/server/src/build_identity.rs" | grep -F 'pub snapshot_migration:' >/dev/null; then
-      echo "$ref"
-      return
-    fi
-  done < <(git -C "$repo" rev-list --topo-order HEAD)
-  echo "Missing wire 18 source for $release" >&2
-  return 1
-}
-
-protocol_source=""
-protocol_target=""
+# Pin the source tree, which stays identical when a squash changes only history.
+# Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
-  protocol_source=$(protocol_build 10)
-  protocol_target=$(protocol_build 11)
+  revision_edge_10=cc10506ab835ea4906dd51cf83d7e83624b7c878
+  if git -C "$repo" show-ref --verify --quiet refs/tags/server-0.10.1-edge.10; then
+    revision_edge_10=$(git -C "$repo" rev-parse 'refs/tags/server-0.10.1-edge.10^{tree}')
+  fi
+  if ! git -C "$repo" cat-file -e "$revision_edge_10^{tree}" 2>/dev/null; then
+    echo "Missing the pinned server 0.10.1-edge.10 source tree. Fetch the release tag or the complete stack history." >&2
+    exit 1
+  fi
 fi
 
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
@@ -196,7 +179,7 @@ settle_source_segments() {
 cache_key="$(
   {
     rustc -vV
-    declare -p "${!revision_@}" protocol_source protocol_target
+    declare -p "${!revision_@}"
     declare -f build_server build_tests build_historical settle_source_segments
   } | sha256sum | cut -d' ' -f1
 )"
@@ -385,11 +368,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 17 "$revision_17"
   build_historical 17 "$revision_edge_9" edge9
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
-  for build in "$protocol_source" "$protocol_target"; do
-    if [[ "$build" != candidate ]]; then
-      build_historical 18 "$build" "$build"
-    fi
-  done
+  build_historical 18 "$revision_edge_10" edge10
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -550,8 +529,8 @@ if [[ "$partition" == all ]]; then
 fi
 
 
-select_build OLD "$protocol_source" 18
-select_build NEW "$protocol_target" 18
+select_build OLD edge10 18
+select_build NEW candidate
 candidate_case 'Wire 18 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence

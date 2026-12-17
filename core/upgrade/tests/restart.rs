@@ -26,9 +26,10 @@
 
 use iggy::binary::BinaryTransport;
 use iggy::prelude::{
-    Client, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage, MessageClient,
-    Partitioning, StreamClient, StreamCreateOptions, StreamDetails, TcpClient, TcpClientConfig,
-    TopicClient, TopicCreateOptions, TopicDetails, UserClient,
+    ActivateRelease, Client, ClusterClient, ClusterOperationSelector, ClusterOperationState,
+    ClusterRequestId, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage, MessageClient,
+    PageQuery, Partitioning, StreamClient, StreamCreateOptions, StreamDetails, TcpClient,
+    TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails, UserClient,
 };
 use iggy_binary_protocol::codes::GET_PARTITION_EPOCH_ROUTE_CODE;
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
@@ -81,15 +82,85 @@ const TARGET_16_SERVER: &str = "AUDIT_CHAIN_16_SERVER";
 const TARGET_16_CONFIG: &str = "AUDIT_CHAIN_16_CONFIG";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_an_expiring_canary_when_planning_should_refuse_before_a_stop() {
+    let build = reported(&server_executable());
+    let cluster = Cluster::start(&build, None);
+    write_round(&cluster, 0, "before").await;
+    let client = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: cluster.endpoints[0].tcp.clone(),
+        ..TcpClientConfig::default()
+    }))
+    .expect("client");
+    client.connect().await.expect("connect");
+    let _identity = client.login_user(ROOT, ROOT).await.expect("login");
+    let expiring = Canary {
+        topic: "expiring".to_owned(),
+        ..canary()
+    };
+    let stream = Identifier::named(STREAM).expect("stream");
+    let options = TopicCreateOptions {
+        partitions_count: Some(1),
+        message_expiry: Some(IggyExpiry::ExpireDuration(Duration::from_secs(60).into())),
+        ..TopicCreateOptions::default()
+    };
+    let _created = client
+        .create_topic(&stream, &expiring.topic, &options)
+        .await
+        .expect("topic");
+    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
+    let executor = controller.executor_mut();
+    executor
+        .validate_canaries(&[canary()])
+        .await
+        .expect("permanent canary");
+    let refused = executor
+        .validate_canaries(&[expiring])
+        .await
+        .expect_err("expiring topic");
+    assert!(refused.to_string().contains("never expire"), "{refused}");
+    assert!(
+        executor
+            .planned_slots(&build, &build)
+            .expect("slots")
+            .values()
+            .all(|slot| slot.process.is_some())
+    );
+    assert!(controller.journal().state().open_plan().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify()
  {
+    for level in [ActivationLevel(1), ActivationLevel(2)] {
+        restart_same_build(level).await;
+    }
+}
+
+async fn restart_same_build(level: ActivationLevel) {
     let server = server_executable();
     let build = reported(&server);
-    let cluster = Cluster::start(&build, None);
+    let cluster = Cluster::start_with_auth(&build, None, level == ActivationLevel(2));
     write_round(&cluster, 0, "before").await;
     let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
 
+    if level == ActivationLevel(2) {
+        cluster.activate().await;
+    }
     let (generation, report) = cluster.restart(&mut controller, &build, &build).await;
+    assert_eq!(
+        controller
+            .journal()
+            .state()
+            .latest_plan()
+            .expect("plan")
+            .plan
+            .assessment
+            .as_ref()
+            .expect("assessment")
+            .observation
+            .activation_level,
+        level
+    );
 
     assert_eq!(report.kind, CoordinatedKind::Restart);
     assert_eq!(report.verified.ledger, expected(&[(0, "before")]));
@@ -162,15 +233,25 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
         .await
         .expect("the untouched process needs no supervisor boot log");
 
+    verify_restore_guards(&cluster, &mut controller, &backup, record);
+}
+
+fn verify_restore_guards(
+    cluster: &Cluster,
+    controller: &mut CoordinatedRestart<LocalRestartExecutor>,
+    backup: &Path,
+    record: RecoveryRecord,
+) {
     let file = cluster.root.path().join(".env");
     fs::write(&file, "IGGY_TIERED_STORAGE_PATH=/other").expect("change store path");
-    let drifted = controller.restore_plan(&backup, record.clone(), 0);
+    let drifted = controller.restore_plan(backup, record.clone(), 0);
     assert!(
         matches!(
             drifted,
-            Err(upgrade::restart::RestartError::InvalidPlan(
-                "the original launch configuration changed"
-            ))
+            Err(upgrade::restart::RestartError::Slot {
+                reason: "the original launch configuration changed",
+                ..
+            })
         ),
         "{drifted:?}"
     );
@@ -179,7 +260,7 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
     settings.restart_policies_disabled = false;
     let refused = LocalRestartExecutor::new(settings)
         .expect("executor")
-        .restore_plan(&backup, record, 0);
+        .restore_plan(backup, record, 0);
     assert!(
         matches!(refused, Err(upgrade::restart::RestartError::InvalidPlan(_))),
         "{refused:?}"
@@ -329,11 +410,30 @@ struct NodeAddresses {
 
 impl Cluster {
     fn start(build: &PinnedBuild, configuration: Option<&Path>) -> Self {
+        Self::start_with_auth(build, configuration, false)
+    }
+
+    fn start_with_auth(
+        build: &PinnedBuild,
+        configuration: Option<&Path>,
+        authenticated: bool,
+    ) -> Self {
         let root = TempDir::new().expect("cluster root");
         let addresses = reserve_addresses();
         let mut launches: Vec<SlotLaunch> = (0..VOTERS)
             .map(|slot| launch(root.path(), &addresses, slot, build, configuration))
             .collect();
+        if authenticated {
+            for launch in &mut launches {
+                launch.environment.extend([
+                    ("IGGY_CLUSTER_AUTH_ENABLED".to_owned(), "true".to_owned()),
+                    (
+                        "IGGY_CLUSTER_AUTH_SHARED_SECRET".to_owned(),
+                        "restart-test-secret-0123456789abcdef".to_owned(),
+                    ),
+                ]);
+            }
+        }
         if configuration.is_none() {
             install_file_roster(root.path(), &addresses, &mut launches);
         }
@@ -390,6 +490,57 @@ impl Cluster {
             object_stores: Vec::new(),
             reserve: 0,
             growth_allowance: GROWTH_ALLOWANCE,
+        }
+    }
+
+    async fn activate(&self) {
+        let control = SdkClusterControl::new(
+            self.endpoints.clone(),
+            Credentials::new(ROOT.to_owned(), ROOT.to_owned()),
+            Duration::from_secs(10),
+        )
+        .expect("cluster control");
+        let deadline = Instant::now() + BOOT_BUDGET;
+        let members = loop {
+            let members = control.members().await.expect("read members");
+            if members.members.iter().all(|member| member.disk.0 != 0) {
+                break members;
+            }
+            assert!(Instant::now() < deadline, "voters did not bind their disks");
+            sleep(POLL).await;
+        };
+        let client = TcpClient::create(Arc::new(TcpClientConfig {
+            server_address: self.endpoints[usize::from(members.observer.0)].tcp.clone(),
+            ..TcpClientConfig::default()
+        }))
+        .expect("primary client");
+        client.connect().await.expect("connect");
+        let _identity = client.login_user(ROOT, ROOT).await.expect("login");
+        let receipt = client
+            .activate_release(&ActivateRelease {
+                request_id: ClusterRequestId::generate().expect("activation id"),
+                expected_revision: members.revision.0,
+                source_level: 1,
+                target_level: 2,
+            })
+            .await
+            .expect("start release activation");
+        loop {
+            let operation = client
+                .get_cluster_operation(
+                    ClusterOperationSelector::Operation(receipt.operation_id),
+                    &PageQuery::default(),
+                )
+                .await
+                .expect("read release activation");
+            if operation.state == ClusterOperationState::Completed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "activation stalled: {operation:?}"
+            );
+            sleep(POLL).await;
         }
     }
 
@@ -508,8 +659,8 @@ impl Cluster {
             request: AssessmentRequest {
                 target: target.identity.key.clone(),
                 profile: DeploymentProfile {
-                    replica_auth: false,
-                    activation_level: ActivationLevel(1),
+                    replica_auth: observation.replica_auth,
+                    activation_level: observation.activation_level,
                     installed_client_protocols: BTreeSet::new(),
                     accepted_modes: BTreeSet::from([mode]),
                 },
@@ -564,7 +715,7 @@ impl Cluster {
                     slots,
                     backup: self.backup(),
                     canaries: vec![canary()],
-                    assessment: Some(inputs),
+                    assessment: Some(inputs.into()),
                     recovery: None,
                 },
             )

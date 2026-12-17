@@ -32,7 +32,10 @@ use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
 use iggy_binary_protocol::dispatch::COMMAND_TABLE;
-use iggy_binary_protocol::requests::cluster::{ImportPartitionRequest, WireImportPartitionStep};
+use iggy_binary_protocol::requests::cluster::{
+    ImportPartitionRequest, ManageClusterRequest, WireClusterAction, WireImportCatalog,
+    WireImportPartitionStep, WireImportStep, WireImportUsers,
+};
 use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
@@ -776,10 +779,59 @@ async fn given_the_migration_protocol_before_server_support_when_authenticated_s
     harness.start().await.expect("boot");
     let tcp = harness.tcp_root_client().await.expect("TCP root");
     let http = harness.http_root_client().await.expect("HTTP root");
+    assert_migration_refusal(
+        &tcp,
+        &http,
+        &IggyError::FeatureUnavailable,
+        &IggyError::FeatureUnavailable,
+    )
+    .await;
+    for (username, manage_servers, expected) in [
+        (METADATA_READER_USERNAME, false, IggyError::Unauthorized),
+        (
+            METADATA_SERVER_MANAGER_USERNAME,
+            true,
+            IggyError::FeatureUnavailable,
+        ),
+    ] {
+        tcp.create_user(
+            username,
+            METADATA_USER_PASSWORD,
+            UserStatus::Active,
+            Some(Permissions {
+                global: GlobalPermissions {
+                    manage_servers,
+                    read_servers: true,
+                    ..GlobalPermissions::default()
+                },
+                streams: None,
+            }),
+            &UserCreateOptions::default(),
+        )
+        .await
+        .expect("create user");
+        let binary = harness.tcp_new_client().await.expect("TCP client");
+        let rest = harness.http_new_client().await.expect("HTTP client");
+        for client in [&binary, &rest] {
+            client
+                .login_user(username, METADATA_USER_PASSWORD)
+                .await
+                .expect("user login");
+        }
+        assert_migration_refusal(&binary, &rest, &expected, &IggyError::Unauthorized).await;
+    }
+}
+
+async fn assert_migration_refusal(
+    tcp: &IggyClient,
+    http: &IggyClient,
+    expected: &IggyError,
+    root_only: &IggyError,
+) {
     let operation_id = 1;
     let digest = MigrationDigest::from([1; MIGRATION_DIGEST_LEN]);
-    for client in [&tcp, &http] {
-        assert_migration_mutations_unavailable(client, operation_id, digest).await;
+    for client in [tcp, http] {
+        assert_migration_mutations_refused(client, operation_id, digest, expected).await;
         let attestation = client
             .attest_migration(
                 ClusterNodeId::try_from(0).expect("node"),
@@ -789,10 +841,7 @@ async fn given_the_migration_protocol_before_server_support_when_authenticated_s
                 },
             )
             .await;
-        assert_eq!(
-            attestation.expect_err("unsupported attestation"),
-            IggyError::FeatureUnavailable
-        );
+        assert_eq!(&attestation.expect_err("attestation refused"), expected);
         client
             .ping()
             .await
@@ -809,16 +858,27 @@ async fn given_the_migration_protocol_before_server_support_when_authenticated_s
     let read = tcp
         .send_binary_request(IMPORT_PARTITION_CODE, import.to_bytes())
         .await;
-    assert_eq!(
-        read.expect_err("unsupported import read"),
-        IggyError::FeatureUnavailable
-    );
+    assert_eq!(&read.expect_err("import read refused"), root_only);
+    let catalog = ManageClusterRequest {
+        request_id: 1,
+        expected_revision: 0,
+        action: WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id,
+            generation: 1,
+            step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+        }),
+    };
+    let mutation = tcp
+        .send_binary_request(MANAGE_CLUSTER_CODE, catalog.to_bytes())
+        .await;
+    assert_eq!(&mutation.expect_err("catalog import refused"), root_only);
 }
 
-async fn assert_migration_mutations_unavailable(
+async fn assert_migration_mutations_refused(
     client: &IggyClient,
     operation_id: u64,
     digest: MigrationDigest,
+    expected: &IggyError,
 ) {
     let migration_id = MigrationId::try_from(9).expect("migration");
     let expected_revision = 0;
@@ -878,9 +938,6 @@ async fn assert_migration_mutations_unavailable(
             .await,
     ];
     for reply in replies {
-        assert_eq!(
-            reply.expect_err("an unsupported migration action must be refused"),
-            IggyError::FeatureUnavailable
-        );
+        assert_eq!(&reply.expect_err("migration action refused"), expected);
     }
 }

@@ -91,7 +91,7 @@ GET_CLUSTER_MEMBERS = 700                 # non-replicated
 GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
 ATTEST_MIGRATION = 703                    # non-replicated
-IMPORT_PARTITION = 704                    # partition transfer
+IMPORT_PARTITION = 704                    # non-replicated, root only
 ```
 
 Protocol 0.12.3 returns admission status for command 701. Its observation is followed directly by the page of 37-byte group records. Other operations and admission states or blockers that this layout cannot carry return `ReplyNeedsNewerProtocol` (99).
@@ -725,7 +725,9 @@ reply:   [operation_id:8][slot:1][disk:16][boot:16][decision_op:8][decision_chec
          [configuration_epoch:8][decision_digest:32][challenge:32][mac:32]
 ```
 
-ImportPartition (704) transfers one partition at a time. A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
+ImportPartition (704) transfers one partition at a time. It does not use request number deduplication. A retry must retain the original source offsets and contents.
+
+A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
 
 ```text
 request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1][step]

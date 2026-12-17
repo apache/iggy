@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::connect_info::Connected;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Version, header::CONNECTION};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
@@ -67,6 +67,7 @@ use iggy_common::{
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
+use metadata::permissioner::Permissioner;
 use send_wrapper::SendWrapper;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{error, info, warn};
@@ -631,8 +632,17 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         .route_layer(from_fn_with_state(state, forward::forward_to_primary))
 }
 
-async fn migration_unavailable(_identity: extractor::Identity) -> error::CustomError {
-    IggyError::FeatureUnavailable.into()
+async fn migration_unavailable(
+    State(state): State<HttpState>,
+    identity: extractor::Identity,
+) -> Result<(), error::ReadError> {
+    reads::authorize_read(
+        &state,
+        &identity,
+        error::Consistency::Serializable,
+        Permissioner::manage_cluster,
+    )?;
+    Err(error::ReadError::Rejected(IggyError::FeatureUnavailable))
 }
 
 /// Close the connection after a 413, which rejects its request body unread.

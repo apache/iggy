@@ -22,6 +22,7 @@ use crate::types::cluster::storage_incarnation::parse_hex_u128;
 use crate::types::cluster::{ClusterNodeId, ClusterUid, StorageIncarnation};
 use crate::utils::hex;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+pub use iggy_binary_protocol::primitives::cluster::MIGRATION_DIGEST_SIZE as MIGRATION_DIGEST_LEN;
 use iggy_binary_protocol::primitives::cluster::WireMigrationPhase;
 use iggy_binary_protocol::requests::cluster::{
     AttestMigrationRequest, ManageClusterRequest, WireClusterAction, WireMigrationDecision,
@@ -34,9 +35,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use strum::{Display as StrumDisplay, EnumString};
-
-/// Bytes of a migration digest.
-pub const MIGRATION_DIGEST_LEN: usize = 32;
 
 /// Digest of a migration manifest, root, evidence or challenge. Serialized
 /// as 64 hex characters.
@@ -301,7 +299,7 @@ impl MigrationOpening {
     /// Authorize opening after archiving the grant certificate.
     ///
     /// # Errors
-    /// Returns `InvalidConfiguration` for an unusable seed.
+    /// Returns `InvalidConfiguration` for an unusable seed, a zero cluster UID or identical source and target UIDs.
     pub fn sign(&self, seed: &[u8; 32]) -> Result<MigrationSignature, IggyError> {
         if !self.distinct_clusters() {
             return Err(IggyError::InvalidConfiguration);
@@ -417,7 +415,7 @@ pub struct MigrationAttestation {
     /// Slot of the answering node.
     pub node_id: ClusterNodeId,
     /// Disk of the answering node.
-    pub disk: StorageIncarnation,
+    pub storage_incarnation: StorageIncarnation,
     /// Boot identity of the answering process.
     #[serde(with = "u128_text")]
     pub boot: u128,
@@ -537,6 +535,9 @@ pub enum ClusterMigrationBlockerReason {
     Seal,
     /// The unseal of the group after an abort.
     Unseal,
+    /// A reason added by a newer HTTP server. Binary decoding refuses unrecognized codes.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<&BeginMigration> for ManageClusterRequest {
@@ -651,13 +652,13 @@ impl MigrationAttestation {
     /// Check that the selected node answered this challenge for this operation.
     ///
     /// # Errors
-    /// Returns an error when the node, operation or challenge differs.
+    /// Returns an error for an unbound disk, a zero decision op or a mismatched node, operation or challenge.
     pub fn checked(
         self,
         node: ClusterNodeId,
         request: &AttestMigration,
     ) -> Result<Self, IggyError> {
-        if self.decision_op == 0 || !self.disk.is_bound() {
+        if self.decision_op == 0 || !self.storage_incarnation.is_bound() {
             return Err(IggyError::ClusterAttestationMismatch);
         }
         if self.node_id != node {
@@ -688,7 +689,7 @@ impl TryFrom<MigrationAttestationResponse> for MigrationAttestation {
         Ok(Self {
             operation_id: response.operation_id,
             node_id: ClusterNodeId::try_from(response.slot)?,
-            disk: StorageIncarnation::from(response.disk),
+            storage_incarnation: StorageIncarnation::from(response.disk),
             boot: response.boot,
             decision_op: response.decision_op,
             decision_checksum: response.decision_checksum,
@@ -705,7 +706,7 @@ impl From<MigrationAttestation> for MigrationAttestationResponse {
         Self {
             operation_id: attestation.operation_id,
             slot: attestation.node_id.into(),
-            disk: attestation.disk.into(),
+            disk: attestation.storage_incarnation.into(),
             boot: attestation.boot,
             decision_op: attestation.decision_op,
             decision_checksum: attestation.decision_checksum,

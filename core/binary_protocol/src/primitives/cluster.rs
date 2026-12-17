@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_u8, read_u16_le, read_u32_le, read_u64_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_array, read_u8, read_u16_le, read_u32_le, read_u64_le,
+};
 use crate::primitives::identifier::WireName;
 use crate::primitives::metadata_changes::{read_wire_name, wire_code_enum};
 use bytes::{BufMut, BytesMut};
@@ -30,10 +32,23 @@ const _: () = assert!(CLUSTER_NODE_SLOTS <= 32);
 pub const ANY_NODE_SLOT: u8 = u8::MAX;
 /// Length of a join grant verifier, and of the secret it verifies.
 pub const JOIN_GRANT_VERIFIER_SIZE: usize = 32;
+/// Bytes of every migration digest on the wire.
+pub const MIGRATION_DIGEST_SIZE: usize = 32;
 /// `answer_age_us` of a node with no answer in the observed view.
 pub const NO_ANSWER_AGE: u64 = u64::MAX;
 /// The node of a placement blocker or stop verdict that names none.
 pub const NO_NODE: u8 = u8::MAX;
+
+/// A 32-byte digest at `offset`.
+///
+/// # Errors
+/// `UnexpectedEof` when fewer than 32 bytes follow `offset`.
+pub(crate) fn read_digest(
+    buf: &[u8],
+    offset: usize,
+) -> Result<[u8; MIGRATION_DIGEST_SIZE], WireError> {
+    read_array(buf, offset)
+}
 
 /// Reason a partition store check could not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
