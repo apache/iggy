@@ -1411,8 +1411,8 @@ where
         };
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
-        // Count full intervals after exclusivity starts. The last retry must
-        // outlive a competing reservation renewed just before this turn.
+        // The donor ages reservations on its own clock. Each exhausted
+        // turn earns a longer one, with a chance for other groups between.
         if let Some(previous) = previous {
             self.plane.partitions().reserve_recovery_retry(
                 partition,

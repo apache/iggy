@@ -106,19 +106,19 @@ async fn given_repeated_refusals_when_capacity_returns_should_yield_after_a_rese
 #[compio::test]
 async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
-    Box::pin(claim_free_slot(groups, 1, 1, 1, false)).await;
+    Box::pin(claim_free_slot(groups, 1, 1, (1, 1), false)).await;
 }
 
 #[compio::test]
 async fn given_a_group_with_nothing_committed_when_others_have_data_should_yield_the_reservation() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
-    Box::pin(claim_free_slot(groups, 1, 1, 1, true)).await;
+    Box::pin(claim_free_slot(groups, 1, 1, (1, 1), true)).await;
 }
 
 #[compio::test]
 async fn given_a_faster_donor_when_two_groups_retry_should_break_alternating_reservations() {
     const DONOR_TICKS: usize = 6;
-    Box::pin(claim_free_slot(2, 1, 1, DONOR_TICKS, false)).await;
+    Box::pin(claim_free_slot(2, 1, 1, (DONOR_TICKS, 1), false)).await;
 }
 
 #[compio::test]
@@ -128,7 +128,7 @@ async fn given_three_groups_when_retrying_at_the_default_interval_should_outlive
         3,
         1,
         partitions::REPAIR_RETRY_TICKS,
-        1,
+        (1, 1),
         false,
     ))
     .await;
@@ -137,25 +137,121 @@ async fn given_three_groups_when_retrying_at_the_default_interval_should_outlive
 #[compio::test]
 async fn given_two_receivers_sharing_one_slot_when_the_donor_ticks_faster_should_claim_the_slot() {
     const DONOR_TICKS: usize = 6;
-    Box::pin(claim_free_slot(2, 2, 1, DONOR_TICKS, false)).await;
+    Box::pin(claim_free_slot(2, 2, 1, (DONOR_TICKS, 1), false)).await;
+}
+
+#[compio::test]
+async fn given_three_groups_when_the_donor_ticks_twice_in_three_ticks_should_claim_the_slot() {
+    Box::pin(claim_free_slot(
+        3,
+        1,
+        partitions::REPAIR_RETRY_TICKS,
+        (2, 3),
+        false,
+    ))
+    .await;
+}
+
+fn receiver(
+    bus: &Rc<IggyMessageBus>,
+    slots: &partitions::TransferSlots,
+    id: u16,
+    retry: u32,
+) -> (IoTestShard, TaggedSender) {
+    let (owner, sender) = test_owner_with_slots(
+        bus,
+        None,
+        (None, None),
+        |_| {},
+        Some((ShardId::new(id), slots.clone())),
+    );
+    owner.set_repair_retry_ticks(retry);
+    (owner, sender)
+}
+
+#[compio::test]
+async fn given_two_empty_groups_when_another_shard_waits_should_pass_the_donor_to_it() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+    let directory = tempfile::tempdir().unwrap();
+    let [one, two, waiting] = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
+    for (owner, ns) in [(&first, one), (&first, two), (&second, waiting)] {
+        arm_missing_voter(owner, &bus, directory.path(), ns).await;
+    }
+    for _ in 0..=crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+        for ns in [one, two] {
+            if let Some(nonce) = first
+                .plane
+                .partitions()
+                .peek_by_ns(&ns)
+                .unwrap()
+                .transfer()
+                .map(|session| session.nonce)
+            {
+                first
+                    .on_message(transient_transfer_refusal(ns, (REPAIR_PRIMARY, nonce)))
+                    .await;
+            }
+        }
+        for owner in [&first, &second] {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+        if second
+            .plane
+            .partitions()
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_some()
+        {
+            return;
+        }
+    }
+    panic!("the shard with two empty groups reclaimed every donor turn");
+}
+
+#[compio::test]
+async fn given_a_queued_receiver_when_it_retires_should_release_its_place_at_the_donor() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let partitions = first.plane.partitions();
+    let [active, waiting] = [1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    let claim = || partitions.try_recovery_slot(1, REPAIR_PRIMARY, active);
+    for tombstone in [true, false] {
+        let held = claim().unwrap();
+        let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+        let directory = tempfile::tempdir().unwrap();
+        arm_missing_voter(&second, &bus, directory.path(), waiting).await;
+        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+        drop(held);
+        assert!(claim().is_none(), "the waiting shard should be next");
+        if tombstone {
+            second.plane.partitions().tombstone(waiting);
+            assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+        } else {
+            drop(second);
+        }
+        assert!(
+            claim().is_some(),
+            "a retired shard must not block the donor"
+        );
+    }
 }
 
 async fn claim_free_slot(
     groups: usize,
     receivers: usize,
     retry: u32,
-    donor_ticks: usize,
+    (donor_ticks, receiver_ticks): (usize, usize),
     first_empty: bool,
 ) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let slots = partitions::TransferSlots::new(1);
     let owners: Vec<_> = (0..receivers)
-        .map(|_| {
-            let (owner, sender) =
-                test_owner_with_slots(&bus, None, (None, None), |_| {}, Some(slots.clone()));
-            owner.set_repair_retry_ticks(retry);
-            (owner, sender)
-        })
+        .map(|id| receiver(&bus, &slots, u16::try_from(id).unwrap(), retry))
         .collect();
     let (source, _source_sender) = one_transfer_slot_owner(&bus);
     source.set_repair_retry_ticks(retry);
@@ -171,13 +267,13 @@ async fn claim_free_slot(
     let window = (crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE * retry) as usize;
     let release = groups * window / 2;
     let mut refused_empty = false;
-    for tick in 0..release + 3 * window + groups * 2 {
+    for tick in 0..release + 4 * window + groups * 2 {
         if tick < release && !(first_empty && tick == 0) {
             serve_partition_offer(&source, IggyNamespace::new(0, 0, 0).inner(), false);
         } else {
             source.state_transfer_offers.borrow_mut().clear();
         }
-        for _ in 0..donor_ticks {
+        for _ in tick * donor_ticks / receiver_ticks..(tick + 1) * donor_ticks / receiver_ticks {
             source.expire_idle_state_transfer_offers();
         }
         if let Some((owner, namespace, nonce)) = voters.iter().find_map(|&(owner, ns)| {

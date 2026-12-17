@@ -247,9 +247,24 @@ struct TransferSource {
     waiting: BTreeSet<(u64, IggyNamespace)>,
     reserved: Option<(u64, IggyNamespace)>,
     exclusive: Option<Rc<DonorTurn>>,
+    queued: bool,
+    extra_retries: u32,
 }
 
 impl TransferSource {
+    fn queue_if_ready(&mut self, slots: &TransferSlots, node: u8, shard: ShardId, now: u64) {
+        let ready =
+            self.exclusive.is_none() && self.active.strong_count() == 0 && self.next(now).is_some();
+        if ready != self.queued {
+            if ready {
+                slots.wait_for_donor(node, shard);
+            } else {
+                slots.cancel_wait(node, shard);
+            }
+            self.queued = ready;
+        }
+    }
+
     fn next(&self, now: u64) -> Option<(u64, IggyNamespace)> {
         self.reserved
             .filter(|&(retry_at, _)| self.exclusive.is_some() || retry_at <= now)
@@ -455,6 +470,13 @@ impl LoopbackReady {
 
 impl<B: MessageBus, SB> Drop for IggyPartitions<B, SB> {
     fn drop(&mut self) {
+        if let Some(slots) = &self.transfer_slots {
+            for (&node, source) in self.transfer_sources.get_mut().iter() {
+                if source.queued {
+                    slots.cancel_wait(node, self.shard_id);
+                }
+            }
+        }
         if let Some(node) = &self.transfer_space {
             node.update_recovering(self.recovering_partitions.get(), 0);
         }
@@ -584,13 +606,27 @@ where
             || source
                 .next(now)
                 .is_some_and(|(retry_at, next)| retry_at > now || next != namespace)
+            || (source.exclusive.is_none()
+                && self
+                    .transfer_slots
+                    .as_ref()
+                    .is_some_and(|slots| slots.donor_busy(node, self.shard_id)))
         {
             return None;
         }
         let mut slot = self.try_transfer_slot(cap)?;
-        slot.donor = Some(match source.exclusive.take() {
-            Some(turn) => turn,
-            None => DonorTurn::acquire(self.transfer_slots.as_ref(), node)?,
+        slot.donor = Some(if let Some(turn) = source.exclusive.take() {
+            turn
+        } else {
+            let turn = DonorTurn::acquire(
+                self.transfer_slots.as_ref(),
+                node,
+                self.shard_id,
+                source.extra_retries,
+            )?;
+            source.queued = false;
+            source.extra_retries = 0;
+            turn
         });
         source.active = Rc::downgrade(&slot.lease);
         Some(slot)
@@ -599,25 +635,31 @@ where
     /// Wake the head of each idle source and give the oldest one the first
     /// chance at a shared receive slot, regardless of namespace order.
     pub fn wake_transfer_waiters(&self, cap: usize) -> Option<IggyNamespace> {
-        if self.transfer_slots_full(cap) {
-            return None;
-        }
+        let full = self.transfer_slots_full(cap);
         let now = self.tick_clock.now();
         let mut oldest = None;
-        for (&node, source) in self.transfer_sources.borrow().iter() {
-            if source.active.strong_count() == 0
-                && (source.exclusive.is_some()
-                    || self
-                        .transfer_slots
-                        .as_ref()
-                        .is_none_or(|slots| !slots.donor_busy(node)))
-                && let Some(key @ (retry_at, namespace)) = source.next(now)
-                && retry_at <= now
+        for (&node, source) in self.transfer_sources.borrow_mut().iter_mut() {
+            let Some(key @ (retry_at, namespace)) = source.next(now) else {
+                continue;
+            };
+            if source.active.strong_count() != 0 || retry_at > now {
+                continue;
+            }
+            // A shard may always see the last slot taken. Join the donor's
+            // queue before checking capacity so the holder cannot cut in.
+            if source.exclusive.is_none()
+                && let Some(slots) = &self.transfer_slots
             {
-                self.wake_namespace(namespace);
-                if oldest.is_none_or(|first| key < first) {
-                    oldest = Some(key);
+                source.queue_if_ready(slots, node, self.shard_id, now);
+                if full || slots.donor_busy(node, self.shard_id) {
+                    continue;
                 }
+            } else if full {
+                continue;
+            }
+            self.wake_namespace(namespace);
+            if oldest.is_none_or(|first| key < first) {
+                oldest = Some(key);
             }
         }
         oldest.map(|(_, namespace)| namespace)
@@ -629,13 +671,22 @@ where
         &self,
         partition: &IggyPartition<B, SB>,
         previous: &TransferSlot,
-        retry_limit: u32,
+        reservation_window: u32,
     ) {
         if let Some(turn) = &previous.donor
-            && turn.retries.get() < retry_limit
             && let Some(waiter) = self.transfer_waiter(partition)
             && waiter.node == turn.node
         {
+            // A donor can tick more slowly than this receiver. Extend the
+            // next turn by one window only if this turn made no progress.
+            if turn.retries.get() >= reservation_window.saturating_add(turn.extra_retries) {
+                self.transfer_sources
+                    .borrow_mut()
+                    .entry(turn.node)
+                    .or_default()
+                    .extra_retries = turn.retries.get();
+                return;
+            }
             turn.retries.set(turn.retries.get() + 1);
             self.update_transfer_waiter(partition.namespace(), Some(waiter), Some(Rc::clone(turn)));
         }
@@ -664,6 +715,11 @@ where
                 source.reserved = None;
                 source.exclusive = None;
             }
+            if next.is_none_or(|waiter| waiter.node != old.node)
+                && let Some(slots) = &self.transfer_slots
+            {
+                source.queue_if_ready(slots, old.node, self.shard_id, self.tick_clock.now());
+            }
         }
         if let Some(waiter) = next {
             let source = sources.entry(waiter.node).or_default();
@@ -673,6 +729,9 @@ where
             if exclusive.is_some() || (waiter.priority && source.reserved.is_none()) {
                 source.reserved = Some(key);
                 source.exclusive = exclusive;
+            }
+            if let Some(slots) = &self.transfer_slots {
+                source.queue_if_ready(slots, waiter.node, self.shard_id, self.tick_clock.now());
             }
         }
     }

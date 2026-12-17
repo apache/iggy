@@ -477,9 +477,9 @@ fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut StreamsInner),
-    slots: Option<partitions::TransferSlots>,
+    slots: Option<(ShardId, partitions::TransferSlots)>,
 ) -> (IoTestShard<B>, TaggedSender) {
-    let shard_id = ShardId::new(0);
+    let shard_id = slots.as_ref().map_or(ShardId::new(0), |(id, _)| *id);
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
@@ -491,7 +491,7 @@ fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
         path_layout: PartitionPathLayout::default(),
     };
     let mut partitions = IggyPartitions::new(shard_id, config);
-    if let Some(slots) = slots {
+    if let Some((_, slots)) = slots {
         partitions = partitions.with_transfer_slots(slots);
     }
     if let Some(budget) = repair_memory {

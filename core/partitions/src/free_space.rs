@@ -16,10 +16,12 @@
 // under the License.
 
 use server_common::DiskUsage;
+use server_common::sharding::ShardId;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What the last sample said: nothing yet, room, short, or a disk with no
 /// size.
@@ -256,7 +258,19 @@ pub struct TransferSlot {
 pub struct TransferSlots {
     pub(crate) capacity: usize,
     pub(crate) available: Arc<AtomicUsize>,
-    donors: Arc<[AtomicBool; consensus::REPLICAS_MAX]>,
+    donors: Arc<[Donor; consensus::REPLICAS_MAX]>,
+}
+
+#[derive(Debug, Default)]
+struct Donor {
+    active: AtomicBool,
+    waiting: Mutex<VecDeque<ShardId>>,
+}
+
+impl Donor {
+    fn queue(&self) -> MutexGuard<'_, VecDeque<ShardId>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl TransferSlots {
@@ -266,12 +280,26 @@ impl TransferSlots {
         Self {
             capacity,
             available: Arc::new(AtomicUsize::new(capacity)),
-            donors: Arc::new([const { AtomicBool::new(false) }; consensus::REPLICAS_MAX]),
+            donors: Arc::new(std::array::from_fn(|_| Donor::default())),
         }
     }
 
-    pub(crate) fn donor_busy(&self, node: u8) -> bool {
-        self.donors[usize::from(node)].load(Ordering::Relaxed)
+    pub(crate) fn donor_busy(&self, node: u8, shard: ShardId) -> bool {
+        let Some(donor) = self.donors.get(usize::from(node)) else {
+            return true;
+        };
+        donor.active.load(Ordering::Relaxed)
+            || donor.queue().front().is_some_and(|&next| next != shard)
+    }
+
+    pub(crate) fn wait_for_donor(&self, node: u8, shard: ShardId) {
+        self.donors[usize::from(node)].queue().push_back(shard);
+    }
+
+    pub(crate) fn cancel_wait(&self, node: u8, shard: ShardId) {
+        self.donors[usize::from(node)]
+            .queue()
+            .retain(|&id| id != shard);
     }
 }
 
@@ -279,24 +307,33 @@ impl TransferSlots {
 /// survives backoff without holding receive memory or disk space.
 #[derive(Debug)]
 pub struct DonorTurn {
-    donors: Option<Arc<[AtomicBool; consensus::REPLICAS_MAX]>>,
+    donors: Option<Arc<[Donor; consensus::REPLICAS_MAX]>>,
     pub(crate) node: u8,
+    pub(crate) extra_retries: u32,
     pub(crate) retries: Cell<u32>,
 }
 
 impl DonorTurn {
-    pub(crate) fn acquire(slots: Option<&TransferSlots>, node: u8) -> Option<Rc<Self>> {
-        if let Some(slots) = slots
-            && slots
-                .donors
-                .get(usize::from(node))?
-                .swap(true, Ordering::Relaxed)
-        {
-            return None;
+    pub(crate) fn acquire(
+        slots: Option<&TransferSlots>,
+        node: u8,
+        shard: ShardId,
+        extra_retries: u32,
+    ) -> Option<Rc<Self>> {
+        if let Some(slots) = slots {
+            let donor = slots.donors.get(usize::from(node))?;
+            let mut queue = donor.queue();
+            if queue.front().is_some_and(|&next| next != shard)
+                || donor.active.swap(true, Ordering::Relaxed)
+            {
+                return None;
+            }
+            let _: Option<ShardId> = queue.pop_front();
         }
         Some(Rc::new(Self {
             donors: slots.map(|slots| Arc::clone(&slots.donors)),
             node,
+            extra_retries,
             retries: Cell::new(0),
         }))
     }
@@ -305,7 +342,9 @@ impl DonorTurn {
 impl Drop for DonorTurn {
     fn drop(&mut self) {
         if let Some(donors) = &self.donors {
-            donors[usize::from(self.node)].store(false, Ordering::Relaxed);
+            donors[usize::from(self.node)]
+                .active
+                .store(false, Ordering::Relaxed);
         }
     }
 }
