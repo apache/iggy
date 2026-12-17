@@ -776,25 +776,8 @@ async fn given_a_store_ahead_of_a_message_when_a_checkpoint_is_pending_should_co
         // Every offset op makes a flush due.
         config.messages_required_to_save = 1;
         let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-        let store = store_offset_request(42, 1, kind, CONSUMER, 0, AckLevel::Quorum)
-            .transmute_header(|request, header: &mut PrepareHeader| {
-                *header = PrepareHeader {
-                    command: Command::Prepare,
-                    operation: request.operation,
-                    cluster: TEST_CLUSTER,
-                    group: request.group,
-                    size: request.size,
-                    client: request.client,
-                    user_id: request.user_id,
-                    session: request.session,
-                    request: request.request,
-                    retry_capacity: u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap(),
-                    op: 2,
-                    parent,
-                    ..PrepareHeader::default()
-                };
-                header.checksum = header.identity_checksum();
-            });
+        let request = store_offset_request(42, 1, kind, CONSUMER, 0, AckLevel::Quorum);
+        let store = offset_prepare(&partition, request, 2, parent);
         let store_header = *store.header();
         let send = checksummed_segment_prepare(3, store_header.checksum, 1, b"second");
         let send_header = *send.header();
@@ -819,6 +802,9 @@ async fn given_a_store_ahead_of_a_message_when_a_checkpoint_is_pending_should_co
             .unwrap();
         partition.stage_consumer_offset_upsert(2, kind, CONSUMER, 0, false);
         partition.append_repaired_send_messages(send).await.unwrap();
+        Box::pin(partition.persist_retry_checkpoint(1))
+            .await
+            .unwrap();
         persistence.checkpoint(1);
         if dispatched {
             partition.set_io_notifier(
@@ -827,7 +813,9 @@ async fn given_a_store_ahead_of_a_message_when_a_checkpoint_is_pending_should_co
             );
         }
         partition.consensus.advance_commit_max(3);
+        let path = partition.persisted_offset_path(kind, CONSUMER).unwrap();
 
+        let writer = hold_wal_writer(&persistence);
         partition.commit_journal(&config).await;
         if dispatched {
             settle_partition_io(&mut partition, &config).await;
@@ -836,18 +824,42 @@ async fn given_a_store_ahead_of_a_message_when_a_checkpoint_is_pending_should_co
         assert!(partition.fatal().is_none());
         assert!(partition.persistence_checkpoint_pending());
         assert!(partition.materialization.is_none());
+        assert_eq!(
+            partition.log.journal().inner.resident_control_ops(),
+            1,
+            "the flush that the store makes due must wait for the checkpoint"
+        );
         assert_eq!(partition.consensus.commit_min(), 2);
         assert_eq!(replies.borrow().len(), 2);
 
-        partition.start_persistence();
+        writer.await;
         persistence.drain().await.unwrap();
+        assert!(!partition.persistence_checkpoint_pending());
         partition.commit_journal(&config).await;
         if dispatched {
             settle_partition_io(&mut partition, &config).await;
         }
         assert!(partition.fatal().is_none());
         assert_eq!(partition.consensus.commit_min(), 3);
+        assert_eq!(partition.log.journal().inner.resident_control_ops(), 0);
         assert_eq!(replies.borrow().len(), 3);
+
+        let created_revision = partition.created_revision();
+        drop(partition);
+        drop(persistence);
+        std::fs::remove_file(&path).unwrap();
+        let mut recovered = super::checkpoint_policy::reboot(&config, created_revision, 3).await;
+        recovered.consensus.advance_commit_max(3);
+        recovered.commit_journal(&config).await;
+        assert!(recovered.fatal().is_none(), "{:?}", recovered.fatal());
+        assert_eq!(
+            recovered
+                .durable_consumer_offsets
+                .get(kind, CONSUMER)
+                .map(|state| state.committed_offset),
+            Some(0),
+            "the WAL must restore the store that committed during the checkpoint"
+        );
     }
 }
 

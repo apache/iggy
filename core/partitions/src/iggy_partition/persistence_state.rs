@@ -1521,10 +1521,14 @@ where
 
 /// Whether an op commits while a checkpoint is pending under any durability.
 ///
-/// A checkpoint drops only the WAL entries through the op it was requested
-/// for, and the next op to commit is above it. The entry of an offset store
-/// thus stays in the WAL, and recovery applies it again over whatever part of
-/// the offset file reached the disk.
+/// The op a checkpoint truncates the WAL through is fixed when it is
+/// requested, and an op that commits meanwhile is above it, so the checkpoint
+/// never drops the entry of an offset store that passes it.
+///
+/// That says nothing about whether the entry is on this disk yet. The offset
+/// durability policy decides that before the commit: a persisted store waits
+/// for its synced WAL entry, while a replicated one rests on its quorum and
+/// may commit with its append still queued behind the checkpoint.
 pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
     header.operation == Operation::StoreConsumerOffset
 }
