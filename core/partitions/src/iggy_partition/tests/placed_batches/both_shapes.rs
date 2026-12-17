@@ -222,7 +222,7 @@ async fn given_segments_of_both_shapes_when_walking_them_for_a_transfer_should_t
 
     let mut walked = Vec::new();
     for (bytes, (start_offset, ..)) in files.iter().zip(MIXED_SEGMENTS) {
-        let (stats, _) = crate::state_transfer::walk_segment_payload(start_offset, bytes, true)
+        let (stats, _, _) = crate::state_transfer::walk_segment_payload(start_offset, bytes, true)
             .await
             .unwrap();
         walked.push((start_offset, stats.end_offset, stats.holds_placed));

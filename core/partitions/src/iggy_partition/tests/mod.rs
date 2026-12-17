@@ -1416,8 +1416,8 @@ fn log_inode(directory: &Path, start_offset: u64) -> u64 {
 
 /// Runs a reuse scan the way a session does: in a detached task, and then
 /// accepted on the pump. Returns what the pump accepted.
-async fn reuse_scan(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn reuse_scan<B: MessageBus>(
+    receiver: &mut IggyPartition<B>,
     manifest: &[consensus::StateArtifact],
 ) -> Vec<(u32, crate::state_transfer::StagedSegmentMeta)> {
     let scan = receiver.begin_reuse_scan(manifest);
@@ -1910,9 +1910,9 @@ async fn finish_install_io<SB: SuperblockStore>(
                         .drain_with_timeout(compio::runtime::time::sleep)
                         .await
                         .unwrap();
-                } else {
-                    compio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+                // The WAL can already be drained while the store check is pending.
+                compio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
             crate::PartitionIoStep::WireActions(_)

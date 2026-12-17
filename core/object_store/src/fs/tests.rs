@@ -545,6 +545,35 @@ fn given_damaged_body_when_reading_should_return_it_as_it_is() {
     assert_eq!(head.crc32c, Some(crc32c::crc32c(b"body")));
 }
 
+#[cfg(unix)]
+#[test]
+fn given_a_replaced_file_with_preserved_header_and_mtime_should_refuse_the_old_revision() {
+    let (directory, store) = store();
+    let path = directory.path().join("a/object");
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"body").await;
+        let verified = store.open_object("a/object").await.unwrap();
+        verified.verify_body("a/object").await.unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let temporary = directory.path().join("a/replacement");
+        std::fs::write(&temporary, bytes).unwrap();
+        std::fs::File::open(&temporary)
+            .unwrap()
+            .set_modified(verified.last_modified)
+            .unwrap();
+        std::fs::rename(temporary, &path).unwrap();
+
+        let current = store.open_object("a/object").await.unwrap();
+        assert_eq!(
+            current.header.etag.to_string(),
+            verified.header.etag.to_string()
+        );
+        assert_eq!(current.last_modified, verified.last_modified);
+        assert!(!verified.same_version(&current));
+    });
+}
+
 /// A put syncs the directories of its key once per store, then its scratch
 /// file. It publishes the scratch file, then syncs its directory.
 #[test]

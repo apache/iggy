@@ -90,6 +90,7 @@ fn heads_of_stored(record: SegmentRecord) -> SegmentHeads {
         size,
         etag: String::new(),
         last_modified: SystemTime::UNIX_EPOCH,
+        filesystem_revision: None,
         metadata,
         crc32c: Some(crc32c),
     };

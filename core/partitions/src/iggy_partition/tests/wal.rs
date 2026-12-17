@@ -280,6 +280,7 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: crate::segment_chain::SegmentHashes::default(),
         linked: false,
         gap_start: None,
         holds_placed: false,

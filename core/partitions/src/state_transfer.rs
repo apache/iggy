@@ -44,7 +44,9 @@ use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
 
 use crate::segment_anchor::ANCHOR_SUFFIX;
-use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
+use crate::segment_chain::{
+    CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord,
+};
 use crate::state_machine::{
     SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineError, StateMachineSnapshot,
 };
@@ -84,6 +86,7 @@ use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -425,7 +428,7 @@ pub struct SeededPrefix {
     hasher: Box<StateArtifactHasher>,
     /// `None` when the prefix failed its walk. The spill then walks the whole
     /// artifact, once the checksum proved that the bytes are the offered ones.
-    walk: Option<SegmentWalk>,
+    walk: Option<Box<SegmentWalk>>,
 }
 
 impl fmt::Debug for SeededPrefix {
@@ -557,6 +560,8 @@ pub struct StagedSegmentMeta {
     /// The manifest checksum of the staged log, which the install keeps as
     /// the stamp of the installed segment.
     pub checksum: u64,
+    /// Hashes of the staged bytes, verified against any transferred seal.
+    pub hashes: SegmentHashes,
     /// The staged log is a hard link to a sealed segment that this replica
     /// held, so the transfer neither pulled nor rewrote its payload.
     pub linked: bool,
@@ -630,6 +635,7 @@ impl StagedSegmentMeta {
     const fn from_walk(
         entry: &consensus::StateArtifact,
         stats: SegmentWalkStats,
+        hashes: SegmentHashes,
         index_size: u64,
         log_staging: PathBuf,
         index_staging: PathBuf,
@@ -645,6 +651,7 @@ impl StagedSegmentMeta {
             log_staging,
             index_staging,
             checksum: entry.checksum,
+            hashes,
             linked: false,
             gap_start: stats.gap_start,
             holds_placed: stats.holds_placed,
@@ -970,7 +977,7 @@ pub(crate) async fn walk_segment_payload(
     base_offset: u64,
     bytes: &[u8],
     long_term: bool,
-) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
+) -> Result<(SegmentWalkStats, Vec<u8>, SegmentHashes), SegmentWalkError> {
     let mut walk = SegmentWalk::new(base_offset, long_term);
     walk.advance(bytes).await?;
     walk.finish()
@@ -991,12 +998,13 @@ pub(crate) struct SegmentWalk {
     position: usize,
     next_offset: u64,
     stats: Option<SegmentWalkStats>,
+    hasher: SegmentHasher,
     index_bytes: Vec<u8>,
     indexed_position: Option<usize>,
 }
 
 impl SegmentWalk {
-    pub(crate) const fn new(base_offset: u64, long_term: bool) -> Self {
+    pub(crate) fn new(base_offset: u64, long_term: bool) -> Self {
         Self {
             long_term,
             placed: false,
@@ -1004,6 +1012,7 @@ impl SegmentWalk {
             position: 0,
             next_offset: base_offset,
             stats: None,
+            hasher: SegmentHasher::default(),
             index_bytes: Vec::new(),
             indexed_position: None,
         }
@@ -1012,7 +1021,7 @@ impl SegmentWalk {
     /// Walk `bytes`, the payload from its first byte, from where the last
     /// call stopped to its end.
     async fn advance(&mut self, bytes: &[u8]) -> Result<(), SegmentWalkError> {
-        let mut since_yield = 0usize;
+        let mut unhashed_start = self.position;
         while self.position < bytes.len() {
             // The walk re-hashes every message (`decode_batch_slice` verifies
             // `batch_checksum`), so a multi-GiB artifact is a long CPU pass. On the
@@ -1024,8 +1033,9 @@ impl SegmentWalk {
             // detached tasks and io_uring completions make progress instead of
             // waiting out the whole pass. In a detached task, such as the prefix
             // seed read, the same yields let the pump run.
-            if since_yield >= OFFER_HASH_CHUNK_LEN {
-                since_yield = 0;
+            if self.position - unhashed_start >= OFFER_HASH_CHUNK_LEN {
+                self.hasher.update(&bytes[unhashed_start..self.position]);
+                unhashed_start = self.position;
                 yield_to_reactor().await;
             }
             if self.position == 0 {
@@ -1131,14 +1141,14 @@ impl SegmentWalk {
             // and `decode_batch_slice` already rejects a body shorter than
             // `total_size()`.
             self.position += stored_len;
-            since_yield += stored_len;
         }
+        self.hasher.update(&bytes[unhashed_start..self.position]);
         Ok(())
     }
 
-    fn finish(self) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
+    fn finish(self) -> Result<(SegmentWalkStats, Vec<u8>, SegmentHashes), SegmentWalkError> {
         self.stats.map_or(Err(SegmentWalkError::Empty), |stats| {
-            Ok((stats, self.index_bytes))
+            Ok((stats, self.index_bytes, self.hasher.finalize()))
         })
     }
 }
@@ -1599,6 +1609,49 @@ pub enum PartitionInstallError {
         /// The trim point of the chain.
         trim_point: u64,
     },
+    /// A live seal or staged log starts in the retired offset range.
+    SegmentStartsAtOrBelowTrimPoint {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The segment's last offset.
+        end_offset: u64,
+        /// The trim point of the chain.
+        trim_point: u64,
+    },
+    /// The offer has no writable offset above its trim point.
+    FrontierAtOrBelowTrimPoint {
+        /// The next offset the offer advertises.
+        next_offset: u64,
+        /// The trim point of the chain.
+        trim_point: u64,
+    },
+    /// A remote chain record does not describe a nonempty segment with a successor.
+    InvalidRemoteSegment {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The segment's last offset.
+        end_offset: u64,
+        /// The segment's byte length.
+        size: u64,
+    },
+    /// A remote record would replace local bytes, but the receiver could not
+    /// confirm that the store still holds the segment.
+    UnconfirmedRemoteReplacement {
+        /// The base offset in the offered chain.
+        start_offset: u64,
+    },
+    /// The staged tail and the offer's checkpoint disagree.
+    TailOffsetMismatch {
+        /// The staged tail's last offset.
+        end_offset: u64,
+        /// The next offset the offer advertises.
+        next_offset: u64,
+    },
+    /// The transferred chain seals a local segment that was not staged.
+    MissingSealedSegment {
+        /// The missing segment's base offset.
+        start_offset: u64,
+    },
     /// A staged segment does not end where the transferred chain seals it.
     SealedSegmentMismatch {
         /// The segment's base offset.
@@ -1608,6 +1661,13 @@ pub enum PartitionInstallError {
         /// The last offset in the transferred seal.
         sealed_end: u64,
     },
+    /// The staged log's length or hashes differ from its transferred seal.
+    SealedSegmentBytesMismatch {
+        /// The segment's base offset.
+        start_offset: u64,
+    },
+    /// The combined length of the staged and remote logs does not fit in a u64.
+    SegmentSizeOverflow,
     /// A writer sync or backup preparation failure returns before the swap;
     /// the old in-memory partition remains in place and may be fenced.
     /// At/after the swap, disk holds a contiguous prefix of the new state
@@ -1646,6 +1706,10 @@ pub enum PartitionInstallError {
 }
 
 impl fmt::Display for PartitionInstallError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm for each structured install error"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => write!(f, "partition is shutting down"),
@@ -1716,6 +1780,44 @@ impl fmt::Display for PartitionInstallError {
                 "transferred segments start at {first_start}, above the chain's trim point \
                  {trim_point}"
             ),
+            Self::SegmentStartsAtOrBelowTrimPoint {
+                start_offset,
+                end_offset,
+                trim_point,
+            } => write!(
+                f,
+                "transferred segment {start_offset}..={end_offset} starts at or below trim point {trim_point}"
+            ),
+            Self::FrontierAtOrBelowTrimPoint {
+                next_offset,
+                trim_point,
+            } => write!(
+                f,
+                "transferred next offset {next_offset} is not above trim point {trim_point}"
+            ),
+            Self::InvalidRemoteSegment {
+                start_offset,
+                end_offset,
+                size,
+            } => write!(
+                f,
+                "invalid transferred remote segment {start_offset}..={end_offset} with {size} bytes"
+            ),
+            Self::UnconfirmedRemoteReplacement { start_offset } => write!(
+                f,
+                "cannot confirm transferred remote segment {start_offset} before replacing local bytes"
+            ),
+            Self::TailOffsetMismatch {
+                end_offset,
+                next_offset,
+            } => write!(
+                f,
+                "transferred tail ends at {end_offset}, but the offer advertises next offset {next_offset}"
+            ),
+            Self::MissingSealedSegment { start_offset } => write!(
+                f,
+                "transferred chain seals segment {start_offset}, but its staged log is missing"
+            ),
             Self::SealedSegmentMismatch {
                 start_offset,
                 staged_end,
@@ -1724,6 +1826,11 @@ impl fmt::Display for PartitionInstallError {
                 f,
                 "staged segment {start_offset} ends at {staged_end}, but its seal ends at {sealed_end}"
             ),
+            Self::SealedSegmentBytesMismatch { start_offset } => write!(
+                f,
+                "staged segment {start_offset} does not match its seal's size or digest"
+            ),
+            Self::SegmentSizeOverflow => f.write_str("transferred segment byte total overflows"),
             Self::SwapIo { path, source } => write!(f, "swap io failed at {path}: {source}"),
             Self::SegmentOpen { path, source } => {
                 write!(f, "re-opening installed segment {path} failed: {source}")
@@ -2065,8 +2172,12 @@ pub(crate) struct PendingInstall {
     peer: u8,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
+    size_bytes: u64,
     /// The sender's chain, which replaces this replica's.
     chain: Option<TransferredChain>,
+    remote_replacements: Vec<usize>,
+    validated_replacements: Option<ValidatedReplacements>,
+    remote_proof: Option<RemoteReplacementProof>,
     /// The offer omits the empty tail after a sealed segment, or holds no local log at all.
     plant_empty_tail: bool,
     offsets_wire: ConsumerOffsetsWire,
@@ -2090,7 +2201,7 @@ pub(crate) struct PendingInstall {
 enum InstallDisposition {
     Prepared,
     Backup,
-    Mutating,
+    Mutating { backed_up: bool },
 }
 
 /// The chain an offer carried, decoded and reduced once when the install was
@@ -2103,13 +2214,36 @@ struct TransferredChain {
     /// What the partition keeps of it once the install is published.
     live: LiveChain,
     /// The segments planted without bytes, in offset order.
-    remote: Vec<SegmentRecord>,
+    remote: Rc<[SegmentRecord]>,
+}
+
+struct ValidatedReplacements {
+    prefix: ObjectPrefix,
+    store: Rc<crate::RemoteSegments>,
+    first_offset: u64,
+    versions: Vec<crate::remote_segments::ReplacementVersion>,
+}
+
+struct RemoteInstallCheck<T> {
+    first_offset: u64,
+    answer: futures::channel::oneshot::Receiver<Result<T, u64>>,
+    _scope: iggy_object_store::TierScope,
+}
+
+/// The age of a remote replacement check, carried to rollback retirement.
+#[derive(Clone)]
+pub struct RemoteReplacementProof {
+    // The final pass already bounded the age of its first observation.
+    completed: Instant,
+    first_offset: u64,
+    store: Rc<crate::RemoteSegments>,
 }
 
 enum InstallPhase {
     StageOffsets(usize),
     Drain,
     Backup,
+    Preflight(Option<RemoteInstallCheck<ValidatedReplacements>>),
     Frontier,
     RemoveSegments,
     Sweep,
@@ -2129,6 +2263,7 @@ enum InstallPhase {
     CertifyDraining,
     ReclaimRetry,
     FinalFrontier,
+    Recheck(Option<RemoteInstallCheck<RemoteReplacementProof>>),
     FinishBackup,
     ClearMissing,
     DiscardOffsets(usize),
@@ -2450,7 +2585,7 @@ pub(crate) async fn read_segment_prefix(
         position = end;
     }
     let mut walk = SegmentWalk::new(entry.frontier, placed);
-    let walk = walk.advance(&bytes).await.is_ok().then_some(walk);
+    let walk = walk.advance(&bytes).await.is_ok().then(|| Box::new(walk));
     Ok((bytes, SeededPrefix { len, hasher, walk }))
 }
 
@@ -2540,9 +2675,9 @@ impl SegmentSpillJob {
                 frontier: entry.frontier,
             });
         }
-        let mut walk = walk.unwrap_or_else(|| SegmentWalk::new(entry.frontier, placed));
+        let mut walk = walk.map_or_else(|| SegmentWalk::new(entry.frontier, placed), |walk| *walk);
         walk.advance(&bytes).await.map_err(SpillError::Walk)?;
-        let (stats, index_bytes) = walk.finish().map_err(SpillError::Walk)?;
+        let (stats, index_bytes, segment_digest) = walk.finish().map_err(SpillError::Walk)?;
         if cancelled.get() {
             return Err(SpillError::Cancelled);
         }
@@ -2578,6 +2713,7 @@ impl SegmentSpillJob {
             meta: StagedSegmentMeta::from_walk(
                 &entry,
                 stats,
+                segment_digest,
                 index_size,
                 log_staging,
                 index_staging,
@@ -2761,7 +2897,7 @@ async fn adopt_staged_segment(
     bytes: &[u8],
     placed: bool,
 ) -> Result<StagedSegmentMeta, SpillError> {
-    let (stats, index_bytes) = walk_segment_payload(entry.frontier, bytes, placed)
+    let (stats, index_bytes, hashes) = walk_segment_payload(entry.frontier, bytes, placed)
         .await
         .map_err(SpillError::Walk)?;
     let (log_staging, index_staging) = staging_paths(partition_dir, entry.frontier);
@@ -2775,6 +2911,7 @@ async fn adopt_staged_segment(
     Ok(StagedSegmentMeta::from_walk(
         entry,
         stats,
+        hashes,
         index_size,
         log_staging,
         index_staging,

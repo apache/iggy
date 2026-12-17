@@ -628,6 +628,7 @@ pub enum TransferFileJob {
         directory: String,
         begin: bool,
         synced_files: std::collections::BTreeSet<std::path::PathBuf>,
+        proof: Option<crate::state_transfer::RemoteReplacementProof>,
     },
     Sweep {
         directory: String,
@@ -1195,7 +1196,8 @@ impl TransferFileJob {
                 directory,
                 begin,
                 synced_files,
-            } => Self::backup(directory, begin, synced_files).await,
+                proof,
+            } => Self::backup(directory, begin, synced_files, proof).await,
             Self::Sweep {
                 directory,
                 keep,
@@ -1282,7 +1284,14 @@ impl TransferFileJob {
         directory: String,
         begin: bool,
         synced_files: std::collections::BTreeSet<std::path::PathBuf>,
+        proof: Option<crate::state_transfer::RemoteReplacementProof>,
     ) -> TransferFileResult {
+        if let Some(error) = proof
+            .as_ref()
+            .and_then(crate::state_transfer::RemoteReplacementProof::expired)
+        {
+            return TransferFileResult::Finished(Err(error));
+        }
         let path = std::path::Path::new(&directory);
         let outcome = if begin {
             crate::install_backup::begin(path, &synced_files).await

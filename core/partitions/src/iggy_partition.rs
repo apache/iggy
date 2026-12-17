@@ -180,6 +180,8 @@ where
     pub(crate) segment_chain: Option<Box<crate::segment_chain::SegmentChain>>,
     /// Where polls read segments whose `.log` left the disk.
     remote_segments: Option<Rc<crate::RemoteSegments>>,
+    /// Cancellable store work owned by this partition, outside the file lane.
+    eviction_check: Option<Box<uploads::EvictionCheck>>,
     /// How the polls of this incarnation read the store through the shard's
     /// cache, shared with each plan so that it reads the latest.
     read_policy: crate::remote_segments::ReadPolicy,

@@ -146,7 +146,7 @@ pub enum HashSource {
 }
 
 /// The two hashes of a segment's bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SegmentHashes {
     /// What a replica compares before it trusts a segment it did not write.
     pub blake3: [u8; SEGMENT_HASH_SIZE],
@@ -419,16 +419,23 @@ impl Chain {
     /// start offset.
     #[must_use]
     pub fn live_segments(&self) -> BTreeMap<u64, ChainRecord> {
-        let trim_point = self.trim_point();
         let mut live = BTreeMap::new();
-        for record in &self.records {
-            if let Some(segment) = record.segment()
-                && trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
-            {
-                let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
-            }
+        for (record, segment) in self.live_segment_records(self.trim_point()) {
+            let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
         }
         live
+    }
+
+    fn live_segment_records(
+        &self,
+        trim_point: Option<u64>,
+    ) -> impl Iterator<Item = (&ChainRecord, &SegmentRecord)> {
+        self.records.iter().filter_map(move |record| {
+            let segment = record.segment()?;
+            trim_point
+                .is_none_or(|trim_point| segment.end_offset > trim_point)
+                .then_some((record, segment))
+        })
     }
 }
 
@@ -730,14 +737,8 @@ impl LiveChain {
     pub(crate) fn new(chain: &Chain) -> Self {
         let trim_point = chain.trim_point();
         let mut latest: Vec<(&SegmentRecord, bool)> = chain
-            .records
-            .iter()
-            .filter_map(|record| {
-                let segment = record.segment()?;
-                trim_point
-                    .is_none_or(|trim_point| segment.end_offset > trim_point)
-                    .then_some((segment, matches!(record, ChainRecord::Remote(_))))
-            })
+            .live_segment_records(trim_point)
+            .map(|(record, segment)| (segment, matches!(record, ChainRecord::Remote(_))))
             .collect();
         // Sorted and deduplicated up front, so both collections below are
         // built in one linear pass instead of an insert per record. The sort
@@ -781,13 +782,18 @@ impl LiveChain {
         self.sealed.get(&start_offset)
     }
 
+    /// Live seals in offset order, with a flag for those that are remote.
+    pub(crate) fn seals(&self) -> impl Iterator<Item = (&SegmentRecord, bool)> {
+        let mut remote = self.remote.iter().peekable();
+        self.sealed.iter().map(move |(start_offset, segment)| {
+            (segment, remote.next_if_eq(&start_offset).is_some())
+        })
+    }
+
     /// The segments whose latest record is remote, in offset order.
     pub(crate) fn remote_segments(&self) -> Vec<SegmentRecord> {
-        let mut remote = self.remote.iter().peekable();
-        self.sealed
-            .iter()
-            .filter(|(start_offset, _)| remote.next_if_eq(start_offset).is_some())
-            .map(|(_, segment)| *segment)
+        self.seals()
+            .filter_map(|(segment, remote)| remote.then_some(*segment))
             .collect()
     }
 }
@@ -1206,15 +1212,18 @@ impl SegmentChain {
     fn snapshot<'a>(
         &self,
         without_log: &[u64],
+        next_offset: u64,
         applied: impl Iterator<Item = &'a AdvanceTieredFloor>,
     ) -> Chain {
         let mut records = Vec::with_capacity(self.sealed.len() + 1);
         records.extend(self.trim_point.map(ChainRecord::TrimPoint));
-        records.extend(self.sealed.values().map(|segment| {
+        // Recovery can keep seals for local logs beyond the pinned frontier
+        // so WAL replay can restore them. Those logs do not travel yet.
+        records.extend(self.sealed.values().filter_map(|segment| {
             if without_log.binary_search(&segment.start_offset).is_ok() {
-                ChainRecord::Remote(*segment)
+                Some(ChainRecord::Remote(*segment))
             } else {
-                ChainRecord::Sealed(*segment)
+                (segment.end_offset < next_offset).then_some(ChainRecord::Sealed(*segment))
             }
         }));
         // The receiver holds the sender's segments, so what an advance proved
@@ -1228,6 +1237,7 @@ impl SegmentChain {
                 .iter()
                 .filter(|start_offset| without_log.binary_search(start_offset).is_err())
                 .filter_map(|start_offset| self.sealed.get(start_offset))
+                .filter(|segment| segment.end_offset < next_offset)
                 .map(|segment| {
                     ChainRecord::Advanced(AdvanceTieredFloor {
                         start: segment.start_offset,
@@ -1557,10 +1567,14 @@ where
     /// What a state transfer carries of the chain, `None` without one.
     /// `without_log` holds the start offsets of the segments the same transfer
     /// sends no bytes for, ascending.
-    pub(crate) fn segment_chain_snapshot(&self, without_log: &[u64]) -> Option<Chain> {
+    pub(crate) fn segment_chain_snapshot(
+        &self,
+        without_log: &[u64],
+        next_offset: u64,
+    ) -> Option<Chain> {
         self.segment_chain
             .as_ref()
-            .map(|chain| chain.snapshot(without_log, self.pending_advances.iter()))
+            .map(|chain| chain.snapshot(without_log, next_offset, self.pending_advances.iter()))
     }
 
     /// The object prefix the chain records, `None` without a chain.

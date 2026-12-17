@@ -17,13 +17,14 @@
 
 //! A tiered partition's chain crossing a state transfer.
 
-use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, reboot};
+use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, reboot, store_for_eviction};
 use super::floor_eviction::advance_over;
 use super::linked_gap_files::{checkpoint, commit_held_through};
 use super::peer_log::polled;
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
+use crate::read_runtime::{CompioRuntime, ReadRuntime};
 use crate::segment_chain::{
     Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, decode_chain,
 };
@@ -32,6 +33,7 @@ use crate::state_transfer::{PartitionInstallError, PartitionStateTransferOffer, 
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{RemoteObjects, SegmentLocation};
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_common::PollingStrategy;
@@ -39,6 +41,9 @@ use iggy_object_store::{
     MemoryStore, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     SegmentKey, SegmentObject,
 };
+use std::time::Duration;
+
+mod install_chain_validation;
 
 /// Sealed segments of a partition with [`ORIGIN_OPS`] one-message ops.
 const ORIGIN_SEALED: [u64; 3] = [0, 2, 4];
@@ -276,12 +281,933 @@ async fn given_a_stored_segment_on_the_senders_disk_when_installed_should_be_rem
     assert_eq!(locations(&rebooted), remote_front);
 }
 
+#[compio::test]
+async fn given_an_evicted_segment_lost_from_the_store_when_installing_should_keep_overlapping_local_bytes()
+ {
+    let records = segment_records(ORIGIN_OPS);
+    let (directory, mut origin) = Box::pin(tiered_partition(&records, 0)).await;
+    confirm(&mut origin, &ORIGIN_SEALED);
+    let store = Box::pin(store_sealed(&mut origin, directory.path())).await;
+    Box::pin(evict(&mut origin, 3, KEEP_NOTHING)).await;
+    assert_eq!(locations(&origin)[1], SegmentLocation::Remote);
+    assert!(!directory.path().join(format!("{:020}.log", 2)).exists());
+
+    let key = object_key(2, SegmentObject::Log);
+    let meta = ObjectStore::head(&*store, &key).await.unwrap();
+    let bytes = ObjectStore::get_range(&*store, &key, 0..meta.size)
+        .await
+        .unwrap()
+        .bytes;
+    lose(&store, 2, SegmentObject::Log).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offer), [6]);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_with_wal(root.path(), &records[..3])).await;
+    assert_eq!(receiver.log.segments().len(), 1);
+    assert_eq!(receiver.log.active_segment().end_offset, 2);
+    attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let chain = &offer.chain.as_ref().unwrap().1;
+
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+    assert!(
+        Path::new(&log).exists(),
+        "install removed the only local bytes overlapping remote segment 2: {outcome:?}"
+    );
+    assert!(matches!(
+        outcome,
+        Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 2 })
+    ));
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert_eq!(receiver.offset_frontier(), 3);
+    assert_eq!(receiver.consensus().commit_min(), 3);
+    assert!(receiver.fatal().is_none());
+    assert!(
+        !Path::new(&config.get_partition_path(1, 1, 0))
+            .join(".install-backup")
+            .exists()
+    );
+    let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+
+    store
+        .put(
+            &key,
+            PutBody::from_bytes(bytes),
+            &PutOptions {
+                metadata: meta.metadata,
+                crc32c: meta.crc32c,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    // A remote record outside the receiver's local range needs no check.
+    lose(&store, 4, SegmentObject::Index).await;
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert!(!Path::new(&log).exists());
+    assert_eq!(receiver.offset_frontier(), ORIGIN_OPS);
+    drop(receiver);
+
+    let mut recovered = Box::pin(super::linked_gap_files::reboot_with(&config, |_| {})).await;
+    attach(&mut recovered, store);
+    assert_eq!(locations(&recovered)[1], SegmentLocation::Remote);
+    let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+}
+
+async fn receiver_with_wal(
+    root: &Path,
+    records: &[Vec<u8>],
+) -> (PartitionsConfig, Box<IggyPartition<IggyMessageBus>>) {
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root)).await;
+    receiver.open_persistence().await.unwrap();
+    let persistence = receiver.persistence.as_ref().unwrap().clone();
+    for (op, record) in (1..).zip(records) {
+        Box::pin(journal_send_record(&mut receiver, op, record)).await;
+        receiver.consensus().advance_commit_max(op);
+        for _ in 0..8 {
+            Box::pin(settle_partition_io(&mut receiver, &config)).await;
+            persistence
+                .drain_with_timeout(compio::runtime::time::sleep)
+                .await
+                .unwrap();
+            if receiver.consensus().commit_min() == op {
+                break;
+            }
+        }
+        assert_eq!(receiver.consensus().commit_min(), op);
+    }
+    assert!(!receiver.flush_committed_messages(&config).await.unwrap());
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    (config, receiver)
+}
+
+#[compio::test]
+async fn given_a_same_length_corrupt_index_when_installing_should_keep_the_local_log() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
+    attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+
+    let key = object_key(2, SegmentObject::Index);
+    let size = ObjectStore::head(&*store, &key).await.unwrap().size;
+    let bytes = ObjectStore::get_range(&*store, &key, 0..size)
+        .await
+        .unwrap()
+        .bytes;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let header_bytes = iggy_binary_protocol::batch::BATCH_HEADER_SIZE as u64;
+    let first =
+        ObjectStore::get_range(&*store, &object_key(2, SegmentObject::Log), 0..header_bytes)
+            .await
+            .unwrap();
+    let first = iggy_binary_protocol::batch::BatchHeader::decode(&first.bytes).unwrap();
+    let mut wrong_position = bytes.to_vec();
+    wrong_position[16..24].copy_from_slice(&first.batch_length.to_le_bytes());
+    let mut wrong_timestamp = bytes.to_vec();
+    wrong_timestamp[8..16].copy_from_slice(&(first.base_timestamp + 1).to_le_bytes());
+    let malformed = vec![0xFF; usize::try_from(size).unwrap()];
+    for corrupt in [wrong_position, wrong_timestamp, malformed] {
+        store
+            .put(&key, PutBody::from_bytes(corrupt), &PutOptions::default())
+            .await
+            .unwrap();
+
+        Box::pin(install_with_chain(&mut receiver, &offer, chain))
+            .await
+            .unwrap();
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 2 })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+        assert_eq!(receiver.offset_frontier(), 3);
+        let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(2), 1)).await;
+        assert_eq!((poll.0, poll.1), (Some(2), 1));
+    }
+
+    store
+        .put(&key, PutBody::from_bytes(bytes), &PutOptions::default())
+        .await
+        .unwrap();
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    let local_index = config.get_partition_path(1, 1, 0);
+    assert!(
+        !Path::new(&local_index)
+            .join(format!("{:020}.index", 2))
+            .exists()
+    );
+    let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+}
+
+#[derive(Default)]
+struct InstallClock(Cell<Duration>);
+
+impl ReadRuntime for InstallClock {
+    fn now(&self) -> std::time::Instant {
+        CompioRuntime.now() + self.0.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        CompioRuntime.sleep(duration)
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        CompioRuntime.spawn(future);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FinalHeadFault {
+    Etag,
+    Size,
+    LastModified,
+    Elapsed,
+}
+
+struct PacedInstallStore {
+    store: Rc<MemoryStore>,
+    clock: Rc<InstallClock>,
+    /// Represents all the range reads of a large sparse index using a small
+    /// real segment, without sleeping or allocating its full log.
+    range_elapsed: Duration,
+    deep_reads_finished: Cell<bool>,
+    final_fault: Option<(SegmentObject, FinalHeadFault)>,
+}
+
+impl RemoteObjects for PacedInstallStore {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        async move {
+            if key == object_key(2, SegmentObject::Log) {
+                self.clock.0.set(self.clock.0.get() + self.range_elapsed);
+                self.deep_reads_finished.set(true);
+            }
+            ObjectStore::get_range(&*self.store, key, range).await
+        }
+        .boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            let mut meta = ObjectStore::head(&*self.store, key).await?;
+            if self.deep_reads_finished.get()
+                && let Some((object, fault)) = self.final_fault
+                && key == object_key(0, object)
+            {
+                match fault {
+                    FinalHeadFault::Etag => meta.etag.push_str("-new-version"),
+                    FinalHeadFault::Size => meta.size += 1,
+                    FinalHeadFault::LastModified => meta.last_modified += Duration::from_secs(1),
+                    FinalHeadFault::Elapsed => {
+                        self.clock
+                            .0
+                            .set(self.clock.0.get() + Duration::from_secs(31));
+                    }
+                }
+            }
+            Ok(meta)
+        }
+        .boxed_local()
+    }
+}
+
+fn attach_paced_store(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    store: Rc<MemoryStore>,
+    elapsed: Duration,
+    fault: Option<(SegmentObject, FinalHeadFault)>,
+) -> Rc<InstallClock> {
+    let clock = Rc::new(InstallClock::default());
+    receiver.set_remote_segments(Rc::new(
+        crate::RemoteSegments::new(
+            Rc::new(PacedInstallStore {
+                store,
+                clock: Rc::clone(&clock),
+                range_elapsed: elapsed,
+                deep_reads_finished: Cell::new(false),
+                final_fault: fault,
+            }),
+            layout(),
+        )
+        .with_runtime(Rc::clone(&clock) as Rc<dyn ReadRuntime>),
+    ));
+    clock
+}
+
+struct ManyReplacementHeads {
+    store: MemoryStore,
+    clock: Rc<InstallClock>,
+    final_heads: Cell<u32>,
+}
+
+impl RemoteObjects for ManyReplacementHeads {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        ObjectStore::get_range(&self.store, key, range).boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        ObjectStore::head(&self.store, key).boxed_local()
+    }
+
+    fn replacement_heads<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        _scope: iggy_object_store::TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        // Average elapsed time per pair at 40 ms RTT with two slots.
+        self.clock
+            .0
+            .set(self.clock.0.get() + Duration::from_millis(20));
+        self.final_heads.set(self.final_heads.get() + 1);
+        futures::future::try_join(self.head(log), self.head(index)).boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_many_healthy_replacements_when_installing_should_allow_progress_past_thirty_seconds()
+{
+    use crate::segment::Segment;
+    use crate::segment_chain::{HashSource, SegmentHasher, SegmentRecord};
+    use crate::state_transfer::{ChunkHasher, ConsumerOffsetsWire};
+    use crate::{PartitionIoJob, PartitionIoStep};
+    use consensus::{StateArtifact, state_manifest::artifact_kind};
+
+    const COUNT: u32 = 2_000;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    let clock = Rc::new(InstallClock::default());
+    let store = Rc::new(ManyReplacementHeads {
+        store: MemoryStore::new(),
+        clock: Rc::clone(&clock),
+        final_heads: Cell::new(0),
+    });
+    let mut records = Vec::new();
+    let mut local = Vec::new();
+    for start in 0..u64::from(COUNT) {
+        let log = build_segment_record(receiver.namespace(), start);
+        let mut hash = SegmentHasher::default();
+        hash.update(&log);
+        let mut segment = Segment::new(start, config.segment_size);
+        segment.size = IggyByteSize::from(log.len() as u64);
+        records.push(ChainRecord::Remote(SegmentRecord::new(
+            &segment,
+            0,
+            hash.finalize(),
+            HashSource::CommitPath,
+        )));
+        local.extend_from_slice(&log);
+        let index: Vec<u8> = [start, 0, 0]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        for (object, bytes) in [(SegmentObject::Log, log), (SegmentObject::Index, index)] {
+            store
+                .store
+                .put(
+                    &object_key(start, object),
+                    PutBody::from_bytes(bytes),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let offsets = ConsumerOffsetsWire {
+        next_offset: u64::from(COUNT),
+        dedup_capacity: receiver.dedup().capacity(),
+        ..Default::default()
+    }
+    .encode();
+    let staged = receiver
+        .spill_transfer_segment(
+            &StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &local),
+            local,
+            None,
+        )
+        .await
+        .unwrap();
+    // Seed the receiver with one real disk segment covering all offered ranges.
+    receiver
+        .queue_state_transfer_install(u64::from(COUNT), vec![staged], &offsets, 0)
+        .unwrap();
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    }
+    .encode();
+    receiver.set_remote_segments(Rc::new(
+        crate::RemoteSegments::new(Rc::clone(&store) as Rc<dyn RemoteObjects>, layout())
+            .with_runtime(Rc::clone(&clock) as Rc<dyn ReadRuntime>),
+    ));
+    receiver
+        .queue_state_transfer_install_with_chain(
+            u64::from(COUNT),
+            Vec::new(),
+            &offsets,
+            Some(&chain),
+            0,
+        )
+        .unwrap();
+
+    let outcome = compio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match receiver.resume_io(&config).await {
+                PartitionIoStep::Ready(plan) => {
+                    let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+                    if matches!(captured.job, PartitionIoJob::RemoveSegment { .. })
+                        && clock.0.get() < Duration::from_secs(55)
+                    {
+                        clock.0.set(clock.0.get() + Duration::from_secs(55));
+                    }
+                    let result = captured.job.execute().await;
+                    receiver.accept_io(captured.identity, result).unwrap();
+                }
+                PartitionIoStep::Progress => {}
+                PartitionIoStep::Pending => {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+                PartitionIoStep::InstallFinished { outcome, .. } => break outcome,
+                PartitionIoStep::WireActions(_)
+                | PartitionIoStep::Transition(_)
+                | PartitionIoStep::PrimaryTransfer(_)
+                | PartitionIoStep::ViewApplied { .. }
+                | PartitionIoStep::QuarantineFinished(_)
+                | PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(store.final_heads.get(), COUNT);
+    assert!(clock.0.get() >= Duration::from_secs(95));
+    assert_eq!(
+        locations(&receiver)[COUNT as usize - 1],
+        SegmentLocation::Remote
+    );
+    let poll = Box::pin(polled(
+        &mut receiver,
+        PollingStrategy::offset(u64::from(COUNT) - 1),
+        1,
+    ))
+    .await;
+    assert_eq!((poll.0, poll.1), (Some(u64::from(COUNT) - 1), 1));
+}
+
+#[compio::test]
+async fn given_slow_valid_replacement_reads_when_installing_should_start_the_proof_after_them() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
+    let elapsed = Duration::from_millis(1024 * 40);
+    let clock = attach_paced_store(&mut receiver, Rc::clone(&store), elapsed, None);
+
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert_eq!(clock.0.get(), elapsed);
+    assert_eq!(receiver.offset_frontier(), ORIGIN_OPS);
+    assert!(!Path::new(&config.get_messages_path(1, 1, 0, 0)).exists());
+}
+
+#[compio::test]
+async fn given_a_changed_or_expired_final_check_when_installing_should_keep_local_bytes() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    for fault in [
+        (SegmentObject::Index, FinalHeadFault::Etag),
+        (SegmentObject::Index, FinalHeadFault::Size),
+        (SegmentObject::Log, FinalHeadFault::LastModified),
+        (SegmentObject::Log, FinalHeadFault::Elapsed),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+        Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
+        let log = config.get_messages_path(1, 1, 0, 0);
+        let original = std::fs::read(&log).unwrap();
+        drop(attach_paced_store(
+            &mut receiver,
+            Rc::clone(&store),
+            Duration::ZERO,
+            Some(fault),
+        ));
+        Box::pin(install_with_chain(&mut receiver, &offer, chain))
+            .await
+            .unwrap();
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+            ),
+            "{outcome:?}"
+        );
+        assert!(receiver.fatal().is_some());
+        drop(receiver);
+        let directory = config.get_partition_path(1, 1, 0);
+        crate::install_backup::recover(Path::new(&directory))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+    }
+}
+
+struct GatedInstallStore {
+    store: Rc<MemoryStore>,
+    earlier_sampled: RefCell<Option<oneshot::Sender<()>>>,
+    later_gate: RefCell<Option<oneshot::Receiver<()>>>,
+}
+
+impl RemoteObjects for GatedInstallStore {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        async move {
+            let result = ObjectStore::get_range(&*self.store, key, range).await;
+            if key == object_key(0, SegmentObject::Log)
+                && let Some(sampled) = self.earlier_sampled.borrow_mut().take()
+            {
+                sampled.send(()).unwrap();
+            }
+            result
+        }
+        .boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            let gate = (key == object_key(2, SegmentObject::Index))
+                .then(|| self.later_gate.borrow_mut().take())
+                .flatten();
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
+            ObjectStore::head(&*self.store, key).await
+        }
+        .boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_a_version_lost_while_deep_checks_run_when_installing_should_keep_the_backup() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
+    let (sampled, first_sample) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let clock = Rc::new(InstallClock::default());
+    receiver.set_remote_segments(Rc::new(
+        crate::RemoteSegments::new(
+            Rc::new(GatedInstallStore {
+                store: Rc::clone(&store),
+                earlier_sampled: RefCell::new(Some(sampled)),
+                later_gate: RefCell::new(Some(gate)),
+            }),
+            layout(),
+        )
+        .with_runtime(Rc::clone(&clock) as Rc<dyn ReadRuntime>),
+    ));
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+
+    let advance = async {
+        first_sample.await.unwrap();
+        server_common::yield_to_reactor().await;
+        lose(&store, 0, SegmentObject::Log).await;
+        clock.0.set(Duration::from_secs(120));
+        release.send(()).unwrap();
+    };
+    let (outcome, ()) = compio::time::timeout(
+        Duration::from_secs(2),
+        futures::future::join(Box::pin(finish_install_io(&mut receiver)), advance),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+        ),
+        "{outcome:?}"
+    );
+    assert!(receiver.fatal().is_some());
+    drop(receiver);
+    let directory = config.get_partition_path(1, 1, 0);
+    crate::install_backup::recover(Path::new(&directory))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+}
+
+#[compio::test]
+async fn given_a_lost_remote_replacement_after_wal_reset_when_recovering_should_restore_the_old_checkpoint()
+ {
+    Box::pin(assert_late_failure_restores_checkpoint(false)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_restored_fs_object_after_validation_when_installing_should_keep_the_old_checkpoint()
+ {
+    Box::pin(assert_late_failure_restores_checkpoint(true)).await;
+}
+
+async fn assert_late_failure_restores_checkpoint(replace_object: bool) {
+    use consensus::StateTransferStage;
+    use journal::superblock::SuperblockContents;
+
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) =
+        Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+    let wal = receiver.persistence.as_ref().unwrap().clone();
+    wal.request_checkpoint();
+    assert!(receiver.checkpoint_persistence(&config).await.is_some());
+    for _ in 0..8 {
+        Box::pin(settle_partition_io(&mut receiver, &config)).await;
+        wal.drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+        receiver.drive_persistence().await;
+        if wal.checkpoint_op() == 3 {
+            break;
+        }
+    }
+    assert_eq!(wal.checkpoint_op(), 3);
+    let old_receipt = receiver.retry_checkpoint_path(3).unwrap();
+    let new_receipt = receiver.retry_checkpoint_path(offer.commit_op).unwrap();
+    let original_receipt = std::fs::read(&old_receipt).unwrap();
+    let directory = config.get_partition_path(1, 1, 0);
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let superblock = Rc::new(PingPongSuperblock::open(&directory).await.unwrap());
+    let mut original_state = receiver.consensus().vsr_state(0, 0);
+    original_state.offset_frontier = 3;
+    original_state.offset_reserved = 3;
+    superblock.write(&original_state.to_bytes()).await.unwrap();
+    receiver.set_superblock(Rc::clone(&superblock), Some(&original_state));
+
+    let fs_root = tempfile::tempdir().unwrap();
+    let objects: Rc<dyn RemoteObjects> = if replace_object {
+        Rc::new(copy_store_to_filesystem(&store, fs_root.path()).await)
+    } else {
+        Rc::clone(&store) as Rc<dyn RemoteObjects>
+    };
+    attach(&mut receiver, objects);
+    receiver.consensus().begin_state_transfer_await();
+    receiver
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::Fetching);
+    receiver
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::Installing);
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+    Box::pin(drive_through_final_frontier(&mut receiver, &config)).await;
+    assert_eq!(wal.checkpoint_op(), offer.commit_op);
+    assert!(new_receipt.exists());
+    assert!(!Path::new(&log).exists());
+    let SuperblockContents::Present(bytes) = superblock.read_latest().await.unwrap() else {
+        panic!("new frontier was not written");
+    };
+    assert_eq!(
+        consensus::VsrState::try_from(bytes.as_slice())
+            .unwrap()
+            .offset_frontier,
+        ORIGIN_OPS
+    );
+    if replace_object {
+        replace_with_bad_object(fs_root.path());
+    } else {
+        lose(&store, 0, SegmentObject::Index).await;
+    }
+    Box::pin(assert_install_recheck_refused(&mut receiver, &config)).await;
+    drop(wal);
+    drop(receiver);
+    drop(superblock);
+
+    crate::install_backup::recover(Path::new(&directory))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert_eq!(std::fs::read(&old_receipt).unwrap(), original_receipt);
+    assert!(!new_receipt.exists());
+    let SuperblockContents::Present(bytes) = PingPongSuperblock::inspect(Path::new(&directory))
+        .await
+        .unwrap()
+    else {
+        panic!("old frontier was not restored");
+    };
+    assert_eq!(
+        consensus::VsrState::try_from(bytes.as_slice()).unwrap(),
+        original_state
+    );
+    let mut recovered = Box::pin(super::linked_gap_files::reboot_with(&config, |_| {})).await;
+    assert_eq!(recovered.persistence.as_ref().unwrap().checkpoint_op(), 3);
+    assert_eq!(recovered.consensus().commit_min(), 3);
+    let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+}
+
+async fn assert_install_recheck_refused(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) {
+    use crate::PartitionIoStep;
+    use consensus::StateTransferStage;
+
+    assert!(matches!(
+        receiver.resume_io(config).await,
+        PartitionIoStep::Progress
+    ));
+    assert!(matches!(
+        receiver.resume_io(config).await,
+        PartitionIoStep::Pending
+    ));
+    assert!(receiver.read_history_is_changing());
+    assert!(receiver.consensus().is_transferring());
+    assert!(!receiver.serves_state_transfer());
+    assert!(matches!(
+        Box::pin(finish_install_io(receiver)).await,
+        Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+    ));
+    assert!(receiver.fatal().is_some());
+    receiver
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::Idle);
+    assert!(!receiver.serves_state_transfer());
+}
+
+async fn drive_through_final_frontier(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) {
+    use crate::{PartitionIoContinuation, PartitionIoStep};
+
+    let mut frontier_writes = 0;
+    compio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(receiver.read_history_is_changing());
+            assert!(receiver.consensus().is_transferring());
+            assert!(!receiver.serves_state_transfer());
+            match receiver.resume_io(config).await {
+                PartitionIoStep::Ready(plan) => {
+                    Box::pin(execute_partition_io_plan(receiver, config, plan)).await;
+                    if plan.continuation == PartitionIoContinuation::Superblock {
+                        frontier_writes += 1;
+                        if frontier_writes == 2 {
+                            break;
+                        }
+                    }
+                }
+                PartitionIoStep::Pending => {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+                PartitionIoStep::Progress => {}
+                PartitionIoStep::WireActions(_)
+                | PartitionIoStep::Transition(_)
+                | PartitionIoStep::PrimaryTransfer(_)
+                | PartitionIoStep::ViewApplied { .. }
+                | PartitionIoStep::QuarantineFinished(_)
+                | PartitionIoStep::TransferReady
+                | PartitionIoStep::InstallFinished { .. } => {
+                    panic!("install finished before the final frontier write");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn copy_store_to_filesystem(store: &MemoryStore, root: &Path) -> iggy_object_store::FsStore {
+    let target = iggy_object_store::FsStore::new(root);
+    for start in [0, 2] {
+        for object in [SegmentObject::Log, SegmentObject::Index] {
+            let key = object_key(start, object);
+            let meta = ObjectStore::head(store, &key).await.unwrap();
+            let object = ObjectStore::get_range(store, &key, 0..meta.size)
+                .await
+                .unwrap();
+            target
+                .put(
+                    &key,
+                    PutBody::from_bytes(object.bytes),
+                    &PutOptions {
+                        metadata: meta.metadata,
+                        ..PutOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    target
+}
+
+fn replace_with_bad_object(root: &Path) {
+    let path = root.join(object_key(0, SegmentObject::Log));
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let replacement = root.join("replacement");
+    std::fs::write(&replacement, bytes).unwrap();
+    std::fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(replacement, path).unwrap();
+}
+
+#[compio::test]
+async fn given_a_proof_expiring_after_unlink_when_finishing_should_keep_a_recoverable_backup() {
+    use crate::io::TransferFileJob;
+    use crate::{PartitionIoContinuation, PartitionIoJob, PartitionIoStep};
+
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    Box::pin(commit_records(&mut receiver, 1, &segment_records(3))).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let clock = Rc::new(InstallClock::default());
+    let remote = crate::RemoteSegments::new(Rc::clone(&store) as Rc<dyn RemoteObjects>, layout())
+        .with_runtime(Rc::clone(&clock) as Rc<dyn ReadRuntime>);
+    receiver.set_remote_segments(Rc::new(remote));
+    Box::pin(install_with_chain(&mut receiver, &offer, chain))
+        .await
+        .unwrap();
+
+    let captured = compio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match receiver.resume_io(&config).await {
+                PartitionIoStep::Ready(plan) => {
+                    assert_eq!(plan.continuation, PartitionIoContinuation::Install);
+                    let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+                    if matches!(
+                        captured.job,
+                        PartitionIoJob::Transfer(TransferFileJob::Backup { begin: false, .. })
+                    ) {
+                        break captured;
+                    }
+                    let result = captured.job.execute().await;
+                    receiver.accept_io(captured.identity, result).unwrap();
+                }
+                PartitionIoStep::Pending => {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+                PartitionIoStep::Progress => {}
+                PartitionIoStep::WireActions(_)
+                | PartitionIoStep::Transition(_)
+                | PartitionIoStep::PrimaryTransfer(_)
+                | PartitionIoStep::ViewApplied { .. }
+                | PartitionIoStep::QuarantineFinished(_)
+                | PartitionIoStep::TransferReady
+                | PartitionIoStep::InstallFinished { .. } => {
+                    panic!("install ended before backup retirement");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!Path::new(&log).exists());
+    let backup_log = directory
+        .join(".install-backup")
+        .join(format!("{:020}.log", 0));
+    assert_eq!(std::fs::read(&backup_log).unwrap(), original);
+    clock.0.set(Duration::from_secs(120));
+    let result = captured.job.execute().await;
+    receiver.accept_io(captured.identity, result).unwrap();
+    assert!(matches!(
+        Box::pin(finish_install_io(&mut receiver)).await,
+        Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+    ));
+    assert!(receiver.fatal().is_some());
+    assert_eq!(std::fs::read(&backup_log).unwrap(), original);
+    drop(receiver);
+
+    crate::install_backup::recover(&directory).await.unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    let mut recovered = Box::pin(reboot(&config)).await;
+    set_offset_dirs_under(&mut recovered, &directory);
+    attach(&mut recovered, store);
+    Box::pin(install_with_chain(&mut recovered, &offer, chain))
+        .await
+        .unwrap();
+    Box::pin(finish_install_io(&mut recovered)).await.unwrap();
+    assert!(!backup_log.exists());
+    let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+}
+
 /// A floor advance once matched the segment, and the store has since lost
 /// it. The sender still holds the bytes, so they travel, with the advance
 /// that lets the receiver evict the segment once the store holds it again.
 #[compio::test]
-async fn given_a_stored_segment_missing_from_the_store_when_offering_should_send_its_bytes() {
-    let (_origin_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+async fn given_a_stored_segment_missing_from_the_store_when_installed_should_keep_its_log() {
+    let (origin_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
     lose(&store, 4, SegmentObject::Log).await;
 
     let offer = Box::pin(serve_offer(&mut origin)).await;
@@ -298,9 +1224,63 @@ async fn given_a_stored_segment_missing_from_the_store_when_offering_should_send
         ]
     );
     let root = tempfile::tempdir().unwrap();
-    let (_config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
     Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
     assert_eq!(locations(&receiver), locations(&origin));
+
+    let log = config.get_messages_path(1, 1, 0, 4);
+    let directory = config.get_partition_path(1, 1, 0);
+    let before = chain_records(Path::new(&directory)).await;
+    Box::pin(evict(&mut receiver, 5, KEEP_NOTHING)).await;
+    assert!(Path::new(&log).exists(), "keep the transferred local copy");
+    assert_eq!(locations(&receiver)[2], SegmentLocation::Local);
+    assert_eq!(chain_records(Path::new(&directory)).await, before);
+    let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(4), 2)).await;
+    assert_eq!(poll.1, 2);
+
+    let other = vec![0xA5; usize::try_from(sealed[2].size).unwrap()];
+    store
+        .put(
+            &object_key(4, SegmentObject::Log),
+            PutBody::from_bytes(other),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    drop(receiver);
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    attach(&mut rebooted, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+    Box::pin(evict(&mut rebooted, 5, KEEP_NOTHING)).await;
+    assert!(
+        Path::new(&log).exists(),
+        "a same-size replacement is not the sealed log"
+    );
+
+    lose(&store, 4, SegmentObject::Log).await;
+    let upload = SegmentUpload {
+        prefix: PREFIX,
+        record: sealed[2],
+        log_path: origin_directory
+            .path()
+            .join(format!("{:020}.log", 4))
+            .to_string_lossy()
+            .into_owned(),
+        index_path: origin_directory
+            .path()
+            .join(format!("{:020}.index", 4))
+            .to_string_lossy()
+            .into_owned(),
+    };
+    Box::pin(upload_segment(&*store, &layout(), &upload))
+        .await
+        .unwrap();
+    Box::pin(evict(&mut rebooted, 5, KEEP_NOTHING)).await;
+    assert!(
+        !Path::new(&log).exists(),
+        "retry once the object matches again"
+    );
+    assert_eq!(locations(&rebooted)[2], SegmentLocation::Remote);
 }
 
 #[compio::test]
@@ -510,6 +1490,7 @@ async fn given_a_stored_segment_behind_an_unstored_one_when_its_chain_is_install
     // The proof is in the chain file, so it also survives the restart.
     let mut rebooted = Box::pin(reboot(&config)).await;
     confirm(&mut rebooted, &[0]);
+    Box::pin(store_for_eviction(&mut rebooted, &ORIGIN_SEALED)).await;
     Box::pin(evict(&mut rebooted, u64::MAX, KEEP_NOTHING)).await;
 
     assert_eq!(
@@ -536,6 +1517,7 @@ async fn given_an_advance_not_yet_in_the_chain_when_its_chain_is_installed_shoul
     drop(receiver);
 
     let mut rebooted = Box::pin(reboot(&config)).await;
+    Box::pin(store_for_eviction(&mut rebooted, &[0])).await;
     Box::pin(evict(&mut rebooted, u64::MAX, KEEP_NOTHING)).await;
 
     assert_eq!(locations(&rebooted)[0], SegmentLocation::Remote);

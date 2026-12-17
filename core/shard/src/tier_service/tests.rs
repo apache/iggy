@@ -36,6 +36,7 @@ use iggy_object_store::{
     TierScope,
 };
 use message_bus::IggyMessageBus;
+use partitions::ExecutorObjects;
 
 use super::test_store::TestStore;
 use super::*;
@@ -428,6 +429,140 @@ async fn given_a_waiting_upload_when_housekeeping_comes_should_hold_it_until_not
         open.send(()).unwrap();
     }
     assert!(waiting_upload.await.is_ok() && sweep.await.is_ok() && delete.await.is_ok());
+}
+
+#[compio::test]
+async fn given_uploads_waiting_when_confirming_an_eviction_should_check_both_objects_in_one_slot() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_first, _running) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "running",
+        &started,
+    );
+    let (_second, _waiting) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+
+    let objects = ExecutorObjects::new(service.clone());
+    let heads = partitions::RemoteObjects::eviction_heads(
+        &objects,
+        "segment/log",
+        "segment/index",
+        12,
+        scope.token(),
+    );
+    assert_eq!(service.load(TierJobClass::Delete).running, 1);
+    assert_eq!(service.load(TierJobClass::Delete).queued, 0);
+    let (log, index) = compio::time::timeout(Duration::from_secs(1), heads)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+}
+
+#[compio::test]
+async fn given_a_busy_verification_slot_when_rechecking_install_objects_should_read_metadata() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_hold, _running) = gated(
+        &service,
+        request(TierJobClass::Delete, &scope),
+        "verifying a filesystem log",
+        &started,
+    );
+    until(|| !started.borrow().is_empty()).await;
+    let objects = ExecutorObjects::new(service.clone());
+    let (log, index) = compio::time::timeout(
+        Duration::from_secs(1),
+        partitions::RemoteObjects::replacement_heads(
+            &objects,
+            "segment/log",
+            "segment/index",
+            scope.token(),
+        ),
+    )
+    .await
+    .expect("metadata recheck must not wait for a full log verification")
+    .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::Delete).running, 1);
+}
+
+#[compio::test]
+async fn given_a_store_log_with_an_intact_header_but_bad_body_when_confirming_eviction_should_refuse()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let service = TierService::new(FsStore::new(directory.path()), bus(), &single_slots());
+    let log_key = "segment/log";
+    let index_key = "segment/index";
+    let log_size = 2 * 1024 * 1024 + 1;
+    for (key, size) in [(log_key, log_size), (index_key, 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let scope = TierScope::new();
+    let objects = ExecutorObjects::new(service.clone());
+    let confirmed = || {
+        partitions::RemoteObjects::eviction_heads(
+            &objects,
+            log_key,
+            index_key,
+            log_size as u64,
+            scope.token(),
+        )
+    };
+    let expected = confirmed().await.unwrap().0;
+
+    let path = directory.path().join(log_key);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let unchecked = service.store().head(log_key).await.unwrap();
+    assert_eq!(unchecked.crc32c, expected.crc32c);
+    assert_eq!(unchecked.etag, expected.etag);
+    assert!(matches!(
+        confirmed().await,
+        Err(ObjectStoreError::Malformed(_))
+    ));
 }
 
 #[compio::test]

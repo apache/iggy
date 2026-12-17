@@ -863,6 +863,7 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         log_staging: PathBuf::new(),
         index_staging: PathBuf::new(),
         checksum: 0,
+        hashes: partitions::segment_chain::SegmentHashes::default(),
         linked: false,
         gap_start: None,
         holds_placed: false,

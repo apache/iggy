@@ -886,7 +886,7 @@ where
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
         self.maintenance.retention = None;
-        self.maintenance.eviction = None;
+        self.stop_eviction();
     }
 
     pub(super) fn capture_checkpoint_phase(

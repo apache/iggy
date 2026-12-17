@@ -27,7 +27,7 @@ use std::mem;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use compio::fs::{File, OpenOptions};
@@ -37,6 +37,8 @@ use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 
 use crate::error::ObjectStoreError;
+#[cfg(unix)]
+use crate::store::FilesystemRevision;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN, ObjectMeta,
     ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, validate_delete,
@@ -57,6 +59,9 @@ const SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
 /// memory comes in small pieces, for the deadlines of a remote store, which
 /// would otherwise cost one write each.
 const WRITE_LEN: usize = 1024 * 1024;
+/// A large verification gets time to read a slow disk without keeping a
+/// cleanup slot forever if its filesystem hangs.
+const VERIFICATION_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
 
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
@@ -122,6 +127,21 @@ struct OpenObject<'a> {
     /// The first bytes of the file: the header, then the start of the body.
     start: Bytes,
     last_modified: SystemTime,
+    #[cfg(unix)]
+    revision: FilesystemRevision,
+}
+
+#[cfg(unix)]
+impl FilesystemRevision {
+    fn of(metadata: &compio::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 /// A file opened for a read. Dropped, it joins the leftovers, whose task
@@ -350,6 +370,8 @@ impl FsStore {
             header,
             start: Bytes::from(start),
             last_modified,
+            #[cfg(unix)]
+            revision: FilesystemRevision::of(&metadata),
         })
     }
 
@@ -455,22 +477,39 @@ impl ObjectStore for FsStore {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         validate_key(key)?;
-        let head = self.open_object(key).await.map(
-            |OpenObject {
-                 header,
-                 last_modified,
-                 ..
-             }| ObjectMeta {
-                size: header.body_len,
-                etag: header.etag.to_string(),
-                last_modified,
-                metadata: header.metadata,
-                crc32c: Some(header.crc32c),
-            },
-        );
+        let head = self.open_object(key).await.map(OpenObject::into_meta);
         // The read left its file for the cleanup to close.
         self.clean_up();
         head
+    }
+
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        validate_key(key)?;
+        let result = async {
+            let object = self.open_object(key).await?;
+            if object.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{key:?}: unexpected body length"
+                )));
+            }
+            object.verify_body(key).await?;
+            // Keep the verified file open until the new name resolves, so
+            // replacement cannot recycle its inode during the comparison.
+            let current = self.open_object(key).await?;
+            if !object.same_version(&current) {
+                return Err(ObjectStoreError::Contended {
+                    key: key.to_owned(),
+                });
+            }
+            Ok(current.into_meta())
+        }
+        .await;
+        self.clean_up();
+        result
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        Duration::from_secs(size.div_ceil(VERIFICATION_BYTES_PER_SECOND))
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -534,6 +573,49 @@ impl ObjectStore for FsStore {
 }
 
 impl OpenObject<'_> {
+    fn same_version(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.revision != other.revision {
+            return false;
+        }
+        self.header.etag == other.header.etag && self.last_modified == other.last_modified
+    }
+
+    fn into_meta(self) -> ObjectMeta {
+        ObjectMeta {
+            size: self.header.body_len,
+            etag: self.header.etag.to_string(),
+            last_modified: self.last_modified,
+            #[cfg(unix)]
+            filesystem_revision: Some(self.revision),
+            #[cfg(not(unix))]
+            filesystem_revision: None,
+            metadata: self.header.metadata,
+            crc32c: Some(self.header.crc32c),
+        }
+    }
+
+    /// The checksum in the header describes the upload. Verify the body of
+    /// this same file, in bounded reads, before a caller relies on it.
+    async fn verify_body(&self, key: &str) -> Result<(), ObjectStoreError> {
+        let mut checksum = 0;
+        let mut start: u64 = 0;
+        while start < self.header.body_len {
+            let end = start
+                .saturating_add(WRITE_LEN as u64)
+                .min(self.header.body_len);
+            let bytes = self.read(key, start..end).await?;
+            checksum = crc32c::crc32c_append(checksum, &bytes);
+            start = end;
+        }
+        if checksum != self.header.crc32c {
+            return Err(ObjectStoreError::Malformed(format!(
+                "{key:?}: stored body does not match its CRC32C"
+            )));
+        }
+        Ok(())
+    }
+
     /// The body's bytes in `range`, which lies inside the body.
     async fn read(&self, key: &str, range: Range<u64>) -> Result<Bytes, ObjectStoreError> {
         let start = self.header.len + range.start;

@@ -85,6 +85,24 @@ impl ObjectStore for Backend {
         }
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        match self {
+            Self::Fs(store) => store.head_verified(key, size).await,
+            Self::S3(store) => store.head_verified(key, size).await,
+            Self::Gcs(store) => store.head_verified(key, size).await,
+            Self::MockS3(store) => store.head_verified(key, size).await,
+        }
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        match self {
+            Self::Fs(store) => store.verification_read_budget(size),
+            Self::S3(store) => store.verification_read_budget(size),
+            Self::Gcs(store) => store.verification_read_budget(size),
+            Self::MockS3(store) => store.verification_read_budget(size),
+        }
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         match self {
             Self::Fs(store) => store.delete(keys).await,

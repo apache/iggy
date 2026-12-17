@@ -53,6 +53,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
@@ -93,7 +94,7 @@ pub struct TierServiceConfig {
     /// The caps of [`TierJobClass::SpeculativeFetch`], readahead and chunk
     /// hydration.
     pub speculative_fetch: ClassLimits,
-    /// The caps of [`TierJobClass::Delete`], object deletes.
+    /// The caps of [`TierJobClass::Delete`], object deletes and eviction checks.
     pub delete: ClassLimits,
     /// The caps of [`TierJobClass::Housekeeping`] jobs.
     pub housekeeping: ClassLimits,
@@ -239,6 +240,10 @@ where
     B: MessageBus + Clone + Unpin + 'static,
 {
     type Store = TierStore<S, B>;
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.store().verification_read_budget(size)
+    }
 
     fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
     where

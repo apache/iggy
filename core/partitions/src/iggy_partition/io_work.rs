@@ -175,7 +175,7 @@ where
             || self.maintenance.flush_through.is_some()
             || self.maintenance.checkpoint.is_some()
             || self.maintenance.retention.is_some()
-            || self.maintenance.eviction.is_some()
+            || self.eviction_needs_turn()
             || self.maintenance.tiering.is_some()
             || self
                 .maintenance
@@ -748,9 +748,7 @@ where
         {
             return self.io_plan(crate::PartitionIoContinuation::Retention);
         }
-        if let Some(through) = self.maintenance.eviction
-            && self.eviction_is_ready(through)
-        {
+        if self.drive_eviction_check() {
             return self.io_plan(crate::PartitionIoContinuation::Eviction);
         }
         let tiering = self.tiering_is_ready();
@@ -882,7 +880,7 @@ where
             crate::PartitionIoContinuation::Materialization => {
                 self.capture_materialization(config)?
             }
-            crate::PartitionIoContinuation::Install => Some(self.capture_install_io(config)?),
+            crate::PartitionIoContinuation::Install => self.capture_install_io(config)?,
             crate::PartitionIoContinuation::Quarantine => {
                 let Some(PendingPartitionTransition::Quarantine { phase, .. }) =
                     self.transition.as_mut()
@@ -1067,7 +1065,7 @@ where
                 }
             }
             crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
-            crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
+            crate::PartitionIoContinuation::Eviction => self.stop_eviction(),
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit
             | crate::PartitionIoContinuation::Materialization

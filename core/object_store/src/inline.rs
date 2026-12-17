@@ -22,6 +22,7 @@ use std::mem;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
 
 use futures::future::{FutureExt, LocalBoxFuture};
 
@@ -92,6 +93,10 @@ impl<S: fmt::Debug> fmt::Debug for InlineTierExecutor<S> {
 
 impl<S: ObjectStore + 'static> TierExecutor for InlineTierExecutor<S> {
     type Store = S;
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.store.verification_read_budget(size)
+    }
 
     fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
     where

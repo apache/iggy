@@ -909,7 +909,7 @@ where
         let planes = self.plane.inner();
         let config = planes.1.0.config().clone();
         let target_namespace = IggyNamespace::from_raw(namespace);
-        let Some(partition) = planes.1.0.get_mut_by_ns(&target_namespace) else {
+        let Some(partition) = planes.1.0.get_mut_with_remote(&target_namespace) else {
             return;
         };
         if self.shutting_down.get() || partition.is_shutting_down() {

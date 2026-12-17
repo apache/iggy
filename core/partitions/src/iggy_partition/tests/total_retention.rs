@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict};
+use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, store_for_eviction};
 use super::segment_chain::tiered_partition;
 use super::*;
 use crate::iggy_partition::retention_end;
@@ -50,6 +50,7 @@ async fn partition_with_remote_segments() -> (tempfile::TempDir, IggyPartition<I
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, u64::MAX, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
     (directory, partition)
@@ -184,6 +185,7 @@ async fn given_a_remote_and_a_local_segment_when_the_primary_decides_by_size_sho
     let (_directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
     let now = IggyTimestamp::now();

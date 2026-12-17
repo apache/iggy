@@ -18,17 +18,21 @@
 use super::{
     ConsumerOffsetsWire, ConsumerOffsetsWireError, InstallDisposition, InstallFilePhase,
     InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
-    PartitionStateTransferOffer, PendingInstall, ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES,
-    SegmentChecksumMemo, StagedSegmentMeta, TransferredChain, checked_retry_table, final_paths,
+    PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck, RemoteReplacementProof,
+    ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
+    TransferredChain, ValidatedReplacements, checked_retry_table, final_paths,
     retry_checkpoint_bytes,
 };
 use crate::IggyPartition;
-use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
+use crate::segment::SegmentLocation;
+use crate::segment_chain::{ChainRecord, LiveChain, SegmentRecord, decode_chain};
 use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
 use consensus::{Consensus as _, Sequencer as _};
+use futures::channel::oneshot;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset};
+use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -36,10 +40,44 @@ use server_common::iobuf::Owned;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeSet, HashSet};
+use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+// After rechecking, do not wait indefinitely for a file worker to retire the
+// backup. This handoff is separate from the time budget of the HEAD pass.
+const REMOTE_RETIREMENT_HANDOFF: Duration = Duration::from_secs(5);
+
+impl RemoteReplacementProof {
+    fn is_fresh(&self) -> bool {
+        self.store
+            .runtime()
+            .now()
+            .saturating_duration_since(self.completed)
+            < REMOTE_RETIREMENT_HANDOFF
+    }
+
+    pub(crate) fn expired(&self) -> Option<PartitionInstallError> {
+        (!self.is_fresh()).then_some(PartitionInstallError::UnconfirmedRemoteReplacement {
+            start_offset: self.first_offset,
+        })
+    }
+}
+
+impl<T> RemoteInstallCheck<T> {
+    async fn observe(&mut self, isolated: bool) -> Option<Result<T, u64>> {
+        if isolated {
+            Some((&mut self.answer).await.unwrap_or(Err(self.first_offset)))
+        } else {
+            self.answer
+                .try_recv()
+                .unwrap_or_else(|_| Some(Err(self.first_offset)))
+        }
+    }
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -166,6 +204,7 @@ where
                 },
             ),
             InstallPhase::Drain
+            | InstallPhase::Preflight(_)
             | InstallPhase::Frontier
             | InstallPhase::RemoveSegments
             | InstallPhase::RenameIndexes(_)
@@ -182,6 +221,7 @@ where
             | InstallPhase::CertifyDraining
             | InstallPhase::ReclaimRetry
             | InstallPhase::FinalFrontier
+            | InstallPhase::Recheck(_)
             | InstallPhase::FinishBackup
             | InstallPhase::ClearMissing
             | InstallPhase::Submitted(_)
@@ -190,6 +230,10 @@ where
     }
 
     pub(crate) async fn drive_install_io(&mut self) -> crate::PartitionIoStep {
+        self.drive_install_io_inner(false).await
+    }
+
+    async fn drive_install_io_inner(&mut self, isolated: bool) -> crate::PartitionIoStep {
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
             self.transition.take()
         else {
@@ -201,7 +245,8 @@ where
                 install.phase = InstallPhase::Drain;
             }
             InstallPhase::Drain => step = self.drive_install_drain(&mut install),
-            InstallPhase::Frontier => step = self.drive_install_frontier(&mut install).await,
+            InstallPhase::Preflight(_) => step = self.preflight(&mut install, isolated).await,
+            InstallPhase::Frontier => step = self.frontier(&mut install).await,
             InstallPhase::RemoveSegments if self.log.segments().is_empty() => {
                 install.phase = InstallPhase::Sweep;
             }
@@ -248,6 +293,7 @@ where
             InstallPhase::FinalFrontier => {
                 step = self.drive_install_final_frontier(&mut install).await;
             }
+            InstallPhase::Recheck(_) => step = self.recheck(&mut install, isolated).await,
             InstallPhase::ClearMissing
                 if install.failure.is_some() || !self.materialization_missing =>
             {
@@ -313,44 +359,242 @@ where
                     },
                 ),
             }
+        } else if !install.remote_replacements.is_empty() {
+            // Even an isolated install must keep rollback until the remote
+            // versions pass the final check.
+            install.disposition = InstallDisposition::Backup;
+            install.phase = InstallPhase::Backup;
         } else {
-            install.phase = InstallPhase::Frontier;
+            install.phase = InstallPhase::Preflight(None);
         }
         crate::PartitionIoStep::Progress
     }
 
-    async fn drive_install_frontier(
+    async fn preflight(
+        &self,
+        install: &mut PendingInstall,
+        isolated: bool,
+    ) -> crate::PartitionIoStep {
+        let InstallPhase::Preflight(pending) = &mut install.phase else {
+            unreachable!("the driver is in remote preflight");
+        };
+        if pending.is_none() {
+            let replacements = std::mem::take(&mut install.remote_replacements);
+            let (Some(&first), Some(chain)) = (replacements.first(), &install.chain) else {
+                install.phase = InstallPhase::Frontier;
+                return crate::PartitionIoStep::Progress;
+            };
+            let first_offset = chain.remote[first].start_offset;
+            let Some(store) = self.remote_segments().cloned() else {
+                return Self::refuse_remote_replacement(install, first_offset);
+            };
+            let prefix = chain.chain.prefix;
+            let remote = Rc::clone(&chain.remote);
+            *pending = Some(self.spawn_remote_check(first_offset, async move {
+                let records = replacements.into_iter().map(|i| &remote[i]);
+                let versions = store.validate_replacements(prefix, records).await?;
+                Ok(ValidatedReplacements {
+                    prefix,
+                    store,
+                    first_offset,
+                    versions,
+                })
+            }));
+        }
+        let Some(check) = pending else {
+            unreachable!("remote preflight has started");
+        };
+        match check.observe(isolated).await {
+            None => crate::PartitionIoStep::Pending,
+            Some(Ok(versions)) => {
+                install.validated_replacements = Some(versions);
+                install.phase = InstallPhase::Frontier;
+                crate::PartitionIoStep::Progress
+            }
+            Some(Err(start_offset)) => Self::refuse_remote_replacement(install, start_offset),
+        }
+    }
+
+    fn spawn_remote_check<T: 'static>(
+        &self,
+        first_offset: u64,
+        check: impl Future<Output = Result<T, u64>> + 'static,
+    ) -> RemoteInstallCheck<T> {
+        let (report, answer) = oneshot::channel();
+        let scope = TierScope::new();
+        let token = scope.token();
+        let wake = self.io_wake();
+        self.consensus().message_bus().spawn(async move {
+            if let Ok(checked) = token.run_until_cancelled(check).await
+                && report.send(checked).is_ok()
+            {
+                wake();
+            }
+        });
+        RemoteInstallCheck {
+            first_offset,
+            answer,
+            _scope: scope,
+        }
+    }
+
+    async fn recheck(
         &mut self,
         install: &mut PendingInstall,
+        isolated: bool,
     ) -> crate::PartitionIoStep {
+        let InstallPhase::Recheck(pending) = &mut install.phase else {
+            unreachable!("the driver is in remote recheck");
+        };
+        if let Some(ValidatedReplacements {
+            prefix,
+            store,
+            first_offset,
+            versions,
+        }) = install.validated_replacements.take()
+        {
+            *pending = Some(self.spawn_remote_check(first_offset, async move {
+                let completed = store
+                    .recheck_replacements(prefix, first_offset, versions)
+                    .await?;
+                Ok(RemoteReplacementProof {
+                    completed,
+                    first_offset,
+                    store,
+                })
+            }));
+        }
+        let Some(check) = pending else {
+            unreachable!("remote recheck has started");
+        };
+        match check.observe(isolated).await {
+            None => return crate::PartitionIoStep::Pending,
+            Some(Ok(proof)) => {
+                install.remote_proof = Some(proof);
+                install.phase = InstallPhase::FinishBackup;
+            }
+            Some(Err(start_offset)) => self.fail_install(
+                install,
+                PartitionInstallError::UnconfirmedRemoteReplacement { start_offset },
+            ),
+        }
+        crate::PartitionIoStep::Progress
+    }
+
+    fn remote_replacements(&self, remote: &[SegmentRecord]) -> Vec<usize> {
+        if remote.is_empty() {
+            return Vec::new();
+        }
+        let segments = self.log.segments();
+        let first_local =
+            segments.partition_point(|segment| segment.location == SegmentLocation::Remote);
+        let mut local = segments[first_local..]
+            .iter()
+            .filter(|segment| segment.size.as_bytes_u64() != 0)
+            .peekable();
+        let Some(first) = local.peek() else {
+            return Vec::new();
+        };
+        let start = remote.partition_point(|record| record.end_offset < first.start_offset);
+        let mut replacements = Vec::new();
+        // Both lists are ordered, but their segment boundaries can differ.
+        for (i, record) in remote.iter().enumerate().skip(start) {
+            while local
+                .next_if(|segment| segment.end_offset < record.start_offset)
+                .is_some()
+            {}
+            let Some(segment) = local.peek() else {
+                break;
+            };
+            if segment.start_offset <= record.end_offset {
+                replacements.push(i);
+            }
+        }
+        replacements
+    }
+
+    fn refuse_remote_replacement(
+        install: &mut PendingInstall,
+        start_offset: u64,
+    ) -> crate::PartitionIoStep {
+        install.failure =
+            Some(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset });
+        // No live file or frontier changed. Retire the rollback backup, not the
+        // original log or WAL; ordinary post-swap failure handling would fence it.
+        install.phase = if matches!(install.disposition, InstallDisposition::Backup) {
+            InstallPhase::FinishBackup
+        } else {
+            InstallPhase::DiscardOffsets(0)
+        };
+        crate::PartitionIoStep::Progress
+    }
+
+    fn stale_remote_replacement(&self, proof: Option<&RemoteReplacementProof>) -> Option<u64> {
+        let proof = proof?;
+        (!proof.is_fresh()
+            || self
+                .remote_segments()
+                .is_none_or(|store| !Rc::ptr_eq(store, &proof.store)))
+        .then_some(proof.first_offset)
+    }
+
+    async fn frontier(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
+        let frontier = install.offsets_wire.next_offset;
+        let intent = crate::iggy_partition::SuperblockIntent::Install(frontier);
         if self.materialization_missing {
             self.consensus().begin_storage_recovery();
         }
-        let frontier = install.offsets_wire.next_offset;
-        match self
-            .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(frontier))
-            .await
-        {
+        match self.transition_superblock(intent).await {
             crate::PartitionIoVerdict::Pending => return crate::PartitionIoStep::Pending,
             crate::PartitionIoVerdict::Failed => self.fail_install(
                 install,
                 PartitionInstallError::FrontierNotDurable { frontier },
             ),
             crate::PartitionIoVerdict::Ready => {
-                install.disposition = InstallDisposition::Mutating;
-                self.cancel_history_maintenance();
-                self.invalidate_poll_history();
-                self.log.invalidate_sealed_read_state();
-                self.segment_checksum_cache.borrow_mut().clear();
-                self.drop_segment_chain();
-                let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
-                if let Some(persistence) = &self.persistence {
-                    persistence.retire_offset_files();
-                }
+                self.begin_install_swap(install);
                 install.phase = InstallPhase::RemoveSegments;
             }
         }
         crate::PartitionIoStep::Progress
+    }
+
+    fn refuse_backup_retirement(&mut self) -> bool {
+        use crate::iggy_partition::PendingPartitionTransition;
+
+        let Some(PendingPartitionTransition::Install(pending)) = &self.transition else {
+            return false;
+        };
+        if !matches!(pending.phase, InstallPhase::FinishBackup) {
+            return false;
+        }
+        let Some(start_offset) = self.stale_remote_replacement(pending.remote_proof.as_ref())
+        else {
+            return false;
+        };
+        let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take() else {
+            unreachable!("the backup belongs to the current install");
+        };
+        self.fail_install(
+            &mut install,
+            PartitionInstallError::UnconfirmedRemoteReplacement { start_offset },
+        );
+        self.transition = Some(PendingPartitionTransition::Install(install));
+        true
+    }
+
+    fn begin_install_swap(&mut self, install: &mut PendingInstall) {
+        install.disposition = InstallDisposition::Mutating {
+            backed_up: matches!(install.disposition, InstallDisposition::Backup),
+        };
+        self.cancel_history_maintenance();
+        self.invalidate_poll_history();
+        self.log.invalidate_sealed_read_state();
+        self.segment_checksum_cache.borrow_mut().clear();
+        self.drop_segment_chain();
+        let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
+        if let Some(persistence) = &self.persistence {
+            persistence.retire_offset_files();
+        }
     }
 
     fn reset_install_wal(&self, install: &mut PendingInstall) {
@@ -462,7 +706,11 @@ where
                         "installed frontier final write failed; retaining the pre-swap record"
                     );
                 }
-                install.phase = if self.persistence.is_some() {
+                // These writes (segments, receipts, WAL and superblock) are
+                // still reversible while the transaction's backup exists.
+                install.phase = if install.validated_replacements.is_some() {
+                    InstallPhase::Recheck(None)
+                } else if self.persistence.is_some() {
                     InstallPhase::FinishBackup
                 } else {
                     InstallPhase::ClearMissing
@@ -515,27 +763,28 @@ where
         install.failure = Some(error);
         install.phase = match install.disposition {
             InstallDisposition::Prepared => InstallPhase::DiscardOffsets(0),
-            InstallDisposition::Backup | InstallDisposition::Mutating
-                if self.persistence.is_some() =>
-            {
+            InstallDisposition::Mutating { backed_up: false } => InstallPhase::Converge,
+            InstallDisposition::Backup | InstallDisposition::Mutating { backed_up: true } => {
                 self.fence_install_failure(install.commit_op);
                 InstallPhase::Done
             }
-            InstallDisposition::Backup | InstallDisposition::Mutating => InstallPhase::Converge,
         };
     }
 
     pub(crate) fn capture_install_io(
         &mut self,
         config: &PartitionsConfig,
-    ) -> Result<crate::PartitionIoJob<SB>, iggy_common::IggyError> {
+    ) -> Result<Option<crate::PartitionIoJob<SB>>, iggy_common::IggyError> {
+        if self.refuse_backup_retirement() {
+            return Ok(None);
+        }
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
             self.transition.as_ref()
         else {
             return Err(iggy_common::IggyError::CannotWriteToFile);
         };
         if matches!(pending.phase, InstallPhase::RetryCheckpoint) {
-            return self.capture_retry_checkpoint(pending.commit_op);
+            return self.capture_retry_checkpoint(pending.commit_op).map(Some);
         }
         let file_job = |job| crate::PartitionIoJob::Transfer(job);
         let (job, phase) = match &pending.phase {
@@ -547,6 +796,7 @@ where
                     directory: pending.partition_dir.clone(),
                     begin: true,
                     synced_files: pending.synced_files.clone(),
+                    proof: None,
                 }),
                 InstallFilePhase::Backup,
             ),
@@ -576,6 +826,7 @@ where
                     directory: pending.partition_dir.clone(),
                     begin: false,
                     synced_files: BTreeSet::new(),
+                    proof: pending.remote_proof.clone(),
                 }),
                 InstallFilePhase::FinishBackup,
             ),
@@ -588,6 +839,7 @@ where
             InstallPhase::ReclaimRetry => self.reclaim_retry_job(pending)?,
             InstallPhase::Converge => self.converge_job(config, pending),
             InstallPhase::Drain
+            | InstallPhase::Preflight(_)
             | InstallPhase::Frontier
             | InstallPhase::Publish
             | InstallPhase::RetryCheckpoint
@@ -596,6 +848,7 @@ where
             | InstallPhase::WalCertify
             | InstallPhase::CertifyDraining
             | InstallPhase::FinalFrontier
+            | InstallPhase::Recheck(_)
             | InstallPhase::Submitted(_)
             | InstallPhase::Done => return Err(iggy_common::IggyError::CannotWriteToFile),
         };
@@ -605,7 +858,7 @@ where
             unreachable!("install exists");
         };
         install.phase = InstallPhase::Submitted(phase);
-        Ok(job)
+        Ok(Some(job))
     }
 
     fn capture_retry_checkpoint(
@@ -972,7 +1225,7 @@ where
         match *phase {
             InstallFilePhase::StageOffsets(end) => InstallPhase::StageOffsets(end),
             InstallFilePhase::DiscardOffsets(end) => InstallPhase::DiscardOffsets(end),
-            InstallFilePhase::Backup => InstallPhase::Frontier,
+            InstallFilePhase::Backup => InstallPhase::Preflight(None),
             InstallFilePhase::Sweep => InstallPhase::RenameIndexes(0),
             InstallFilePhase::RenameIndex(cursor) => InstallPhase::RenameIndexes(cursor + 1),
             InstallFilePhase::RenameLog(cursor) => InstallPhase::RenameLogs(cursor + 1),
@@ -991,6 +1244,10 @@ where
                     install.offset_dirs_changed[write.kind.index()] = true;
                 }
                 InstallPhase::CommitOffsets(end)
+            }
+            InstallFilePhase::FinishBackup if install.failure.is_some() => {
+                install.disposition = InstallDisposition::Prepared;
+                InstallPhase::DiscardOffsets(0)
             }
             InstallFilePhase::FinishBackup => InstallPhase::ClearMissing,
             InstallFilePhase::ClearMissing => {
@@ -1315,16 +1572,12 @@ where
     /// remote ones included.
     fn publish_installed_segments(&mut self, install: &mut PendingInstall) {
         self.drop_segment_chain();
-        let (remote_size, remote_messages) = install.chain.as_ref().map_or((0, 0), |chain| {
+        let remote_messages = install.chain.as_ref().map_or(0, |chain| {
             chain
                 .remote
                 .iter()
-                .fold((0, 0), |(size, messages), segment| {
-                    (
-                        size + segment.size,
-                        messages + (segment.end_offset - segment.start_offset + 1),
-                    )
-                })
+                .map(|segment| segment.end_offset - segment.start_offset + 1)
+                .sum::<u64>()
         });
         // No later step reads the chain, so the partition takes the reduced
         // form instead of walking the records again.
@@ -1351,9 +1604,7 @@ where
         self.stats.increment_segments_count(
             u32::try_from(self.log.segments().len()).expect("manifest segment count fits u32"),
         );
-        self.stats.increment_size_bytes(
-            install.staged.iter().map(|meta| meta.size).sum::<u64>() + remote_size,
-        );
+        self.stats.increment_size_bytes(install.size_bytes);
         self.stats.increment_messages_count(
             install
                 .staged
@@ -1516,16 +1767,23 @@ where
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         Self::check_staged_segments(&mut staged)?;
 
-        let installed_end = staged.last().map(|meta| meta.end_offset);
-        let next_offset = offsets_wire
-            .next_offset
-            .max(installed_end.map_or(0, |end| end + 1));
-        let first_local = staged.first().map_or(next_offset, |meta| meta.start_offset);
-        let first_local_gap_start = staged.first().and_then(|meta| meta.gap_start);
+        let next_offset = offsets_wire.next_offset;
+        if let Some(tail) = staged.last()
+            && tail.end_offset.checked_add(1) != Some(next_offset)
+        {
+            return Err(PartitionInstallError::TailOffsetMismatch {
+                end_offset: tail.end_offset,
+                next_offset,
+            });
+        }
         let chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_gap_start))
+            .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
             .transpose()?;
-        let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref(), next_offset)?;
+        let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
+        let remote_replacements = chain
+            .as_ref()
+            .map_or_else(Vec::new, |chain| self.remote_replacements(&chain.remote));
+        let size_bytes = Self::checked_install_size(&staged, chain.as_ref())?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
             retry_checkpoint_bytes(
@@ -1544,7 +1802,11 @@ where
             peer,
             partition_dir,
             staged,
+            size_bytes,
             chain,
+            remote_replacements,
+            validated_replacements: None,
+            remote_proof: None,
             plant_empty_tail,
             offsets_wire,
             emptied_at: if planned_offsets.is_empty() {
@@ -1702,52 +1964,77 @@ where
         Ok(())
     }
 
-    /// An offer skips the sender's empty active segment. If its last staged
-    /// log is sealed, keep it immutable and plant a fresh writer at the frontier.
+    /// Every installed local seal must have its log. Even a seal that boot
+    /// ignores at this checkpoint could become live at a later checkpoint.
     fn check_transferred_seals(
         staged: &[StagedSegmentMeta],
         chain: Option<&TransferredChain>,
-        next_offset: u64,
     ) -> Result<bool, PartitionInstallError> {
-        let Some(tail) = staged.last() else {
-            return Ok(true);
-        };
         let Some(chain) = chain else {
-            return Ok(false);
+            return Ok(staged.is_empty());
         };
-        for segment in staged {
-            if let Some(seal) = chain.live.sealed_record(segment.start_offset)
-                && seal.end_offset != segment.end_offset
-            {
+        let plant_empty_tail = staged
+            .last()
+            .is_none_or(|tail| chain.live.sealed_record(tail.start_offset).is_some());
+        let mut staged = staged.iter().peekable();
+        for (seal, remote) in chain.live.seals() {
+            if remote {
+                continue;
+            }
+            while staged
+                .next_if(|segment| segment.start_offset < seal.start_offset)
+                .is_some()
+            {}
+            let Some(segment) = staged.next_if(|segment| segment.start_offset == seal.start_offset)
+            else {
+                return Err(PartitionInstallError::MissingSealedSegment {
+                    start_offset: seal.start_offset,
+                });
+            };
+            if seal.end_offset != segment.end_offset {
                 return Err(PartitionInstallError::SealedSegmentMismatch {
                     start_offset: segment.start_offset,
                     staged_end: segment.end_offset,
                     sealed_end: seal.end_offset,
                 });
             }
-        }
-        let plant_empty_tail = chain.live.sealed_record(tail.start_offset).is_some();
-        if plant_empty_tail && tail.end_offset.checked_add(1) != Some(next_offset) {
-            return Err(PartitionInstallError::SegmentSetHole {
-                previous_end: tail.end_offset,
-                next_start: next_offset,
-            });
+            if seal.size != segment.size
+                || seal.hash != segment.hashes.blake3
+                || seal.crc32c != segment.hashes.crc32c
+            {
+                return Err(PartitionInstallError::SealedSegmentBytesMismatch {
+                    start_offset: segment.start_offset,
+                });
+            }
         }
         Ok(plant_empty_tail)
+    }
+
+    fn checked_install_size(
+        staged: &[StagedSegmentMeta],
+        chain: Option<&TransferredChain>,
+    ) -> Result<u64, PartitionInstallError> {
+        staged
+            .iter()
+            .map(|segment| segment.size)
+            .chain(
+                chain
+                    .into_iter()
+                    .flat_map(|chain| chain.remote.iter().map(|segment| segment.size)),
+            )
+            .try_fold(0, u64::checked_add)
+            .ok_or(PartitionInstallError::SegmentSizeOverflow)
     }
 
     /// Decode the chain an offer carries and check that it describes this
     /// partition, with its remote segments running up to `first_local`, the
     /// first offset the install holds locally. A segment follows the one
-    /// before it at once, or above a gap when it says that it starts after
-    /// one: a remote segment in its record, the first local one in
-    /// `first_local_gap_start`, which must start the gap where the remote
-    /// segments end.
+    /// before it at once, or above a gap marked by its record or first batch.
     fn check_transferred_chain(
         &self,
         bytes: &[u8],
-        first_local: u64,
-        first_local_gap_start: Option<u64>,
+        staged: &[StagedSegmentMeta],
+        next_offset: u64,
     ) -> Result<TransferredChain, PartitionInstallError> {
         let chain = decode_chain(bytes)
             .ok()
@@ -1765,18 +2052,49 @@ where
                 recorded: chain.prefix,
             });
         }
+        // Validate before trim filtering, which could mistake an inverted range
+        // for a retired segment.
+        for record in &chain.records {
+            if let ChainRecord::Remote(segment) = record {
+                let _: u64 = Self::checked_remote_successor(segment)?;
+            }
+        }
         let live = LiveChain::new(&chain);
+        let first_staged = staged.first();
+        let first_local = first_staged.map_or(next_offset, |meta| meta.start_offset);
         let remote = live.remote_segments();
         let mut next_start = remote
             .first()
             .map_or(first_local, |first| first.start_offset);
-        if let Some(trim_point) = live.trim_point()
-            && next_start > trim_point.saturating_add(1)
-        {
-            return Err(PartitionInstallError::ChainFrontAboveTrimPoint {
-                first_start: next_start,
-                trim_point,
-            });
+        if let Some(trim_point) = live.trim_point() {
+            let first_live = trim_point
+                .checked_add(1)
+                .filter(|&first_live| next_offset >= first_live)
+                .ok_or(PartitionInstallError::FrontierAtOrBelowTrimPoint {
+                    next_offset,
+                    trim_point,
+                })?;
+            let first_sealed = live
+                .seals()
+                .next()
+                .map(|(seal, _)| (seal.start_offset, seal.end_offset));
+            if let Some((start_offset, end_offset)) = first_sealed
+                .into_iter()
+                .chain(first_staged.map(|segment| (segment.start_offset, segment.end_offset)))
+                .find(|&(start_offset, _)| start_offset <= trim_point)
+            {
+                return Err(PartitionInstallError::SegmentStartsAtOrBelowTrimPoint {
+                    start_offset,
+                    end_offset,
+                    trim_point,
+                });
+            }
+            if next_start > first_live {
+                return Err(PartitionInstallError::ChainFrontAboveTrimPoint {
+                    first_start: next_start,
+                    trim_point,
+                });
+            }
         }
         for segment in &remote {
             let after_gap = segment.starts_after_gap && segment.start_offset > next_start;
@@ -1786,9 +2104,11 @@ where
                     next_start: segment.start_offset,
                 });
             }
-            next_start = segment.end_offset.saturating_add(1);
+            next_start = Self::checked_remote_successor(segment)?;
         }
-        let local_after_gap = first_local_gap_start == Some(next_start) && first_local > next_start;
+        let local_after_gap = first_staged.and_then(|segment| segment.gap_start)
+            == Some(next_start)
+            && first_local > next_start;
         if remote.last().is_some() && next_start != first_local && !local_after_gap {
             return Err(PartitionInstallError::SegmentSetHole {
                 previous_end: next_start.saturating_sub(1),
@@ -1798,15 +2118,27 @@ where
         Ok(TransferredChain {
             chain,
             live,
-            remote,
+            remote: remote.into(),
         })
+    }
+
+    fn checked_remote_successor(segment: &SegmentRecord) -> Result<u64, PartitionInstallError> {
+        segment
+            .end_offset
+            .checked_add(1)
+            .filter(|_| segment.size > 0 && segment.start_offset <= segment.end_offset)
+            .ok_or(PartitionInstallError::InvalidRemoteSegment {
+                start_offset: segment.start_offset,
+                end_offset: segment.end_offset,
+                size: segment.size,
+            })
     }
 
     /// Put the chain's remote segments in front of the staged ones. No bytes
     /// of theirs crossed, and their indexes are fetched when a read needs them.
     fn plant_transferred_remote_segments(&mut self, chain: Option<&TransferredChain>) {
         let max_size = self.effective_segment_size();
-        for record in chain.map_or(&[][..], |transferred| transferred.remote.as_slice()) {
+        for record in chain.map_or(&[][..], |transferred| transferred.remote.as_ref()) {
             self.log.add_persisted_segment(
                 record.remote_segment(max_size),
                 server_common::SegmentStorage::without_messages(None),
@@ -1857,10 +2189,11 @@ where
             Box::new(pending),
         ));
         loop {
-            match self.drive_install_io().await {
+            match self.drive_install_io_inner(true).await {
                 crate::PartitionIoStep::Progress => {}
                 crate::PartitionIoStep::Ready(_) => match self.capture_install_io(config) {
-                    Ok(job) => self.accept_install_io(job.execute().await),
+                    Ok(Some(job)) => self.accept_install_io(job.execute().await),
+                    Ok(None) => {}
                     Err(error) => self.fail_install_capture(error),
                 },
                 crate::PartitionIoStep::Pending => {

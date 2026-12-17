@@ -26,14 +26,15 @@
 use super::eviction::{KEEP_NOTHING, evict};
 use super::floor_eviction::apply;
 use super::manifest_publish::regain_primacy;
-use super::remote_poll::layout;
+use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::segment_chain::{ChainRecord, read_chain};
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
-    ExecutorDeleter, ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, ManifestBase,
-    ManifestPublished, ManifestPublisher, ObjectDeleter, put_manifest, upload_segment,
+    ExecutorDeleter, ExecutorManifestPublisher, ExecutorObjects, MANIFEST_REPEAT_AFTER,
+    ManifestBase, ManifestPublished, ManifestPublisher, ObjectDeleter, put_manifest,
+    upload_segment,
 };
 use bytes::Bytes;
 use iggy_object_store::{
@@ -161,12 +162,17 @@ struct History {
 
 impl History {
     async fn new(seed: u64) -> Self {
-        let (directory, partition) = Box::pin(tiered_partition(&segment_records(OPS), 0)).await;
+        let (directory, mut partition) = Box::pin(tiered_partition(&segment_records(OPS), 0)).await;
+        let executor = Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new())));
+        attach(
+            &mut partition,
+            Rc::new(ExecutorObjects::new(executor.clone())),
+        );
         Self {
             seed,
             directory,
             partition,
-            executor: Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new()))),
+            executor,
             now: IggyTimestamp::now(),
             op: 100,
             committed_up_to: 0,

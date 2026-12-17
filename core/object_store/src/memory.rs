@@ -287,6 +287,7 @@ impl Objects {
             size: object.bytes.len() as u64,
             etag: object.etag.clone(),
             last_modified: object.last_modified,
+            filesystem_revision: None,
             metadata: object.metadata.clone(),
             crc32c: Some(object.crc32c),
         })

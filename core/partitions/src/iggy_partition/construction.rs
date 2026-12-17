@@ -92,6 +92,7 @@ where
             expected_release_floor: None,
             segment_chain: None,
             remote_segments: None,
+            eviction_check: None,
             read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_copy: None,
             peer_log: None,
