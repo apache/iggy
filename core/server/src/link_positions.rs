@@ -858,7 +858,9 @@ mod tests {
             retention: ShadowRetention::default(),
             geo_mode: shadow.geo_mode,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         shadow_stream.topics.insert(shadow_topic);
         let mut inner = StreamsInner::default();

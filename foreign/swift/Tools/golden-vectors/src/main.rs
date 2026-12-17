@@ -1751,7 +1751,6 @@ fn main() {
             // A recovered cluster names the clusters it took over. The SDK
             // has no use for them and must read past them.
             predecessors: vec![u128::MAX - 7],
-            restored_revision: None,
         },
     );
     // A cluster that sets no origin, read before its first metadata
@@ -1764,7 +1763,6 @@ fn main() {
             geo_origin: String::new(),
             cluster_uid: None,
             predecessors: Vec::new(),
-            restored_revision: None,
         },
     );
     let stream_created = WireMetadataChange::StreamCreated(WireStreamBody {

@@ -51,7 +51,9 @@ use std::time::Duration;
 
 use iggy_binary_protocol::codes::GET_CLUSTER_IDENTITY_CODE;
 use iggy_binary_protocol::requests::system::get_cluster_identity::GetClusterIdentityRequest;
-use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
 use iggy_common::Credentials;
 use peer_link::{LinkError, PeerLink, PeerLinkSettings, PeerSession, PeerTlsSettings};
 use tracing::{info, warn};
@@ -462,7 +464,7 @@ pub struct PeerRecovery {
     /// The clusters that it succeeds.
     pub predecessors: Vec<u128>,
     /// The highest revision that a topic it restored can have, see
-    /// [`ClusterIdentityResponse::restored_revision`].
+    /// [`PeerIdentityResponse::restored_revision`].
     pub restored_revision: Option<u64>,
 }
 
@@ -687,7 +689,7 @@ impl PeerLinks {
             let Some(session) = link.session() else {
                 continue;
             };
-            let identity: ClusterIdentityResponse = link
+            let answer: PeerIdentityResponse = link
                 .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
                 .await
                 .map_err(|error| self.failed(peer, error))?;
@@ -696,7 +698,7 @@ impl PeerLinks {
             if link.session() != Some(session) {
                 continue;
             }
-            return self.judge(peer, link, session, &identity);
+            return self.judge(peer, link, session, &answer);
         }
         Err(self.failed(peer, LinkError::ConnectionLost))
     }
@@ -750,13 +752,14 @@ impl PeerLinks {
         peer: &LinkedPeer,
         link: PeerLink,
         session: PeerSession,
-        identity: &ClusterIdentityResponse,
+        answer: &PeerIdentityResponse,
     ) -> Result<VerifiedLink, LinkUnusable> {
+        let identity = &answer.identity;
         let expected = peer.status.get().cluster_uid;
         let cluster_uid = self.admit_identity(peer, expected, identity)?;
         let recovery = Rc::new(PeerRecovery {
             predecessors: identity.predecessors.clone(),
-            restored_revision: identity.restored_revision,
+            restored_revision: answer.restored_revision,
         });
         *peer.recovery.borrow_mut() = Rc::clone(&recovery);
         peer.checked.set(Some((session, cluster_uid)));
@@ -1025,7 +1028,6 @@ mod tests {
             geo_origin: origin.to_owned(),
             cluster_uid,
             predecessors: Vec::new(),
-            restored_revision: None,
         }
     }
 

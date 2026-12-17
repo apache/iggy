@@ -239,7 +239,9 @@ fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_writ
         },
         geo_mode: GeoMode::GeoTiered,
         origin_tiers: false,
-        unproven: false,
+        published: false,
+        proven_from: None,
+        not_restored: false,
     });
     topic.recovered_from = Some(u128::MAX);
     topic.partitions[0].first_offset_deleted = true;
@@ -1795,7 +1797,9 @@ fn given_a_shadow_partition_when_its_origin_retires_should_give_its_incarnation_
             retention: RETENTION,
             geo_mode: GeoMode::Geo,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         topic.partitions[0].created_revision = 22;
         topic.partitions[1].created_revision = 23;

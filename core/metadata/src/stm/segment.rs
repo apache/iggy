@@ -860,7 +860,9 @@ pub(crate) mod tests {
             },
             geo_mode: GeoMode::GeoTiered,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         topic.recovered_from = Some(u128::MAX);
         inner

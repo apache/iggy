@@ -296,7 +296,7 @@ pub async fn list(
         cluster_uid,
         ..LinkListing::default()
     };
-    let mut seen_topics = BTreeSet::new();
+    let (known_ids, mut seen_topics) = (ids_of(known), BTreeSet::new());
     let mut unreadable = BTreeSet::new();
     let mut cursor = None;
     loop {
@@ -310,7 +310,9 @@ pub async fn list(
             };
             for topic in &details.topics {
                 let Some(options) = geo_link_options(topic) else {
-                    let _: bool = seen_topics.insert((stream.id, topic.id));
+                    if known_ids.contains(&(stream.id.into(), topic.id.into())) {
+                        let _: bool = seen_topics.insert((stream.id, topic.id));
+                    }
                     continue;
                 };
                 let revision = match incarnation(catalog, incarnations, stream.id, topic).await {
@@ -391,6 +393,14 @@ pub async fn list(
         }
     }
     Ok(listing)
+}
+
+/// The stream and topic ids of `known`.
+fn ids_of(known: &BTreeSet<TopicKey>) -> BTreeSet<(u64, u64)> {
+    known
+        .iter()
+        .map(|key| (key.stream_id, key.topic_id))
+        .collect()
 }
 
 /// What the peer holds at `ids`, the ids of the topic `key` that its listing

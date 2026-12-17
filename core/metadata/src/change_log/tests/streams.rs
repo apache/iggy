@@ -107,6 +107,7 @@ fn given_a_shadow_topic_when_adopted_should_report_the_geo_type_and_resize_polic
             retention: ShadowRetention::default(),
             geo_mode: GeoMode::Geo,
             origin_tiers: false,
+            published: false,
         },
     );
 

@@ -61,7 +61,9 @@ use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
 };
-use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireError, WireIdentifier, WireName};
+use iggy_binary_protocol::{
+    MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
+};
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyError, IggyExpiry,
@@ -122,7 +124,7 @@ pub struct ShadowStream {
 }
 
 /// The incarnation of a peer's geo topic that a shadow topic serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowTopic {
     /// The revision that the peer created the topic's partitions at, as the
     /// key of the topic's object names it.
@@ -146,12 +148,21 @@ pub struct ShadowTopic {
     /// shadow topic. Read it through [`Topic::origin_tiers`].
     #[serde(default)]
     pub origin_tiers: bool,
-    /// The shadow topic came from a cluster that its peer succeeded in an
-    /// origin recovery, and the successor did not prove yet that it restored
-    /// the topic. Until then the link moves nothing for it, and it may be
-    /// the last copy.
+    /// This cluster read the topic's object in the peer's store. Only then
+    /// does a store without the object say that the topic is gone: a peer
+    /// can lose its disks after it turned tiering on and before it published.
     #[serde(default)]
-    pub unproven: bool,
+    pub published: bool,
+    /// The retired cluster whose log the shadow topic holds, while the
+    /// cluster that its shadow stream names now, a successor of it, did not
+    /// prove that it restored the topic. Until then the link moves nothing
+    /// for it, and it may be the last copy.
+    #[serde(default)]
+    pub proven_from: Option<u128>,
+    /// A recovery since `proven_from` ended without the topic. No later
+    /// successor can prove it: a topic under its key is another one.
+    #[serde(default)]
+    pub not_restored: bool,
 }
 
 impl ShadowTopic {
@@ -159,7 +170,14 @@ impl ShadowTopic {
     /// the peer is known to hold it.
     #[must_use]
     pub const fn follows_link(&self) -> bool {
-        self.is_linked() && !self.is_detached() && !self.unproven
+        self.is_linked() && !self.is_detached() && !self.is_unproven()
+    }
+
+    /// Whether the peer's cluster did not prove yet that it holds the topic,
+    /// see [`Self::proven_from`].
+    #[must_use]
+    pub const fn is_unproven(&self) -> bool {
+        self.proven_from.is_some()
     }
 
     /// Whether the shadow topic holds its own copy of the peer's log, which
@@ -360,6 +378,8 @@ pub enum ShadowTopicRequest {
         /// Whether the topic is a `geo_link` topic that tiers in the peer.
         /// `create` says whether the shadow topic tiers here.
         origin_tiers: bool,
+        /// See [`ShadowTopic::published`].
+        published: bool,
     },
     /// The peer deleted the topic at `deleted_at`.
     DetachTopic {
@@ -431,6 +451,12 @@ pub enum ShadowTopicRequest {
         source: ShadowStream,
         /// The cluster that took back the retired cluster's store.
         successor: u128,
+        /// The highest revision that a topic which it restored can have. A
+        /// shadow topic above it was not restored, and any other one waits
+        /// for its proof. `None` when the successor does not say, as one
+        /// whose recovery an older build ran: its topics are told by their
+        /// keys alone then.
+        restored_revision: Option<u64>,
     },
     /// The peer switched its topic between `geo` and `geo_tiered`: the
     /// shadow topic reports `geo_mode` from now on. A switch to or from
@@ -448,6 +474,8 @@ pub enum ShadowTopicRequest {
         /// This cluster can tier too: the shadow topic tiers its own log
         /// into this cluster's store from now on.
         here: bool,
+        /// See [`ShadowTopic::published`].
+        published: bool,
     },
     /// The cluster `source.cluster_uid`, which succeeded the one that the
     /// shadow topics came from, restored `topics`, so the link feeds them
@@ -500,9 +528,17 @@ const SET_GEO_MODE: u8 = 13;
 const START_TIERING: u8 = 14;
 const PROVE_TOPICS: u8 = 15;
 const FINISH_RECOVERY: u8 = 16;
+/// [`FOLLOW_SUCCESSOR`] with the revision that the recovery ended at.
+const FOLLOW_PROVEN_SUCCESSOR: u8 = 17;
 
 /// Set on the mode byte of an adoption when the topic tiers in the peer.
 const ORIGIN_TIERS: u8 = 0x80;
+/// Set on the mode byte of an adoption of a topic that the store published.
+const PUBLISHED: u8 = 0x40;
+
+/// The bits of the byte of a start of tiering.
+const TIERS_HERE: u8 = 1;
+const TIERS_PUBLISHED: u8 = 2;
 
 /// The bits of the keys byte of a read cache.
 const READ_CACHE_SIZE_KEY: u8 = 1;
@@ -557,6 +593,20 @@ impl ShadowTopicRequest {
         }
     }
 
+    /// Drop the proofs of a [`Self::ProveTopics`] that do not fit one prepare
+    /// of `frame_limit` bytes. The next request proves them. `false` when
+    /// not even one fits.
+    #[must_use]
+    pub fn fit_proofs_to_frame(&mut self, frame_limit: usize) -> bool {
+        let size = size_of::<PrepareHeader>() + self.encoded_size();
+        let Self::ProveTopics { topics, .. } = self else {
+            return true;
+        };
+        let over = size.saturating_sub(frame_limit).div_ceil(TARGET_LEN);
+        topics.truncate(topics.len().saturating_sub(over));
+        !topics.is_empty()
+    }
+
     /// Set the assignments of the partitions that this operation creates.
     /// An operation that creates none ignores them.
     pub fn set_assignments(&mut self, partitions: Vec<CreatedPartitionAssignment>) {
@@ -595,7 +645,11 @@ impl ShadowTopicRequest {
             Self::SetReadCache { .. } => SET_READ_CACHE,
             Self::AddPartitions { .. } => ADD_PARTITIONS,
             Self::RestorePartitions { .. } => RESTORE_PARTITIONS,
-            Self::FollowSuccessor { .. } => FOLLOW_SUCCESSOR,
+            Self::FollowSuccessor {
+                restored_revision: None,
+                ..
+            } => FOLLOW_SUCCESSOR,
+            Self::FollowSuccessor { .. } => FOLLOW_PROVEN_SUCCESSOR,
             Self::SetGeoMode { .. } => SET_GEO_MODE,
             Self::StartTiering { .. } => START_TIERING,
             Self::ProveTopics { .. } => PROVE_TOPICS,
@@ -688,7 +742,9 @@ impl WireEncode for ShadowTopicRequest {
             Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
                 TARGET_LEN + 4 + 4 + create.encoded_size()
             }
-            Self::FollowSuccessor { .. } => 16,
+            Self::FollowSuccessor {
+                restored_revision, ..
+            } => 16 + restored_revision.map_or(0, |_| 8),
             Self::SetGeoMode { .. } | Self::StartTiering { .. } => TARGET_LEN + 1,
         }
     }
@@ -728,11 +784,13 @@ impl WireEncode for ShadowTopicRequest {
                 retention,
                 geo_mode,
                 origin_tiers,
+                published,
             } => {
                 encode_create(target, create, buf);
                 encode_retention(retention, buf);
                 let tiers = if *origin_tiers { ORIGIN_TIERS } else { 0 };
-                buf.put_u8(geo_mode_code(*geo_mode) | tiers);
+                let published = if *published { PUBLISHED } else { 0 };
+                buf.put_u8(geo_mode_code(*geo_mode) | tiers | published);
             }
             Self::RestoreTopic { target, create } => encode_create(target, create, buf),
             Self::DetachTopic { target, deleted_at } => {
@@ -749,9 +807,15 @@ impl WireEncode for ShadowTopicRequest {
                     buf.put_u64_le(topic.created_revision);
                 }
             }
-            Self::StartTiering { target, here } => {
+            Self::StartTiering {
+                target,
+                here,
+                published,
+            } => {
                 encode_target(target, buf);
-                buf.put_u8(u8::from(*here));
+                let here = if *here { TIERS_HERE } else { 0 };
+                let published = if *published { TIERS_PUBLISHED } else { 0 };
+                buf.put_u8(here | published);
             }
             Self::FinishRecovery { .. } => {}
             Self::SetReadCache { target, read_cache } => {
@@ -774,7 +838,16 @@ impl WireEncode for ShadowTopicRequest {
                 buf.put_u32_le(length);
                 create.encode(buf);
             }
-            Self::FollowSuccessor { successor, .. } => buf.put_u128_le(*successor),
+            Self::FollowSuccessor {
+                successor,
+                restored_revision,
+                ..
+            } => {
+                buf.put_u128_le(*successor);
+                if let Some(restored_revision) = restored_revision {
+                    buf.put_u64_le(*restored_revision);
+                }
+            }
             Self::SetGeoMode { target, geo_mode } => {
                 encode_target(target, buf);
                 buf.put_u8(geo_mode_code(*geo_mode));
@@ -916,10 +989,20 @@ impl WireDecode for ShadowTopicRequest {
                 position += 4;
                 Self::RemoveStream { stream_id, source }
             }
-            FOLLOW_SUCCESSOR => {
+            FOLLOW_SUCCESSOR | FOLLOW_PROVEN_SUCCESSOR => {
                 let successor = read_u128_le(buf, position)?;
                 position += 16;
-                Self::FollowSuccessor { source, successor }
+                let restored_revision = if kind == FOLLOW_PROVEN_SUCCESSOR {
+                    position += 8;
+                    Some(read_u64_le(buf, position - 8)?)
+                } else {
+                    None
+                };
+                Self::FollowSuccessor {
+                    source,
+                    successor,
+                    restored_revision,
+                }
             }
             FINISH_RECOVERY => Self::FinishRecovery { source },
             PROVE_TOPICS => {
@@ -947,16 +1030,6 @@ impl WireDecode for ShadowTopicRequest {
             }
         };
         Ok((request, position))
-    }
-}
-
-fn decode_flag(buf: &[u8], position: usize) -> Result<bool, WireError> {
-    match read_u8(buf, position)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(WireError::Validation(
-            format!("a flag of a shadow topic request is 0 or 1, got {other}").into(),
-        )),
     }
 }
 
@@ -1004,7 +1077,7 @@ fn decode_topic_request(
             let at = position + 4 + length;
             let retention = decode_retention(buf, at)?;
             let mode = read_u8(buf, at + RETENTION_LEN)?;
-            let geo_mode = geo_mode_of_code(mode & !ORIGIN_TIERS)?;
+            let geo_mode = geo_mode_of_code(mode & !(ORIGIN_TIERS | PUBLISHED))?;
             return Ok((
                 ShadowTopicRequest::AdoptTopic {
                     target,
@@ -1012,6 +1085,7 @@ fn decode_topic_request(
                     retention,
                     geo_mode,
                     origin_tiers: mode & ORIGIN_TIERS != 0,
+                    published: mode & PUBLISHED != 0,
                 },
                 4 + length + RETENTION_LEN + 1,
             ));
@@ -1031,8 +1105,20 @@ fn decode_topic_request(
             READ_CACHE_LEN,
         ),
         START_TIERING => {
-            let here = decode_flag(buf, position)?;
-            (ShadowTopicRequest::StartTiering { target, here }, 1)
+            let flags = read_u8(buf, position)?;
+            if flags & !(TIERS_HERE | TIERS_PUBLISHED) != 0 {
+                return Err(WireError::Validation(
+                    format!("a start of tiering has no flags {flags:#x}").into(),
+                ));
+            }
+            (
+                ShadowTopicRequest::StartTiering {
+                    target,
+                    here: flags & TIERS_HERE != 0,
+                    published: flags & TIERS_PUBLISHED != 0,
+                },
+                1,
+            )
         }
         SET_GEO_MODE => (
             ShadowTopicRequest::SetGeoMode {
@@ -1179,6 +1265,7 @@ impl StateHandler for ShadowTopicRequest {
                 retention,
                 geo_mode,
                 origin_tiers,
+                published,
             } => {
                 let shadow = ShadowTopic {
                     created_revision: target.created_revision,
@@ -1186,7 +1273,9 @@ impl StateHandler for ShadowTopicRequest {
                     retention: *retention,
                     geo_mode: *geo_mode,
                     origin_tiers: *origin_tiers,
-                    unproven: false,
+                    published: *published,
+                    proven_from: None,
+                    not_restored: false,
                 };
                 adopt_topic(state, target, create, shadow, timestamp)
             }
@@ -1207,11 +1296,17 @@ impl StateHandler for ShadowTopicRequest {
                 partition_count,
                 create,
             } => restore_partitions(state, target, *partition_count, create, timestamp),
-            Self::FollowSuccessor { source, successor } => {
-                follow_successor(state, source, *successor)
-            }
+            Self::FollowSuccessor {
+                source,
+                successor,
+                restored_revision,
+            } => follow_successor(state, source, *successor, *restored_revision),
             Self::SetGeoMode { target, geo_mode } => set_geo_mode(state, target, *geo_mode),
-            Self::StartTiering { target, here } => start_tiering(state, target, *here),
+            Self::StartTiering {
+                target,
+                here,
+                published,
+            } => start_tiering(state, target, *here, *published),
             Self::ProveTopics { source, topics } => prove_topics(state, source, topics),
             Self::FinishRecovery { source } => finish_recovery(state, source, timestamp),
         };
@@ -1224,10 +1319,15 @@ impl StateHandler for ShadowTopicRequest {
 /// `source.cluster_uid` to `successor`. A stream that came from `successor`
 /// already shadows the same peer stream as one that would move: the request
 /// changes nothing then.
+///
+/// The linked topics wait for their proof from then on. A successor gives
+/// every topic it creates a revision above `restored_revision`, so one at or
+/// below it under the key of a shadow topic is the restored topic.
 fn follow_successor(
     state: &mut StreamsInner,
     source: &ShadowStream,
     successor: u128,
+    restored_revision: Option<u64>,
 ) -> ApplyReply {
     let follows = |shadow: &ShadowStream| {
         shadow.origin == source.origin && shadow.cluster_uid == source.cluster_uid
@@ -1262,12 +1362,17 @@ fn follow_successor(
             && let Some(shadow) = stream.shadow.as_mut()
         {
             shadow.cluster_uid = successor;
+            let Some(restored_revision) = restored_revision else {
+                continue;
+            };
             let topic_ids: Vec<usize> = stream.topics.iter().map(|(id, _)| id).collect();
             for topic_id in topic_ids {
                 if let Some(topic) = stream.topics.get_mut(topic_id)
-                    && let Some(topic_shadow) = topic.shadow.as_mut()
+                    && let Some(topic_shadow) =
+                        topic.shadow.as_mut().filter(|held| held.is_linked())
                 {
-                    topic_shadow.unproven = topic_shadow.is_linked();
+                    let _: &mut u128 = topic_shadow.proven_from.get_or_insert(source.cluster_uid);
+                    topic_shadow.not_restored |= topic_shadow.created_revision > restored_revision;
                 }
             }
         }
@@ -1579,10 +1684,16 @@ fn set_read_cache(
 /// the peer, and turn `tiered_storage` on for the shadow topic when it tiers
 /// `here` too. Its partitions start their chains once their nodes apply it,
 /// as those of a normal topic do after an update. Nothing turns it off again.
+/// `published` records that the peer's store held the topic's object.
 ///
 /// A retired origin is followed no more, so a start that its retirement
 /// overtook in the log changes nothing.
-fn start_tiering(state: &mut StreamsInner, target: &ShadowTopicTarget, here: bool) -> ApplyReply {
+fn start_tiering(
+    state: &mut StreamsInner,
+    target: &ShadowTopicTarget,
+    here: bool,
+    published: bool,
+) -> ApplyReply {
     if state.retired_origins.contains_key(&target.source.origin) {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     }
@@ -1597,13 +1708,14 @@ fn start_tiering(state: &mut StreamsInner, target: &ShadowTopicTarget, here: boo
     let Some(shadow) = current_topic.shadow.filter(ShadowTopic::is_linked) else {
         return ApplyReply::ok(Bytes::new());
     };
-    if current_topic.resolved.tiered_storage || (!here && shadow.origin_tiers) {
+    let starts = here && !current_topic.resolved.tiered_storage;
+    if !starts && current_topic.origin_tiers() && (shadow.published || !published) {
         return ApplyReply::ok(Bytes::new());
     }
     let before = topic_body(current_stream, current_topic);
     let has_partitions = !current_topic.partitions.is_empty();
     let mut options = current_topic.options.clone();
-    if here {
+    if starts {
         let _: Option<OptionValue> = options.insert(
             HeaderKey::from(OptionKey::TieredStorage),
             OptionValue::explicit(HeaderValue::from(true)),
@@ -1620,11 +1732,12 @@ fn start_tiering(state: &mut StreamsInner, target: &ShadowTopicTarget, here: boo
     };
     updated_topic.shadow = Some(ShadowTopic {
         origin_tiers: true,
+        published: shadow.published || published,
         ..shadow
     });
     updated_topic.set_options(options);
     let reply = topic_updated_reply(state, (stream_id, topic_id), before.as_ref());
-    if here && has_partitions {
+    if starts && has_partitions {
         state.revision = state.revision.wrapping_add(1);
         state.record_topic_partition_changes(
             stream_id,
@@ -1662,7 +1775,7 @@ fn topic_updated_reply(
 }
 
 /// Let the link feed the shadow topics `proven` names of `source` again, see
-/// [`ShadowTopic::unproven`].
+/// [`ShadowTopic::proven_from`].
 fn prove_topics(
     state: &mut StreamsInner,
     source: &ShadowStream,
@@ -1682,7 +1795,9 @@ fn prove_topics(
             })
             .and_then(|stream| stream.topics.get(topic_id)?.shadow)
             .is_some_and(|shadow| {
-                shadow.unproven && shadow.created_revision == topic.created_revision
+                shadow.is_unproven()
+                    && !shadow.not_restored
+                    && shadow.created_revision == topic.created_revision
             });
         if unproven
             && let Some(shadow) = state
@@ -1691,7 +1806,7 @@ fn prove_topics(
                 .and_then(|stream| stream.topics.get_mut(topic_id))
                 .and_then(|held| held.shadow.as_mut())
         {
-            shadow.unproven = false;
+            shadow.proven_from = None;
         }
     }
     ApplyReply::ok(Bytes::new())

@@ -726,6 +726,7 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
             retention: ShadowRetention::default(),
             geo_mode: iggy_common::GeoMode::Geo,
             origin_tiers: false,
+            published: false,
         },
     );
     let namespace = IggyNamespace::new(1, 3, 1);

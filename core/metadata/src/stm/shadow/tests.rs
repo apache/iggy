@@ -123,6 +123,7 @@ fn adoption(stream_id: u32, partitions: u32) -> ShadowTopicRequest {
         retention: RETENTION,
         geo_mode: GeoMode::Geo,
         origin_tiers: false,
+        published: false,
     }
 }
 
@@ -614,15 +615,28 @@ fn given_each_kind_when_encoded_should_decode_to_the_same_request() {
         ShadowTopicRequest::FollowSuccessor {
             source: source(),
             successor: SUCCESSOR_CLUSTER,
+            restored_revision: None,
+        },
+        ShadowTopicRequest::FollowSuccessor {
+            source: source(),
+            successor: SUCCESSOR_CLUSTER,
+            restored_revision: Some(7),
         },
         geo_mode_of(4, GeoMode::GeoTiered),
         ShadowTopicRequest::StartTiering {
             target: target(4),
             here: true,
+            published: true,
+        },
+        ShadowTopicRequest::StartTiering {
+            target: target(4),
+            here: true,
+            published: false,
         },
         ShadowTopicRequest::StartTiering {
             target: target(4),
             here: false,
+            published: false,
         },
         ShadowTopicRequest::ProveTopics {
             source: source(),
@@ -686,6 +700,7 @@ fn given_each_geo_mode_when_encoding_an_adoption_should_write_its_own_code() {
             retention,
             geo_mode,
             origin_tiers: false,
+            published: false,
         };
         let bytes = request.to_bytes();
 
@@ -739,7 +754,9 @@ fn given_a_peer_topic_when_adopted_should_keep_its_topic_and_partition_ids() {
             retention: RETENTION,
             geo_mode: GeoMode::Geo,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         })
     );
     let ids: Vec<usize> = topic
@@ -794,6 +811,7 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
             retention: RETENTION,
             geo_mode,
             origin_tiers: false,
+            published: false,
         };
         assert_eq!(apply(&mut inner, 2, &adopt).code, 0);
 
@@ -821,13 +839,14 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
 }
 
 #[test]
-fn given_a_start_of_tiering_when_its_place_is_unknown_should_refuse_to_decode_it() {
+fn given_a_start_of_tiering_when_it_has_an_unknown_flag_should_refuse_to_decode_it() {
     let request = ShadowTopicRequest::StartTiering {
         target: target(4),
         here: true,
+        published: false,
     };
     let mut bytes = request.to_bytes().to_vec();
-    *bytes.last_mut().unwrap() = 2;
+    *bytes.last_mut().unwrap() = 4;
     assert!(ShadowTopicRequest::decode_from(&bytes).is_err());
 }
 
@@ -919,8 +938,14 @@ fn given_an_adoption_of_a_topic_that_tiers_in_the_peer_alone_when_round_tripped_
     assert_eq!(apply(&mut inner, 1, &create).code, 0);
     let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
     let mut adopt = linked_adoption(stream_id, Some(false));
-    if let ShadowTopicRequest::AdoptTopic { origin_tiers, .. } = &mut adopt {
+    if let ShadowTopicRequest::AdoptTopic {
+        origin_tiers,
+        published,
+        ..
+    } = &mut adopt
+    {
         *origin_tiers = true;
+        *published = true;
     }
 
     let decoded = ShadowTopicRequest::decode_from(&adopt.to_bytes()).unwrap();
@@ -929,6 +954,26 @@ fn given_an_adoption_of_a_topic_that_tiers_in_the_peer_alone_when_round_tripped_
     assert_eq!(apply(&mut inner, 2, &decoded).code, 0);
     let topic = linked_topic(&inner, stream_id);
     assert!(topic.origin_tiers() && !topic.resolved.tiered_storage);
+    assert!(topic.shadow.unwrap().published);
+}
+
+#[test]
+fn given_more_proofs_than_a_frame_takes_when_fitted_should_keep_those_that_fit() {
+    let frame_limit = 4096;
+    let mut request = ShadowTopicRequest::ProveTopics {
+        source: source(),
+        topics: vec![proven(4); MAX_PROOFS_PER_REQUEST],
+    };
+    assert!(size_of::<PrepareHeader>() + request.encoded_size() > frame_limit);
+
+    assert!(request.fit_proofs_to_frame(frame_limit));
+
+    let size = size_of::<PrepareHeader>() + request.encoded_size();
+    assert!(
+        size <= frame_limit && size + TARGET_LEN > frame_limit,
+        "{size}"
+    );
+    assert!(!request.fit_proofs_to_frame(size_of::<PrepareHeader>()));
 }
 
 #[test]
@@ -951,6 +996,7 @@ fn given_a_peer_that_tiers_when_this_cluster_cannot_should_record_it_and_start_l
     let start = |here| ShadowTopicRequest::StartTiering {
         target: target(stream_id),
         here,
+        published: false,
     };
     let revision = inner.revision;
 
@@ -980,6 +1026,7 @@ fn given_a_followed_successor_when_its_topic_is_unproven_should_pull_nothing_unt
     let follow = ShadowTopicRequest::FollowSuccessor {
         source: source(),
         successor: SUCCESSOR_CLUSTER,
+        restored_revision: Some(proven(stream_id).created_revision),
     };
 
     assert_eq!(apply(&mut inner, 3, &follow).code, 0);
@@ -988,7 +1035,7 @@ fn given_a_followed_successor_when_its_topic_is_unproven_should_pull_nothing_unt
     let snapshot = Streams::from(inner).to_snapshot();
     let mut inner = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
     let shadow = linked_topic(&inner, stream_id).shadow.unwrap();
-    assert!(shadow.unproven, "a new primary knows it as well");
+    assert!(shadow.is_unproven(), "a new primary knows it as well");
 
     let prove = |cluster_uid, created_revision| ShadowTopicRequest::ProveTopics {
         source: ShadowStream {
@@ -1090,6 +1137,10 @@ fn given_a_linked_shadow_when_truncated_should_accept_retention_and_refuse_a_cli
     inner.apply_context.client_id = consensus::RESERVED_CLIENT_ID;
     assert_eq!(apply(&mut inner, 5, &truncate(10)).code, 0);
     assert_eq!(watermark(&inner), Some(10));
+    assert!(
+        !linked_topic(&inner, stream_id).partitions[0].first_offset_deleted,
+        "a watermark above zero says it alone"
+    );
 }
 
 fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
@@ -1108,6 +1159,7 @@ fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
         retention,
         geo_mode,
         origin_tiers: false,
+        published: false,
     }
 }
 
@@ -1172,6 +1224,7 @@ fn given_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_tier_it_
     let start = ShadowTopicRequest::StartTiering {
         target: target(stream_id),
         here: true,
+        published: false,
     };
     let revision = inner.revision;
     let started = apply(&mut inner, 3, &start);
@@ -1202,6 +1255,7 @@ fn given_a_geo_link_topic_when_adopted_should_keep_a_log_of_its_own_and_tier_it_
         &ShadowTopicRequest::StartTiering {
             target: target(stream_id),
             here: true,
+            published: false,
         },
     );
     assert_eq!((refused.code, refused.changes), (0, Vec::new()));
@@ -1236,6 +1290,7 @@ fn given_another_incarnation_when_adopted_should_wait_for_the_old_one() {
             retention,
             geo_mode,
             origin_tiers: false,
+            published: false,
         },
     );
 
@@ -2229,6 +2284,7 @@ fn follow(predecessor: u128, successor: u128) -> ShadowTopicRequest {
             ..source()
         },
         successor,
+        restored_revision: None,
     }
 }
 

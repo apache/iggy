@@ -88,17 +88,20 @@ pub fn shadow_partition(
     let partition_id = usize::try_from(request.partition_id).ok()?;
     inner.items.iter().find_map(|(stream_id, stream)| {
         let source = stream.shadow.as_ref()?;
-        let from_the_cluster = source.cluster_uid == request.origin_cluster_uid
-            || source.cluster_uid == request.successor_cluster_uid;
-        if source.origin != request.origin
-            || source.stream_id != request.stream_id
-            || !from_the_cluster
-        {
+        if source.origin != request.origin || source.stream_id != request.stream_id {
             return None;
         }
         let topic = stream.topics.get(topic_id)?;
         let shadow = topic.shadow.as_ref()?;
-        if !shadow.is_linked() || shadow.created_revision != request.created_revision {
+        // A shadow topic that its stream's cluster did not prove yet holds the
+        // log of the cluster before it, not the one of a topic under its key.
+        let holds_log_of = shadow.proven_from.unwrap_or(source.cluster_uid);
+        let from_the_cluster = holds_log_of == request.origin_cluster_uid
+            || holds_log_of == request.successor_cluster_uid;
+        if !from_the_cluster
+            || !shadow.is_linked()
+            || shadow.created_revision != request.created_revision
+        {
             return None;
         }
         let partition = topic.partitions.get(partition_id)?;
@@ -144,7 +147,9 @@ mod tests {
             retention: ShadowRetention::default(),
             geo_mode,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         topic
     }
@@ -228,5 +233,28 @@ mod tests {
         }
         let store_read = catalog(RETIRED, RECREATED_REVISION, GeoMode::Geo);
         assert_eq!(shadow_partition(&store_read, &request()), None);
+    }
+
+    /// The successor can hold another topic under the key than the one whose
+    /// log the shadow topic copied.
+    #[test]
+    fn given_an_unproven_shadow_when_asked_should_answer_only_for_the_cluster_whose_log_it_holds() {
+        let mut inner = catalog(SUCCESSOR, RECREATED_REVISION, GeoMode::GeoLink);
+        let mut stream = inner.items[1].as_ref().clone();
+        stream.topics[0].shadow.as_mut().unwrap().proven_from = Some(RETIRED);
+        inner.items = StreamsInner::default().items;
+        inner.items.insert(Arc::new(Stream::default()), WITHOUT_OP);
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
+
+        assert_eq!(
+            shadow_partition(&inner, &request()),
+            Some((1, 0, SHADOW_PARTITION_REVISION))
+        );
+        let of_the_successor = GetShadowPartitionRequest {
+            origin_cluster_uid: SUCCESSOR,
+            successor_cluster_uid: 0xC,
+            ..request()
+        };
+        assert_eq!(shadow_partition(&inner, &of_the_successor), None);
     }
 }

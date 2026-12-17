@@ -29,13 +29,11 @@ use bytes::{BufMut, BytesMut};
 /// [name_len:4 LE][name:N][geo_origin_len:4 LE][geo_origin:N]
 /// [has_cluster_uid:1][cluster_uid:16 LE]
 /// [predecessor_count:4 LE][predecessor:16 LE]*
-/// [restored_revision:8 LE]?
 /// ```
 ///
 /// `cluster_uid` is on the wire in both cases, and zero when
 /// `has_cluster_uid` is 0. A reply that ends after `cluster_uid` names no
-/// predecessor, and one that ends after the predecessors no
-/// `restored_revision`.
+/// predecessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterIdentityResponse {
     /// `cluster.name` of the answering node.
@@ -49,10 +47,6 @@ pub struct ClusterIdentityResponse {
     /// cluster took back in an origin recovery. A peer that followed one of
     /// them follows this cluster as its successor.
     pub predecessors: Vec<u128>,
-    /// The highest revision that a topic which the last origin recovery
-    /// restored can have. The cluster created every `geo_link` topic above
-    /// it since. `None` when no recovery says it.
-    pub restored_revision: Option<u64>,
 }
 
 // name_len + geo_origin_len + has_cluster_uid + cluster_uid + predecessor_count
@@ -63,11 +57,7 @@ pub const MAX_PREDECESSORS: usize = 1024;
 
 impl WireEncode for ClusterIdentityResponse {
     fn encoded_size(&self) -> usize {
-        FIXED_SIZE
-            + self.name.len()
-            + self.geo_origin.len()
-            + self.predecessors.len() * 16
-            + self.restored_revision.map_or(0, |_| 8)
+        FIXED_SIZE + self.name.len() + self.geo_origin.len() + self.predecessors.len() * 16
     }
 
     #[expect(
@@ -84,9 +74,6 @@ impl WireEncode for ClusterIdentityResponse {
         buf.put_u32_le(self.predecessors.len() as u32);
         for predecessor in &self.predecessors {
             buf.put_u128_le(*predecessor);
-        }
-        if let Some(restored_revision) = self.restored_revision {
-            buf.put_u64_le(restored_revision);
         }
     }
 }
@@ -127,11 +114,6 @@ impl WireDecode for ClusterIdentityResponse {
                 pos += 16;
             }
         }
-        let mut restored_revision = None;
-        if buf.len() > pos {
-            restored_revision = Some(read_u64_le(buf, pos)?);
-            pos += 8;
-        }
 
         Ok((
             Self {
@@ -139,6 +121,56 @@ impl WireDecode for ClusterIdentityResponse {
                 geo_origin,
                 cluster_uid: has_cluster_uid.then_some(cluster_uid),
                 predecessors,
+            },
+            pos,
+        ))
+    }
+}
+
+/// [`ClusterIdentityResponse`] as a peer cluster reads it over its link.
+///
+/// Wire format:
+/// ```text
+/// [ClusterIdentityResponse][restored_revision:8 LE]?
+/// ```
+///
+/// Every server answers `GetClusterIdentity` with it. A client decodes the
+/// identity in front and skips the rest. A reply that ends after the identity
+/// says no `restored_revision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentityResponse {
+    /// What tells the cluster apart from every other one.
+    pub identity: ClusterIdentityResponse,
+    /// The highest revision that a topic which the last origin recovery
+    /// restored can have. The cluster created every `geo_link` topic above
+    /// it since. `None` when no recovery says it.
+    pub restored_revision: Option<u64>,
+}
+
+impl WireEncode for PeerIdentityResponse {
+    fn encoded_size(&self) -> usize {
+        self.identity.encoded_size() + self.restored_revision.map_or(0, |_| 8)
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.identity.encode(buf);
+        if let Some(restored_revision) = self.restored_revision {
+            buf.put_u64_le(restored_revision);
+        }
+    }
+}
+
+impl WireDecode for PeerIdentityResponse {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (identity, mut pos) = ClusterIdentityResponse::decode(buf)?;
+        let mut restored_revision = None;
+        if buf.len() > pos {
+            restored_revision = Some(read_u64_le(buf, pos)?);
+            pos += 8;
+        }
+        Ok((
+            Self {
+                identity,
                 restored_revision,
             },
             pos,
@@ -156,7 +188,6 @@ mod tests {
             geo_origin: "dc-a".to_owned(),
             cluster_uid,
             predecessors: Vec::new(),
-            restored_revision: None,
         }
     }
 
@@ -171,11 +202,9 @@ mod tests {
                 geo_origin: String::new(),
                 cluster_uid: None,
                 predecessors: Vec::new(),
-                restored_revision: Some(0),
             },
             ClusterIdentityResponse {
                 predecessors: vec![7, u128::MAX],
-                restored_revision: Some(u64::MAX),
                 ..identity(Some(9))
             },
         ] {
@@ -194,13 +223,11 @@ mod tests {
             geo_origin: "dc".to_owned(),
             cluster_uid: Some(0x0102),
             predecessors: vec![3],
-            restored_revision: Some(4),
         };
         let mut expected = vec![1, 0, 0, 0, b'c', 2, 0, 0, 0, b'd', b'c', 1, 2, 1];
         expected.extend_from_slice(&[0; 14]);
         expected.extend_from_slice(&[1, 0, 0, 0, 3]);
         expected.extend_from_slice(&[0; 15]);
-        expected.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(response.to_bytes().as_ref(), expected.as_slice());
     }
 
@@ -238,5 +265,31 @@ mod tests {
         let marker = bytes.len() - 4 - 17;
         bytes[marker] = 2;
         assert!(ClusterIdentityResponse::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn given_a_peer_identity_when_decoded_should_keep_the_revision_and_still_read_as_an_identity() {
+        for restored_revision in [None, Some(0), Some(u64::MAX)] {
+            let response = PeerIdentityResponse {
+                identity: ClusterIdentityResponse {
+                    predecessors: vec![7],
+                    ..identity(Some(9))
+                },
+                restored_revision,
+            };
+            let bytes = response.to_bytes();
+            assert_eq!(bytes.len(), response.encoded_size());
+            assert_eq!(
+                PeerIdentityResponse::decode(&bytes).unwrap(),
+                (response.clone(), bytes.len())
+            );
+            assert_eq!(
+                ClusterIdentityResponse::decode_from(&bytes).unwrap(),
+                response.identity
+            );
+        }
+        let plain = identity(Some(9));
+        let decoded = PeerIdentityResponse::decode_from(&plain.to_bytes()).unwrap();
+        assert_eq!((decoded.identity, decoded.restored_revision), (plain, None));
     }
 }

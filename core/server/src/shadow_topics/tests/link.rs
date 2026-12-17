@@ -394,13 +394,20 @@ fn given_an_untiered_linked_shadow_when_only_the_store_is_read_should_keep_it_th
 
     assert_eq!(proposal(&inner, &stores, &NO_VIEWS, later), None);
 
-    apply(
-        &mut inner,
-        &ShadowTopicRequest::StartTiering {
-            target: target(stream_id),
-            here: false,
-        },
+    let tiers = |published| ShadowTopicRequest::StartTiering {
+        target: target(stream_id),
+        here: false,
+        published,
+    };
+    apply(&mut inner, &tiers(false));
+    assert_eq!(
+        proposal(&inner, &stores, &NO_VIEWS, later),
+        None,
+        "the peer can lose its disks before it publishes the topic"
     );
+    let record = proposal(&inner, &view([linked(key())]), &NO_VIEWS, NOW);
+    assert_eq!(record, Some(tiers(true)));
+    apply(&mut inner, &record.unwrap());
     assert_eq!(
         proposal(&inner, &stores, &NO_VIEWS, later),
         Some(ShadowTopicRequest::RemoveTopic {
@@ -454,6 +461,7 @@ fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep
                 ..source()
             },
             successor: OTHER_CLUSTER,
+            restored_revision: Some(key().created_revision),
         },
     );
     let followed = ShadowTopicTarget {
@@ -543,7 +551,10 @@ fn given_a_recovered_peer_that_lacks_an_untiered_topic_when_planning_should_keep
 
 /// The shadow stream of the peer, followed to the successor, with a topic
 /// that tiers in the peer when `tiers`.
-fn followed_unproven(tiers: bool) -> (StreamsInner, ShadowTopicTarget) {
+fn followed_unproven(
+    tiers: bool,
+    restored_revision: Option<u64>,
+) -> (StreamsInner, ShadowTopicTarget) {
     let (mut inner, stream_id) = adopted_over_the_link();
     if tiers {
         apply(
@@ -551,6 +562,7 @@ fn followed_unproven(tiers: bool) -> (StreamsInner, ShadowTopicTarget) {
             &ShadowTopicRequest::StartTiering {
                 target: target(stream_id),
                 here: false,
+                published: false,
             },
         );
     }
@@ -562,6 +574,7 @@ fn followed_unproven(tiers: bool) -> (StreamsInner, ShadowTopicTarget) {
                 ..source()
             },
             successor: OTHER_CLUSTER,
+            restored_revision,
         },
     );
     let followed = ShadowTopicTarget {
@@ -591,7 +604,7 @@ fn successor_without_the_topic() -> (BTreeMap<String, PeerView>, BTreeMap<String
 #[test]
 fn given_a_recovered_peer_that_lacks_a_tiered_topic_when_planning_should_keep_the_shadow_until_it_is_known_gone()
  {
-    let (inner, followed) = followed_unproven(true);
+    let (inner, followed) = followed_unproven(true, Some(key().created_revision));
     let detach = Some(ShadowTopicRequest::DetachTopic {
         target: followed,
         deleted_at: NOW,
@@ -634,12 +647,12 @@ fn given_a_recovered_peer_that_lacks_a_tiered_topic_when_planning_should_keep_th
 #[test]
 fn given_a_successor_that_lists_the_key_of_an_unproven_topic_when_planning_should_prove_only_a_restored_one()
  {
-    let (inner, followed) = followed_unproven(false);
     let planned = |restored_revision| {
-        let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
-        links.get_mut(PEER).unwrap().restored_revision = restored_revision;
+        let (inner, _) = followed_unproven(false, restored_revision);
+        let links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
         proposal(&inner, &NO_VIEWS, &links, NOW)
     };
+    let (_, followed) = followed_unproven(false, None);
     let revision = key().created_revision;
 
     assert!(matches!(
@@ -654,7 +667,43 @@ fn given_a_successor_that_lists_the_key_of_an_unproven_topic_when_planning_shoul
         }),
         "created since the recovery"
     );
-    assert_eq!(planned(None), None, "the peer does not say");
+    let (inner, _) = followed_unproven(false, None);
+    assert!(
+        inner
+            .items
+            .iter()
+            .flat_map(|(_, stream)| stream.topics.iter())
+            .filter_map(|(_, topic)| topic.shadow)
+            .all(|shadow| shadow.follows_link()),
+        "a peer that does not say is followed by the keys alone"
+    );
+}
+
+/// The successor failed as well before the link listed it, and the cluster
+/// that recovered it restored the topic that it had created under the key.
+#[test]
+fn given_a_topic_that_the_first_of_two_recoveries_lost_when_the_second_lists_its_key_should_not_prove_it()
+ {
+    let revision = key().created_revision;
+    let last_cluster = 0x0d0d;
+    let planned = |first_restored| {
+        let (mut inner, _) = followed_unproven(false, Some(first_restored));
+        let mut links = successor_view(last_cluster, &[OTHER_CLUSTER], Some(last_cluster));
+        links.get_mut(PEER).unwrap().restored_revision = Some(revision + 10);
+        let follow = proposal(&inner, &NO_VIEWS, &links, NOW).unwrap();
+        assert!(matches!(follow, ShadowTopicRequest::FollowSuccessor { .. }));
+        apply(&mut inner, &follow);
+        proposal(&inner, &NO_VIEWS, &links, NOW)
+    };
+
+    assert!(matches!(
+        planned(revision),
+        Some(ShadowTopicRequest::ProveTopics { .. })
+    ));
+    assert!(matches!(
+        planned(revision - 1),
+        Some(ShadowTopicRequest::DetachTopic { .. })
+    ));
 }
 
 /// A node that lost the link reads what the store kept of an older topic.
@@ -736,6 +785,7 @@ fn given_an_untiered_linked_shadow_when_its_topic_tiers_and_this_cluster_can_sho
         Some(ShadowTopicRequest::StartTiering {
             target: target(stream_id),
             here: false,
+            published: false,
         })
     );
     apply(&mut inner, &record.unwrap());
@@ -751,6 +801,7 @@ fn given_an_untiered_linked_shadow_when_its_topic_tiers_and_this_cluster_can_sho
         Some(ShadowTopicRequest::StartTiering {
             target: target(stream_id),
             here: true,
+            published: false,
         })
     );
     apply_plan(
@@ -892,6 +943,7 @@ fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_o
         Some(ShadowTopicRequest::StartTiering {
             target: target(stream_id),
             here: false,
+            published: true,
         }),
         "the store holds the topic's object, so the topic tiers there"
     );
@@ -953,6 +1005,7 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
                 ..source()
             },
             successor: OTHER_CLUSTER,
+            restored_revision: Some(key().created_revision),
         })
     );
     apply(&mut inner, &follow.unwrap());

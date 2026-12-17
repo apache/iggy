@@ -119,7 +119,6 @@ async fn given_a_bound_session_when_reading_the_cluster_identity_should_name_ori
             geo_origin: "dc-a".to_owned(),
             cluster_uid: None,
             predecessors: Vec::new(),
-            restored_revision: None,
         }
     );
 

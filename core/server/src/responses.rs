@@ -62,7 +62,9 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
-use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -393,14 +395,9 @@ where
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
         GET_CLUSTER_IDENTITY_CODE => {
-            let (predecessors, restored_revision) = recovered_predecessors(shard);
+            let identity = ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)));
             Ok(NonReplicatedResponse::Bytes(
-                ClusterIdentityResponse {
-                    predecessors,
-                    restored_revision,
-                    ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
-                }
-                .to_bytes(),
+                with_recovery(shard, identity).to_bytes(),
             ))
         }
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
@@ -483,6 +480,26 @@ where
             Some(meta) if meta.is_replicated() => Err(IggyError::FeatureUnavailable),
             _ => Err(IggyError::InvalidCommand),
         },
+    }
+}
+
+/// `identity` with the origin recoveries of this cluster, which a peer's link
+/// reads.
+fn with_recovery<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    identity: ClusterIdentityResponse,
+) -> PeerIdentityResponse
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    let (predecessors, restored_revision) = recovered_predecessors(shard);
+    PeerIdentityResponse {
+        identity: ClusterIdentityResponse {
+            predecessors,
+            ..identity
+        },
+        restored_revision,
     }
 }
 

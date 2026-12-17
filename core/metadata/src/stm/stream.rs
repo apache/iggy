@@ -210,7 +210,8 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
-    /// Retention trimmed offset 0, which `deleted_up_to_offset` cannot say.
+    /// Retention trimmed offset 0 and nothing above it, which
+    /// `deleted_up_to_offset` cannot say.
     pub first_offset_deleted: bool,
 }
 
@@ -1753,7 +1754,7 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
-                partition.first_offset_deleted |= from_retention;
+                partition.first_offset_deleted = from_retention && self.up_to_offset == 0;
             }
             truncated
         };

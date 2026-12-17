@@ -1374,6 +1374,7 @@ fn given_each_operation_when_remembering_should_reserve_only_the_partitions_it_a
         },
         geo_mode: GeoMode::Geo,
         origin_tiers: false,
+        published: false,
     };
     let create_topic = topic_create(vec![assignment(4, 0, &[]), assignment(3, 1, &[])]);
     let rows = [

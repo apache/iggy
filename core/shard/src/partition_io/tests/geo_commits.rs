@@ -97,7 +97,9 @@ fn shadow_metadata(
             retention: ShadowRetention::default(),
             geo_mode: GeoMode::Geo,
             origin_tiers: false,
-            unproven: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         }),
         ..Default::default()
     };

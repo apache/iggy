@@ -1128,8 +1128,14 @@ where
             | ShadowTopicRequest::FollowSuccessor { .. }
             | ShadowTopicRequest::SetGeoMode { .. }
             | ShadowTopicRequest::StartTiering { .. }
-            | ShadowTopicRequest::ProveTopics { .. }
             | ShadowTopicRequest::FinishRecovery { .. } => return Ok(()),
+            ShadowTopicRequest::ProveTopics { .. } => {
+                return if request.fit_proofs_to_frame(frame_limit) {
+                    Ok(())
+                } else {
+                    Err(IggyError::InvalidCommand)
+                };
+            }
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request
