@@ -167,7 +167,7 @@ class ChartRelease(unittest.TestCase):
             "docker",
             'echo "$*" >> inspected\n[[ "$*" == "buildx imagetools inspect apache/iggy-web-ui:0.6.0" ]]',
         )
-        self.env.update(REVISION="HEAD", COMPONENTS="rust-server")
+        self.env.update(REVISION="HEAD", COMPONENTS="rust-server", REQUESTED="")
         for workflow, job in (("helm", "package"), ("publish", "validate")):
             config = yaml.safe_load(
                 Path(f".github/workflows/{workflow}.yml").read_text()
@@ -182,6 +182,18 @@ class ChartRelease(unittest.TestCase):
                 with self.subTest(workflow=workflow, ui=ui):
                     self.env["UI_VERSION"] = ui
                     self.command("bash", "-c", check, failure=ui not in ("", "0.6.0"))
+            if workflow == "helm":
+                self.manifest("core/web_ui", "0.7.0")
+                for requested, ui, failure in (
+                    ("server-0.12.0", "", False),
+                    ("server-0.12.0", "0.7.0", True),
+                    ("", "", True),
+                ):
+                    with self.subTest(requested=requested, ui=ui):
+                        self.env.update(REQUESTED=requested, UI_VERSION=ui)
+                        output = self.command("bash", "-c", check, failure=failure)
+                        self.assertEqual(b"::notice::" in output, not failure)
+                self.manifest("core/web_ui", "0.6.0")
             if workflow == "publish":
                 self.env.update(COMPONENTS="rust-server, web-ui", UI_VERSION="0.6.0")
                 self.command("bash", "-c", check)
@@ -190,7 +202,9 @@ class ChartRelease(unittest.TestCase):
         inspected = (self.root / "inspected").read_text().splitlines()
         self.assertEqual(
             [line.rsplit(":", 1)[-1] for line in inspected],
-            ["0.6.1", "0.6.0", "0.6.0", "0.6.1", "0.6.1"],
+            ["0.6.0", "0.6.0", "0.6.1"]
+            + ["0.7.0"] * 3
+            + ["0.6.0", "0.6.0", "0.6.1", "0.6.1"],
         )
 
     def test_edge(self):
