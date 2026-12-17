@@ -194,17 +194,7 @@ async fn install_with_chain(
     offer: &PartitionStateTransferOffer,
     chain_bytes: &[u8],
 ) -> Result<(), PartitionInstallError> {
-    let mut staged = Vec::with_capacity(offer.segments.len());
-    for source in &offer.segments {
-        let mut bytes = std::fs::read(&source.log_path).unwrap();
-        bytes.truncate(usize::try_from(source.entry.len).unwrap());
-        staged.push(
-            receiver
-                .spill_transfer_segment(&source.entry, bytes, None)
-                .await
-                .unwrap(),
-        );
-    }
+    let staged = Box::pin(stage_install_logs(receiver, offer)).await;
     receiver.queue_state_transfer_install_with_chain(
         offer.commit_op,
         staged,
@@ -1064,7 +1054,9 @@ async fn stage_install_logs<B: MessageBus>(
     offer: &PartitionStateTransferOffer,
 ) -> Vec<crate::state_transfer::StagedSegmentMeta> {
     let mut staged = Vec::with_capacity(offer.segments.len());
-    for (source, bytes) in offer.segments.iter().zip(offered_segment_bytes(offer)) {
+    for source in &offer.segments {
+        let mut bytes = std::fs::read(&source.log_path).unwrap();
+        bytes.truncate(usize::try_from(source.entry.len).unwrap());
         staged.push(
             receiver
                 .spill_transfer_segment(&source.entry, bytes, None)
@@ -1196,6 +1188,29 @@ async fn checkpoint_through(
     assert_eq!(wal.checkpoint_op(), commit_op);
 }
 
+async fn cancel_after_unlink(install: impl std::future::Future, path: &Path) {
+    use std::task::Poll;
+
+    assert!(path.is_file());
+    let mut install = std::pin::pin!(install);
+    compio::time::timeout(
+        Duration::from_secs(3),
+        futures::future::poll_fn(|cx| {
+            assert!(
+                install.as_mut().poll(cx).is_pending(),
+                "install finished before cancellation"
+            );
+            if path.try_exists().unwrap() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
 /// An isolated install cancelled after its first unlink still owns the
 /// staging names a new attempt reuses, so the new offer must not take over.
 /// The partition keeps that swap, with its WAL held, until boot recovery
@@ -1216,33 +1231,17 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
     let original = config.get_messages_path(1, 1, 0, 0);
     let old_bytes = std::fs::read(&original).unwrap();
     let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
-    {
-        let mut install = Box::pin(receiver.install_state_transfer_with_chain(
+    Box::pin(cancel_after_unlink(
+        receiver.install_state_transfer_with_chain(
             &config,
             offer.commit_op,
             staged,
             &offer.offsets.1,
             Some(chain),
-        ));
-        compio::time::timeout(
-            Duration::from_secs(3),
-            futures::future::poll_fn(|cx| {
-                use std::future::Future as _;
-                use std::task::Poll;
-                assert!(
-                    install.as_mut().poll(cx).is_pending(),
-                    "the install finished before its swap could be cancelled"
-                );
-                if Path::new(&original).exists() {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            }),
-        )
-        .await
-        .unwrap();
-    }
+        ),
+        Path::new(&original),
+    ))
+    .await;
     assert!(backup.is_dir());
     assert!(
         receiver.read_history_is_changing(),
@@ -1260,14 +1259,14 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
     ))
     .await;
     assert!(
-        matches!(
-            &retry,
-            Err(PartitionInstallError::SwapIo { source, .. })
-                if source.to_string() == "previous install must settle before replacement"
-        ),
+        matches!(retry, Err(PartitionInstallError::SwapIo { .. })),
         "a new offer took over the unfinished swap: {retry:?}"
     );
-    assert!(receiver.transition.is_some());
+    assert!(receiver.read_history_is_changing());
+    assert!(
+        receiver.fatal().is_none(),
+        "refusing the retry must not fence the old install"
+    );
     assert!(!wal.has_capacity(1_024));
     assert!(backup.is_dir());
     drop(wal);
@@ -1297,6 +1296,102 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
     assert_eq!((poll.0, poll.1), (Some(2), 1));
 }
 
+/// Stop the install after it removes the old offset. The directory at the
+/// incoming offset's name will make the remaining rename fail on retry.
+async fn cancelled_offset_swap(
+    root: &Path,
+) -> (PartitionsConfig, Box<IggyPartition<IggyMessageBus>>, String) {
+    use crate::state_transfer::ConsumerOffsetsWire;
+
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root)).await;
+    let old = receiver
+        .persisted_offset_path(ConsumerKind::Consumer, 1)
+        .unwrap();
+    persist_offset(&old, 0, true).await.unwrap();
+    let incoming = receiver
+        .persisted_offset_path(ConsumerKind::Consumer, 2)
+        .unwrap();
+    let offsets = ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        consumers: vec![(2, 0)],
+        ..Default::default()
+    }
+    .encode();
+    Box::pin(cancel_after_unlink(
+        receiver.install_state_transfer(&config, 1, Vec::new(), &offsets),
+        Path::new(&old),
+    ))
+    .await;
+    std::fs::create_dir(&incoming).unwrap();
+    (config, receiver, incoming)
+}
+
+#[compio::test]
+async fn given_a_cancelled_offset_swap_when_recovery_fails_should_report_the_unserviceable_partition()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver, _) = Box::pin(cancelled_offset_swap(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    std::fs::create_dir(directory.join("blocked.log")).unwrap();
+    let older = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        ..Default::default()
+    }
+    .encode();
+    let error = receiver
+        .install_state_transfer(&config, 0, Vec::new(), &older)
+        .await
+        .unwrap_err();
+    assert!(!receiver.log.has_segments());
+    assert!(
+        matches!(
+            error,
+            PartitionInstallError::ConvergeFailed { frontier: 1, .. }
+        ),
+        "{error:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_cancelled_offset_swap_when_recovery_sweeps_staging_should_require_a_fresh_pull() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver, incoming) = Box::pin(cancelled_offset_swap(root.path())).await;
+    let (_donor, mut donor) = Box::pin(partition_with_sealed_segments(&segment_records(2))).await;
+    let offer = Box::pin(serve_offer(&mut donor)).await;
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let path = staged[0].log_staging.clone();
+    assert!(path.is_file());
+    let error = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, PartitionInstallError::OffsetPersistence { path, .. } if *path == incoming),
+        "{error:?}"
+    );
+    assert!(!path.try_exists().unwrap());
+    assert!(receiver.log.has_segments());
+
+    std::fs::remove_dir(incoming).unwrap();
+    let fresh = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let retry = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        fresh,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(retry.applied_commit_op, offer.commit_op);
+    let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(0), 2)).await;
+    assert_eq!((poll.0, poll.1), (Some(1), 2));
+}
+
 #[compio::test]
 async fn given_a_lost_remote_replacement_after_wal_reset_when_recovering_should_restore_the_old_checkpoint()
  {
@@ -1320,20 +1415,8 @@ async fn assert_late_failure_restores_checkpoint(replace_object: bool) {
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) =
         Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+    Box::pin(checkpoint_through(&mut receiver, &config, 3)).await;
     let wal = receiver.persistence.as_ref().unwrap().clone();
-    wal.request_checkpoint();
-    assert!(receiver.checkpoint_persistence(&config).await.is_some());
-    for _ in 0..8 {
-        Box::pin(settle_partition_io(&mut receiver, &config)).await;
-        wal.drain_with_timeout(compio::runtime::time::sleep)
-            .await
-            .unwrap();
-        receiver.drive_persistence().await;
-        if wal.checkpoint_op() == 3 {
-            break;
-        }
-    }
-    assert_eq!(wal.checkpoint_op(), 3);
     let old_receipt = receiver.retry_checkpoint_path(3).unwrap();
     let new_receipt = receiver.retry_checkpoint_path(offer.commit_op).unwrap();
     let original_receipt = std::fs::read(&old_receipt).unwrap();

@@ -1430,10 +1430,9 @@ async fn settle_transfer_spill(owner: &IoTestShard, namespace: IggyNamespace) {
 #[compio::test]
 async fn given_an_accepted_descriptor_when_its_segment_spills_should_hash_it_only_with_a_chain() {
     const OFFSETS: &[u8] = b"offsets";
-    const TURNS_MAX: usize = 1024;
     for (with_chain, case) in [(true, "a chained offer"), (false, "a chainless offer")] {
         let bus = Rc::new(IggyMessageBus::new(0));
-        bus.set_replica_forward_fn(Box::new(|_, _, _| Ok(())));
+        let sent = capture_sent_frames(&bus);
         connect_replica_on(&bus, REPAIR_PRIMARY, 1);
         let (owner, _sender) = test_owner(&bus, None);
         let namespace = IggyNamespace::new(0, 0, 0);
@@ -1483,54 +1482,55 @@ async fn given_an_accepted_descriptor_when_its_segment_spills_should_hash_it_onl
                 &entries,
             )))
             .await;
-        {
-            let session = partitions
-                .get_by_ns(&namespace)
-                .unwrap()
-                .transfer()
-                .unwrap();
-            assert!(
-                session.target_accepted,
-                "{case}: the descriptor must be accepted"
-            );
-            assert_eq!(
-                session.hash_seals, with_chain,
-                "{case}: only a chain in the manifest seals the spill"
-            );
-        }
+        let request = compio::time::timeout(REPLY_DEADLINE, async {
+            loop {
+                if let Some(frame) = sent
+                    .borrow()
+                    .iter()
+                    .find(|frame| frame.header().command == Command::RequestStateChunk)
+                {
+                    break frame
+                        .clone()
+                        .try_into_typed::<RequestStateChunkHeader>()
+                        .unwrap();
+                }
+                compio::runtime::time::sleep(Duration::from_millis(1)).await;
+                owner
+                    .on_partition_transfer_progress(namespace.inner())
+                    .await;
+            }
+        })
+        .await
+        .expect("the receiver must request the missing segment");
+        let header = request.header();
+        assert_eq!(
+            (header.group, header.partition_incarnation, header.nonce),
+            (namespace.inner(), incarnation, nonce)
+        );
+        assert_eq!(
+            (header.artifact, header.offset, header.len),
+            (0, 0, u32::try_from(segment.len()).unwrap())
+        );
         owner
             .on_message(MessageBag::StateChunk(whole_artifact_chunk(
                 namespace,
                 nonce,
                 incarnation,
-                0,
+                header.artifact,
                 &segment,
             )))
             .await;
-        // The reuse scan of the accepted manifest runs detached; the pull
-        // spills the completed segment once the scan has landed.
-        let mut turns = 0;
-        let staged = loop {
-            let session = partitions
-                .get_by_ns(&namespace)
-                .unwrap()
-                .transfer()
-                .unwrap();
-            if let TransferArtifact::Staged(meta) = &session.artifacts[0] {
-                break meta.hashes;
-            }
-            turns += 1;
-            assert!(
-                turns < TURNS_MAX,
-                "{case}: the spill of the pulled segment did not land"
-            );
-            compio::runtime::time::sleep(Duration::from_millis(1)).await;
-            owner
-                .on_partition_transfer_progress(namespace.inner())
-                .await;
+        settle_transfer_spill(&owner, namespace).await;
+        let session = partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .unwrap();
+        let TransferArtifact::Staged(staged) = &session.artifacts[0] else {
+            panic!("{case}: the requested segment was not staged");
         };
         assert_eq!(
-            staged, seal_hashes,
+            staged.hashes, seal_hashes,
             "{case}: the staged segment must carry the hashes of its seal, and none without a chain"
         );
     }

@@ -2295,10 +2295,12 @@ where
             }
             // Settle the original install and its rollback before checking
             // another offer. The final phases no longer use staged logs.
+            let swap_started = matches!(install.disposition, InstallDisposition::Mutating { .. });
             let outcome = self.finish_isolated_install(config).await;
-            // A preflight refusal leaves healthy original files. A failure
-            // after the swap keeps the backup for recovery and fences writes.
-            if self.fatal().is_some() {
+            // Preflight can refuse without touching live files. After the swap
+            // a failed install can sweep the new offer's staging files during
+            // convergence, or return ConvergeFailed for the caller to fence.
+            if swap_started || self.fatal().is_some() {
                 let _: PartitionInstallOutcome = outcome?;
             }
         }
