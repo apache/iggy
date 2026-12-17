@@ -8751,6 +8751,23 @@ class IggyBlockingClient final {
     LoginInfo Login(std::string username, std::string password);
 
     /**
+     * @brief Authenticates with a personal access token.
+     *
+     * For TCP, QUIC, and WebSocket, call Connect() first. A successful login
+     * leaves the transport connected and marks the session authenticated as
+     * the owner of the token. For HTTP, the returned access token is stored by
+     * the client and used for subsequent authenticated requests.
+     *
+     * @param token Personal access token that CreatePersonalAccessToken()
+     *        returned.
+     * @return Information about the authenticated session.
+     * @throws IggyException if authentication fails, for example for a token
+     *         that was deleted or that expired.
+     * @see Builder::WithPersonalAccessToken()
+     */
+    LoginInfo LoginWithPersonalAccessToken(std::string token);
+
+    /**
      * @brief Ends the current authenticated session.
      *
      * Logout does not disconnect the transport. For binary transports, the
@@ -8773,12 +8790,13 @@ class IggyBlockingClient final {
      * target user's optional permission assignment.
      *
      * @param user User to retrieve, addressed by numeric ID or name.
-     * @return Details for the requested user.
+     * @return Details for the requested user, or std::nullopt when the user
+     *         does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the identifier is invalid; the user does not exist; the caller
-     *         lacks permission; or the request fails.
+     *         the identifier is invalid; the caller lacks permission; or the
+     *         request fails.
      */
-    UserInfoDetails GetUser(const Identifier &user);
+    std::optional<UserInfoDetails> GetUser(const Identifier &user);
 
     /**
      * @brief Lists user summaries visible to the authenticated caller, in ID order.
@@ -9587,8 +9605,7 @@ class IggyBlockingClient final {
     /**
      * @brief Retrieves the stored offset for a consumer or consumer group.
      *
-     * This method throws IggyException when no offset has been stored. A
-     * consumer group offset can be read by an authenticated caller with poll
+     * A consumer group offset can be read by an authenticated caller with poll
      * permission even when that client is not a member of the group.
      *
      * An offset created by an auto-commit poll is visible through this method.
@@ -9602,16 +9619,16 @@ class IggyBlockingClient final {
      *        `std::nullopt` to omit the partition from the request. The
      *        maximum `std::uint32_t` value is rejected because it is reserved
      *        by the FFI representation.
-     * @return Partition state and the stored consumer offset.
+     * @return Partition state and the stored consumer offset, or std::nullopt
+     *         when no offset has been stored.
      * @throws IggyException if an identifier or partition is invalid; the
-     *         resource or stored offset does not exist; the client is
-     *         unauthenticated; the caller lacks permission; or the request
-     *         fails.
+     *         resource does not exist; the client is unauthenticated; the
+     *         caller lacks permission; or the request fails.
      */
-    ConsumerOffsetInfo GetConsumerOffset(const Consumer &consumer,
-                                         const Identifier &stream,
-                                         const Identifier &topic,
-                                         std::optional<std::uint32_t> partition_id = std::nullopt);
+    std::optional<ConsumerOffsetInfo> GetConsumerOffset(const Consumer &consumer,
+                                                        const Identifier &stream,
+                                                        const Identifier &topic,
+                                                        std::optional<std::uint32_t> partition_id = std::nullopt);
 
     /**
      * @brief Deletes the stored offset for a consumer or consumer group.
@@ -9673,12 +9690,13 @@ class IggyBlockingClient final {
      * request completes.
      *
      * @param client_id Server-assigned connection ID.
-     * @return Details for the requested client connection.
+     * @return Details for the requested client connection, or std::nullopt
+     *         when no connection has the ID.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the requested connection does not exist; the caller lacks
-     *         read-servers or manage-servers permission; or the request fails.
+     *         the caller lacks read-servers or manage-servers permission; or
+     *         the request fails.
      */
-    ClientInfoDetails GetClient(std::uint32_t client_id);
+    std::optional<ClientInfoDetails> GetClient(std::uint32_t client_id);
 
     /**
      * @brief Lists client connections currently known to the server.

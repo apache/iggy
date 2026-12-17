@@ -1391,7 +1391,7 @@ impl Client {
         consumer_kind: String,
         consumer_id: ffi::Identifier,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::ConsumerOffsetInfo, String> {
+    ) -> Result<Vec<ffi::ConsumerOffsetInfo>, String> {
         *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get consumer offset: {error}"))?;
@@ -1418,11 +1418,10 @@ impl Client {
                         "Could not get consumer offset for stream '{rust_stream_id}', topic '{rust_topic_id}': {error}"
                     )
                 })?;
-            ffi::ConsumerOffsetInfo::try_from(offset).map_err(|error| {
-                format!(
-                    "Could not get consumer offset for stream '{rust_stream_id}', topic '{rust_topic_id}': {error}"
-                )
-            })
+            Ok(offset
+                .map(ffi::ConsumerOffsetInfo::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -1497,7 +1496,7 @@ impl Client {
         &self,
         client_id: u32,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::ClientInfoDetails, String> {
+    ) -> Result<Vec<ffi::ClientInfoDetails>, String> {
         *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let client = self
@@ -1506,8 +1505,10 @@ impl Client {
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get client '{client_id}': {error}"))?;
-            ffi::ClientInfoDetails::try_from(client)
-                .map_err(|error| format!("Could not get client '{client_id}': {error}"))
+            Ok(client
+                .map(ffi::ClientInfoDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -1790,11 +1791,28 @@ impl Client {
         })
     }
 
+    pub fn login_with_personal_access_token(
+        &self,
+        token: String,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::LoginInfo, String> {
+        *error_info = ffi::ErrorInfo::default();
+        RUNTIME.block_on(async {
+            let identity = self
+                .inner
+                .login_with_personal_access_token(&token)
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not login with personal access token: {error}"))?;
+            Ok(ffi::LoginInfo::from(identity))
+        })
+    }
+
     pub fn get_user(
         &self,
         user_id: ffi::Identifier,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::UserInfoDetails, String> {
+    ) -> Result<Vec<ffi::UserInfoDetails>, String> {
         *error_info = ffi::ErrorInfo::default();
         let rust_user_id = RustIdentifier::try_from(user_id)
             .map_err(|error| format!("Could not get user: invalid user identifier: {error}"))?;
@@ -1806,8 +1824,7 @@ impl Client {
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get user '{rust_user_id}': {error}"))?;
-            ffi::UserInfoDetails::try_from(user)
-                .map_err(|error| format!("Could not get user '{rust_user_id}': {error}"))
+            Ok(user.map(ffi::UserInfoDetails::from).into_iter().collect())
         })
     }
 
