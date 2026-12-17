@@ -1939,7 +1939,7 @@ TEST_F(E2E_Client, UpdatePermissionsAssignsAndClearsPermissions) {
     auto client                = GetLoggedInHighLevelClient();
     const std::string username = GetRandomName(50);
     ASSERT_NO_THROW({ CreateUser(client, username, "secret123", iggy::UserStatus::Active); });
-    EXPECT_FALSE(client.GetUser(iggy::Identifier::String(username)).Permissions().has_value());
+    EXPECT_FALSE(client.GetUser(iggy::Identifier::String(username)).value().Permissions().has_value());
 
     iggy::GlobalPermissions global;
     global.SetReadUsers(true);
@@ -1947,13 +1947,13 @@ TEST_F(E2E_Client, UpdatePermissionsAssignsAndClearsPermissions) {
     permissions.SetGlobal(global);
     ASSERT_NO_THROW(client.UpdatePermissions(iggy::Identifier::String(username), permissions));
 
-    const auto fetched = client.GetUser(iggy::Identifier::String(username));
+    const auto fetched = client.GetUser(iggy::Identifier::String(username)).value();
     ASSERT_TRUE(fetched.Permissions().has_value());
     EXPECT_TRUE(fetched.Permissions()->Global().ReadUsers());
     EXPECT_FALSE(fetched.Permissions()->Global().ManageUsers());
 
     ASSERT_NO_THROW(client.UpdatePermissions(iggy::Identifier::String(username), std::nullopt));
-    EXPECT_FALSE(client.GetUser(iggy::Identifier::String(username)).Permissions().has_value());
+    EXPECT_FALSE(client.GetUser(iggy::Identifier::String(username)).value().Permissions().has_value());
 }
 
 TEST_F(E2E_Client, DeleteWhileUnauthenticatedAfterFailedLogin) {
@@ -3104,16 +3104,17 @@ TEST_F(E2E_Client, ConsumerOffsetStoreGetDeleteRoundTrip) {
                                                iggy::Identifier::Numeric(0), 0, 2));
 
     auto stored =
-        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .value();
     EXPECT_EQ(stored.PartitionId(), 0u);
     EXPECT_EQ(stored.StoredOffset(), 2u);
 
     ASSERT_NO_THROW(
         client.DeleteConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0));
 
-    ASSERT_THROW(
-        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0),
-        iggy::IggyException);
+    ASSERT_FALSE(
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .has_value());
 }
 
 TEST_F(E2E_Client, ConsumerOffsetKeepsDistinctConsumersApart) {
@@ -3142,9 +3143,11 @@ TEST_F(E2E_Client, ConsumerOffsetKeepsDistinctConsumersApart) {
     client.StoreConsumerOffset(consumer_b, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0, 3);
 
     auto offset_a =
-        client.GetConsumerOffset(consumer_a, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+        client.GetConsumerOffset(consumer_a, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .value();
     auto offset_b =
-        client.GetConsumerOffset(consumer_b, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+        client.GetConsumerOffset(consumer_b, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .value();
 
     EXPECT_EQ(offset_a.StoredOffset(), 1u);
     EXPECT_EQ(offset_b.StoredOffset(), 3u);
@@ -3184,13 +3187,15 @@ TEST_F(E2E_Client, StoreConsumerOffsetRejectsMissingPartitionId) {
     }
 
     const auto unchanged =
-        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .value();
     EXPECT_EQ(unchanged.StoredOffset(), 0u);
 
     ASSERT_NO_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()),
                                                iggy::Identifier::Numeric(0), 0, 1));
     const auto updated =
-        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+            .value();
     EXPECT_EQ(updated.StoredOffset(), 1u);
 }
 
