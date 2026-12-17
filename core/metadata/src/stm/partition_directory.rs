@@ -74,7 +74,8 @@ struct Changes {
     removals: u64,
     by_seq: BTreeMap<u64, u64>,
     by_namespace: HashMap<u64, u64>,
-    awaiting_view: HashMap<u64, (u64, u64, u32)>,
+    awaiting_view: BTreeMap<u64, (u64, u64, u32)>,
+    awaiting_after: Option<u64>,
 }
 
 impl Changes {
@@ -87,7 +88,6 @@ impl Changes {
     }
 
     fn forget(&mut self, namespace: u64) {
-        let _removed = self.awaiting_view.remove(&namespace);
         self.removals += 1;
         if let Some(seq) = self.by_namespace.remove(&namespace) {
             let _: Option<u64> = self.by_seq.remove(&seq);
@@ -405,7 +405,7 @@ impl PartitionDirectory {
         &self,
         after: Option<u64>,
         limit: usize,
-        mut keep: impl FnMut(&PartitionStatusEntry) -> bool,
+        mut keep: impl FnMut(u64, u64) -> bool,
     ) -> Option<u64> {
         let mut entries = self.lock();
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
@@ -415,11 +415,26 @@ impl PartitionDirectory {
         for (namespace, recorded) in entries.range((start, Bound::Unbounded)).take(limit) {
             visited += 1;
             last = Some(*namespace);
-            if !keep(&recorded.report) {
+            if !keep(*namespace, recorded.report.created_revision) {
                 rejected.push(*namespace);
             }
         }
         let mut changes = self.changes();
+        let pending_start = changes
+            .awaiting_after
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let pending: Vec<_> = changes
+            .awaiting_view
+            .range((pending_start, Bound::Unbounded))
+            .take(limit)
+            .map(|(&namespace, &(revision, _, _))| (namespace, revision))
+            .collect();
+        changes.awaiting_after = pending.last().map(|&(namespace, _)| namespace);
+        for (namespace, revision) in pending {
+            if !keep(namespace, revision) {
+                let _removed = changes.awaiting_view.remove(&namespace);
+            }
+        }
         for namespace in rejected {
             let _: Option<Recorded> = entries.remove(&namespace);
             changes.forget(namespace);
@@ -509,7 +524,7 @@ mod tests {
         );
         assert_eq!(directory.last_change(), last + 1);
 
-        directory.retain_chunk(None, 8, |entry| entry.namespace != 3);
+        directory.retain_chunk(None, 8, |namespace, _| namespace != 3);
         assert_eq!(
             directory
                 .changed_after(0, 8, |_| true)
@@ -646,11 +661,34 @@ mod tests {
     fn given_the_newest_change_retired_when_reading_changes_should_stop_at_the_last_held_report() {
         let directory = PartitionDirectory::default();
         directory.record([report(1, 1, 0), report(2, 1, 0)], Instant::now());
-        directory.retain_chunk(None, 8, |entry| entry.namespace != 2);
+        directory.retain_chunk(None, 8, |namespace, _| namespace != 2);
         assert_eq!(directory.report_count(), 1);
         assert_eq!(
             directory.changed_after(0, 8, |_| true),
             (vec![report(1, 1, 0)], 1)
+        );
+    }
+
+    #[test]
+    fn given_a_view_without_a_report_when_the_partition_disappears_should_retire_the_view() {
+        let directory = PartitionDirectory::default();
+        directory.require_view(1, 8, 2, 3);
+        directory.require_view(2, 9, 2, 3);
+        for _ in 0..2 {
+            assert_eq!(
+                directory.retain_chunk(None, 1, |namespace, revision| (namespace, revision)
+                    == (1, 8)),
+                None
+            );
+        }
+        assert_eq!(
+            directory
+                .changes()
+                .awaiting_view
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
         );
     }
 
@@ -661,7 +699,7 @@ mod tests {
             (1..=5).map(|namespace| report(namespace, 1, 0)),
             Instant::now(),
         );
-        let odd = |entry: &PartitionStatusEntry| entry.namespace % 2 == 1;
+        let odd = |namespace, _| namespace % 2 == 1;
         assert_eq!(directory.retain_chunk(None, 2, odd), Some(2));
         assert_eq!(directory.retain_chunk(Some(2), 2, odd), Some(4));
         assert_eq!(directory.retain_chunk(Some(4), 2, odd), None);

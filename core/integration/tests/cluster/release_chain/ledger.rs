@@ -175,6 +175,8 @@ pub(super) enum Mismatch {
         action: ActionId,
         offset: u64,
     },
+    /// A node returned multiple records for one offset.
+    DuplicateOffset { node: usize, offset: u64 },
     /// One action's payload sits at more than one offset.
     Duplicate {
         node: usize,
@@ -556,11 +558,18 @@ impl Ledger {
         mismatches: &mut Vec<Mismatch>,
     ) -> Vec<(ActionId, Option<u64>)> {
         let node = observation.node;
-        let by_offset: BTreeMap<u64, &ObservedRecord> = observation
-            .records
-            .iter()
-            .map(|record| (record.offset, record))
-            .collect();
+        let mut by_offset = BTreeMap::new();
+        for record in &observation.records {
+            let std::collections::btree_map::Entry::Vacant(entry) = by_offset.entry(record.offset)
+            else {
+                mismatches.push(Mismatch::DuplicateOffset {
+                    node,
+                    offset: record.offset,
+                });
+                return Vec::new();
+            };
+            let _: &mut &ObservedRecord = entry.insert(record);
+        }
         let mut explained = BTreeSet::new();
         let mut locate = |append: AppendRecord<'_>, mismatches: &mut Vec<Mismatch>| {
             let offsets: Vec<u64> = observation
@@ -787,6 +796,21 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn given_two_payloads_at_one_offset_when_reconciling_should_refuse_the_duplicate() {
+        let mut ledger = Ledger::new();
+        append(&mut ledger, "expected", Some(0));
+        let records = [(0, "other"), (0, "expected")];
+        let mismatches = ledger
+            .reconcile(PARTITION, 1, &[observation(0, &records)])
+            .expect_err("duplicate offset");
+        assert_eq!(
+            mismatches,
+            vec![Mismatch::DuplicateOffset { node: 0, offset: 0 }]
+        );
+        assert!(!mismatches[0].is_lag());
     }
 
     #[test]

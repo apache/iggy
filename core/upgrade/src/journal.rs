@@ -633,16 +633,9 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns [`JournalError::Locked`] when another executor holds the
     /// journal, and the damage or conflict found otherwise.
     pub fn open(directory: &Path) -> Result<(Self, OpenReport), JournalError> {
-        let missing: Vec<_> = directory
-            .ancestors()
-            .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
-            .collect();
         fs::create_dir_all(directory).map_err(io_at(directory))?;
-        for path in missing.into_iter().rev() {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+        let absolute = fs::canonicalize(directory).map_err(io_at(directory))?;
+        for parent in absolute.ancestors().skip(1) {
             sync_directory(parent)?;
         }
         let lock_path = directory.join(LOCK_FILE);
@@ -956,9 +949,11 @@ impl<P: PlanPayload> JournalState<P> {
                 plan,
             } => self.accept(*generation, *digest, plan),
             JournalEntry::StepIntended(intent) => {
-                let ended = self.ended_boots.clone();
-                self.open_plan_mut(intent.generation)?
-                    .intend(intent, &ended)
+                let ended = intent
+                    .target
+                    .boot
+                    .is_some_and(|boot| self.ended_boots.contains(&(intent.target.slot, boot)));
+                self.open_plan_mut(intent.generation)?.intend(intent, ended)
             }
             JournalEntry::StepFinished {
                 generation,
@@ -1119,11 +1114,7 @@ impl<P: PlanPayload> PlanState<P> {
         )
     }
 
-    fn intend(
-        &mut self,
-        intent: &StepIntent,
-        ended: &BTreeSet<(NodeSlot, BootIdentity)>,
-    ) -> Result<(), Conflict> {
+    fn intend(&mut self, intent: &StepIntent, ended: bool) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
         }
@@ -1155,7 +1146,7 @@ impl<P: PlanPayload> PlanState<P> {
         }
         if intent.effect == IntendedEffect::StopProcess {
             let boot = intent.target.boot.ok_or(Conflict::StopWithoutBoot)?;
-            if ended.contains(&(intent.target.slot, boot)) {
+            if ended {
                 return Err(Conflict::EndedBoot {
                     slot: intent.target.slot,
                     boot: boot.0,

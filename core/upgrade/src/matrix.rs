@@ -18,6 +18,7 @@
 use crate::release::{
     ActivationLevel, LinkRefusal, LinkVerdict, ProtocolRange, ReleaseIdentity, ReleaseKey,
 };
+use iggy_binary_protocol::ROUTES_BY_EPOCH;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,7 @@ use std::fmt;
 
 /// The longest chain of steps a route search follows.
 pub const MAX_ROUTE_STEPS: usize = 6;
+const FIRST_EPOCH_ROUTING_REVISION: u32 = 12;
 
 /// How one step changes the release of a deployment.
 #[derive(
@@ -144,19 +146,30 @@ pub enum ClientProtocol {
 }
 
 impl ClientProtocol {
-    fn refused_by(self, target: ProtocolRange) -> Option<u32> {
+    fn refused_by(self, target: &ReleaseIdentity) -> Option<u32> {
+        let accepts = |version| {
+            let login = if target.key.wire.0 >= FIRST_EPOCH_ROUTING_REVISION {
+                version & !ROUTES_BY_EPOCH
+            } else {
+                version
+            };
+            target.protocol.accepts(login)
+        };
         match self {
-            Self::Fixed(version) => (!target.accepts(version)).then_some(version),
+            Self::Fixed(version) => (!accepts(version)).then_some(version),
             Self::Negotiated {
                 registration,
                 minimum,
                 maximum,
             } => {
                 let supported = ProtocolRange { minimum, maximum };
-                if !target.accepts(registration) {
+                if !accepts(registration) {
                     return Some(registration);
                 }
-                supported.intersection(target).is_none().then_some(maximum)
+                supported
+                    .intersection(target.protocol)
+                    .is_none()
+                    .then_some(maximum)
             }
         }
     }
@@ -196,6 +209,26 @@ impl Route {
     #[must_use]
     pub fn weakest_rollback(&self) -> Option<Rollback> {
         self.steps.iter().map(|step| step.conditions.rollback).max()
+    }
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, step) in self.steps.iter().enumerate() {
+            if index > 0 {
+                write!(formatter, ", then ")?;
+            }
+            write!(
+                formatter,
+                "{} to {} by {} ({}, rollback {})",
+                step.from,
+                step.to,
+                step.mode,
+                step.conditions.interruption,
+                step.conditions.rollback
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +329,9 @@ pub enum MatrixError {
     /// The build line has conflicting executable properties.
     #[error("conflicting identities for {0}")]
     Identity(ReleaseKey),
+    /// A step marked qualified has no test selector.
+    #[error("a qualified step must name its test evidence")]
+    MissingEvidence,
     /// Two definitions disagree about the same directed step.
     #[error("conflicting {mode} steps from {from} to {to}")]
     Step {
@@ -312,12 +348,20 @@ impl SupportMatrix {
     /// Construct a canonical matrix, coalescing identical definitions.
     ///
     /// # Errors
-    /// Returns a conflict for differing identities or steps with the same key.
+    /// Rejects missing qualification evidence or differing identities or steps with the same key.
     pub fn new(
         mut steps: Vec<MigrationStep>,
         identities: impl IntoIterator<Item = ReleaseIdentity>,
         listed: BTreeMap<Version, Vec<Version>>,
     ) -> Result<Self, MatrixError> {
+        for step in &steps {
+            if let Qualification::Qualified { evidence } = &step.qualification
+                && (evidence.is_empty()
+                    || evidence.iter().any(|selector| selector.trim().is_empty()))
+            {
+                return Err(MatrixError::MissingEvidence);
+            }
+        }
         steps.sort_by(|left, right| {
             (&left.from, &left.to, left.mode).cmp(&(&right.from, &right.to, right.mode))
         });
@@ -496,7 +540,7 @@ impl SupportMatrix {
         if let Some(protocol) = deployment
             .installed_client_protocols
             .iter()
-            .find_map(|client| client.refused_by(to.protocol))
+            .find_map(|client| client.refused_by(to))
         {
             return Some(RouteRefusal::ClientProtocolRefused { protocol });
         }

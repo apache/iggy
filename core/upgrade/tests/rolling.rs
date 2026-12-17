@@ -94,8 +94,13 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
         let assessment = assessment(&surveyed, &target);
         let plan = rolling_plan(&surveyed, target.clone(), Some(order.clone())).expect("plan");
         let (journal, _) = ControlJournal::<RollingPlan>::open(&journal).expect("journal");
-        let mut controller =
-            RollingController::new(journal, cluster.control, cluster.executor, policy());
+        let mut controller = RollingController::new(
+            journal,
+            cluster.control,
+            cluster.executor,
+            policy(),
+            Supervision::ExclusiveLocal,
+        );
         let _: PlanGeneration = controller.accept(plan, &assessment).expect("accept");
 
         let progress = controller.drive(false).await;
@@ -165,8 +170,13 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
     let plan = rolling_plan(&before, target, None).expect("plan");
     let (journal, _) =
         ControlJournal::<RollingPlan>::open(&cluster.root.path().join("journal")).expect("journal");
-    let mut controller =
-        RollingController::new(journal, cluster.control, cluster.executor, policy());
+    let mut controller = RollingController::new(
+        journal,
+        cluster.control,
+        cluster.executor,
+        policy(),
+        Supervision::ExclusiveLocal,
+    );
 
     let refused = controller.accept(plan, &assessment);
 

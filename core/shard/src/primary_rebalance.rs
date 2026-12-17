@@ -119,6 +119,7 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 #[derive(Debug, Default)]
 pub struct PartitionStatusOutbox {
     entries: RefCell<BTreeMap<u64, OutboxEntry>>,
+    probe_view: Cell<Option<(u32, u64, Instant)>>,
     /// Namespaces whose incarnation, epoch, view or in-sync nodes changed
     /// since a reply last carried them, oldest first, each once.
     changes: RefCell<VecDeque<u64>>,
@@ -142,6 +143,16 @@ pub struct OutboxUnsent {
 }
 
 impl PartitionStatusOutbox {
+    fn observe_probe_view(&self, view: u32, installed_at: u64, now: Instant) {
+        if self
+            .probe_view
+            .get()
+            .is_none_or(|(previous, installed, _)| (previous, installed) != (view, installed_at))
+        {
+            self.probe_view.set(Some((view, installed_at, now)));
+        }
+    }
+
     #[cfg(test)]
     pub fn record(&self, statuses: &[PartitionStatusEntry]) {
         self.record_at(statuses, Instant::now());
@@ -199,7 +210,12 @@ impl PartitionStatusOutbox {
     ) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
         let confirmed = |entry: &OutboxEntry| {
             let mut status = entry.status;
-            if now.saturating_duration_since(entry.confirmed_at) >= PROBE_TIMEOUT {
+            if now.saturating_duration_since(entry.confirmed_at) >= PROBE_TIMEOUT
+                || self
+                    .probe_view
+                    .get()
+                    .is_some_and(|(_, _, since)| entry.confirmed_at <= since)
+            {
                 status.in_sync_nodes = 0;
             }
             status
@@ -1157,7 +1173,11 @@ where
         };
         if self.id == 0 {
             self.sync_probe_configuration(consensus);
-            self.retain_partition_directories(self.bus.monotonic_now());
+            self.retain_partition_directories(
+                self.bus.monotonic_now(),
+                consensus.is_primary()
+                    && self.primary_rebalance.borrow().view == Some(consensus.view()),
+            );
         }
         if self.id != 0
             || !metadata.applied_frontier().storage_verified()
@@ -1841,7 +1861,7 @@ where
 
     /// Once per probe interval, check one chunk of the directory for deleted
     /// partitions. The cross shard directory lock is held for one chunk only.
-    fn retain_partition_directories(&self, now: Instant) {
+    fn retain_partition_directories(&self, now: Instant, primary: bool) {
         if self
             .partition_directory_retained_at
             .get()
@@ -1850,15 +1870,31 @@ where
             return;
         }
         self.partition_directory_retained_at.set(Some(now));
-        let next = self
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .retain_partition_directory(
-                self.partition_directory_retain_cursor.get(),
-                DIRECTORY_RETAIN_CHUNK,
-            );
+        let streams = self.plane.metadata().mux_stm.streams();
+        if primary {
+            let outbox = &self.partition_status_outbox;
+            let (batch, _) = outbox.next_batch_at(DIRECTORY_RETAIN_CHUNK, now);
+            let mut entries = outbox.entries.borrow_mut();
+            let () = streams.read(|inner| {
+                for status in batch {
+                    if entries
+                        .get(&status.namespace)
+                        .is_some_and(|entry| !entry.changed)
+                        && inner
+                            .committed_partition(IggyNamespace::from_raw(status.namespace))
+                            .is_none_or(|partition| {
+                                partition.created_revision != status.created_revision
+                            })
+                    {
+                        let _removed = entries.remove(&status.namespace);
+                    }
+                }
+            });
+        }
+        let next = streams.retain_partition_directory(
+            self.partition_directory_retain_cursor.get(),
+            DIRECTORY_RETAIN_CHUNK,
+        );
         self.partition_directory_retain_cursor.set(next);
     }
 
@@ -1989,6 +2025,11 @@ where
                     .tiered_storage_ready(),
         );
         if header.kind == PrimaryRebalanceKind::MetadataProbe {
+            self.partition_status_outbox.observe_probe_view(
+                header.view,
+                consensus.installed_at(),
+                now,
+            );
             let (statuses, unsent) = self.next_reported_statuses();
             if !self.send_rebalance(header.replica, reply, &statuses).await {
                 self.partition_status_outbox

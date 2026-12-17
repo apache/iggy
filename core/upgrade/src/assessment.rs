@@ -21,9 +21,9 @@ use crate::ids::{
 use crate::matrix::{DeploymentProfile, Route, RouteSearch, StepMode, SupportMatrix};
 use crate::release::ReleaseKey;
 use iggy_binary_protocol::namespace::METADATA_GROUP;
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io::{BufWriter, Write};
 
 /// The role a slot holds in the metadata group.
@@ -79,13 +79,23 @@ pub struct SlotObservation {
     pub health: SlotHealth,
 }
 
+/// The incarnation and configuration of one replicated group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRevision {
+    /// Metadata creation revision, zero only for the metadata group.
+    pub created_revision: u64,
+    /// Epoch of the voter configuration.
+    pub configuration_epoch: u64,
+}
+
 /// One replicated group with its voters and the copies fresh evidence shows eligible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupEvidence {
     /// The group, the metadata group included.
     pub namespace: GroupNamespace,
-    /// Metadata creation revision of this copy, or zero for the metadata group.
-    pub created_revision: u64,
+    /// The revision this report describes.
+    #[serde(flatten)]
+    pub revision: GroupRevision,
     /// The voters of the committed configuration.
     pub voters: BTreeSet<NodeSlot>,
     /// Voters whose copy is loaded, trusted and in sync this round.
@@ -129,8 +139,8 @@ pub struct DeploymentObservation {
     pub lifetime: ClusterLifetime,
     /// Every slot, voters and learners.
     pub slots: Vec<SlotObservation>,
-    /// The creation revision of every committed group, independent of the sampled reports.
-    pub committed_groups: BTreeMap<GroupNamespace, u64>,
+    /// The revision of every committed group, independent of the sampled reports.
+    pub committed_groups: BTreeMap<GroupNamespace, GroupRevision>,
     /// Evidence for every committed group, including metadata. Omitting a group blocks execution.
     pub groups: Vec<GroupEvidence>,
     /// Membership, placement or activation work still running.
@@ -323,7 +333,7 @@ impl Assessment {
             |source| format!("Source: {source}."),
         )];
         for route in &self.routes.feasible {
-            lines.push(format!("Feasible: {}.", RouteText(route)));
+            lines.push(format!("Feasible: {route}."));
         }
         for refused in &self.routes.refused {
             let steps = refused
@@ -340,7 +350,7 @@ impl Assessment {
         }
         lines.push(self.selected.as_ref().map_or_else(
             || "Selected: none.".to_owned(),
-            |route| format!("Selected: {}.", RouteText(route)),
+            |route| format!("Selected: {route}."),
         ));
         for blocker in &self.blockers {
             lines.push(format!(
@@ -382,11 +392,16 @@ pub fn assess(
 ) -> Result<Assessment, AssessmentError> {
     let digest = input_digest(matrix, request, observation, control)?;
     let mut blockers = Vec::new();
-    let mut releases = BTreeSet::new();
+    let mut releases = observation
+        .slots
+        .iter()
+        .filter_map(|slot| slot.release.as_ref());
+    let source = releases.next();
     for slot in &observation.slots {
-        if let Some(release) = slot.release.as_ref() {
-            let _: bool = releases.insert(release);
-        } else if slot.health == SlotHealth::Unreachable {
+        if slot.release.is_some() {
+            continue;
+        }
+        if slot.health == SlotHealth::Unreachable {
             blockers.push(Blocker {
                 kind: BlockerKind::UnhealthySlot,
                 owner: BlockerOwner::Operator,
@@ -402,7 +417,14 @@ pub fn assess(
             });
         }
     }
-    if releases.len() > 1 || observation.slots.is_empty() {
+    if observation.slots.is_empty() {
+        blockers.push(Blocker {
+            kind: BlockerKind::IncompleteObservation,
+            owner: BlockerOwner::Operator,
+            subject: "deployment".to_owned(),
+            next_action: NextAction::ObserveAgain,
+        });
+    } else if releases.any(|release| Some(release) != source) {
         blockers.push(Blocker {
             kind: BlockerKind::MixedSource,
             owner: BlockerOwner::Operator,
@@ -410,14 +432,9 @@ pub fn assess(
             next_action: NextAction::UnifySource,
         });
     }
-    let source = releases
-        .first()
-        .filter(|_| blockers.is_empty())
-        .copied()
-        .cloned();
-    let Some(source_key) = source.as_ref() else {
+    let Some(source_key) = source.filter(|_| blockers.is_empty()) else {
         return Ok(Assessment {
-            source,
+            source: None,
             routes: RouteSearch {
                 feasible: Vec::new(),
                 refused: Vec::new(),
@@ -453,7 +470,7 @@ pub fn assess(
         }
     };
     Ok(Assessment {
-        source,
+        source: Some(source_key.clone()),
         routes,
         selected,
         blockers,
@@ -516,6 +533,9 @@ fn evidence_blockers(
         }
     }
     for slot in &observation.slots {
+        if slot.slot.0 >= CLUSTER_NODE_SLOTS {
+            blockers.push(incomplete(slot.slot.to_string()));
+        }
         if slot.disk.0 == 0 {
             blockers.push(incomplete(format!("disk for {}", slot.slot)));
         }
@@ -533,7 +553,9 @@ fn evidence_blockers(
         }
     }
     for group in &observation.groups {
-        if observation.committed_groups.get(&group.namespace) != Some(&group.created_revision) {
+        if (group.namespace == metadata) != (group.revision.created_revision == 0)
+            || observation.committed_groups.get(&group.namespace) != Some(&group.revision)
+        {
             blockers.push(incomplete(group.namespace.to_string()));
         }
         if group.voters.is_empty() || (group.namespace == metadata && group.voters != voters) {
@@ -541,7 +563,7 @@ fn evidence_blockers(
         }
         for slot in group
             .voters
-            .difference(&known)
+            .difference(&voters)
             .chain(group.eligible.difference(&group.voters))
         {
             blockers.push(incomplete(format!("{} on {slot}", group.namespace)));
@@ -754,8 +776,9 @@ struct DigestInputs<'inputs> {
     matrix: &'inputs SupportMatrix,
     lifetime: ClusterLifetime,
     slots: Vec<DigestSlot<'inputs>>,
-    committed_groups: &'inputs BTreeMap<GroupNamespace, u64>,
-    groups: Vec<(GroupNamespace, u64, &'inputs BTreeSet<NodeSlot>)>,
+    committed_groups: &'inputs BTreeMap<GroupNamespace, GroupRevision>,
+    groups: Vec<(GroupNamespace, GroupRevision, &'inputs BTreeSet<NodeSlot>)>,
+    volumes: BTreeMap<&'inputs str, &'inputs BTreeSet<NodeSlot>>,
     recovery_point: Option<&'inputs RecoveryPoint>,
     control: &'inputs ControlProof,
 }
@@ -794,10 +817,10 @@ fn input_digest(
         })
         .collect();
     slots.sort_by_key(|slot| slot.slot);
-    let mut groups: Vec<(GroupNamespace, u64, &BTreeSet<NodeSlot>)> = observation
+    let mut groups: Vec<(GroupNamespace, GroupRevision, &BTreeSet<NodeSlot>)> = observation
         .groups
         .iter()
-        .map(|group| (group.namespace, group.created_revision, &group.voters))
+        .map(|group| (group.namespace, group.revision, &group.voters))
         .collect();
     groups.sort_by_key(|(namespace, ..)| *namespace);
     if let Some(pair) = slots.windows(2).find(|pair| pair[0].slot == pair[1].slot) {
@@ -806,9 +829,12 @@ fn input_digest(
     if let Some(pair) = groups.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(AssessmentError::DuplicateGroup(pair[0].0));
     }
-    let mut volumes = BTreeSet::new();
+    let mut volumes = BTreeMap::new();
     for volume in &observation.volumes {
-        if !volumes.insert(&volume.volume) {
+        if volumes
+            .insert(volume.volume.as_str(), &volume.slots)
+            .is_some()
+        {
             return Err(AssessmentError::DuplicateVolume(volume.volume.clone()));
         }
     }
@@ -819,6 +845,7 @@ fn input_digest(
         slots,
         committed_groups: &observation.committed_groups,
         groups,
+        volumes,
         recovery_point: observation.recovery_point.as_ref(),
         control,
     };
@@ -829,28 +856,6 @@ fn input_digest(
     writer.flush().map_err(serde_json::Error::io)?;
     drop(writer);
     Ok(Digest(*hasher.finalize().as_bytes()))
-}
-
-struct RouteText<'route>(&'route Route);
-
-impl fmt::Display for RouteText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, step) in self.0.steps.iter().enumerate() {
-            if index > 0 {
-                write!(formatter, ", then ")?;
-            }
-            write!(
-                formatter,
-                "{} to {} by {} ({}, rollback {})",
-                step.from,
-                step.to,
-                step.mode,
-                step.conditions.interruption,
-                step.conditions.rollback
-            )?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

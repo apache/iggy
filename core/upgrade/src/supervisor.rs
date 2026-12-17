@@ -99,6 +99,61 @@ pub struct SlotLaunch {
     pub log_file: PathBuf,
 }
 
+impl SlotLaunch {
+    pub(crate) fn configuration_file(&self) -> Result<Option<PathBuf>, SupervisorError> {
+        if let Some(path) = &self.configuration {
+            return Ok(Some(path.clone()));
+        }
+        self.discover("core/server/config.toml")
+    }
+
+    pub(crate) fn file_environment(&self) -> Result<BTreeMap<String, String>, SupervisorError> {
+        let path = if let Some(file) = self.environment.get("IGGY_ENV_PATH") {
+            self.working_directory.join(file)
+        } else if let Some(path) = self.discover(".env")? {
+            path
+        } else {
+            return Ok(BTreeMap::new());
+        };
+        let contents = fs::read(&path).map_err(io_at(&path))?;
+        // dotenvy expands substitutions using the controller's environment.
+        if contents.contains(&b'$') {
+            return Err(io_at(&path)(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "resolve environment substitutions before upgrading",
+            )));
+        }
+        let mut values = BTreeMap::new();
+        for entry in dotenvy::from_read_iter(contents.as_slice()) {
+            let (name, value) = entry.map_err(|_| {
+                io_at(&path)(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid environment file",
+                ))
+            })?;
+            if !self.environment.contains_key(&name) {
+                if name == "IGGY_CONFIG_PATH" {
+                    return Err(io_at(&path)(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "declare the configuration path in the deployment",
+                    )));
+                }
+                let _first = values.entry(name).or_insert(value);
+            }
+        }
+        Ok(values)
+    }
+
+    fn discover(&self, name: &str) -> Result<Option<PathBuf>, SupervisorError> {
+        let directory =
+            fs::canonicalize(&self.working_directory).map_err(io_at(&self.working_directory))?;
+        Ok(directory
+            .ancestors()
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file()))
+    }
+}
+
 /// An executable as its bytes and its own report identify it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutableIdentity {
@@ -348,6 +403,13 @@ pub trait SlotExecutor: Send + Sync {
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError>;
     /// Every process that uses the data directory of `slot`, identified.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
+    /// Check the selected executable and launch inputs before stopping a slot.
+    async fn verify_launch(
+        &self,
+        slot: NodeSlot,
+        selected: &SelectedExecutable,
+        configuration: Digest,
+    ) -> Result<(), ExecutorError>;
     /// Start `slot` on its own disk with `selected`, after proving its bytes
     /// and its reported identity are still the ones the plan selected.
     async fn start(
@@ -480,13 +542,15 @@ impl Supervisor {
 
     fn launch_digest(launch: &SlotLaunch) -> Result<Digest, SupervisorError> {
         let file = launch
-            .configuration
+            .configuration_file()?
             .as_deref()
             .map(digest_file)
             .transpose()?;
+        let from_file = launch.file_environment()?;
         let environment = launch
             .environment
             .iter()
+            .chain(&from_file)
             .filter(|(key, _)| {
                 !key.ends_with("_KEY")
                     && !key.ends_with("_KEYS")
@@ -494,12 +558,12 @@ impl Supervisor {
                         .iter()
                         .any(|needle| key.contains(needle))
             })
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let inputs = LaunchDigestInputs {
             configuration: file,
             arguments: &launch.arguments,
-            environment: &environment,
+            environment,
             working_directory: &launch.working_directory,
         };
         serde_json::to_vec(&inputs)
@@ -604,6 +668,9 @@ impl Supervisor {
             .stdout(log)
             .stderr(log_copy)
             .process_group(0);
+        if !launch.environment.contains_key("IGGY_PATH") {
+            let _command = command.env("IGGY_PATH", &launch.data_directory);
+        }
         if owner.uid() != geteuid().as_raw() || owner.gid() != getegid().as_raw() {
             let _: &mut Command = command.uid(owner.uid()).gid(owner.gid());
         }
@@ -848,10 +915,7 @@ impl Supervisor {
         path: &Path,
         timeout: Duration,
     ) -> Result<ExecutableIdentity, SupervisorError> {
-        let target = path.to_path_buf();
-        tokio::task::spawn_blocking(move || Self::report_identity(&target, None, timeout))
-            .await
-            .map_err(|error| io_at(path)(io::Error::other(error)))?
+        checked_executable(path, None, timeout).await
     }
 
     fn report_identity(
@@ -1074,6 +1138,27 @@ impl SlotExecutor for LocalExecutor {
             .map_err(ExecutorError::from)
     }
 
+    async fn verify_launch(
+        &self,
+        slot: NodeSlot,
+        selected: &SelectedExecutable,
+        configuration: Digest,
+    ) -> Result<(), ExecutorError> {
+        let launch = self.supervisor.launch(slot)?.clone();
+        let executable = selected.path.clone();
+        let expected = selected.digest;
+        tokio::task::spawn_blocking(move || {
+            check_digest(&executable, expected)?;
+            if Supervisor::launch_digest(&launch)? != configuration {
+                return Err(SupervisorError::ConfigurationChanged(slot));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+        .map_err(ExecutorError::from)
+    }
+
     async fn start(
         &mut self,
         slot: NodeSlot,
@@ -1140,8 +1225,8 @@ impl SlotExecutor for LocalExecutor {
             .into());
         }
         let reported = match checked_executable(
-            proc_path(process.pid, "exe"),
-            process.executable,
+            &proc_path(process.pid, "exe"),
+            Some(process.executable),
             self.call_timeout,
         )
         .await
@@ -1155,16 +1240,14 @@ impl SlotExecutor for LocalExecutor {
 }
 
 async fn checked_executable(
-    path: PathBuf,
-    expected: Digest,
+    path: &Path,
+    expected: Option<Digest>,
     timeout: Duration,
 ) -> Result<ExecutableIdentity, SupervisorError> {
-    let executable = path.clone();
-    tokio::task::spawn_blocking(move || {
-        Supervisor::report_identity(&executable, Some(expected), timeout)
-    })
-    .await
-    .map_err(|error| io_at(&path)(io::Error::other(error)))?
+    let executable = path.to_owned();
+    tokio::task::spawn_blocking(move || Supervisor::report_identity(&executable, expected, timeout))
+        .await
+        .map_err(|error| io_at(path)(io::Error::other(error)))?
 }
 
 fn check_digest(executable: &Path, expected: Digest) -> Result<(), SupervisorError> {
@@ -1395,7 +1478,9 @@ fn observed_configuration(
         .iter()
         .filter(|entry| entry.starts_with(b"IGGY_"))
         .count();
-    if actual != declared
+    let pinned = !launch.environment.contains_key("IGGY_PATH")
+        && vars.contains(&format!("IGGY_PATH={}", launch.data_directory.display()).as_bytes());
+    if actual != declared + usize::from(pinned)
         || !launch
             .environment
             .iter()
@@ -1465,7 +1550,7 @@ impl From<SupervisorError> for ExecutorError {
 struct LaunchDigestInputs<'launch> {
     configuration: Option<Digest>,
     arguments: &'launch [String],
-    environment: &'launch BTreeMap<String, String>,
+    environment: BTreeMap<&'launch str, &'launch str>,
     working_directory: &'launch Path,
 }
 

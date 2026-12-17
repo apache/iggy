@@ -24,7 +24,7 @@ use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::Duration;
 
 use iggy::prelude::*;
@@ -39,7 +39,7 @@ use self::ledger::{
     StoredOffset, TargetIncarnation,
 };
 use super::common_move::create_topic;
-use super::partition_move_storage::extra_static_voter;
+use super::partition_move_storage::assert_storage_preflight;
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use super::storage_verification_gate::copy_directory;
 
@@ -58,11 +58,6 @@ const DEADLINE: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const CHECKPOINT_MARKER: &str = "forced checkpoint completed";
 const AUTH_SECRET: &str = "release-chain-test-secret-0123456789abcdef";
-/// Every build in the chain checks the superblock replica count before the formed roster.
-const ROSTER_REFUSAL: [&str; 2] = [
-    "superblock replica_count in ",
-    " is 3 but this replica is configured with 4",
-];
 const RESTORED_BRANCH: u32 = 1;
 
 /// A build the history crosses.
@@ -531,31 +526,7 @@ impl History {
         target.select(&mut self.harness);
         for (slot, node) in self.harness.all_servers().iter().enumerate() {
             let before = file_digests(&node.data_path());
-            let refused = target
-                .build
-                .storage_preflight(node, slot, &extra_static_voter());
-            assert!(
-                !refused.status.success()
-                    && ROSTER_REFUSAL
-                        .iter()
-                        .all(|fragment| stderr(&refused).contains(fragment)),
-                "slot {slot} must refuse a roster that only the {} configuration lists: {}",
-                target.release,
-                stderr(&refused)
-            );
-            let passed = target.build.storage_preflight(node, slot, &HashMap::new());
-            assert!(
-                passed.status.success(),
-                "slot {slot} preflight on {}: {}",
-                target.release,
-                stderr(&passed)
-            );
-            assert!(
-                String::from_utf8_lossy(&passed.stdout)
-                    .contains(&format!("Replica {slot}, storage marker")),
-                "slot {slot} preflight report: {}",
-                String::from_utf8_lossy(&passed.stdout)
-            );
+            assert_storage_preflight(&target.build, node, slot);
             assert_eq!(
                 file_digests(&node.data_path()),
                 before,
@@ -571,9 +542,9 @@ impl History {
 
     /// Check every record, header, offset and stored position from each entry node.
     async fn verify(&mut self, build: &ChainBuild) {
-        let origin = self.settle(self.origin).await;
-        let chain = self.settle(self.chain).await;
         let clients = self.clients().await;
+        let origin = self.settle(self.origin, &clients).await;
+        let chain = self.settle(self.chain, &clients).await;
         let mut streams = 0;
         for (node, client) in clients.iter().enumerate() {
             for (partition, stream_name, topic_name) in [
@@ -601,8 +572,11 @@ impl History {
 
     /// Read `partition` from every entry node until all agree with the
     /// ledger, then settle the unknown effects they agree on.
-    async fn settle(&mut self, partition: PartitionKey) -> Vec<Observation> {
-        let clients = self.clients().await;
+    async fn settle(
+        &mut self,
+        partition: PartitionKey,
+        clients: &[IggyClient],
+    ) -> Vec<Observation> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             let mut observations = Vec::with_capacity(VOTERS);
@@ -1011,7 +985,9 @@ async fn given_one_history_when_restarting_through_each_adjacent_revision_should
         history.reopen(target).await;
         history.write_epoch(target, false).await;
     }
-    history.stop(&builds[builds.len() - 1], None).await;
+    let candidate = builds.last().expect("the chain includes the candidate");
+    history.verify(candidate).await;
+    history.stop(candidate, None).await;
     let backup = backup.expect("the stopped revision 15 disks were backed up");
     history.restore(&backup, &builds[1]).await;
 }
@@ -1196,8 +1172,10 @@ fn file_digests(root: &Path) -> BTreeMap<String, blake3::Hash> {
                     .expect("a path under the root")
                     .display()
                     .to_string();
-                let digest = blake3::hash(&fs::read(&path).expect("read a disk file"));
-                let _: Option<blake3::Hash> = digests.insert(relative, digest);
+                let file = fs::File::open(&path).expect("open a disk file");
+                let mut hasher = blake3::Hasher::new();
+                let _: &mut blake3::Hasher = hasher.update_reader(file).expect("read a disk file");
+                let _: Option<blake3::Hash> = digests.insert(relative, hasher.finalize());
             }
         }
     }
@@ -1252,8 +1230,4 @@ fn slot_directory(node: &ServerHandle) -> PathBuf {
 
 fn tail_name(boot: u32) -> String {
     format!("chain-tail-boot-{boot}")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }

@@ -12083,6 +12083,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "clap",
+ "dotenvy",
  "iggy",
  "iggy_binary_protocol",
  "iggy_common",
