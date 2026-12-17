@@ -116,7 +116,12 @@ fn given_an_installed_step_when_sending_it_again_should_change_nothing() {
         UserStatus::Active,
         None,
     )];
-    let reply = import(&users, &resent);
+    let refused = import(&users, &resent);
+    assert_eq!(
+        refused.code,
+        ApplyReply::err(ManageClusterResult::RequestMismatch).code
+    );
+    let reply = import(&users, &step);
 
     assert_eq!(reply.code, 0);
     assert_eq!(reply.changes, Vec::new());

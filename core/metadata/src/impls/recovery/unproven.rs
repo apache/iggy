@@ -451,6 +451,7 @@ mod tests {
                         name: WireName::new("prepared").unwrap(),
                         options: WireOptions::empty(),
                     },
+                    deleted_up_to_offsets: vec![0; 1],
                     derived_options: WireOptions::empty(),
                     partitions: vec![CreatedPartitionAssignment {
                         partition_id: 0,

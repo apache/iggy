@@ -54,6 +54,7 @@ use crate::client::SimClient;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::seeds::SimSeeds;
 use crate::stale_prepare_commit_tests::{isolate, polled};
+use crate::storage::StorageOperation;
 use crate::workload::TransientRejection;
 use crate::{Simulator, setup_reply_is_transient};
 
@@ -386,6 +387,90 @@ fn given_a_lagging_voter_when_the_caught_up_check_is_skipped_should_stall_the_su
 }
 
 #[test]
+fn given_a_checkpoint_covering_every_receipt_when_counting_copies_should_require_wal_evidence() {
+    let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
+    let namespace = cluster.namespaces[0];
+    cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
+    let mut disk = cluster.reopen_disk(0, namespace, 0);
+    let receipts = &cluster.ledger.sends[&namespace];
+    assert!(covers_receipts(&disk, receipts, 0));
+    disk.checkpoint = receipts.last().unwrap().op;
+    assert!(!covers_receipts(&disk, receipts, 0));
+}
+
+#[test]
+fn given_paused_backup_syncs_when_acknowledging_a_persisted_send_should_survive_immediate_power_loss()
+ {
+    let mut cluster = Cluster::checkpointing(COORDINATED_SEED, Patience::Settle);
+    let namespace = cluster.namespaces[0];
+    cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
+    let primary = live_partition_primary(&cluster.sim, namespace).expect("partition primary");
+    let backups = [(primary + 1) % NODES, (primary + 2) % NODES];
+    let disks = backups.map(|node| {
+        cluster.sim.replicas[usize::from(node)]
+            .partition_storage
+            .clone()
+    });
+    for disk in &disks {
+        disk.clear_trace();
+        disk.pause_file_syncs();
+    }
+    let payload = "send-at-barrier";
+    cluster.sim.discover_partition_contexts(&cluster.client);
+    let request = cluster
+        .client
+        .send_messages(namespace, &[Bytes::from_static(payload.as_bytes())]);
+    let request_id = request.header().request;
+    cluster
+        .sim
+        .submit_request(CLIENT, primary, request.into_generic());
+    let matching = |reply: &Message<ReplyHeader>| {
+        reply.header().client == CLIENT && reply.header().request == request_id
+    };
+    for _ in 0..REPLY_STEPS {
+        assert!(
+            !cluster.sim.step().iter().any(matching),
+            "reply before a backup synchronized"
+        );
+    }
+    for disk in &disks {
+        let trace = disk.trace();
+        assert!(
+            trace.contains(&StorageOperation::Write),
+            "no backup write: {trace:?}"
+        );
+        assert!(!trace.contains(&StorageOperation::FileSync));
+    }
+    disks[0].resume();
+    let reply = (0..REPLY_STEPS)
+        .find_map(|_| cluster.sim.step().into_iter().find(matching))
+        .expect("one synchronized backup must suffice");
+    for node in 0..NODES {
+        Fault::PowerLoss.stop(&mut cluster.sim, node);
+    }
+    disks[1].resume();
+    let offset = base_offset(&reply).expect("persisted send acknowledged");
+    cluster
+        .ledger
+        .sends
+        .get_mut(&namespace)
+        .unwrap()
+        .push(Receipt {
+            op: reply.header().op,
+            payload: payload.to_owned(),
+            offset,
+        });
+    assert_eq!(cluster.persisted_copies(namespace), COPIES / 2 + 1);
+    for node in 0..NODES {
+        Fault::restart(&mut cluster.sim, node);
+    }
+    cluster
+        .check_every_node()
+        .unwrap_or_else(|violation| cluster.fail(&violation));
+    assert_no_persisted_shortfalls(&cluster);
+}
+
+#[test]
 fn given_older_disks_when_counting_persisted_copies_should_ignore_the_retained_log() {
     let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
     let namespace = cluster.namespaces[0];
@@ -677,6 +762,44 @@ fn assert_coordinated(cluster: &Cluster, fault: Fault) {
             counts.unsynced_sends_lost, 0,
             "nothing acknowledged may be lost: {describe}"
         ),
+    }
+}
+
+fn covers_receipts(disk: &evidence::Disk, receipts: &[Receipt], floor: u64) -> bool {
+    let mut expected = receipts
+        .iter()
+        .filter(|receipt| receipt.op > disk.checkpoint)
+        .peekable();
+    // In-memory checkpoints contain no materialized messages to compare.
+    if expected.peek().is_none() {
+        return false;
+    }
+    for prepare in disk.prepares.iter().filter(|entry| {
+        entry.header().op > disk.checkpoint && entry.header().operation == Operation::SendMessages
+    }) {
+        let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
+        for message in &batch {
+            let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
+            if offset >= floor
+                && let Some(receipt) = expected.next()
+                && (receipt.op != prepare.header().op
+                    || message.payload != receipt.payload.as_bytes()
+                    || offset != receipt.offset)
+            {
+                return false;
+            }
+        }
+    }
+    expected.next().is_none()
+}
+
+fn assert_no_persisted_shortfalls(cluster: &Cluster) {
+    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
+        assert_eq!(
+            replica.persisted_wal_shortfalls.get(),
+            0,
+            "node {node} reopened a persisted partition below the retained applied op"
+        );
     }
 }
 
@@ -1093,6 +1216,9 @@ impl Cluster {
         cluster
             .await_caught_up(&[], SETTLE_STEPS)
             .unwrap_or_else(|violation| cluster.fail(&violation));
+        if fault != Fault::ProcessTermination {
+            assert_no_persisted_shortfalls(&cluster);
+        }
         cluster
     }
 
@@ -1117,26 +1243,7 @@ impl Cluster {
             .unwrap_or_default();
         for node in 0..NODES {
             let disk = self.reopen_disk(node, namespace, 0);
-            let mut expected = receipts
-                .iter()
-                .filter(|receipt| receipt.op > disk.checkpoint);
-            let mut matched = true;
-            for prepare in disk.prepares.iter().filter(|entry| {
-                entry.header().op > disk.checkpoint
-                    && entry.header().operation == Operation::SendMessages
-            }) {
-                let batch = decode_prepare_slice(prepare.as_slice()).expect("valid durable batch");
-                for message in &batch {
-                    let offset = batch.header.base_offset + u64::from(message.header.offset_delta);
-                    if offset >= floor
-                        && let Some(receipt) = expected.next()
-                    {
-                        matched &= message.payload == receipt.payload.as_bytes()
-                            && offset == receipt.offset;
-                    }
-                }
-            }
-            if matched && expected.next().is_none() {
+            if covers_receipts(&disk, receipts, floor) {
                 covered += 1;
             }
         }

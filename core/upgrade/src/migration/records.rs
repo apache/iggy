@@ -27,6 +27,7 @@
 
 use crate::ids::{ClusterLifetime, Digest, MessageOffset, PlanGeneration};
 use crate::migration::canonical::{Decoder, Encoder};
+use crate::migration::roots::message_hasher;
 use bytes::Bytes;
 pub use iggy::prelude::MigrationId;
 use iggy::prelude::{MigrationDigest, MigrationOpening};
@@ -309,6 +310,8 @@ pub struct PartitionDescriptor {
     pub key: PartitionKey,
     /// Its retained messages.
     pub retained: RetainedRange,
+    /// Inclusive source deletion watermark, or zero without a committed deletion.
+    pub deleted_up_to_offset: u64,
 }
 
 /// The counts the manifest states.
@@ -639,6 +642,12 @@ pub enum RecordError {
     /// Descriptors that do not cover the catalog in order.
     #[error("the descriptors do not cover the catalog partitions in order")]
     DescriptorCoverage,
+    /// An imported range that overlaps the source's committed deletions.
+    #[error("the retained range of {key} includes deleted offsets")]
+    DeletedPrefix {
+        /// The partition.
+        key: PartitionKey,
+    },
     /// Totals that do not match the entries.
     #[error("the {record} totals do not match its entries")]
     TotalsMismatch {
@@ -1140,12 +1149,16 @@ impl Manifest {
         let mut decoder = unframe(bytes, RecordKind::Manifest)?;
         let identity = decode_identity(&mut decoder)?;
         let catalog = Catalog::decode(&mut decoder)?;
-        let count = decoder.count("descriptors", 12 + 1, MAX_CATALOG_PARTITIONS)?;
+        let count = decoder.count("descriptors", 12 + 1 + 8, MAX_CATALOG_PARTITIONS)?;
         let mut partitions = Vec::with_capacity(count);
         for _ in 0..count {
             let key = decode_key(&mut decoder)?;
             let retained = decode_retained(&mut decoder)?;
-            partitions.push(PartitionDescriptor { key, retained });
+            partitions.push(PartitionDescriptor {
+                key,
+                retained,
+                deleted_up_to_offset: decoder.u64()?,
+            });
         }
         let totals = ManifestTotals {
             streams: decoder.u64()?,
@@ -1179,6 +1192,13 @@ impl Manifest {
         let mut expected = self.catalog.totals();
         for descriptor in &self.partitions {
             let _: MessageOffset = descriptor.retained.next_offset()?;
+            if descriptor.deleted_up_to_offset != 0
+                && descriptor.deleted_up_to_offset >= descriptor.retained.chain_start()?.0
+            {
+                return Err(RecordError::DeletedPrefix {
+                    key: descriptor.key,
+                });
+            }
             expected.messages = expected
                 .messages
                 .saturating_add(descriptor.retained.messages());
@@ -1193,6 +1213,7 @@ impl Manifest {
         for descriptor in &self.partitions {
             encode_key(encoder, descriptor.key);
             encode_retained(encoder, descriptor.retained);
+            encoder.u64(descriptor.deleted_up_to_offset);
         }
         let totals = &self.totals;
         for count in [
@@ -1236,6 +1257,18 @@ impl MessageChunk {
         previous: Digest,
         messages: Vec<ChunkMessage>,
     ) -> Result<Self, RecordError> {
+        Self::new_with_root(manifest, key, ordinal, previous, messages, None)
+            .map(|(chunk, _)| chunk)
+    }
+
+    pub(super) fn new_with_root(
+        manifest: Digest,
+        key: PartitionKey,
+        ordinal: u64,
+        previous: Digest,
+        messages: Vec<ChunkMessage>,
+        root: Option<Digest>,
+    ) -> Result<(Self, Option<Digest>), RecordError> {
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
             return Err(RecordError::Empty { field: "chunk" });
         };
@@ -1250,8 +1283,9 @@ impl MessageChunk {
             messages,
         };
         chunk.validate_layout()?;
-        chunk.content = content_digest(&chunk.messages);
-        Ok(chunk)
+        let (content, extended) = chunk_digests(&chunk.messages, root);
+        chunk.content = content;
+        Ok((chunk, extended))
     }
 
     /// The digest the next chunk of the partition chains to.
@@ -1476,20 +1510,24 @@ impl OffsetsRecord {
 }
 
 impl FinalManifest {
-    /// Digest of the exclusive partition ends signed by the supervisor.
+    /// Digest of the sealed partition ranges signed by the supervisor.
     ///
     /// # Errors
     /// Returns [`RecordError::OffsetOverflow`] for an unrepresentable end or
     /// [`RecordError::UnknownPartition`] for a key outside the wire namespace.
     pub fn fence_root(&self) -> Result<MigrationDigest, RecordError> {
-        let mut ends = Vec::with_capacity(self.partitions.len());
+        let mut ranges = Vec::with_capacity(self.partitions.len());
         for entry in &self.partitions {
             let key = entry.key;
             let namespace = partition_namespace(key.stream.0, key.topic.0, key.partition.0)
                 .ok_or(RecordError::UnknownPartition { key })?;
-            ends.push((namespace, entry.retained.next_offset()?.0));
+            ranges.push((
+                namespace,
+                entry.retained.chain_start()?.0,
+                entry.retained.next_offset()?.0,
+            ));
         }
-        Ok(MigrationOpening::fence_root(ends))
+        Ok(MigrationOpening::fence_root(ranges))
     }
 
     /// A final manifest of `partitions` with its digest.
@@ -1937,6 +1975,10 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Digest {
 }
 
 fn content_digest(messages: &[ChunkMessage]) -> Digest {
+    chunk_digests(messages, None).0
+}
+
+fn chunk_digests(messages: &[ChunkMessage], mut root: Option<Digest>) -> (Digest, Option<Digest>) {
     let mut hasher = blake3::Hasher::new();
     let _: &mut blake3::Hasher = hasher
         .update(&(CONTENT_DOMAIN.len() as u64).to_le_bytes())
@@ -1947,22 +1989,35 @@ fn content_digest(messages: &[ChunkMessage]) -> Digest {
                 .to_le_bytes(),
         );
     for message in messages {
-        message.hash_into(&mut hasher);
+        if let Some(previous) = root {
+            let mut prefix = message_hasher(previous);
+            message.hash_into([&mut hasher, &mut prefix]);
+            root = Some(Digest(*prefix.finalize().as_bytes()));
+        } else {
+            message.hash_into([&mut hasher]);
+        }
     }
-    Digest(*hasher.finalize().as_bytes())
+    (Digest(*hasher.finalize().as_bytes()), root)
 }
 
 impl ChunkMessage {
-    pub(super) fn hash_into(&self, hasher: &mut blake3::Hasher) {
-        let _: &mut blake3::Hasher = hasher
-            .update(&self.offset.0.to_le_bytes())
-            .update(&self.id.to_le_bytes())
-            .update(&self.timestamp.to_le_bytes())
-            .update(&self.origin_timestamp.to_le_bytes());
+    pub(super) fn hash_into<const N: usize>(&self, mut hashers: [&mut blake3::Hasher; N]) {
+        // Both digests consume a bounded slice before the next one leaves the cache.
+        const BLOCK_BYTES: usize = 64 * 1024;
+        let mut feed = |bytes: &[u8]| {
+            for hasher in &mut hashers {
+                let _updated = hasher.update(bytes);
+            }
+        };
+        feed(&self.offset.0.to_le_bytes());
+        feed(&self.id.to_le_bytes());
+        feed(&self.timestamp.to_le_bytes());
+        feed(&self.origin_timestamp.to_le_bytes());
         for value in [&self.user_headers, &self.payload] {
-            let _: &mut blake3::Hasher = hasher
-                .update(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_le_bytes())
-                .update(value);
+            feed(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_le_bytes());
+            for block in value.chunks(BLOCK_BYTES) {
+                feed(block);
+            }
         }
     }
 }

@@ -272,7 +272,7 @@ where
             self.next_batch_starts_after_gap(inspected.next_entry, inspected.prefix_len)?
         {
             if self.holds_log_in_memory() {
-                self.start_segment_after_gap(start_offset);
+                self.start_in_memory_segment(start_offset, true);
                 return Ok(MaterializationStep::Progress);
             }
             self.materialization
@@ -348,8 +348,7 @@ where
             return Ok(MaterializationStep::Progress);
         }
         if in_memory {
-            self.start_segment_after_gap(next_offset);
-            self.log.active_segment_mut().starts_after_gap = false;
+            self.start_in_memory_segment(next_offset, false);
             return Ok(MaterializationStep::Progress);
         }
         pending.phase = MaterializationPhase::Rotate {

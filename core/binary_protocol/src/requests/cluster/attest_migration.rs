@@ -17,7 +17,7 @@
 
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u64_le};
-use crate::requests::cluster::manage_cluster::{MIGRATION_DIGEST_SIZE, read_digest};
+use crate::primitives::cluster::{MIGRATION_DIGEST_SIZE, read_digest};
 use bytes::{BufMut, BytesMut};
 use std::borrow::Cow;
 

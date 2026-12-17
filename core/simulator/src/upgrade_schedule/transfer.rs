@@ -22,19 +22,21 @@ use futures::FutureExt;
 use iggy_binary_protocol::primitives::options::WireOptions;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog,
-    WireImportStep, WireImportStream, WireImportTopic, WireMigrationDecision,
+    WireImportStep, WireImportStream, WireImportTopic, WireImportedBatches, WireMigrationDecision,
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 use iggy_binary_protocol::{Command, Operation, WireDecode, WireEncode, WireIdentifier, WireName};
-use iggy_common::{ClusterMigrationDecision, MigrationAttestation};
+use iggy_common::{
+    ClusterMigrationDecision, MigrationAttestation, MigrationDecision as SignedDecision,
+};
 use iggy_common::{Durability, IggyError, MigrationOpening, PollingStrategy, TopicCreateOptions};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
 use metadata::stm::migration::{
     AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MigrationDecision,
-    MigrationOperation,
+    MigrationOperation, MigrationRequest,
 };
 use partitions::migration_import::{
     ImportFenceTarget, ImportedMessage, StoredOffsets, imported_messages,
@@ -45,9 +47,12 @@ use shard::migration_import::{MigrationImportReply, MigrationImportStep};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use upgrade::cluster_control::RequestKey;
-use upgrade::ids::{Digest, MessageOffset, PlanGeneration};
+use upgrade::ids::{Digest, DiskIncarnation, MessageOffset, NodeSlot, PlanGeneration};
 use upgrade::journal::StepNumber;
-use upgrade::migrate::{MigrationEffect, MigrationIntent, MigrationOutcome, MigrationStepState};
+use upgrade::migrate::{
+    AttestationVerifier, AttestationVoter, MigrationEffect, MigrationIntent, MigrationOutcome,
+    MigrationStepState,
+};
 use upgrade::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, MessageChunk, PartitionId, PartitionKey, RecordError,
     StreamId, TopicId, genesis,
@@ -147,11 +152,20 @@ struct Transfer {
     target_progress: ChunkChain,
     proofs: BTreeMap<u8, MigrationAttestationResponse>,
     frozen: FrozenMetadata,
+    capture_request: MigrationRequest,
     keys: [[u8; 32]; 3],
     decision: Option<ClusterMigrationDecision>,
+    verifier: Option<AttestationVerifier>,
     archived_grant: Option<[u8; 32]>,
     opening_request: Option<ManageClusterRequest>,
     trace: Vec<String>,
+}
+
+fn message_step(messages: &[ImportedMessage]) -> MigrationImportStep {
+    MigrationImportStep::Messages {
+        batches: WireImportedBatches::new(KEY.partition.0, messages).expect("verified import"),
+        skip: 0,
+    }
 }
 
 impl Transfer {
@@ -183,6 +197,7 @@ impl Transfer {
         target.import_catalog(import);
         let chain = ChunkChain::resume(MANIFEST, KEY, MessageOffset(0), Vec::new());
         Self {
+            capture_request: source.operation(export).request,
             frozen: source
                 .operation(export)
                 .export()
@@ -191,6 +206,7 @@ impl Transfer {
                 .clone(),
             keys: VOTER_KEYS,
             decision: None,
+            verifier: None,
             source,
             target,
             namespace,
@@ -386,7 +402,7 @@ impl Transfer {
                     return false;
                 }
                 if verdict.expect("valid chunk") == ChunkVerdict::Appended {
-                    let messages = chunk
+                    let messages: Vec<_> = chunk
                         .messages
                         .iter()
                         .map(|message| ImportedMessage {
@@ -398,10 +414,7 @@ impl Transfer {
                             payload: message.payload.clone(),
                         })
                         .collect();
-                    match self
-                        .target
-                        .submit_import(MigrationImportStep::Messages(messages))
-                    {
+                    match self.target.submit_import(message_step(&messages)) {
                         MigrationImportReply::Appended {
                             next_offset,
                             appended,
@@ -432,10 +445,7 @@ impl Transfer {
                 true
             }
             Delivery::Attestation(slot, proof) => {
-                if proof.slot != slot
-                    || !self.valid_proof(&proof)
-                    || self.proofs.contains_key(&proof.slot)
-                {
+                if !self.valid_proof(slot, &proof) || self.proofs.contains_key(&proof.slot) {
                     return false;
                 }
                 self.proofs.insert(proof.slot, proof);
@@ -453,7 +463,7 @@ impl Transfer {
             return false;
         };
         let opening = MigrationOpening {
-            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 2)]),
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 0, 2)]),
             migration_id: MIGRATION.try_into().expect("migration"),
             generation: 1,
             source_cluster: self.target.operation(self.import).peer_cluster.into(),
@@ -504,10 +514,10 @@ impl Transfer {
     }
 
     fn prepare(&mut self) {
-        self.prepare_with_end(2);
+        self.prepare_range(0, 2);
     }
 
-    fn prepare_with_end(&mut self, end: u64) {
+    fn prepare_range(&mut self, start: u64, end: u64) {
         let request = self.target.request_id();
         self.target
             .manage(
@@ -524,11 +534,16 @@ impl Transfer {
             .expect("prepared target");
         let reply = self.target.submit_import(MigrationImportStep::Fence {
             operation_id: self.import,
+            start_offset: start,
             next_offset: end,
         });
         assert!(
             reply == MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
-                || reply == MigrationImportReply::End { next_offset: end },
+                || reply
+                    == MigrationImportReply::End {
+                        start_offset: start,
+                        next_offset: end
+                    },
             "{reply:?}"
         );
         let ready = (0..SETTLE_STEPS).any(|_| {
@@ -542,13 +557,13 @@ impl Transfer {
             "missing fence receipts: {:?}",
             self.target.operation(self.import)
         );
-        self.assert_fences(end);
+        self.assert_fences(start, end);
         self.to_target.push_back(Delivery::Open);
         assert!(!self.deliver_target(false), "no decision");
         self.assert_authority(false, false);
     }
 
-    fn assert_fences(&self, end: u64) {
+    fn assert_fences(&self, start: u64, end: u64) {
         let operation = self.target.operation(self.import);
         let group = operation
             .import()
@@ -558,7 +573,7 @@ impl Transfer {
             .next()
             .expect("frozen group");
         let seal = group.seal.expect("fence identity");
-        assert_eq!(seal.end_offset, end);
+        assert_eq!((seal.start_offset, seal.end_offset), (start, end));
         for node in 0..NODES {
             let disk = self.target.reopen_disk(node, self.namespace, seal.op);
             let shard = self.target.sim.replicas[usize::from(node)].partition_shard(self.namespace);
@@ -572,6 +587,7 @@ impl Transfer {
                 namespace: self.namespace.inner(),
                 incarnation: partition.created_revision(),
                 configuration_epoch: partition.consensus().configuration_epoch(),
+                start_offset: start,
                 next_offset: end,
             };
             assert!(
@@ -586,10 +602,19 @@ impl Transfer {
                     ..expected
                 }
             ));
+            assert!(!disk.matches_fence(
+                seal.op,
+                seal.checksum,
+                ImportFenceTarget {
+                    start_offset: start ^ 1,
+                    ..expected
+                }
+            ));
             assert!(!disk.matches_fence(seal.op + 1, seal.checksum, expected));
             let record = partition.durable_import_fence().expect("live fence");
             assert_eq!(record.target, expected);
             assert_eq!((record.op, record.checksum), (seal.op, seal.checksum));
+            assert_eq!(partition.migration_start_offset(), start);
             assert_eq!(partition.migration_end_offset(), end);
         }
     }
@@ -812,47 +837,70 @@ impl Transfer {
             checksum: committed.checksum,
             digest: operation.decision_digest().expect("decision").into(),
         };
+        let verifier = AttestationVerifier {
+            operation_id: self.export,
+            migration_id: MIGRATION,
+            generation: 1,
+            target_cluster: operation.peer_cluster,
+            configuration_epoch: self.frozen.configuration_epoch,
+            decision: match expected {
+                MigrationDecision::Abort => SignedDecision::Abort,
+                MigrationDecision::Grant {
+                    evidence,
+                    final_manifest,
+                    target_root,
+                } => SignedDecision::Grant {
+                    evidence: evidence.into(),
+                    final_manifest: final_manifest.into(),
+                    target_root: target_root.into(),
+                },
+            },
+        };
+        assert_eq!(*self.verifier.get_or_insert(verifier), verifier);
         assert_eq!(*self.decision.get_or_insert(decision), decision);
     }
 
-    fn valid_proof(&self, proof: &MigrationAttestationResponse) -> bool {
-        let Some(decision) = self.decision else {
+    fn valid_proof(&self, slot: u8, proof: &MigrationAttestationResponse) -> bool {
+        let Some((decision, verifier)) = self.decision.zip(self.verifier) else {
             return false;
         };
-        let Some(key) = self.keys.get(usize::from(proof.slot)) else {
+        let Some(key) = self.keys.get(usize::from(slot)) else {
             return false;
         };
-        self.frozen
-            .voters
-            .iter()
-            .any(|voter| voter.slot == proof.slot && u128::from(voter.disk) == proof.disk)
-            && proof.operation_id == self.export
-            && proof.boot != 0
-            && proof.configuration_epoch == self.frozen.configuration_epoch
-            && proof.challenge == CHALLENGE
-            && proof.decision_op == decision.op
-            && proof.decision_checksum == decision.checksum
-            && proof.decision_digest == *decision.digest.as_bytes()
-            && blake3::keyed_hash(key, &proof.signed_bytes()) == proof.mac
+        let Some(voter) = self.frozen.voters.iter().find(|voter| voter.slot == slot) else {
+            return false;
+        };
+        verifier.verify(
+            AttestationVoter {
+                slot: NodeSlot(slot),
+                disk: DiskIncarnation(voter.disk.into()),
+                key_digest: Digest::of(&VOTER_KEYS[usize::from(slot)]),
+            },
+            key,
+            decision,
+            CHALLENGE.into(),
+            proof,
+        )
     }
 
     fn certificate(&self, winner: Winner, proofs: &[MigrationAttestationResponse; 2]) -> bool {
         let Some(decision) = self.decision else {
             return false;
         };
-        if decision.grant != (winner == Winner::Grant)
-            || !proofs.iter().all(|proof| self.valid_proof(proof))
-            || proofs[0].slot == proofs[1].slot
-            || proofs[0].disk == proofs[1].disk
-            || self.keys[usize::from(proofs[0].slot)] == self.keys[usize::from(proofs[1].slot)]
-        {
+        if decision.grant != (winner == Winner::Grant) {
             return false;
         }
         let step = |step, effect, outcome| MigrationStepState {
             intent: MigrationIntent {
                 generation: PlanGeneration(1),
                 step: StepNumber(step),
-                request: RequestKey(u128::from(step)),
+                request: if effect == MigrationEffect::Capture {
+                    RequestKey(self.capture_request.request_id)
+                } else {
+                    RequestKey(u128::from(step))
+                },
+                expected_revision: (effect == MigrationEffect::Capture)
+                    .then_some(self.capture_request.expected_revision),
                 effect,
             },
             outcome: Some(outcome),
@@ -876,10 +924,15 @@ impl Transfer {
                 ),
             },
         ];
-        let certificate = MigrationOutcome::Certified(Box::new(
-            proofs.map(|proof| MigrationAttestation::try_from(proof).expect("attestation")),
-        ));
-        if certificate.validate_certificate(&history).is_err() {
+        let [Ok(first), Ok(second)] = proofs.map(MigrationAttestation::try_from) else {
+            return false;
+        };
+        let certificate = MigrationOutcome::Certified(Box::new([first, second]));
+        if certificate.validate_certificate(&history).is_err()
+            || !proofs
+                .iter()
+                .all(|proof| self.valid_proof(proof.slot, proof))
+        {
             return false;
         }
         let mut certified = history.to_vec();
@@ -894,7 +947,7 @@ impl Transfer {
 
     fn assert_signature_binds_evidence(&mut self, digest: [u8; 32]) {
         let opening = MigrationOpening {
-            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 2)]),
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 0, 2)]),
             migration_id: MIGRATION.try_into().expect("migration"),
             generation: 1,
             source_cluster: self.target.operation(self.import).peer_cluster.into(),
@@ -952,6 +1005,7 @@ impl Transfer {
         self.source
             .await_rejoined(0)
             .expect("source restarted after power loss");
+        super::assert_no_persisted_shortfalls(&self.source);
         self.assert_authority(false, true);
         assert!(
             self.target
@@ -983,9 +1037,7 @@ impl Transfer {
             Some(self.import)
         );
         assert_eq!(self.target.operation(self.import), opened);
-        let reply = self
-            .target
-            .submit_import(MigrationImportStep::Messages(messages.clone()));
+        let reply = self.target.submit_import(message_step(&messages));
         assert_eq!(
             reply,
             MigrationImportReply::Rejected(IggyError::FeatureUnavailable)
@@ -1051,6 +1103,7 @@ impl Cluster {
                     .expect("topic options"),
                 },
                 derived_options: WireOptions::empty(),
+                deleted_up_to_offsets: vec![0],
                 partitions: Vec::new(),
             }),
         ];
@@ -1437,7 +1490,7 @@ fn given_archived_voter_proofs_when_a_boot_changes_should_verify_without_contact
     let key = VOTER_KEYS[usize::from(pair[0].slot)];
     world.keys[usize::from(pair[1].slot)] = key;
     same_key[1].mac = *blake3::keyed_hash(&key, &same_key[1].signed_bytes()).as_bytes();
-    assert!(same_key.iter().all(|proof| world.valid_proof(proof)));
+    assert!(!world.valid_proof(same_key[1].slot, &same_key[1]));
     assert!(!world.certificate(Winner::Grant, &same_key));
     world.keys = VOTER_KEYS;
     for field in 0..10 {
@@ -1466,9 +1519,7 @@ fn given_archived_voter_proofs_when_a_boot_changes_should_verify_without_contact
     }
 }
 
-#[test]
-fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_each_offset_and_fence()
- {
+fn stopped_empty_import() -> (Transfer, StoredOffsets) {
     let mut world = Transfer::new(0x5EED_0968);
     let offsets = StoredOffsets {
         consumers: vec![(1, 12)],
@@ -1482,11 +1533,39 @@ fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_e
         MigrationImportReply::Installed { stored: 3 }
     );
     world.seal();
-    world.prepare_with_end(41);
+    world.prepare_range(41, 41);
     for node in 0..NODES {
         world.target.sim.replica_crash(node);
         world.check_exclusive_authority();
     }
+    (world, offsets)
+}
+
+#[test]
+fn given_a_fenced_import_when_the_disks_are_empty_should_detect_every_missing_wal() {
+    let (mut world, _) = stopped_empty_import();
+    for node in 0..NODES {
+        world.target.sim.replicas[usize::from(node)].partition_storage =
+            crate::storage::SimStorage::default();
+        world
+            .target
+            .sim
+            .replica_restart_losing_unsynced_messages(node);
+    }
+    assert!(
+        step_until(&mut world.target.sim, SETTLE_STEPS, |sim| {
+            sim.replicas
+                .iter()
+                .all(|replica| replica.persisted_wal_shortfalls.get() == 1)
+        }),
+        "every voter lost the WAL covering its import"
+    );
+}
+
+#[test]
+fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_each_offset_and_fence()
+ {
+    let (mut world, offsets) = stopped_empty_import();
     for node in 0..NODES {
         world
             .target
@@ -1498,8 +1577,9 @@ fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_e
         .target
         .await_caught_up(&[], SETTLE_STEPS)
         .expect("target recovers");
+    super::assert_no_persisted_shortfalls(&world.target);
     world.assert_authority(false, false);
-    world.assert_fences(41);
+    world.assert_fences(41, 41);
     for node in 0..NODES {
         let shard = world.target.sim.replicas[usize::from(node)].partition_shard(world.namespace);
         let held = shard
@@ -1514,27 +1594,4 @@ fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_e
             Vec::<ImportedMessage>::new()
         );
     }
-}
-
-#[test]
-fn given_a_fixed_attestation_when_authenticating_should_match_the_keyed_blake3_vector() {
-    let proof = MigrationAttestationResponse {
-        operation_id: 9,
-        slot: 2,
-        disk: 3,
-        boot: 4,
-        decision_op: 5,
-        decision_checksum: 6,
-        configuration_epoch: 7,
-        decision_digest: [8; 32],
-        challenge: CHALLENGE,
-        mac: [
-            199, 2, 228, 221, 238, 131, 163, 85, 241, 210, 169, 188, 26, 173, 153, 22, 200, 45, 46,
-            96, 53, 152, 16, 135, 229, 158, 118, 193, 103, 156, 110, 2,
-        ],
-    };
-    assert_eq!(
-        *blake3::keyed_hash(&VOTER_KEYS[2], &proof.signed_bytes()).as_bytes(),
-        proof.mac
-    );
 }

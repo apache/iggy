@@ -105,7 +105,13 @@ Rust implementations of `ClusterClient` must add `begin_migration`, `seal_migrat
 
 Rust signers must set `target_cluster` in `MigrationOpening` to the destination cluster UID. Read both UIDs with `get_cluster_identity`. They must be distinct and nonzero. A new cluster can reuse a name or endpoint.
 
-Client protocol 0.12.6 adds migration export and import operations. Rust, Java, Swift, C++ and Python expose an unknown operation kind for cases they do not model. Update exhaustive switches and matches before upgrading those SDKs. Rust maps unrecognized HTTP operation kinds to `ClusterOperationKind::Unknown` and discards the original name. Binary decoding rejects an unrecognized kind because it cannot determine the layout of its operation-specific section.
+Client protocol 0.12.6 adds migration export and import operations. The Go, Node.js, C# and Java binary clients negotiate at most 0.12.5. If a binary read selects a migration operation, the server returns `ReplyNeedsNewerProtocol` (99) to those clients.
+
+Over HTTP, Java reports a migration kind as `UNKNOWN` and C# reports it as `Unknown`. Python and C++ expose `Unknown`, PHP returns the string `"unknown"` and Swift exposes `.unknown`. Update exhaustive switches and matches before upgrading those SDKs.
+
+Rust recognizes both migration kinds. It maps an unrecognized HTTP kind to `ClusterOperationKind::Unknown` and an unrecognized migration blocker reason to `ClusterMigrationBlockerReason::Unknown`. Binary decoding rejects unknown kinds and reasons.
+
+The Rust binary client returns `FeatureUnavailable` before sending migration requests below protocol 0.12.6 or release activation requests below 0.12.5. HTTP has no protocol negotiation. An older server can return HTTP 404 for an unsupported route. In attestation JSON, `storage_incarnation` identifies the responding disk.
 
 ## Export a cluster
 
@@ -123,7 +129,9 @@ From `begin_migration`, every catalog, user and token change returns `ClusterOpe
 
 A partition stored on other nodes may still hold producer history. A `ProducerState` blocker during sealing identifies the copy. Abort the export and address the retained history before trying again.
 
-Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the final copy can start.
+Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the export reaches `Sealed`.
+
+Offset commits can still change during capture. Copy each offset table once, after the source seals.
 
 Before issuing a grant request, you can abort the export. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
 
@@ -135,6 +143,8 @@ After a grant or abort, `attest_migration(node_id, &request)` asks one source vo
 
 Use an empty destination with three metadata voters and authenticated replica links. Keep application clients away from the destination until it opens. The closed and prepared phases block application traffic with `ClusterImportClosed` (15058). Some catalog and routing reads remain available under their usual permissions. Only root can install the catalog, messages and offsets and read back the imported partition data.
 
+Use a root connection over TCP, QUIC or WebSocket for the transfer. Neither `ImportCatalog` nor `ImportPartition` has an HTTP route or a dedicated SDK method. In Rust, use `IggyClient::send_binary_request` with `ManageCluster` (702) for the `ImportCatalog` action and `ImportPartition` (704) for partition steps.
+
 Select new user IDs in ascending order. At most 65,536 lower IDs can be vacant. With only the bootstrap account at ID 0, the first new ID can be 65,537. The next can be 65,538 if the same batch installs 65,537 first. Each batch can contain at most two users.
 
 Each partition can transfer up to 262,144 offsets for each of consumers, consumer groups and external groups. Check all three tables after sealing. A transfer that exceeds a table or reply limit cannot safely continue with a partial table.
@@ -144,11 +154,11 @@ For a supervised transfer, follow [Move to an independent cluster](/docs/server/
 For a manual transfer, keep the signing key with the independent verifier throughout the following steps.
 
 1. Call `begin_import` or `POST /cluster/imports` with the migration ID, generation, source UID, manifest and verification key.
-2. Install streams, topics and consumer groups at their original IDs with `ImportCatalog`. Map users to free IDs and names. Send new passwords over a protected connection. The destination hashes them before replication. Tokens and sessions do not transfer.
-3. Copy messages and offsets with `ImportPartition` (704). As root, read back messages with `PollMessages` and `auto_commit=false`. Use `ReadOffsets` to compare each offset table. External group offsets can exceed the local log end.
-4. Compare the retained messages with the sealed source. Call `prepare_import` or `POST /cluster/imports/prepare` with the computed target root. Fence each partition at the next source offset, even if the partition is empty. Wait for every replica to confirm.
+2. Read each source partition with `ReadEnd`. Install streams, topics and consumer groups at their original IDs with `ImportCatalog`. Include each topic's `deleted_up_to_offset` values in partition ID order. Map users to free IDs and names. Send new passwords over a protected connection and reuse the same passwords on retries. The destination hashes them before replication. Tokens and sessions do not transfer.
+3. Copy messages with `ImportPartition` starting at `start_offset`. Once the source reports `Sealed`, repeat `ReadEnd` on every **source** partition and save its range. Finish copying up to but excluding `next_offset`. Copy the three offset tables once, together, after sealing. A retry with changed offsets fails with `ClusterRequestMismatch`.
+4. Read back the messages with `PollMessages` and `auto_commit=false` and compare them with the sealed source. Use `ReadOffsets` to compare each table. External group offsets can exceed the local log end. Call `prepare_import` or `POST /cluster/imports/prepare` with the computed target root. Fence each destination partition with the saved source range, including empty ranges. Wait for every replica to confirm.
 5. Grant the export only after verifying the fenced destination. Obtain replies to a fresh challenge from two different source voters. Verify both replies against the original voter identities and keys. Recompute the decision digest and archive both proofs.
-6. Set `source_cluster` and `target_cluster` in `MigrationOpening` to the original source and destination UIDs. Include the migration ID, generation, manifest digest, destination operation ID, prepared target root, fence root and verified grant digest. Use `MigrationOpening::sign` with the private key for the public key registered at `begin_import`. Never sign after an abort.
+6. Set `source_cluster` and `target_cluster` in `MigrationOpening` to the original source and destination UIDs. Include the migration ID, generation, manifest digest, destination operation ID, prepared target root, fence root and verified grant digest. Compute `MigrationOpening::fence_root` from the saved sealed source ranges. Destination receipts alone cannot detect missing data. Use `MigrationOpening::sign` with the private key matching the public key from `begin_import`. Never sign after an abort.
 7. Call `open_import` or `POST /cluster/imports/open` with the destination operation, verified grant digest and signature. The destination trusts the signer to verify the source decision and does not contact the source. A signature mismatch returns `ClusterImportSignatureInvalid` (15064) and leaves the destination closed.
 
 See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the attestation, decision digest, fence root and signed statement.

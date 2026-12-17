@@ -64,6 +64,7 @@ fn given_a_trimmed_partition_when_every_voter_restarts_should_resume_above_the_t
     cluster
         .check_every_node()
         .unwrap_or_else(|violation| cluster.fail(&violation));
+    super::assert_no_persisted_shortfalls(&cluster);
     cluster
         .replay_receipts()
         .unwrap_or_else(|violation| cluster.fail(&violation));
@@ -71,6 +72,33 @@ fn given_a_trimmed_partition_when_every_voter_restarts_should_resume_above_the_t
         .send(namespace)
         .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster.check_trim(namespace);
+}
+
+#[test]
+fn given_a_trimmed_partition_when_one_wal_rolls_back_should_detect_only_that_replica() {
+    let mut cluster = Cluster::checkpointing(0x5EED_0951, Patience::Settle);
+    let namespace = cluster.namespaces[0];
+    cluster.await_caught_up(&[], SETTLE_STEPS).unwrap();
+    let earlier = cluster.sim.replicas[0].partition_storage.fork();
+    cluster.trim_prefix(namespace);
+    cluster.force_checkpoint();
+    for node in 0..NODES {
+        Fault::PowerLoss.stop(&mut cluster.sim, node);
+    }
+    cluster.sim.replicas[0].partition_storage = earlier;
+    for node in 0..NODES {
+        Fault::restart(&mut cluster.sim, node);
+    }
+    assert!(step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        sim.replicas[0].persisted_wal_shortfalls.get() > 0
+    }));
+    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
+        assert_eq!(
+            replica.persisted_wal_shortfalls.get(),
+            usize::from(node == 0),
+            "voter {node}"
+        );
+    }
 }
 
 impl Cluster {

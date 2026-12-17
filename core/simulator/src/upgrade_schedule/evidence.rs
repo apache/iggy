@@ -370,6 +370,7 @@ fn given_group_and_external_stores_when_power_fails_should_recover_the_latest_co
         cluster.sim.replica_restart_losing_unsynced_messages(node);
     }
     cluster.check_every_node().unwrap();
+    super::assert_no_persisted_shortfalls(&cluster);
 }
 
 #[test]

@@ -38,6 +38,7 @@ pub mod manage_cluster_resolved;
 /// Replica reports used to advance a cluster operation.
 pub mod report_cluster_transition;
 
+pub use crate::primitives::cluster::MIGRATION_DIGEST_SIZE;
 pub use activation_readiness::WireActivationReadiness;
 pub use attest_migration::AttestMigrationRequest;
 pub use bind_cluster_node::BindClusterNodeRequest;
@@ -48,12 +49,12 @@ pub use import_catalog::{
     WireImportStream, WireImportTopic, WireImportUser, WireImportUsers,
 };
 pub use import_partition::{
-    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedMessage,
-    WireStoredOffset, WireStoredOffsets,
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedBatches,
+    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
 };
 pub use manage_cluster::{
-    MIGRATION_DIGEST_SIZE, ManageClusterRequest, WireAdmitNode, WireClusterAction,
-    WireMigrationDecision, WireMovePartition, WirePromoteMetadataVoters,
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireMigrationDecision,
+    WireMovePartition, WirePromoteMetadataVoters,
 };
 pub use manage_cluster_resolved::ManageClusterResolvedRequest;
 pub use report_cluster_transition::{

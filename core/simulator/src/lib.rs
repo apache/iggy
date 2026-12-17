@@ -163,6 +163,8 @@ pub(crate) struct SimReplica {
     pub partition_storage: SimStorage,
     /// Times the simulator discarded a synced prefix because it cannot replay an interior WAL.
     pub partial_wal_resets: Cell<usize>,
+    /// Persisted partitions whose reopened WAL falls behind their retained applied op.
+    pub persisted_wal_shortfalls: Cell<usize>,
     /// One retained message log per partition group, plus the offsets recovered from
     /// it. A real server's messages are in segment files; the simulator has none, so
     /// without this a rebuilt partition comes back empty and the monotonicity
@@ -241,6 +243,7 @@ impl SimReplica {
             partition_superblocks: RefCell::new(HashMap::new()),
             partition_storage: SimStorage::new(disk_io),
             partial_wal_resets: Cell::new(0),
+            persisted_wal_shortfalls: Cell::new(0),
             partition_logs: RefCell::new(HashMap::new()),
             unsynced_partition_logs: RefCell::new(BTreeSet::new()),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -2081,6 +2084,7 @@ impl Simulator {
             partition_superblocks: RefCell::new(partition_superblocks),
             partition_storage,
             partial_wal_resets: self.replicas[idx].partial_wal_resets.clone(),
+            persisted_wal_shortfalls: self.replicas[idx].persisted_wal_shortfalls.clone(),
             partition_logs: RefCell::new(partition_logs),
             unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -2859,20 +2863,26 @@ fn materialise_partition(
             epoch,
             retained.as_mut(),
         );
-        if unsynced_lost
-            && let Some(retained) = retained.as_mut()
-            && !owner_shard
+        if let Some(retained) = retained.as_mut() {
+            if owner_shard
                 .topic_runtime_options(namespace)
                 .topic
                 .durability
                 .is_persisted()
-        {
-            partition_wal::lose_unsynced(
-                retained,
-                &persistence,
-                owner_shard.plane.partitions().config().segment_size,
-                &replica.partial_wal_resets,
-            );
+            {
+                partition_wal::check_persisted(
+                    retained,
+                    &persistence,
+                    &replica.persisted_wal_shortfalls,
+                );
+            } else if unsynced_lost {
+                partition_wal::lose_unsynced(
+                    retained,
+                    &persistence,
+                    owner_shard.plane.partitions().config().segment_size,
+                    &replica.partial_wal_resets,
+                );
+            }
         }
         let materialisation = if let Some((placement, resolved)) = group {
             let group = placement.recover_group(resolved, &persistence);

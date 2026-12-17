@@ -200,8 +200,9 @@ impl Model<'_> {
             Action::StartTarget => self.start_target(&mut next, bounded)?,
             Action::Prepare => self.prepare(&mut next)?,
             Action::RequestDecision { decision } => {
-                require(!other_requested(&next, decision))?;
+                require(next.coordinator.intent.is_none())?;
                 request_decision(&mut next, decision)?;
+                next.coordinator.intent = Some(decision);
             }
             Action::DeliverCompetingDecision { decision } => {
                 require(other_requested(&next, decision))?;
@@ -266,7 +267,9 @@ impl Model<'_> {
             }
             Action::StartRestoredImage { disk } => self.start_restored_image(&mut next, disk)?,
             Action::CrashCoordinator => crash_coordinator(&mut next)?,
-            Action::TakeOver => take_over(&mut next, bounded)?,
+            Action::TakeOver => {
+                take_over(&mut next, bounded, self.guarded(Guard::ResumePendingGrant))?;
+            }
             Action::Reserve => self.reserve(&mut next)?,
         }
         settle(&mut next);
@@ -289,6 +292,7 @@ impl Model<'_> {
         let fresh = generation > state.floor || !self.guarded(Guard::GenerationFloor);
         require(state.phase == Phase::Serving && fresh)?;
         state.phase = Phase::Sealed { generation };
+        state.disposition = Disposition::Sealed { generation };
         let cut = state.content;
         let slot = usize::from(generation - 1);
         if self.guarded(Guard::RefreshCapturedCut) {
@@ -853,20 +857,30 @@ impl Model<'_> {
     /// reads as an aborted attempt and the group serves again.
     fn restart_group(&self, next: &mut World, deployment: u8, group: usize) -> Option<()> {
         require(next.budget.group_restarts > 0)?;
-        let forgets = !self.guarded(Guard::DispositionWithFloor);
         let state = next.group_mut(deployment, group);
-        let restores_seal = matches!(state.phase, Phase::Granted { .. });
-        require(state.in_flight.is_some() || restores_seal)?;
+        let source_phase = matches!(
+            state.phase,
+            Phase::Granted { .. } | Phase::Sealed { .. } | Phase::Cancelled { .. }
+        );
+        require(state.in_flight.is_some() || source_phase)?;
         state.in_flight = None;
-        if restores_seal {
-            if forgets {
+        if source_phase {
+            if (matches!(state.disposition, Disposition::Sealed { .. })
+                && !self.guarded(Guard::RestoreSeal))
+                || (state.disposition == Disposition::Granted
+                    && !self.guarded(Guard::DispositionWithFloor))
+            {
                 state.disposition = Disposition::Undecided;
             }
             state.phase = match state.disposition {
+                Disposition::Sealed { generation } => Phase::Sealed { generation },
                 Disposition::Granted => Phase::Granted {
                     generation: state.floor,
                 },
-                Disposition::Aborted | Disposition::Undecided => Phase::Serving,
+                Disposition::Aborted => Phase::Cancelled {
+                    generation: state.floor,
+                },
+                Disposition::Undecided => Phase::Serving,
             };
         }
         next.budget.group_restarts -= 1;
@@ -935,6 +949,7 @@ impl Model<'_> {
         }
         next.coordinator.signatures = 0;
         next.coordinator.archive = None;
+        next.coordinator.intent = None;
         next.coordinator.verified = false;
         next.coordinator.inferred_abort = false;
         next.coordinator.cancelled = [false; GROUPS];
@@ -1439,8 +1454,22 @@ fn crash_coordinator(next: &mut World) -> Option<()> {
 }
 
 /// A new owner takes over under the next term and resumes from the journal.
-fn take_over(next: &mut World, bounded: &mut bool) -> Option<()> {
+fn take_over(next: &mut World, bounded: &mut bool, resume_pending_grant: bool) -> Option<()> {
     require(!next.coordinator.up)?;
+    let needs_source_files = next.coordinator.archive.is_none()
+        && match next.coordinator.intent {
+            Some(Decision::Abort) => false,
+            Some(Decision::Grant) => !resume_pending_grant,
+            None => true,
+        };
+    require(
+        !needs_source_files
+            || next
+                .metadata
+                .voters
+                .iter()
+                .all(|voter| voter.status != VoterStatus::Lost),
+    )?;
     if next.coordinator.term + 1 >= STOP_SLOTS {
         *bounded = true;
         return None;

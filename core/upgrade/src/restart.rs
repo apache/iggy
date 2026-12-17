@@ -41,6 +41,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 mod local;
 
@@ -146,12 +147,13 @@ pub struct CoordinatedPlan {
     /// The partitions whose acknowledged messages prove the data.
     pub canaries: Vec<Canary>,
     /// The assessment of a restart.
-    pub assessment: Option<AssessmentInputs>,
+    pub assessment: Option<Arc<AssessmentInputs>>,
     /// The backup a restore returns to.
     pub recovery: Option<RecoveryRecord>,
 }
 
 impl crate::journal::PlanPayload for CoordinatedPlan {
+    const EXTERNAL_PAYLOADS: bool = true;
     type Effect = CoordinatedEffect;
     type Selection = Selection;
 }
@@ -360,6 +362,9 @@ pub struct RecoveryRecord {
     pub backup: BackupRecord,
     /// The exact messages at the cutoff.
     pub cutoff: Ledger,
+    /// The source rehearsal verified that the recorded canaries cannot expire.
+    #[serde(default)]
+    pub canaries_verified: bool,
     /// The build that wrote the backup.
     pub build: PinnedBuild,
     /// The launch of every slot on the backup.
@@ -520,12 +525,25 @@ pub enum RestartError {
         "plan generation {0} selected the target, so cancellation is refused: resume to repair forward or restore the backup"
     )]
     CancelAfterSelection(u64),
+    /// A restore replaced a halted restart whose recovery still needs to finish.
+    #[error("restore generation {0} replaced a halted restart, resume the restore")]
+    CancelAfterHalt(u64),
     /// The restore may already have stopped a process or swapped a directory.
     #[error("plan generation {0} began stopping or replacing disks for its restore, resume it")]
     CancelAfterStop(u64),
     /// The plan is malformed.
     #[error("the plan is invalid: {0}")]
     InvalidPlan(&'static str),
+    /// A slot failed a local precondition before accepting a plan.
+    #[error("{slot} at {path}: {reason}")]
+    Slot {
+        /// The slot that could not be verified.
+        slot: NodeSlot,
+        /// The affected directory.
+        path: PathBuf,
+        /// Why the slot was refused.
+        reason: &'static str,
+    },
     /// The backup refers to a different directory.
     #[error("the backup records {recorded}, but the restore path resolves to {resolved}")]
     RestorePathChanged {
@@ -567,7 +585,7 @@ pub enum RestartError {
 /// Every action is idempotent, so a step resumed after a crash repeats it.
 #[async_trait]
 pub trait RestartExecutor: Send {
-    /// Reserve the rehearsal workspace before the first sample and stop.
+    /// Reserve the rehearsal workspace and recheck the assessment before the first stop.
     async fn prepare_rehearsal(
         &mut self,
         _plan: &CoordinatedPlan,
@@ -620,6 +638,18 @@ pub trait RestartExecutor: Send {
         backup: &BackupRecord,
         floor: &Ledger,
     ) -> Result<RehearsalReport, ExecutorError>;
+    /// Recheck that each live volume can accommodate the measured growth.
+    ///
+    /// # Errors
+    /// Returns a refusal if a volume cannot accommodate the growth.
+    fn check_growth(
+        &self,
+        _plan: &CoordinatedPlan,
+        _backup: &BackupRecord,
+        _growth: u64,
+    ) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// Run the storage preflight of `build` on the stopped disk of `slot`.
     async fn preflight(
         &mut self,
@@ -701,6 +731,10 @@ impl Action {
             boot: None,
             effect: IntendedEffect::StartProcess { executable },
         }
+    }
+
+    const fn preflight(slot: NodeSlot, executable: Digest) -> Self {
+        Self::set_step(slot, CoordinatedEffect::PreflightVolume { executable })
     }
 
     const fn set_step(slot: NodeSlot, effect: CoordinatedEffect) -> Self {
@@ -880,6 +914,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         let state = self.journal.state();
         let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?;
         let generation = plan.generation;
+        if plan.supersedes_halted {
+            return Err(RestartError::CancelAfterHalt(generation.0));
+        }
         if target_selected(state.selection.as_ref(), plan) {
             return Err(RestartError::CancelAfterSelection(generation.0));
         }
@@ -1149,13 +1186,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .keys()
                     .find(|slot| !progress.preflighted.contains(slot))
                 {
-                    return Ok(Action::Step {
-                        slot: *slot,
-                        boot: None,
-                        effect: IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
-                            executable: coordinated.target.digest,
-                        }),
-                    });
+                    return Ok(Action::preflight(*slot, coordinated.target.digest));
                 }
                 planned_selection(plan, selection, BuildChoice::Target)
             }
@@ -1175,6 +1206,11 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         if !selection
             .is_some_and(|current| current.plan == plan.generation && current.same_choice(&target))
         {
+            if coordinated.kind == CoordinatedKind::Restart
+                && let Err(recovery) = self.check_growth(coordinated, &progress)
+            {
+                return Ok(Action::Halt(recovery));
+            }
             return Ok(Action::Select(target));
         }
         if let Some(slot) = coordinated
@@ -1288,7 +1324,24 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .get(&slot)
                     .and_then(|planned| planned.process)
                     .ok_or(RestartError::InvalidPlan("a stop names a planned process"))?;
-                self.settle_stop(&process, plan, first_stop_checked).await
+                let prepared = plan.steps.last().is_some_and(|step| step.stop_prepared);
+                match self
+                    .check_stop(&process, plan, first_stop_checked, prepared)
+                    .await
+                {
+                    Ok(Some(outcome)) => Ok(outcome),
+                    Err(recovery) => Err(recovery),
+                    Ok(None) => {
+                        if prepared {
+                            let _authorization =
+                                self.journal.append(JournalEntry::StopDispatchAuthorized {
+                                    generation: plan.generation,
+                                    step: intent.step,
+                                })?;
+                        }
+                        self.send_stop(&process).await
+                    }
+                }
             }
             IntendedEffect::StartProcess { executable } => {
                 let build = if executable == coordinated.target.digest && !plan.cancel_requested {
@@ -1330,12 +1383,13 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         }
     }
 
-    async fn settle_stop(
+    async fn check_stop(
         &mut self,
         process: &ProcessIdentity,
         plan: &PlanState<CoordinatedPlan>,
         first_stop_checked: bool,
-    ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
+        prepared: bool,
+    ) -> Result<Option<StepOutcome<CoordinatedEffect>>, RecoveryRequired> {
         let build = &plan.plan.source;
         let slot = process.slot;
         let occupants = self
@@ -1343,17 +1397,35 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .occupants_for(slot, build, None)
             .await
             .map_err(|error| stop_failed(slot, &error))?;
+        let planned = plan.plan.slots.get(&slot).ok_or_else(|| {
+            stop_failed(
+                slot,
+                &ExecutorError::Uncertain(format!("no planned directory for {slot}")),
+            )
+        })?;
         let conflict = |found: &[ProcessIdentity]| RecoveryRequired {
             slot: Some(slot),
             cause: RecoveryCause::ForeignOccupant,
             choice: RecoveryChoice::RemoveForeignProcessThenResume,
             detail: format!(
-                "{slot} must host only process {}, found {found:?}",
-                process.pid.0
+                "{slot} at {} must host only PID {}, found PIDs {}",
+                planned.data_directory.display(),
+                process.pid.0,
+                found
+                    .iter()
+                    .map(|occupant| occupant.pid.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         };
         if !occupants.is_empty() && occupants.as_slice() != [*process] {
             return Err(conflict(&occupants));
+        }
+        if plan.cancel_requested && prepared && occupants.as_slice() == [*process] {
+            return Ok(Some(StepOutcome::Withheld {
+                reason: WithheldReason::Refused,
+                detail: "cancelled before stop dispatch was authorized".to_owned(),
+            }));
         }
         if plan.cancel_requested || occupants.is_empty() {
             if !self
@@ -1378,10 +1450,10 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             if !remaining.is_empty() {
                 return Err(conflict(&remaining));
             }
-            return Ok(StepOutcome::Stopped {
+            return Ok(Some(StepOutcome::Stopped {
                 forced: false,
                 reconciled: true,
-            });
+            }));
         }
         if !first_stop_checked
             && plan.plan.kind == CoordinatedKind::Restart
@@ -1392,6 +1464,14 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 .await
                 .map_err(|error| stop_failed(slot, &error))?;
         }
+        Ok(None)
+    }
+
+    async fn send_stop(
+        &mut self,
+        process: &ProcessIdentity,
+    ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
+        let slot = process.slot;
         let report = self
             .executor
             .stop(process)
@@ -1487,21 +1567,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         let generation = plan.generation;
         let progress = Progress::of(plan);
         let outcome = match effect {
-            CoordinatedEffect::SampleLedger => {
-                if coordinated.kind == CoordinatedKind::Restart {
-                    self.executor
-                        .prepare_rehearsal(coordinated, generation)
-                        .await
-                        .map_err(|error| {
-                            set_halt(
-                                RecoveryCause::RehearsalFailed,
-                                RecoveryChoice::FixThenResumeOrCancel,
-                                error.to_string(),
-                            )
-                        })?;
-                }
-                self.sample(coordinated).await?
-            }
+            CoordinatedEffect::SampleLedger => self.sample(coordinated).await?,
             CoordinatedEffect::BackUpSet => self
                 .executor
                 .back_up(coordinated, generation)
@@ -1515,21 +1581,45 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     )
                 })?,
             CoordinatedEffect::RehearseSet => self.rehearse(plan, &progress).await?,
-            CoordinatedEffect::PreflightVolume { .. } => self
-                .executor
-                .preflight(slot, &coordinated.target)
-                .await
-                .map(|report| CoordinatedOutcome::Preflighted { report })
-                .map_err(|error| RecoveryRequired {
-                    slot: Some(slot),
-                    cause: RecoveryCause::PreflightRefused,
-                    choice: RecoveryChoice::FixThenResumeOrCancel,
-                    detail: error.to_string(),
-                })?,
+            CoordinatedEffect::PreflightVolume { .. } => {
+                self.check_growth(coordinated, &progress)?;
+                self.executor
+                    .preflight(slot, &coordinated.target)
+                    .await
+                    .map(|report| CoordinatedOutcome::Preflighted { report })
+                    .map_err(|error| RecoveryRequired {
+                        slot: Some(slot),
+                        cause: RecoveryCause::PreflightRefused,
+                        choice: RecoveryChoice::FixThenResumeOrCancel,
+                        detail: error.to_string(),
+                    })?
+            }
             CoordinatedEffect::VerifySet { .. } => self.verify(plan, &progress).await?,
             CoordinatedEffect::RestoreSet { .. } => self.restore(plan).await?,
         };
         Ok(StepOutcome::Coordinated(outcome))
+    }
+
+    fn check_growth(
+        &self,
+        plan: &CoordinatedPlan,
+        progress: &Progress<'_>,
+    ) -> Result<(), RecoveryRequired> {
+        let failed = |detail| {
+            set_halt(
+                RecoveryCause::RehearsalFailed,
+                RecoveryChoice::FixThenResumeOrCancel,
+                detail,
+            )
+        };
+        let (Some(backup), Some(report)) = (progress.backup, progress.rehearsal) else {
+            return Err(failed(
+                "growth verification requires a backup and rehearsal".to_owned(),
+            ));
+        };
+        self.executor
+            .check_growth(plan, backup, report.growth)
+            .map_err(|error| failed(error.to_string()))
     }
 
     async fn sample(
@@ -1790,7 +1880,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .map(|planned| planned.root.disk)
             .ok_or(RestartError::InvalidPlan("a step names a planned slot"))?;
         let request = RequestKey::generate()?;
-        let _: RecordSequence = self.journal.append(JournalEntry::StepIntended(StepIntent {
+        let intent = StepIntent {
             generation: plan.generation,
             step: plan.next_step(),
             request,
@@ -1801,7 +1891,13 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 boot: boot.map(|process| process.boot),
             },
             effect,
-        }))?;
+        };
+        let entry = if effect == IntendedEffect::StopProcess {
+            JournalEntry::StopPrepared(intent)
+        } else {
+            JournalEntry::StepIntended(intent)
+        };
+        let _sequence = self.journal.append(entry)?;
         Ok(())
     }
 

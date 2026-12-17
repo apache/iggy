@@ -48,6 +48,7 @@ async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_i
         namespace: partition.namespace().inner(),
         incarnation: partition.created_revision(),
         configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: 37,
         next_offset: 37,
     };
     let invalid = partition
@@ -62,6 +63,7 @@ async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_i
     let valid = partition
         .import_fence_request(
             ImportFenceTarget {
+                start_offset: 41,
                 next_offset: 41,
                 ..target
             },
@@ -92,6 +94,7 @@ async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_an
         namespace: partition.namespace().inner(),
         incarnation: partition.created_revision(),
         configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: 41,
         next_offset: 41,
     };
     let request = partition
@@ -104,6 +107,7 @@ async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_an
         partition.import_fence().expect("applied fence").target,
         target
     );
+    assert_eq!(partition.migration_start_offset(), 41);
     assert_eq!(partition.migration_end_offset(), 41);
     assert!(!partition.takes_imports());
     assert_eq!(
@@ -171,6 +175,7 @@ async fn given_an_import_partition_when_a_client_sends_after_the_imported_batche
         .await;
     assert_ne!(result.await.unwrap().header().status, 0);
     commit_all(&mut partition).await;
+    assert_eq!(partition.migration_start_offset(), 100);
     fence_import(&mut partition, 103).await;
     let (sender, sent) = consensus::oneshot_channel();
     partition
@@ -380,6 +385,11 @@ async fn fence_import<B: MessageBus>(partition: &mut IggyPartition<B>, next_offs
         namespace: partition.namespace().inner(),
         incarnation: partition.created_revision(),
         configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: if partition.mint_frontier() == 0 {
+            next_offset
+        } else {
+            partition.migration_start_offset()
+        },
         next_offset,
     };
     let request = partition
@@ -413,6 +423,7 @@ async fn given_an_offset_pending_when_fencing_should_wait_for_the_prior_commit()
         namespace: partition.namespace().inner(),
         incarnation: partition.created_revision(),
         configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: 10,
         next_offset: 10,
     };
     let request = partition
@@ -466,6 +477,7 @@ async fn given_an_offset_ahead_of_new_data_when_fencing_should_refuse_the_incons
         namespace: partition.namespace().inner(),
         incarnation: partition.created_revision(),
         configuration_epoch: partition.consensus.configuration_epoch(),
+        start_offset: 0,
         next_offset: 6,
     };
     let fence = partition.import_fence_request(target, 17).expect("fence");
@@ -540,6 +552,7 @@ async fn given_an_import_fence_when_preflighting_should_use_only_committed_fence
         namespace: origin.namespace().inner(),
         incarnation: origin.created_revision(),
         configuration_epoch: origin.consensus().configuration_epoch(),
+        start_offset: 41,
         next_offset: 41,
     };
     let request = origin.import_fence_request(target, 17).unwrap();
@@ -554,4 +567,37 @@ async fn given_an_import_fence_when_preflighting_should_use_only_committed_fence
         Some(41)
     );
     assert_eq!(recovered_import_end(&empty, &[], 0, 0), None);
+}
+
+#[compio::test]
+async fn given_a_missing_import_prefix_when_fencing_should_refuse_even_if_the_end_matches() {
+    for empty in [true, false] {
+        let mut partition = import_partition(test_partition());
+        partition
+            .register_builtin_state_machines()
+            .expect("fence machine");
+        if !empty {
+            hand_over(&mut partition, &origin_batch(40, 2), LinkedGap::Continue)
+                .await
+                .unwrap();
+            commit_all(&mut partition).await;
+        }
+        let target = ImportFenceTarget {
+            operation_id: 17,
+            namespace: partition.namespace().inner(),
+            incarnation: partition.created_revision(),
+            configuration_epoch: partition.consensus.configuration_epoch(),
+            start_offset: 39,
+            next_offset: 42,
+        };
+        let request = partition.import_fence_request(target, 17).expect("fence");
+        let (sender, answer) = consensus::oneshot_channel();
+        partition.on_request(request, Some(sender)).await;
+        commit_all(&mut partition).await;
+        assert_eq!(
+            answer.await.unwrap().header().status,
+            IggyError::InvalidCommand.as_code()
+        );
+        assert_eq!(partition.import_fence(), None);
+    }
 }

@@ -40,12 +40,17 @@ pub const LOCK_FILE: &str = "journal.lock";
 pub const CHECKPOINT_FILE: &str = "checkpoint";
 const CHECKPOINT_STAGING_FILE: &str = "checkpoint.next";
 const RECORDS_PREFIX: &str = "records.";
+const PAYLOAD_PREFIX: &str = "payload.";
+const PAYLOAD_STAGING_FILE: &str = "payload.next";
 pub(crate) const LENGTH_BYTES: usize = 4;
 const DIGEST_BYTES: usize = 32;
 pub(crate) const FRAME_HEADER_BYTES: usize = LENGTH_BYTES + DIGEST_BYTES;
 
 /// What a plan record carries: the immutable inputs of one plan kind.
 pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {
+    /// Whether large plan records and checkpoints use a separate checksummed payload.
+    const EXTERNAL_PAYLOADS: bool = false;
+
     /// Steps beyond the process and maintenance actions.
     type Effect: PlanEffect;
     /// The durable disk choice, when the plan supports selection.
@@ -160,6 +165,15 @@ pub enum JournalEntry<P: PlanPayload> {
     },
     /// The intent of a step, written and synchronized before its effect.
     StepIntended(StepIntent<P::Effect>),
+    /// A stop that cannot signal its process until a dispatch record is durable.
+    StopPrepared(StepIntent<P::Effect>),
+    /// The prepared stop may now send a signal.
+    StopDispatchAuthorized {
+        /// Generation that owns the pending stop.
+        generation: PlanGeneration,
+        /// Step that identified the boot.
+        step: StepNumber,
+    },
     /// The observed result of the outstanding step.
     StepFinished {
         /// The plan generation.
@@ -506,6 +520,9 @@ pub struct PlanState<P: PlanPayload> {
     pub steps: Vec<StepState<P::Effect>>,
     /// Whether the operator asked to stop dispatching.
     pub cancel_requested: bool,
+    /// This plan replaced a halted restart whose recovery still needs to finish.
+    #[serde(default)]
+    pub supersedes_halted: bool,
     /// The halt that waits for the operator.
     pub recovery: Option<RecoveryRequired>,
     /// How the plan ended.
@@ -521,6 +538,9 @@ pub struct PlanState<P: PlanPayload> {
 pub struct StepState<E: PlanEffect = Absent> {
     /// The intent.
     pub intent: StepIntent<E>,
+    /// Only a new, explicit preparation proves that no stop signal was sent.
+    #[serde(default)]
+    pub stop_prepared: bool,
     /// The outcome, `None` while the effect may still be in flight.
     pub outcome: Option<StepOutcome<E>>,
 }
@@ -589,6 +609,9 @@ pub enum JournalError {
     /// A record or checkpoint could not be encoded or decoded.
     #[error("cannot encode or decode a journal record: {0}")]
     Codec(#[from] serde_json::Error),
+    /// A referenced payload has the wrong length, file type or digest.
+    #[error("the journal payload {0} is damaged")]
+    CorruptPayload(PathBuf),
     /// The checkpoint is damaged.
     #[error("the journal checkpoint {0} is damaged")]
     CorruptCheckpoint(PathBuf),
@@ -703,6 +726,9 @@ pub enum Conflict {
     /// A stop names no boot.
     #[error("a stop must name the boot it ends")]
     StopWithoutBoot,
+    /// Dispatch requires a matching outstanding stop preparation.
+    #[error("step {0} is not a prepared stop")]
+    StopNotPrepared(u64),
     /// No new disruption dispatches once cancellation was requested.
     #[error("cancellation was requested, no new disruption dispatches")]
     DispatchAfterCancel,
@@ -789,7 +815,11 @@ impl<P: PlanPayload> ControlJournal<P> {
             .map_err(io_at(&lock_path))?;
         lock_writer(&lock, directory, &lock_path)?;
         let loaded = load(directory)?;
-        remove_stale_files(directory, loaded.records_index)?;
+        remove_stale_files(
+            directory,
+            loaded.records_index,
+            P::EXTERNAL_PAYLOADS.then_some(&loaded.payloads),
+        )?;
         let records_path = records_path(directory, loaded.records_index);
         let created = !records_path.exists();
         let records = OpenOptions::new()
@@ -928,7 +958,13 @@ impl<P: PlanPayload> ControlJournal<P> {
         };
         let mut next = self.state.clone();
         next.apply(&record)?;
-        let frame = encode_frame(&serde_json::to_vec(&record)?)?;
+        let payload = serde_json::to_vec(&record)?;
+        let frame =
+            if P::EXTERNAL_PAYLOADS && matches!(record.entry, JournalEntry::PlanAccepted { .. }) {
+                journal_frame(&self.directory, &payload)?
+            } else {
+                encode_frame(&payload)?
+            };
         let path = records_path(&self.directory, self.records_index);
         let mut records = self.records.take().ok_or(JournalError::ReopenRequired)?;
         records.write_all(&frame).map_err(io_at(&path))?;
@@ -978,6 +1014,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         next.plans.retain(|previous| previous.generation != old);
         next.min_accepted_generation = generation;
         next.accept(generation, digest, plan)?;
+        next.open_plan_mut(generation)?.supersedes_halted = true;
         self.publish_checkpoint(next.pruned())?;
         Ok(generation)
     }
@@ -1005,7 +1042,13 @@ impl<P: PlanPayload> ControlJournal<P> {
             state: pruned.clone(),
         };
         let staging = self.directory.join(CHECKPOINT_STAGING_FILE);
-        write_synced(&staging, &encode_frame(&serde_json::to_vec(&checkpoint)?)?)?;
+        let payload = serde_json::to_vec(&checkpoint)?;
+        let frame = if P::EXTERNAL_PAYLOADS {
+            journal_frame(&self.directory, &payload)?
+        } else {
+            encode_frame(&payload)?
+        };
+        write_synced(&staging, &frame)?;
         let target = self.directory.join(CHECKPOINT_FILE);
         fs::rename(&staging, &target).map_err(io_at(&target))?;
         self.records = None;
@@ -1116,12 +1159,10 @@ impl<P: PlanPayload> JournalState<P> {
                 digest,
                 plan,
             } => self.accept(*generation, *digest, plan),
-            JournalEntry::StepIntended(intent) => {
-                let ended = intent
-                    .target
-                    .boot
-                    .is_some_and(|boot| self.ended_boots.contains(&(intent.target.slot, boot)));
-                self.open_plan_mut(intent.generation)?.intend(intent, ended)
+            JournalEntry::StepIntended(intent) => self.record_intent(intent, false),
+            JournalEntry::StopPrepared(intent) => self.record_intent(intent, true),
+            JournalEntry::StopDispatchAuthorized { generation, step } => {
+                self.open_plan_mut(*generation)?.authorize_stop(*step)
             }
             JournalEntry::StepFinished {
                 generation,
@@ -1237,6 +1278,22 @@ impl<P: PlanPayload> JournalState<P> {
         Ok(())
     }
 
+    fn record_intent(
+        &mut self,
+        intent: &StepIntent<P::Effect>,
+        prepared: bool,
+    ) -> Result<(), Conflict> {
+        if prepared && intent.effect != IntendedEffect::StopProcess {
+            return Err(Conflict::StopNotPrepared(intent.step.0));
+        }
+        let ended = intent
+            .target
+            .boot
+            .is_some_and(|boot| self.ended_boots.contains(&(intent.target.slot, boot)));
+        self.open_plan_mut(intent.generation)?
+            .intend(intent, ended, prepared)
+    }
+
     fn accept(
         &mut self,
         generation: PlanGeneration,
@@ -1262,6 +1319,7 @@ impl<P: PlanPayload> JournalState<P> {
             plan: plan.clone(),
             steps: Vec::new(),
             cancel_requested: false,
+            supersedes_halted: false,
             recovery: None,
             terminal: None,
             migration: Vec::new(),
@@ -1338,7 +1396,12 @@ impl<P: PlanPayload> PlanState<P> {
         )
     }
 
-    fn intend(&mut self, intent: &StepIntent<P::Effect>, ended: bool) -> Result<(), Conflict> {
+    fn intend(
+        &mut self,
+        intent: &StepIntent<P::Effect>,
+        ended: bool,
+        prepared: bool,
+    ) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
         }
@@ -1386,8 +1449,25 @@ impl<P: PlanPayload> PlanState<P> {
         }
         self.steps.push(StepState {
             intent: intent.clone(),
+            stop_prepared: prepared,
             outcome: None,
         });
+        Ok(())
+    }
+
+    fn authorize_stop(&mut self, step: StepNumber) -> Result<(), Conflict> {
+        if self.cancel_requested {
+            return Err(Conflict::DispatchAfterCancel);
+        }
+        if self.recovery.is_some() {
+            return Err(Conflict::RecoveryPending(self.generation.0));
+        }
+        let pending = self
+            .steps
+            .last_mut()
+            .filter(|last| last.intent.step == step && last.outcome.is_none() && last.stop_prepared)
+            .ok_or(Conflict::StopNotPrepared(step.0))?;
+        pending.stop_prepared = false;
         Ok(())
     }
 
@@ -1409,6 +1489,7 @@ impl<P: PlanPayload> PlanState<P> {
             });
         }
         last.outcome = Some(outcome.clone());
+        last.stop_prepared = false;
         Ok(match outcome {
             StepOutcome::Stopped { .. } => last
                 .intent
@@ -1594,6 +1675,7 @@ struct Checkpoint<P: PlanPayload> {
 }
 
 struct Loaded<P: PlanPayload> {
+    payloads: BTreeSet<Digest>,
     state: JournalState<P>,
     records_index: u64,
     valid_bytes: u64,
@@ -1642,6 +1724,7 @@ fn lock_process(file: &File) -> Option<u32> {
 
 /// The checkpoint, then every record of its records file applied in order.
 fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
+    let mut payloads = BTreeSet::new();
     let checkpoint_path = directory.join(CHECKPOINT_FILE);
     let (mut state, records_index) = if checkpoint_path
         .try_exists()
@@ -1650,7 +1733,7 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         let bytes = fs::read(&checkpoint_path).map_err(io_at(&checkpoint_path))?;
         let payload = single_frame(&bytes)
             .ok_or_else(|| JournalError::CorruptCheckpoint(checkpoint_path.clone()))?;
-        let checkpoint: Checkpoint<P> = serde_json::from_slice(payload)?;
+        let checkpoint: Checkpoint<P> = decode_journal_payload(directory, payload, &mut payloads)?;
         if checkpoint.format != JOURNAL_FORMAT {
             return Err(JournalError::Format {
                 found: checkpoint.format,
@@ -1703,7 +1786,7 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         });
     }
     for payload in &frames.payloads {
-        let record: JournalRecord<P> = serde_json::from_slice(payload)?;
+        let record: JournalRecord<P> = decode_journal_payload(directory, payload, &mut payloads)?;
         if record.format != JOURNAL_FORMAT {
             return Err(JournalError::Format {
                 found: record.format,
@@ -1715,6 +1798,7 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
     let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);
     let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     Ok(Loaded {
+        payloads,
         state,
         records_index,
         valid_bytes,
@@ -1795,6 +1879,43 @@ pub(crate) fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, JournalError> {
     Ok(frame)
 }
 
+// Records and checkpoints are JSON objects. Only an external payload uses a
+// two-element JSON array so an interrupted reference is still a torn frame.
+fn journal_frame(directory: &Path, payload: &[u8]) -> Result<Vec<u8>, JournalError> {
+    if payload.len() <= MAX_FRAME_BYTES {
+        return encode_frame(payload);
+    }
+    let digest = Digest::of(payload);
+    let path = directory.join(format!("{PAYLOAD_PREFIX}{digest}"));
+    let staging = directory.join(PAYLOAD_STAGING_FILE);
+    write_synced(&staging, payload)?;
+    fs::rename(&staging, &path).map_err(io_at(&path))?;
+    sync_directory(directory)?;
+    encode_frame(&serde_json::to_vec(&(digest, payload.len()))?)
+}
+
+fn decode_journal_payload<T: DeserializeOwned>(
+    directory: &Path,
+    payload: &[u8],
+    retained: &mut BTreeSet<Digest>,
+) -> Result<T, JournalError> {
+    if payload.first() != Some(&b'[') {
+        return Ok(serde_json::from_slice(payload)?);
+    }
+    let (digest, length): (Digest, u64) = serde_json::from_slice(payload)?;
+    let path = directory.join(format!("{PAYLOAD_PREFIX}{digest}"));
+    let metadata = fs::symlink_metadata(&path).map_err(io_at(&path))?;
+    if !metadata.is_file() || metadata.len() != length {
+        return Err(JournalError::CorruptPayload(path));
+    }
+    let bytes = fs::read(&path).map_err(io_at(&path))?;
+    if Digest::of(&bytes) != digest {
+        return Err(JournalError::CorruptPayload(path));
+    }
+    let _retained = retained.insert(digest);
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn records_path(directory: &Path, index: u64) -> PathBuf {
     directory.join(format!("{RECORDS_PREFIX}{index}"))
 }
@@ -1811,7 +1932,11 @@ fn records_index_of(entry: &fs::DirEntry) -> Option<u64> {
 /// Remove what an interrupted checkpoint left: the staging file, records
 /// files the checkpoint already folded and an empty file of a rotation that
 /// never became current.
-fn remove_stale_files(directory: &Path, current: u64) -> Result<(), JournalError> {
+fn remove_stale_files(
+    directory: &Path,
+    current: u64,
+    payloads: Option<&BTreeSet<Digest>>,
+) -> Result<(), JournalError> {
     let staging = directory.join(CHECKPOINT_STAGING_FILE);
     let mut removed = if staging.exists() {
         fs::remove_file(&staging).map_err(io_at(&staging))?;
@@ -1821,6 +1946,20 @@ fn remove_stale_files(directory: &Path, current: u64) -> Result<(), JournalError
     };
     for entry in fs::read_dir(directory).map_err(io_at(directory))? {
         let entry = entry.map_err(io_at(directory))?;
+        let name = entry.file_name();
+        if let Some(retained) = payloads
+            && (name == PAYLOAD_STAGING_FILE
+                || name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(PAYLOAD_PREFIX))
+                    .and_then(|suffix| Digest::try_from(suffix.to_owned()).ok())
+                    .is_some_and(|digest| !retained.contains(&digest)))
+        {
+            let path = entry.path();
+            fs::remove_file(&path).map_err(io_at(&path))?;
+            removed = true;
+            continue;
+        }
         let Some(index) = records_index_of(&entry) else {
             continue;
         };

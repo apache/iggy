@@ -293,6 +293,12 @@ fn given_each_guard_when_listing_negative_controls_should_cover_every_guard() {
             Guard::RecoverCommittedDecision => {
                 control!(given_no_recovery_of_a_durable_decision_when_its_only_observer_is_lost_should_stall)
             }
+            Guard::ResumePendingGrant => {
+                control!(given_a_pending_grant_when_takeover_demands_the_lost_disk_should_stall)
+            }
+            Guard::RestoreSeal => {
+                control!(given_a_missing_durable_seal_when_restarting_after_commit_should_expose_a_writable_source)
+            }
             Guard::DispositionWithFloor => {
                 control!(given_a_floor_without_the_sealed_disposition_when_a_granted_group_restarts_should_serve_again)
             }
@@ -1158,23 +1164,74 @@ fn given_a_certified_abort_when_the_destination_is_down_should_finish_without_re
 }
 
 #[test]
-fn given_a_grant_intent_when_resuming_should_never_dispatch_an_operator_abort() {
-    let spec = Spec::reference("durable grant intent");
-    let mut trace = PREPARED.to_vec();
-    trace.push(Action::RequestDecision {
-        decision: Decision::Grant,
-    });
-    let pending = scripted(&spec, &trace);
-    let model = Model { spec: &spec };
+fn given_a_pending_grant_when_takeover_demands_the_lost_disk_should_stall() {
+    let spec = deep_decision().disabling(Guard::ResumePendingGrant);
+    let root = observer_lost(&spec);
+    let report = explore_from(&spec, &root, Stop::Never);
+    assert_stall(&report, 8, Prerequisite::CoordinatorDown);
+    let crash = Action::CrashCoordinator;
+    let down = Model { spec: &spec }
+        .apply(&root, crash, &mut false)
+        .expect("coordinator crash");
     assert!(
-        model
-            .apply(
-                &pending,
-                Action::RequestDecision {
-                    decision: Decision::Abort
-                },
-                &mut false
-            )
+        Model { spec: &spec }
+            .apply(&down, Action::TakeOver, &mut false)
             .is_none()
     );
+    assert!(
+        Model {
+            spec: &deep_decision()
+        }
+        .apply(&down, Action::TakeOver, &mut false)
+        .is_some()
+    );
+}
+
+#[test]
+fn given_a_missing_durable_seal_when_restarting_after_commit_should_expose_a_writable_source() {
+    let mut spec = Spec::reference("source seal lost before grant receipt");
+    spec.bounds.group_restarts = 1;
+    let root = scripted(&spec, &decision_with_one_signature(Decision::Grant));
+    let report = mutant_from(&spec, &root, Guard::RestoreSeal, Stop::AtHistoryViolation);
+    assert_history(&report, 1, |violation| {
+        matches!(
+            violation,
+            Violation::SourceServesAfterGrant {
+                generation: 1,
+                group: 0
+            }
+        )
+    });
+}
+
+#[test]
+fn given_a_sealed_then_cancelled_group_when_restarting_should_preserve_each_durable_phase() {
+    let mut spec = Spec::reference("restart before and after cancellation");
+    spec.bounds.group_restarts = 2;
+    let decision = Decision::Abort;
+    let mut trace = decision_with_one_signature(decision);
+    let restart = Action::RestartGroup {
+        deployment: 0,
+        group: 0,
+    };
+    trace.insert(2, restart);
+    let sealed = scripted(&spec, &trace);
+    assert_eq!(
+        sealed.group(0, 0).phase,
+        state::Phase::Sealed { generation: 1 }
+    );
+    trace.extend([
+        Action::CollectSignature { voter: 1, decision },
+        Action::Archive { decision },
+        Action::Cancel { group: 0 },
+        restart,
+    ]);
+    let cancelled = scripted(&spec, &trace);
+    assert_eq!(
+        cancelled.group(0, 0).phase,
+        state::Phase::Cancelled { generation: 1 }
+    );
+    assert_eq!(cancelled.group(0, 0).floor, 1);
+    let report = explore_from(&spec, &cancelled, Stop::Never);
+    assert_finishes(&report);
 }

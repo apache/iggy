@@ -16,13 +16,14 @@
 // under the License.
 
 use super::{
-    BackupRecord, CoordinatedPlan, Digest, ExecutorError, ExecutorRefusal, PlanGeneration,
-    RestartError, StagingError, StagingRequest, Supervisor, recorded_manifest, refused, staging,
-    unavailable,
+    BackupRecord, BackupSettings, CoordinatedPlan, Digest, ExecutorError, ExecutorRefusal,
+    NodeSlot, PlanGeneration, PlannedSlot, RestartError, StagingError, StagingRequest, Supervisor,
+    recorded_manifest, refused, staging, unavailable,
 };
+use crate::deployment::is_mount_point;
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::ops::ControlFlow;
@@ -36,7 +37,14 @@ pub(super) fn overflow() -> ExecutorError {
 pub(super) fn growth(plan: &CoordinatedPlan) -> Result<u64, ExecutorError> {
     plan.backup
         .growth_allowance
-        .checked_mul(u64::try_from(plan.slots.len()).map_err(|_| overflow())?)
+        .checked_mul(
+            u64::try_from(
+                plan.slots
+                    .len()
+                    .saturating_add(plan.backup.object_stores.len()),
+            )
+            .map_err(|_| overflow())?,
+        )
         .ok_or_else(overflow)
 }
 
@@ -49,33 +57,118 @@ impl Capacity {
         root: &Path,
         demand: u64,
         reserve: u64,
-    ) -> Result<(), ExecutorError> {
-        let device = fs::metadata(root)
-            .map_err(|error| unavailable(error.to_string()))?
-            .dev();
-        let available =
-            fs2::available_space(root).map_err(|error| unavailable(error.to_string()))?;
-        self.charge(device, demand, reserve, available)
+    ) -> Result<(), StagingError> {
+        let io_error = |source| StagingError::Io {
+            path: root.to_owned(),
+            source,
+        };
+        let device = fs::metadata(root).map_err(io_error)?.dev();
+        let available = fs2::available_space(root).map_err(io_error)?;
+        self.charge(root, device, demand, reserve, available)
     }
 
     fn charge(
         &mut self,
+        path: &Path,
         device: u64,
         demand: u64,
         reserve: u64,
         available: u64,
-    ) -> Result<(), ExecutorError> {
+    ) -> Result<(), StagingError> {
         let required = self.0.entry(device).or_insert(reserve);
-        *required = required.checked_add(demand).ok_or_else(overflow)?;
+        let insufficient = |needed| StagingError::InsufficientSpace {
+            path: path.to_owned(),
+            required: needed,
+            available,
+        };
+        *required = required
+            .checked_add(demand)
+            .ok_or_else(|| insufficient(u64::MAX))?;
         if *required > available {
-            return Err(StagingError::InsufficientSpace {
-                required: *required,
-                available,
-            }
-            .into());
+            return Err(insufficient(*required));
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct RestoreParents(BTreeSet<PathBuf>);
+
+impl RestoreParents {
+    fn check(&mut self, live: &Path) -> Result<(), ExecutorError> {
+        let parent = live.parent().ok_or_else(|| {
+            unavailable(format!("cannot swap filesystem root {}", live.display()))
+        })?;
+        let problem = |error: io::Error| {
+            unavailable(format!(
+                "cannot check restore parent {} for {}: {error}",
+                parent.display(),
+                live.display()
+            ))
+        };
+        let resolved = parent.canonicalize().map_err(problem)?;
+        if live.try_exists().map_err(problem)? {
+            let _live = identity(live)?;
+            if is_mount_point(live).map_err(problem)? {
+                return Err(unavailable(format!(
+                    "cannot swap mount point {}",
+                    live.display()
+                )));
+            }
+        }
+        if self.0.insert(resolved) {
+            let probe = tempfile::tempdir_in(parent).map_err(problem)?;
+            let source = probe.path().join("source");
+            let destination = probe.path().join("destination");
+            fs::create_dir(&source).map_err(problem)?;
+            install_directory(&source, &destination)?;
+            probe.close().map_err(problem)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_restart(
+    slots: &BTreeMap<NodeSlot, PlannedSlot>,
+    backup: &BackupSettings,
+) -> Result<u64, RestartError> {
+    let mut parents = RestoreParents::default();
+    let mut capacity = Capacity::default();
+    let mut bytes = 0_u64;
+    for path in slots
+        .values()
+        .map(|slot| &slot.data_directory)
+        .chain(&backup.object_stores)
+    {
+        parents.check(path)?;
+        let size = staging::backup_bytes(path)?;
+        bytes = bytes.checked_add(size).ok_or_else(overflow)?;
+        capacity.include(
+            path,
+            size.checked_add(backup.growth_allowance)
+                .ok_or_else(overflow)?,
+            backup.reserve,
+        )?;
+    }
+    // The backup must remain present while an extra copy is staged alongside
+    // the live tree. Rehearsal generations are removed before restoration.
+    capacity.include(&backup.root, bytes, backup.reserve)?;
+    Ok(bytes)
+}
+
+pub(super) fn check_live_space(
+    backup: &BackupRecord,
+    reserve: u64,
+    growth: u64,
+) -> Result<(), ExecutorError> {
+    let mut capacity = Capacity::default();
+    for copy in backup.slots.values().chain(&backup.object_stores) {
+        let bytes = staging::backup_bytes(&copy.generation)?
+            .checked_add(growth)
+            .ok_or_else(overflow)?;
+        capacity.include(&copy.source, bytes, reserve)?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_remaining(
@@ -84,7 +177,9 @@ pub(super) fn check_remaining(
     reserve: u64,
 ) -> Result<(), ExecutorError> {
     let mut capacity = Capacity::default();
+    let mut parents = RestoreParents::default();
     for copy in backup.slots.values().chain(&backup.object_stores) {
+        parents.check(&copy.source)?;
         let parent = copy
             .source
             .parent()
@@ -108,7 +203,6 @@ pub(super) fn check_remaining(
             )));
         }
         if kept.exists() && copy.source.exists() {
-            staging::verify_tree(&copy.source, &manifest)?;
             continue;
         }
         if !copy.source.exists() && !kept.exists() {
@@ -177,14 +271,27 @@ pub(super) fn check_quiescent(
     if !holders.is_empty() {
         return Err(refused(
             ExecutorRefusal::VolumeHeld,
-            format!("a restart volume is in use by {holders:?}"),
+            format!(
+                "processes {} hold restart volumes {}",
+                holders
+                    .iter()
+                    .map(|pid| pid.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                volumes
+                    .iter()
+                    .map(|volume| volume.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ));
     }
     Ok(())
 }
 
 pub(super) fn validate_swaps(backup: &BackupRecord, reserve: u64) -> Result<(), RestartError> {
-    let mut required = BTreeMap::<u64, u64>::new();
+    let mut required = Capacity::default();
+    let mut parents = RestoreParents::default();
     for copy in backup.slots.values().chain(&backup.object_stores) {
         let (manifest, digest) = staging::verify_generation(&copy.generation)?;
         if digest != copy.manifest {
@@ -207,28 +314,12 @@ pub(super) fn validate_swaps(backup: &BackupRecord, reserve: u64) -> Result<(), 
                 resolved,
             });
         }
-        let parent = copy.source.parent().ok_or(RestartError::InvalidPlan(
-            "the restore cannot swap a filesystem root",
-        ))?;
-        let io_error = |source| RestartError::Io {
-            path: copy.source.clone(),
-            source,
-        };
-        let device = fs::metadata(parent).map_err(io_error)?.dev();
-        if fs::metadata(&copy.source).map_err(io_error)?.dev() != device {
-            return Err(RestartError::InvalidPlan(
-                "the restore cannot swap a mount point",
-            ));
-        }
-        let bytes = required.entry(device).or_insert(reserve);
-        *bytes = bytes
-            .checked_add(staging::backup_bytes(&copy.generation)?)
-            .ok_or_else(overflow)?;
-        if *bytes > fs2::available_space(parent).map_err(io_error)? {
-            return Err(RestartError::InvalidPlan(
-                "insufficient free space on the restore volume",
-            ));
-        }
+        parents.check(&copy.source)?;
+        required.include(
+            &copy.source,
+            staging::backup_bytes(&copy.generation)?,
+            reserve,
+        )?;
     }
     Ok(())
 }
@@ -238,7 +329,8 @@ pub(in crate::restart) struct StagedSwap {
     pub(super) kept: PathBuf,
     pub(super) staged: PathBuf,
     installed: bool,
-    manifest: staging::Manifest,
+    prepared: (u64, u64),
+    stamp: Digest,
     original: Option<(u64, u64)>,
     previous: Option<(u64, u64)>,
 }
@@ -265,19 +357,23 @@ pub(in crate::restart) fn stage_swap(
     check_swap_links(target, &staged, &kept)?;
     let original = identity(target)?;
     let previous = identity(&kept)?;
-    if previous.is_some() && original.is_some() {
+    if let Some(prepared) = original
+        && previous.is_some()
+    {
+        let stamp = staging::tree_stamp(target)?;
         staging::verify_tree(target, &backup_manifest)?;
         return Ok(StagedSwap {
             target: target.to_owned(),
             staged,
             kept,
             installed: true,
-            manifest: backup_manifest,
+            prepared,
+            stamp,
             original,
             previous,
         });
     }
-    let prepared = staging::stage(
+    let copy_result = staging::stage(
         &StagingRequest {
             source: copy.to_path_buf(),
             generation: staged.clone(),
@@ -286,20 +382,24 @@ pub(in crate::restart) fn stage_swap(
         },
         |_| ControlFlow::Continue(()),
     )?;
-    if prepared.manifest.entries != backup_manifest.entries
-        || prepared.manifest.source.mode != backup_manifest.source.mode
-        || prepared.manifest.source.owner != backup_manifest.source.owner
-        || prepared.manifest.bytes != backup_manifest.bytes
+    if copy_result.manifest.entries != backup_manifest.entries
+        || copy_result.manifest.source.mode != backup_manifest.source.mode
+        || copy_result.manifest.source.owner != backup_manifest.source.owner
+        || copy_result.manifest.bytes != backup_manifest.bytes
     {
         return Err(StagingError::SourceChanged(copy.to_owned()).into());
     }
+    let stamp = staging::tree_stamp(&staged)?;
+    let prepared = identity(&staged)?
+        .ok_or_else(|| unavailable(format!("missing staged tree {}", staged.display())))?;
     staging::verify_tree(&staged, &backup_manifest)?;
     Ok(StagedSwap {
         target: target.to_owned(),
         staged,
         kept,
         installed: false,
-        manifest: backup_manifest,
+        prepared,
+        stamp,
         original,
         previous,
     })
@@ -378,13 +478,16 @@ impl StagedSwap {
         } else {
             &self.staged
         };
-        if identity(selected)?.is_none() {
+        self.verify_prepared(selected)
+    }
+
+    fn verify_prepared(&self, path: &Path) -> Result<(), ExecutorError> {
+        if identity(path)? != Some(self.prepared) || staging::tree_stamp(path)? != self.stamp {
             return Err(unavailable(format!(
-                "missing staged tree {}",
-                selected.display()
+                "the staged tree {} changed after verification",
+                path.display()
             )));
         }
-        staging::verify_tree(selected, &self.manifest)?;
         Ok(())
     }
 
@@ -408,10 +511,15 @@ impl StagedSwap {
                         self.kept.display()
                     )));
                 }
-                staging::verify_tree(&self.staged, &self.manifest)?;
+                self.verify_prepared(&self.staged)?;
             }
             install_directory(&self.staged, &self.target)?;
-            staging::verify_tree(&self.target, &self.manifest)?;
+            if identity(&self.target)? != Some(self.prepared) {
+                return Err(unavailable(format!(
+                    "{} changed during installation",
+                    self.target.display()
+                )));
+            }
         }
         finish_swap(parent, &self.staged)?;
         Ok(self.kept)
@@ -444,11 +552,15 @@ mod tests {
     #[test]
     fn given_shared_storage_when_charging_copies_should_reserve_once_per_device() {
         let mut capacity = Capacity::default();
-        capacity.charge(0, 40, 10, 100).unwrap();
-        capacity.charge(1, 90, 10, 100).unwrap();
-        capacity.charge(0, 50, 10, 100).unwrap();
-        assert!(capacity.charge(0, 1, 10, 100).is_err());
-        assert!(capacity.charge(1, u64::MAX, 10, u64::MAX).is_err());
+        capacity.charge(Path::new("disk"), 0, 40, 10, 100).unwrap();
+        capacity.charge(Path::new("disk"), 1, 90, 10, 100).unwrap();
+        capacity.charge(Path::new("disk"), 0, 50, 10, 100).unwrap();
+        assert!(capacity.charge(Path::new("disk"), 0, 1, 10, 100).is_err());
+        assert!(
+            capacity
+                .charge(Path::new("disk"), 1, u64::MAX, 10, u64::MAX)
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -463,5 +575,64 @@ mod tests {
         assert!(install_directory(&original, &target).is_err());
         assert_eq!(identity(&target).unwrap(), late);
         assert!(original.is_dir());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_a_restore_parent_when_probing_should_remove_its_temporary_directories() {
+        let root = TempDir::new().unwrap();
+        let live = root.path().join("live");
+        fs::create_dir(&live).unwrap();
+        let mut parents = RestoreParents::default();
+        parents.check(&live).unwrap();
+        parents.check(&live).unwrap();
+        assert_eq!(parents.0.len(), 1);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(parents.check(Path::new("/")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_insufficient_headroom_when_planning_should_name_the_live_volume_before_stopping() {
+        let root = TempDir::new().unwrap();
+        let live = root.path().join("store");
+        fs::create_dir(&live).unwrap();
+        let settings = BackupSettings {
+            root: root.path().join("backup"),
+            rehearsal: root.path().join("rehearsal"),
+            object_stores: vec![live.clone()],
+            reserve: 0,
+            growth_allowance: u64::MAX / 2,
+        };
+        fs::create_dir(&settings.root).unwrap();
+        let error = check_restart(&BTreeMap::new(), &settings).unwrap_err();
+        assert!(
+            matches!(error,RestartError::Staging(StagingError::InsufficientSpace{path,required,available}) if path==live && required>available)
+        );
+        let copy = super::super::back_up_tree(&live, &settings.root.join("generation"), 0).unwrap();
+        let backup = BackupRecord {
+            slots: BTreeMap::new(),
+            object_stores: vec![copy],
+            recovery_point: Digest::of(b"backup"),
+        };
+        check_live_space(&backup, 0, 0).unwrap();
+        assert!(check_live_space(&backup, 0, u64::MAX / 2).is_err());
+        assert_eq!(fs::read_dir(&live).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_a_changed_staged_file_when_estimating_space_should_leave_verification_to_stage() {
+        let root = TempDir::new().unwrap();
+        let live = root.path().join("live");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("record"), b"before").unwrap();
+        let copy = super::super::back_up_tree(&live, &root.path().join("backup"), 0).unwrap();
+        fs::write(copy.generation.join("record"), b"damage").unwrap();
+        assert_eq!(
+            staging::remaining_bytes(&live, &copy.generation).unwrap(),
+            0
+        );
+        assert!(super::super::back_up_tree(&live, &copy.generation, 0).is_err());
+        assert_eq!(fs::read(live.join("record")).unwrap(), b"before");
     }
 }

@@ -16,14 +16,15 @@
 // under the License.
 
 use crate::IggyPartition;
-use crate::linked_append::LinkedGap;
-use bytes::{BufMut, Bytes};
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::batch::{
-    BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, MAX_TIMESTAMP_DELTA_MICROS,
-};
+use crate::linked_append::{LinkedAppendError, LinkedGap, linked_envelope};
+use bytes::Bytes;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchRef};
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
-use iggy_binary_protocol::requests::cluster::{WireStoredOffset, WireStoredOffsets};
+use iggy_binary_protocol::requests::cluster::{
+    WireImportedBatches, WireStoredOffset, WireStoredOffsets,
+};
+use iggy_binary_protocol::{ReplyHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyError, calculate_checksum};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -56,23 +57,6 @@ pub struct StoredOffsets {
 /// Why imported messages do not make stored batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ImportBatchError {
-    /// The request carries no message.
-    #[error("an import request carries no message")]
-    Empty,
-    /// The messages do not take one offset each.
-    #[error("the message at offset {found} does not follow offset {previous}")]
-    NotContiguous {
-        /// The offset of the message before.
-        previous: u64,
-        /// The offset that does not follow it.
-        found: u64,
-    },
-    /// A message is too large for a stored batch.
-    #[error("the message at offset {offset} does not fit a stored batch")]
-    TooLarge {
-        /// The offset of the message.
-        offset: u64,
-    },
     /// The log holds other messages at offsets the request repeats.
     #[error("the log holds another message at offset {offset}")]
     ConflictingDuplicate {
@@ -284,165 +268,157 @@ pub const fn place_import(
 /// [`ImportBatchError::ConflictingDuplicate`] when one message differs, and
 /// [`ImportBatchError::StraddlesEnd`] when `resent` goes past the last
 /// stored offset.
-pub fn verify_resent(
+pub fn verify_resent<'a>(
     stored: &[ImportedMessage],
-    resent: &[ImportedMessage],
+    resent: impl Iterator<Item = ImportedMessage<&'a [u8]>>,
     next_offset: u64,
-) -> Result<(), ImportBatchError> {
-    if resent
-        .last()
-        .is_some_and(|message| message.offset >= next_offset)
-    {
-        return Err(ImportBatchError::StraddlesEnd { next_offset });
-    }
+) -> Result<u32, ImportBatchError> {
+    let mut verified = 0;
     for message in resent {
+        if message.offset >= next_offset {
+            return Err(ImportBatchError::StraddlesEnd { next_offset });
+        }
         let held = stored
             .first()
             .and_then(|first| message.offset.checked_sub(first.offset))
             .and_then(|offset| usize::try_from(offset).ok())
             .and_then(|index| stored.get(index));
-        if held != Some(message) {
+        if !held.is_some_and(|held| {
+            held.offset == message.offset
+                && held.id == message.id
+                && held.timestamp == message.timestamp
+                && held.origin_timestamp == message.origin_timestamp
+                && held.payload == message.payload
+                && held.user_headers == message.user_headers
+        }) {
             return Err(ImportBatchError::ConflictingDuplicate {
                 offset: message.offset,
             });
         }
+        verified += 1;
     }
-    Ok(())
+    Ok(verified)
 }
 
-/// The stored batches that hold `messages` at their source offsets.
-///
-/// Messages the source stored at one time share a batch, as they did at the
-/// source: each keeps its id, its server and origin timestamps, its user
-/// headers and its payload. A run whose origin timestamps spread further
-/// than one batch can count is split, which a read returns the same.
-///
-/// # Errors
-/// See [`ImportBatchError`].
-#[cfg(test)]
-fn stored_batches(
-    namespace: IggyNamespace,
-    messages: &[ImportedMessage],
-) -> Result<Vec<Vec<u8>>, ImportBatchError> {
-    import_batches(namespace, messages)?
-        .map(|batch| {
-            batch.map(|batch| batch.buffer.as_slice()[size_of::<RoutedRequestHeader>()..].to_vec())
-        })
-        .collect()
+/// A verified import batch, possibly starting after a checked duplicate prefix.
+pub struct ImportBatch<'a> {
+    batch: BatchRef<'a>,
+    skip: u32,
 }
 
-/// A batch ready for [`crate::linked_request_in`].
-pub struct ImportBatch {
-    /// Storage for the request header followed by the batch and its frames.
-    pub buffer: Owned<MESSAGE_ALIGN>,
-    /// Messages in this batch.
-    pub count: u32,
+impl ImportBatch<'_> {
+    /// The first message to append.
+    #[must_use]
+    pub const fn base_offset(&self) -> u64 {
+        self.batch.header.base_offset + self.skip as u64
+    }
+
+    /// The number of messages remaining after the duplicate prefix.
+    #[must_use]
+    pub const fn count(&self) -> u32 {
+        self.batch.header.message_count - self.skip
+    }
+
+    fn request(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: u64,
+        metadata_op: u64,
+        start: LinkedStart,
+    ) -> Result<Message<RoutedRequestHeader>, LinkedAppendError> {
+        const REQUEST: usize = size_of::<RoutedRequestHeader>();
+        const PREFIX: usize = REQUEST + BATCH_HEADER_SIZE;
+        let mut header = self.batch.header;
+        if header.partition_id != namespace.partition_id() as u64 {
+            return Err(LinkedAppendError::NotLinkedBatch);
+        }
+        let skipped = if self.skip == 0 {
+            0
+        } else {
+            self.batch
+                .iter_with_offsets()
+                .nth(self.skip as usize)
+                .ok_or(LinkedAppendError::NotLinkedBatch)?
+                .start
+        };
+        let blob = &self.batch.blob()[skipped..];
+        let mut buffer = Owned::<MESSAGE_ALIGN>::with_capacity(PREFIX + blob.len());
+        buffer.extend_from_slice(&[0; PREFIX]);
+        buffer.extend_from_slice(blob);
+        header.base_offset = self.base_offset();
+        header.message_count = self.count();
+        header.batch_length = (BATCH_HEADER_SIZE + blob.len()) as u64;
+        header.linked = Some(start);
+        if self.skip != 0 {
+            // Only a retry that cuts through a batch changes frame-relative offsets.
+            const DELTA: usize = size_of::<u64>() + size_of::<u128>();
+            let body = &mut buffer.as_mut_slice()[PREFIX..];
+            for (index, frame) in
+                (0..header.message_count).zip(BatchRef::new(header, blob).iter_with_offsets())
+            {
+                let bytes = &mut body[frame.start..frame.end];
+                bytes[DELTA..DELTA + size_of::<u32>()].copy_from_slice(&index.to_le_bytes());
+                let (checksum, content) = bytes.split_at_mut(size_of::<u64>());
+                checksum.copy_from_slice(&calculate_checksum(content).to_le_bytes());
+            }
+        }
+        header.batch_checksum = header.checksum_for_blob(&buffer.as_slice()[PREFIX..]);
+        header.encode_into(&mut buffer.as_mut_slice()[REQUEST..PREFIX]);
+        linked_envelope(
+            namespace,
+            incarnation,
+            metadata_op,
+            header.base_offset,
+            buffer,
+        )
+        .map_err(|_| LinkedAppendError::NotLinkedBatch)
+    }
 }
 
-/// Build each batch only when its primary has room to propose it.
-///
-/// # Errors
-/// Returns an error before any proposal for an empty or noncontiguous step.
-/// Each item may also fail if the batch does not fit.
+/// Walk the native batches that remain after comparing `skip` committed messages.
 pub fn import_batches(
-    namespace: IggyNamespace,
-    mut messages: &[ImportedMessage],
-) -> Result<impl Iterator<Item = Result<ImportBatch, ImportBatchError>> + '_, ImportBatchError> {
-    check_contiguous(messages)?;
-    Ok(std::iter::from_fn(move || {
-        if messages.is_empty() {
+    messages: &WireImportedBatches,
+    mut skip: u32,
+) -> impl Iterator<Item = ImportBatch<'_>> {
+    messages.batches().filter_map(move |batch| {
+        if skip >= batch.message_count() {
+            skip -= batch.message_count();
             return None;
         }
-        let (batch, rest) = messages.split_at(run_length(messages));
-        messages = rest;
-        Some(stored_batch(namespace, batch))
-    }))
+        Some(ImportBatch {
+            batch,
+            skip: std::mem::take(&mut skip),
+        })
+    })
 }
 
-fn check_contiguous(messages: &[ImportedMessage]) -> Result<(), ImportBatchError> {
-    if messages.is_empty() {
-        return Err(ImportBatchError::Empty);
-    }
-    for pair in messages.windows(2) {
-        if pair[0].offset.checked_add(1) != Some(pair[1].offset) {
-            return Err(ImportBatchError::NotContiguous {
-                previous: pair[0].offset,
-                found: pair[1].offset,
-            });
+impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
+    /// Admit a verified migration batch at the current log frontier.
+    ///
+    /// # Errors
+    /// Refuses a closed import, a different partition or a conflicting offset.
+    pub async fn on_import_batch(
+        &mut self,
+        batch: ImportBatch<'_>,
+        metadata_op: u64,
+        gap: LinkedGap,
+        reply: consensus::Sender<Message<ReplyHeader>>,
+    ) -> Result<(), LinkedAppendError> {
+        if !self.takes_imports() {
+            return Err(LinkedAppendError::NotLinked);
         }
+        let mut header = batch.batch.header;
+        header.base_offset = batch.base_offset();
+        let start = self.linked_batch_start(&header, gap)?;
+        let request = batch.request(
+            self.namespace(),
+            self.created_revision(),
+            metadata_op,
+            start,
+        )?;
+        self.admit_linked_request(request, Some(reply)).await;
+        Ok(())
     }
-    Ok(())
-}
-
-/// How many leading messages of `messages` one batch holds.
-fn run_length(messages: &[ImportedMessage]) -> usize {
-    let first = &messages[0];
-    let (mut earliest, mut latest) = (first.origin_timestamp, first.origin_timestamp);
-    let mut length = 1;
-    for message in &messages[1..] {
-        earliest = earliest.min(message.origin_timestamp);
-        latest = latest.max(message.origin_timestamp);
-        if message.timestamp != first.timestamp || latest - earliest > MAX_TIMESTAMP_DELTA_MICROS {
-            break;
-        }
-        length += 1;
-    }
-    length
-}
-
-fn stored_batch(
-    namespace: IggyNamespace,
-    messages: &[ImportedMessage],
-) -> Result<ImportBatch, ImportBatchError> {
-    const REQUEST: usize = size_of::<RoutedRequestHeader>();
-    const PREFIX: usize = REQUEST + BATCH_HEADER_SIZE;
-    let first = &messages[0];
-    let too_large = |message: &ImportedMessage| ImportBatchError::TooLarge {
-        offset: message.offset,
-    };
-    let mut origin = first.origin_timestamp;
-    let mut size = PREFIX;
-    for message in messages {
-        origin = origin.min(message.origin_timestamp);
-        size = size
-            .checked_add(BATCH_MESSAGE_HEADER_SIZE)
-            .and_then(|size| size.checked_add(message.payload.len()))
-            .and_then(|size| size.checked_add(message.user_headers.len()))
-            .filter(|&size| u32::try_from(size).is_ok())
-            .ok_or_else(|| too_large(message))?;
-    }
-    let count = u32::try_from(messages.len()).map_err(|_| too_large(first))?;
-    let mut buffer = Owned::with_capacity(size);
-    buffer.extend_from_slice(&[0; PREFIX]);
-    for (index, message) in (0..count).zip(messages) {
-        let start = buffer.as_slice().len();
-        let mut frame = [0; BATCH_MESSAGE_HEADER_SIZE];
-        let mut fields = &mut frame[size_of::<u64>()..];
-        fields.put_u128_le(message.id);
-        fields.put_u32_le(index);
-        fields.put_u32_le(
-            u32::try_from(message.origin_timestamp - origin).map_err(|_| too_large(message))?,
-        );
-        fields
-            .put_u32_le(u32::try_from(message.user_headers.len()).map_err(|_| too_large(message))?);
-        fields.put_u32_le(u32::try_from(message.payload.len()).map_err(|_| too_large(message))?);
-        buffer.extend_from_slice(&frame);
-        buffer.extend_from_slice(&message.payload);
-        buffer.extend_from_slice(&message.user_headers);
-        let (checksum, content) = buffer.as_mut_slice()[start..].split_at_mut(size_of::<u64>());
-        checksum.copy_from_slice(&calculate_checksum(content).to_le_bytes());
-    }
-    let mut header = BatchHeader::new(
-        namespace.partition_id() as u64,
-        origin,
-        (size - REQUEST) as u64,
-        count,
-    );
-    header.base_offset = first.offset;
-    header.base_timestamp = first.timestamp;
-    header.batch_checksum = header.checksum_for_blob(&buffer.as_slice()[PREFIX..]);
-    header.encode_into(&mut buffer.as_mut_slice()[REQUEST..PREFIX]);
-    Ok(ImportBatch { buffer, count })
 }
 
 #[cfg(test)]

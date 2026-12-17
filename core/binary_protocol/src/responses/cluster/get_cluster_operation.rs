@@ -18,13 +18,12 @@
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
 use crate::primitives::cluster::{
-    CLUSTER_OBSERVATION_SIZE, NO_NODE, PartitionStoreBlocker, WireClusterBlocker,
-    WireClusterObservation, WireClusterOperationKind, WireClusterOperationState,
-    WireGroupMovePhase, WireMigrationPhase, WireNodeStopKind, WirePlacementPhase, check_node_id,
-    choices,
+    CLUSTER_OBSERVATION_SIZE, MIGRATION_DIGEST_SIZE, NO_NODE, PartitionStoreBlocker,
+    WireClusterBlocker, WireClusterObservation, WireClusterOperationKind,
+    WireClusterOperationState, WireGroupMovePhase, WireMigrationPhase, WireNodeStopKind,
+    WirePlacementPhase, check_node_id, choices, read_digest,
 };
 use crate::primitives::metadata_changes::{put_flag, read_flag};
-use crate::requests::cluster::manage_cluster::{MIGRATION_DIGEST_SIZE, read_digest};
 use crate::responses::page::PageResponse;
 use crate::version::{
     MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
@@ -1455,6 +1454,14 @@ mod tests {
         for invalid in [uncommitted, unbound] {
             assert!(WireMigrationStatus::decode_from(&invalid.to_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn given_an_unknown_migration_blocker_when_decoding_should_reject_the_status() {
+        let mut bytes = export().migration.unwrap().to_bytes().to_vec();
+        let reason = bytes.len() - MIGRATION_BLOCKER_SIZE;
+        bytes[reason] = u8::MAX;
+        assert!(WireMigrationStatus::decode_from(&bytes).is_err());
     }
 
     #[test]

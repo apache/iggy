@@ -267,3 +267,33 @@ fn given_a_copied_prefix_when_hashing_the_suffix_should_match_native_readback() 
         );
     }
 }
+
+#[test]
+fn given_a_payload_larger_than_one_hash_block_when_copying_should_match_the_canonical_bytes() {
+    let mut message = State::new().messages.remove(0);
+    message.payload = (0..=u8::MAX)
+        .cycle()
+        .take(2 * 64 * 1024 + 17)
+        .collect::<Vec<_>>()
+        .into();
+    let previous = Digest([19; 32]);
+    let mut encoded = Encoder::new();
+    encoded.u64(message.offset.0);
+    encoded.u128(message.id);
+    encoded.u64(message.timestamp);
+    encoded.u64(message.origin_timestamp);
+    encoded.blob(&message.user_headers);
+    encoded.blob(&message.payload);
+    let bytes = encoded.into_bytes();
+    let mut content = blake3::Hasher::new();
+    let mut prefix = message_hasher(previous);
+    message.hash_into([&mut content, &mut prefix]);
+    assert_eq!(content.finalize(), blake3::hash(&bytes));
+    let mut expected = message_hasher(previous);
+    let _updated = expected.update(&bytes);
+    assert_eq!(prefix.finalize(), expected.finalize());
+    assert_eq!(
+        extend_root(previous, &message),
+        Digest(*expected.finalize().as_bytes())
+    );
+}

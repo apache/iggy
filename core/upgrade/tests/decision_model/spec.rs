@@ -62,6 +62,10 @@ pub enum Guard {
     SignerQuorum,
     /// Survivors establish a committed decision through view change and repair. Consensus view change and state transfer.
     RecoverCommittedDecision,
+    /// A durable Grant intent lets takeover skip local source configuration files.
+    ResumePendingGrant,
+    /// A restart recovers the source seal before a decision reaches this group.
+    RestoreSeal,
     /// A source group persists its sealed disposition together with its generation floor. `MigrationSeal::restore`.
     DispositionWithFloor,
     /// Seals and imports at or below the generation floor are refused. `MigrationSeal::apply_prepared`.

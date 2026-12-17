@@ -236,6 +236,15 @@ impl Partition {
         }
     }
 
+    /// Earliest offset allowed across a migration even when a consumer delays local trimming.
+    #[must_use]
+    pub const fn migration_start_offset(&self) -> u64 {
+        match self.deleted_up_to_offset {
+            0 => 0,
+            last => last.saturating_add(1),
+        }
+    }
+
     /// The nodes storing this partition in a cluster of `nodes` nodes.
     ///
     /// # Panics

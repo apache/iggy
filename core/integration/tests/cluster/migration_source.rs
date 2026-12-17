@@ -124,7 +124,10 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
         panic!("expected two attestations, got {attestations:?}");
     };
     assert_ne!(first_voter.node_id, second_voter.node_id);
-    assert_ne!(first_voter.disk, second_voter.disk);
+    assert_ne!(
+        first_voter.storage_incarnation,
+        second_voter.storage_incarnation
+    );
     assert_eq!(
         (
             first_voter.decision_op,

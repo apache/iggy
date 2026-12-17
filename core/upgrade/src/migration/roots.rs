@@ -289,10 +289,15 @@ impl RootBuilder {
 
 // The prefix can be checkpointed at any page boundary and resumed after a restart.
 pub(super) fn extend_root(previous: Digest, message: &ChunkMessage) -> Digest {
+    let mut hasher = message_hasher(previous);
+    message.hash_into([&mut hasher]);
+    Digest(*hasher.finalize().as_bytes())
+}
+
+pub(super) fn message_hasher(previous: Digest) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
     let _input = hasher.update(&[MESSAGE_TAG]).update(&previous.0);
-    message.hash_into(&mut hasher);
-    Digest(*hasher.finalize().as_bytes())
+    hasher
 }
 
 /// The catalog as a client of the target reads it: users by their target

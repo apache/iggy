@@ -57,6 +57,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::user::ChangePasswordRequest;
 use server_common::{Message, crypto};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Rewrite a raw wire password request before replication.
 ///
@@ -94,10 +95,26 @@ where
             wire.password = crypto::hash_password(&wire.password);
             wire.to_bytes()
         }
-        Operation::ManageCluster => match imported_users_hashed(body, requester)? {
-            Some(rewritten) => rewritten,
-            None => return Ok(request),
-        },
+        Operation::ManageCluster => {
+            match imported_users_hashed(body, requester, |operation_id, generation, id| {
+                let metadata = shard.plane.metadata();
+                if metadata.mux_stm.streams().read(|state| {
+                    state
+                        .import_step_refusal(operation_id, generation)
+                        .is_some()
+                }) {
+                    return None;
+                }
+                metadata.mux_stm.users().read(|state| {
+                    state
+                        .resolve_password_hash(&WireIdentifier::numeric(id))
+                        .map(|(_, hash, _)| hash)
+                })
+            })? {
+                Some(rewritten) => rewritten,
+                None => return Ok(request),
+            }
+        }
         Operation::ChangePassword => {
             let wire = WireChangePasswordRequest::decode_from(body)
                 .map_err(|_| IggyError::InvalidCommand)?;
@@ -126,7 +143,11 @@ where
 /// The users step of a migration import with each password hashed, as
 /// `CreateUser` hashes it. `None` for any other cluster request, which the
 /// static bounds check after this.
-fn imported_users_hashed(body: &[u8], user_id: Option<u32>) -> Result<Option<Bytes>, IggyError> {
+fn imported_users_hashed(
+    body: &[u8],
+    user_id: Option<u32>,
+    installed: impl Fn(u64, u64, u32) -> Option<Arc<str>>,
+) -> Result<Option<Bytes>, IggyError> {
     let mut manage =
         ManageClusterRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
     let WireClusterAction::ImportCatalog(import) = &mut manage.action else {
@@ -148,7 +169,16 @@ fn imported_users_hashed(body: &[u8], user_id: Option<u32>) -> Result<Option<Byt
         return Err(IggyError::InvalidPassword);
     }
     for imported in &mut users.users {
-        imported.user.password = crypto::hash_password(&imported.user.password);
+        imported.user.password = if let Some(hash) =
+            installed(import.operation_id, import.generation, imported.user_id)
+        {
+            if !crypto::verify_password(&imported.user.password, &hash) {
+                return Err(IggyError::ClusterRequestMismatch);
+            }
+            hash.to_string()
+        } else {
+            crypto::hash_password(&imported.user.password)
+        };
     }
     Ok(Some(manage.to_bytes()))
 }
@@ -262,18 +292,26 @@ mod tests {
             .to_bytes()
         };
         assert_eq!(
-            imported_users_hashed(&body("x"), Some(9)),
+            imported_users_hashed(&body("x"), Some(9), |_, _, _| panic!("not authorized")),
             Err(IggyError::Unauthorized)
         );
         for length in [MIN_PASSWORD_LENGTH - 1, MAX_PASSWORD_LENGTH + 1] {
             assert_eq!(
-                imported_users_hashed(&body(&"x".repeat(length)), Some(DEFAULT_ROOT_USER_ID)),
+                imported_users_hashed(
+                    &body(&"x".repeat(length)),
+                    Some(DEFAULT_ROOT_USER_ID),
+                    |_, _, _| panic!("invalid password")
+                ),
                 Err(IggyError::InvalidPassword)
             );
         }
-        let bytes = imported_users_hashed(&body(ADMIN_PASSWORD), Some(DEFAULT_ROOT_USER_ID))
-            .expect("root")
-            .expect("users step");
+        let bytes = imported_users_hashed(
+            &body(ADMIN_PASSWORD),
+            Some(DEFAULT_ROOT_USER_ID),
+            |_, _, _| None,
+        )
+        .expect("root")
+        .expect("users step");
         let rewritten = ManageClusterRequest::decode_from(&bytes).expect("request");
         let WireClusterAction::ImportCatalog(WireImportCatalog {
             step: WireImportStep::Users(users),
@@ -286,6 +324,15 @@ mod tests {
             ADMIN_PASSWORD,
             &users.users[0].user.password
         ));
+        let installed = |op, generation, id| {
+            assert_eq!((op, generation, id), (1, 1, 2));
+            Some(Arc::from(users.users[0].user.password.as_str()))
+        };
+        let retry = |password| {
+            imported_users_hashed(&body(password), Some(DEFAULT_ROOT_USER_ID), installed)
+        };
+        assert_eq!(retry(ADMIN_PASSWORD).unwrap(), Some(bytes));
+        assert_eq!(retry(NEW_PASSWORD), Err(IggyError::ClusterRequestMismatch));
     }
 
     #[test]

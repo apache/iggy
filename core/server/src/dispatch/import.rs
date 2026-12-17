@@ -19,7 +19,7 @@ use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::cluster::{
-    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedBatches,
 };
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireIdentifier};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
@@ -38,6 +38,7 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
 use shard::{PartitionRead, PartitionReadReply};
+use std::iter::Peekable;
 use std::rc::Rc;
 
 /// How a partition read affects a migration.
@@ -99,19 +100,27 @@ where
     SB: SuperblockStore + 'static,
 {
     let (import, namespace) = decode_import(request)?;
-    if let Some(response) = shard
+    let (floor, deleted_up_to_offset) = match shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .read(|state| import_admission(state, &import, namespace))?
     {
-        return Ok(response);
-    }
+        ImportAdmission::Reply(response) => return Ok(response),
+        ImportAdmission::Forward {
+            floor,
+            deleted_up_to_offset,
+        } => (floor, deleted_up_to_offset),
+    };
     match import.step {
-        WireImportPartitionStep::Fence { next_offset } => {
+        WireImportPartitionStep::Fence {
+            start_offset,
+            next_offset,
+        } => {
             let step = MigrationImportStep::Fence {
                 operation_id: import.operation_id,
+                start_offset,
                 next_offset,
             };
             match shard.migration_import(namespace, step).await {
@@ -128,8 +137,19 @@ where
                 .migration_import(namespace, MigrationImportStep::ReadEnd)
                 .await
             {
-                MigrationImportReply::End { next_offset } => {
-                    Ok(ImportPartitionResponse::End { next_offset })
+                MigrationImportReply::End {
+                    start_offset,
+                    next_offset,
+                } => {
+                    let start_offset = start_offset.max(floor);
+                    if start_offset > next_offset {
+                        return Err(IggyError::ClusterRequestMismatch);
+                    }
+                    Ok(ImportPartitionResponse::End {
+                        start_offset,
+                        next_offset,
+                        deleted_up_to_offset,
+                    })
                 }
                 MigrationImportReply::Rejected(error) => Err(error),
                 MigrationImportReply::Appended { .. }
@@ -194,11 +214,19 @@ fn decode_import(
     Ok((import, namespace))
 }
 
+enum ImportAdmission {
+    Reply(ImportPartitionResponse),
+    Forward {
+        floor: u64,
+        deleted_up_to_offset: u64,
+    },
+}
+
 fn import_admission(
     state: &StreamsInner,
     import: &ImportPartitionRequest,
     namespace: IggyNamespace,
-) -> Result<Option<ImportPartitionResponse>, IggyError> {
+) -> Result<ImportAdmission, IggyError> {
     let writes = matches!(
         import.step,
         WireImportPartitionStep::Messages(_) | WireImportPartitionStep::Offsets(_)
@@ -219,9 +247,11 @@ fn import_admission(
             .get(namespace.stream_id())
             .and_then(|stream| stream.topics.get(namespace.topic_id()))
             .ok_or(IggyError::ClusterRequestMismatch)?;
-        return Ok(Some(ImportPartitionResponse::GroupCounter {
-            next_consumer_group_id: topic.next_consumer_group_id,
-        }));
+        return Ok(ImportAdmission::Reply(
+            ImportPartitionResponse::GroupCounter {
+                next_consumer_group_id: topic.next_consumer_group_id,
+            },
+        ));
     }
     let partition = state
         .committed_partition(namespace)
@@ -229,8 +259,26 @@ fn import_admission(
     if writes && !state.imported_partition(partition) {
         return Err(IggyError::ClusterRequestMismatch);
     }
-    let WireImportPartitionStep::Fence { next_offset } = import.step else {
-        return Ok(None);
+    let floor = partition.migration_start_offset();
+    if let WireImportPartitionStep::Messages(messages) = &import.step
+        && messages
+            .batches()
+            .next()
+            .is_some_and(|batch| batch.header.base_offset < floor)
+    {
+        return Err(IggyError::ClusterRequestMismatch);
+    }
+    let deleted_up_to_offset = partition.deleted_up_to_offset;
+    let forward = ImportAdmission::Forward {
+        floor,
+        deleted_up_to_offset,
+    };
+    let WireImportPartitionStep::Fence {
+        start_offset,
+        next_offset,
+    } = import.step
+    else {
+        return Ok(forward);
     };
     let record = state
         .cluster
@@ -253,15 +301,21 @@ fn import_admission(
         .groups
         .get(&key)
         .ok_or(IggyError::ClusterRequestMismatch)?;
-    if group
-        .seal
-        .is_some_and(|seal| seal.end_offset != next_offset)
+    if start_offset < floor
+        || group
+            .seal
+            .is_some_and(|seal| seal.start_offset != start_offset || seal.end_offset != next_offset)
     {
         return Err(IggyError::ClusterRequestMismatch);
     }
-    Ok(group
-        .all_sealed()
-        .then_some(ImportPartitionResponse::End { next_offset }))
+    if group.all_sealed() {
+        return Ok(ImportAdmission::Reply(ImportPartitionResponse::End {
+            start_offset,
+            next_offset,
+            deleted_up_to_offset,
+        }));
+    }
+    Ok(forward)
 }
 
 /// Append `messages`, or compare the ones the log already holds and append
@@ -269,7 +323,7 @@ fn import_admission(
 async fn import_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
-    messages: Vec<ImportedMessage>,
+    batches: WireImportedBatches,
 ) -> Result<ImportPartitionResponse, IggyError>
 where
     B: ShellBus,
@@ -278,8 +332,11 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let (next_offset, mut messages) = match shard
-        .migration_import(namespace, MigrationImportStep::Messages(messages))
+    let (next_offset, batches) = match shard
+        .migration_import(
+            namespace,
+            MigrationImportStep::Messages { batches, skip: 0 },
+        )
         .await
     {
         MigrationImportReply::Appended {
@@ -293,8 +350,8 @@ where
         }
         MigrationImportReply::Resent {
             next_offset,
-            messages,
-        } => (next_offset, messages),
+            batches,
+        } => (next_offset, batches),
         MigrationImportReply::Rejected(error) => return Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
@@ -302,18 +359,21 @@ where
             return Err(IggyError::ShardCommunicationError);
         }
     };
-    let held = messages.partition_point(|message| message.offset < next_offset);
-    let resent = &messages[..held];
-    verify_committed_messages(shard, namespace, resent, next_offset).await?;
-    if held == messages.len() {
+    let held = verify_committed_messages(shard, namespace, &batches, next_offset).await?;
+    if held == batches.message_count() {
         return Ok(ImportPartitionResponse::Appended {
             next_offset,
             appended: 0,
         });
     }
-    drop(messages.drain(..held));
     match shard
-        .migration_import(namespace, MigrationImportStep::Messages(messages))
+        .migration_import(
+            namespace,
+            MigrationImportStep::Messages {
+                batches,
+                skip: held,
+            },
+        )
         .await
     {
         MigrationImportReply::Appended {
@@ -336,9 +396,9 @@ where
 async fn verify_committed_messages<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
-    mut resent: &[ImportedMessage],
+    batches: &WireImportedBatches,
     next_offset: u64,
-) -> Result<(), IggyError>
+) -> Result<u32, IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -346,9 +406,16 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    while let Some(first) = resent.first() {
+    let mut resent = batches
+        .messages()
+        .take_while(|message| message.offset < next_offset)
+        .peekable();
+    let mut held = 0;
+    while let Some(first) = resent.peek() {
         let offset = first.offset;
-        let count = u32::try_from(resent.len()).map_err(|_| IggyError::InvalidCommand)?;
+        let count = u32::try_from(next_offset - offset)
+            .unwrap_or(u32::MAX)
+            .min(batches.message_count() - held);
         let reply = shard
             .partition_read(
                 namespace,
@@ -374,24 +441,23 @@ where
             bytes.extend_from_slice(fragment.as_slice());
         }
         let read = imported_messages(&bytes.into())?;
-        let verified = verify_page(&read, resent, next_offset)?;
-        resent = &resent[verified..];
+        held += verify_page(&read, &mut resent, next_offset)?;
     }
-    Ok(())
+    Ok(held)
 }
 
-fn verify_page(
+fn verify_page<'a>(
     stored: &[ImportedMessage],
-    resent: &[ImportedMessage],
+    resent: &mut Peekable<impl Iterator<Item = ImportedMessage<&'a [u8]>>>,
     next_offset: u64,
-) -> Result<usize, IggyError> {
+) -> Result<u32, IggyError> {
     let last = stored.last().ok_or(IggyError::ClusterRequestMismatch)?;
-    let count = resent.partition_point(|message| message.offset <= last.offset);
+    let prefix = std::iter::from_fn(|| resent.next_if(|message| message.offset <= last.offset));
+    let count = verify_resent(stored, prefix, next_offset)
+        .map_err(|_| IggyError::ClusterRequestMismatch)?;
     if count == 0 {
         return Err(IggyError::ClusterRequestMismatch);
     }
-    verify_resent(stored, &resent[..count], next_offset)
-        .map_err(|_| IggyError::ClusterRequestMismatch)?;
     Ok(count)
 }
 
@@ -425,11 +491,16 @@ mod tests {
             payload: Bytes::from_static(b"record"),
         };
         let page = [message(7), message(8), message(9)];
-        let mut resent = [message(8), message(9), message(10)];
-        assert_eq!(verify_page(&page, &resent, 11).unwrap(), 2);
-        assert!(verify_page(&page, &resent[2..], 11).is_err());
-        assert!(verify_page(&[], &resent, 11).is_err());
-        resent[0].payload = Bytes::new();
-        assert!(verify_page(&page, &resent, 11).is_err());
+        let messages = [message(8), message(9), message(10)];
+        let batches = WireImportedBatches::new(0, &messages).unwrap();
+        let mut resent = batches.messages().peekable();
+        assert_eq!(verify_page(&page, &mut resent, 11).unwrap(), 2);
+        assert!(verify_page(&page, &mut resent, 11).is_err());
+        assert!(verify_page(&[], &mut resent, 11).is_err());
+        assert_eq!(verify_page(&[message(10)], &mut resent, 11).unwrap(), 1);
+        assert_eq!(resent.next(), None);
+        let mut changed = page;
+        changed[1].payload = Bytes::new();
+        assert!(verify_page(&changed, &mut batches.messages().peekable(), 11).is_err());
     }
 }

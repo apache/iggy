@@ -30,6 +30,7 @@ fn given_a_selected_source_when_granting_should_refuse() {
             generation: PlanGeneration(1),
             step: StepNumber(7),
             request: RequestKey(1),
+            expected_revision: None,
             effect: MigrationEffect::SelectSource,
         },
         outcome: Some(MigrationOutcome::Source),
@@ -67,4 +68,51 @@ fn given_a_retention_policy_when_planning_should_refuse_before_copy() {
         live::check_topic(0, 0, &topic),
         Err(MigrationError::Retention { .. })
     ));
+}
+
+#[test]
+fn given_a_pending_capture_when_admitting_should_only_abort_a_confirmed_operation() {
+    let intent = MigrationIntent {
+        generation: PlanGeneration(1),
+        step: StepNumber(2),
+        request: RequestKey(2),
+        expected_revision: Some(1),
+        effect: MigrationEffect::Capture,
+    };
+    let mut history = [
+        MigrationStepState {
+            intent: MigrationIntent {
+                generation: PlanGeneration(1),
+                step: StepNumber(1),
+                request: RequestKey(1),
+                expected_revision: None,
+                effect: MigrationEffect::Reserve,
+            },
+            outcome: Some(MigrationOutcome::Reserved),
+        },
+        MigrationStepState {
+            intent: intent.clone(),
+            outcome: None,
+        },
+    ];
+    for outcome in [
+        None,
+        Some(MigrationOutcome::NotStarted),
+        Some(MigrationOutcome::Capturing(1)),
+        Some(MigrationOutcome::CaptureAborting(1)),
+    ] {
+        let captured = matches!(
+            outcome,
+            Some(MigrationOutcome::Capturing(_) | MigrationOutcome::CaptureAborting(_))
+        );
+        let exporting = matches!(outcome, Some(MigrationOutcome::Capturing(_)));
+        history[1].outcome = outcome;
+        assert_eq!(history[1].intent, intent);
+        assert!(MigrationEffect::Capture.admit(&history).is_err());
+        assert_eq!(MigrationEffect::Abort.admit(&history).is_ok(), captured);
+        assert_eq!(MigrationEffect::Export.admit(&history).is_ok(), exporting);
+        assert!(MigrationEffect::SelectSource.admit(&history).is_err());
+        assert!(MigrationEffect::SelectTarget.admit(&history).is_err());
+        assert!(MigrationEffect::Grant.admit(&history).is_err());
+    }
 }

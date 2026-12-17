@@ -375,6 +375,47 @@ fn given_a_full_history_when_beginning_should_drop_the_oldest_finished_attempt()
 }
 
 #[test]
+fn given_a_full_group_budget_when_beginning_should_evict_finished_exports_before_the_count_limit() {
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 1, 1, op);
+    op += 1;
+    let abort = decide_request(2, &inner, first, WireMigrationDecision::Abort);
+    committed(&apply_at(&mut inner, &abort, checksummed(op)));
+    for key in frozen_groups(&inner, first) {
+        op += 1;
+        assert_eq!(report(&mut inner, unseal(first, key, op), op).code, 0);
+    }
+    let previous = inner.cluster.migration.operations.get_mut(&first).unwrap();
+    let MigrationRole::Export(export) = &mut previous.role else {
+        panic!("export")
+    };
+    let (&key, group) = export.groups.first_key_value().unwrap();
+    let group = group.clone();
+    export.groups = (0..MAX_FROZEN_GROUPS)
+        .map(|index| {
+            (
+                ActivationGroupKey {
+                    namespace: IggyNamespace::new(0, 0, index).inner(),
+                    ..key
+                },
+                group.clone(),
+            )
+        })
+        .collect();
+    export.unsealed_groups = export.groups.len();
+    let mut over_budget = inner.cluster.migration.clone();
+    let second = begin(&mut inner, 3, 2, op + 1);
+    let next = inner.cluster.migration.operation(second).unwrap().clone();
+    assert!(inner.cluster.migration.operation(first).is_none());
+    assert_eq!(inner.cluster.migration.generation_floor(), 1);
+    assert_eq!(inner.cluster.migration.active(), Some(&next));
+    assert!(inner.cluster.validate().is_ok());
+    over_budget.active = Some(second);
+    let _old = over_budget.operations.insert(second, next);
+    assert!(over_budget.validate(op + 1).is_err());
+}
+
+#[test]
 fn given_partial_seal_receipts_when_recovering_should_count_each_group_once() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
@@ -741,6 +782,29 @@ fn given_migration_state_when_snapshotting_should_stamp_format_27_and_round_trip
 }
 
 #[test]
+fn given_a_fixed_attestation_when_authenticating_should_match_the_keyed_blake3_vector() {
+    let proof = MigrationAttestationResponse {
+        operation_id: 9,
+        slot: 2,
+        disk: 3,
+        boot: 4,
+        decision_op: 5,
+        decision_checksum: 6,
+        configuration_epoch: 7,
+        decision_digest: [8; 32],
+        challenge: [31; 32],
+        mac: [
+            199, 2, 228, 221, 238, 131, 163, 85, 241, 210, 169, 188, 26, 173, 153, 22, 200, 45, 46,
+            96, 53, 152, 16, 135, 229, 158, 118, 193, 103, 156, 110, 2,
+        ],
+    };
+    assert_eq!(
+        *blake3::keyed_hash(&[3; 32], &proof.signed_bytes()).as_bytes(),
+        proof.mac
+    );
+}
+
+#[test]
 fn given_an_undecided_export_when_attesting_should_refuse_until_the_decision_applies() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
@@ -1022,6 +1086,7 @@ const fn sealed(
         disk,
         seal_op,
         seal_checksum: SEAL_CHECKSUM,
+        start_offset: 0,
         end_offset: 0,
     }
 }

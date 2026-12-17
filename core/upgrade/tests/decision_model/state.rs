@@ -81,10 +81,11 @@ pub enum Phase {
     Retired,
 }
 
-/// Terminal outcome a group persists next to its generation floor.
+/// Seal or terminal outcome a group persists next to its generation floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Disposition {
     Undecided,
+    Sealed { generation: u8 },
     Aborted,
     Granted,
 }
@@ -166,6 +167,8 @@ pub struct Coordinator {
     pub up: bool,
     /// Owner term recorded in the journal.
     pub term: u8,
+    /// The coordinator's durable decision intent, separate from competing network requests.
+    pub intent: Option<Decision>,
     /// Replies from the current attempt, durable only after archival.
     pub signatures: u32,
     /// Certificate archived outside both deployments for the current attempt.
@@ -365,6 +368,7 @@ impl World {
             coordinator: Coordinator {
                 up: true,
                 term: 0,
+                intent: None,
                 signatures: 0,
                 archive: None,
                 verified: false,

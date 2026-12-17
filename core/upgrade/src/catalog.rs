@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.11";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.12";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -248,7 +248,7 @@ fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
         1,
         &[PROTOCOL_RESTART_EVIDENCE],
     )];
-    if *candidate_key == ReleaseKey::parse("0.10.1-edge.11", 19)? {
+    if *candidate_key == ReleaseKey::parse("0.10.1-edge.12", 19)? {
         for (server, wire, evidence) in [
             (
                 "0.10.1-edge.4",

@@ -72,6 +72,18 @@ pub fn reopen(
     persistence
 }
 
+/// Retained state models the segment files and offset tables, so its presence
+/// alone cannot prove the applied prefix survived on a persisted partition.
+pub fn check_persisted(
+    retained: &RetainedPartitionState,
+    persistence: &PartitionPersistence,
+    shortfalls: &Cell<usize>,
+) {
+    if persistence.head() < retained.applied_op {
+        shortfalls.set(shortfalls.get() + 1);
+    }
+}
+
 /// Cut the log that [`reopen`] fitted to what the WAL kept through a power
 /// loss, as boot discards the segment bytes that the durable WAL does not
 /// cover. A WAL that still holds the applied prefix leaves the log as it is.

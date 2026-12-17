@@ -17,6 +17,7 @@
 
 mod canaries;
 mod observation;
+mod store;
 mod swap;
 
 pub(super) use self::swap::stage_swap;
@@ -255,9 +256,11 @@ impl LocalRestartExecutor {
                 });
             }
             if occupants.len() > 1 {
-                return Err(RestartError::InvalidPlan(
-                    "multiple processes occupy a restart volume",
-                ));
+                return Err(RestartError::Slot {
+                    slot: launch.slot,
+                    path: launch.data_directory,
+                    reason: "multiple processes occupy a restart volume",
+                });
             }
             let planned = PlannedSlot {
                 root: read_root_identity(&launch.data_directory)?,
@@ -292,28 +295,12 @@ impl LocalRestartExecutor {
         reserve: u64,
         current: Option<(&PinnedBuild, &Selection)>,
     ) -> Result<CoordinatedPlan, RestartError> {
-        if !self.settings.restart_policies_disabled {
-            return Err(RestartError::InvalidPlan(
-                "disable automatic restarts before restoring a backup",
-            ));
-        }
-        if self.settings.launches.len() != recovery.slots.len() {
-            return Err(RestartError::InvalidPlan(
-                "the restore and deployment must cover the same slots",
-            ));
-        }
-        if digest_file(&recovery.build.executable)? != recovery.build.digest {
-            return Err(RestartError::InvalidPlan(
-                "the source executable no longer matches the backup",
-            ));
-        }
+        let stores = self.validate_restore(
+            &recovery,
+            reserve,
+            current.map_or(&recovery.build, |(build, _)| build),
+        )?;
         let backup = &recovery.backup;
-        if recovery_point(&backup.slots, &backup.object_stores) != backup.recovery_point {
-            return Err(RestartError::InvalidPlan(
-                "the recovery point does not match the recorded manifests",
-            ));
-        }
-        validate_swaps(backup, reserve)?;
         let mut slots = BTreeMap::new();
         for (slot, choice) in &recovery.slots {
             let launch = self.control.launch(*slot)?;
@@ -334,14 +321,18 @@ impl LocalRestartExecutor {
                         .generation,
                 )? != choice.root
             {
-                return Err(RestartError::InvalidPlan(
-                    "the current disks or backup do not match the recorded deployment",
-                ));
+                return Err(RestartError::Slot {
+                    slot: *slot,
+                    path: choice.data_directory.clone(),
+                    reason: "the current disks or backup do not match the recorded deployment",
+                });
             }
             if self.configuration_digest(*slot, &recovery.build)? != choice.configuration {
-                return Err(RestartError::InvalidPlan(
-                    "the original launch configuration changed",
-                ));
+                return Err(RestartError::Slot {
+                    slot: *slot,
+                    path: choice.data_directory.clone(),
+                    reason: "the original launch configuration changed",
+                });
             }
             let process = self.restore_occupant(*slot, current)?;
             let _slot = slots.insert(
@@ -364,11 +355,7 @@ impl LocalRestartExecutor {
             backup: BackupSettings {
                 root: root.to_owned(),
                 rehearsal: root.to_owned(),
-                object_stores: backup
-                    .object_stores
-                    .iter()
-                    .map(|copy| copy.source.clone())
-                    .collect(),
+                object_stores: stores,
                 reserve,
                 growth_allowance: 0,
             },
@@ -398,25 +385,66 @@ impl LocalRestartExecutor {
         backup: &BackupSettings,
     ) -> Result<DeploymentObservation, RestartError> {
         self.check_rehearsal(source, target, backup)?;
-        let mut bytes = 0_u64;
-        for planned in slots.values() {
-            bytes = bytes
-                .checked_add(staging::backup_bytes(&planned.data_directory)?)
-                .ok_or_else(swap::overflow)?;
+        for root in [&backup.root, &backup.rehearsal] {
+            fs::create_dir_all(root).map_err(|error| RestartError::Io {
+                path: root.clone(),
+                source: error,
+            })?;
         }
-        for store in &backup.object_stores {
-            bytes = bytes
-                .checked_add(staging::backup_bytes(store)?)
-                .ok_or_else(swap::overflow)?;
-        }
-        let mut volumes = backup_capacity(backup, bytes, slots.len())?;
+        check_paths(slots, backup)?;
+        let bytes = swap::check_restart(slots, backup)?;
+        let mut volumes = backup_capacity(backup, bytes, slots.len() + backup.object_stores.len())?;
         for volume in &mut volumes {
             volume.slots.extend(slots.keys().copied());
         }
-        check_paths(slots, backup)?;
         let mut observation = self.observe_cluster(lifetime, slots, source).await?;
         observation.volumes = volumes;
         Ok(observation)
+    }
+
+    fn validate_restore(
+        &self,
+        recovery: &RecoveryRecord,
+        reserve: u64,
+        current: &PinnedBuild,
+    ) -> Result<Vec<PathBuf>, RestartError> {
+        if !self.settings.restart_policies_disabled {
+            return Err(RestartError::InvalidPlan(
+                "disable automatic restarts before restoring a backup",
+            ));
+        }
+        if !recovery.canaries_verified && !recovery.cutoff.partitions.is_empty() {
+            return Err(RestartError::InvalidPlan(
+                "the backup does not prove that its canary messages never expire",
+            ));
+        }
+        if self.settings.launches.len() != recovery.slots.len() {
+            return Err(RestartError::InvalidPlan(
+                "the restore and deployment must cover the same slots",
+            ));
+        }
+        if digest_file(&recovery.build.executable)? != recovery.build.digest {
+            return Err(RestartError::InvalidPlan(
+                "the source executable no longer matches the backup",
+            ));
+        }
+        let backup = &recovery.backup;
+        if recovery_point(&backup.slots, &backup.object_stores) != backup.recovery_point {
+            return Err(RestartError::InvalidPlan(
+                "the recovery point does not match the recorded manifests",
+            ));
+        }
+        let stores: Vec<_> = backup
+            .object_stores
+            .iter()
+            .map(|copy| copy.source.clone())
+            .collect();
+        self.check_stores(&recovery.build, current, &stores)?;
+        for copy in &backup.object_stores {
+            store::check_directory(&copy.generation)?;
+        }
+        validate_swaps(backup, reserve)?;
+        Ok(stores)
     }
 
     fn restore_occupant(
@@ -433,18 +461,22 @@ impl LocalRestartExecutor {
                         .get(&slot)
                         .is_none_or(|entry| entry.configuration != process.configuration)
             }) {
-                return Err(RestartError::InvalidPlan(
-                    "a restore occupant differs from the selected launch",
-                ));
+                return Err(RestartError::Slot {
+                    slot,
+                    path: self.control.launch(slot)?.data_directory.clone(),
+                    reason: "a restore occupant differs from the selected launch",
+                });
             }
             occupants
         } else {
             self.control.occupants(slot)?
         };
         if occupants.len() > 1 {
-            return Err(RestartError::InvalidPlan(
-                "multiple processes occupy a restore volume",
-            ));
+            return Err(RestartError::Slot {
+                slot,
+                path: self.control.launch(slot)?.data_directory.clone(),
+                reason: "multiple processes occupy a restore volume",
+            });
         }
         Ok(occupants.first().copied())
     }
@@ -469,17 +501,9 @@ impl LocalRestartExecutor {
             for mut launch in launches_for(&self.settings.launches, build) {
                 resolve_environment(&mut launch)?;
                 let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
-                if let Some(store) = configured_store(&launch)?
-                    && !backup.object_stores.contains(&store)
-                {
-                    return Err(unavailable(format!(
-                        "the configured filesystem store {} must be in the backup set",
-                        store.display()
-                    )));
-                }
             }
         }
-        Ok(())
+        self.check_stores(source, target, &backup.object_stores)
     }
 
     fn supervisor_for(&mut self, build: &PinnedBuild) -> Result<&mut Supervisor, SupervisorError> {
@@ -512,22 +536,7 @@ impl LocalRestartExecutor {
             endpoint.http = Some(format!("http://127.0.0.1:{}", own.http));
         }
         for launch in &mut settings.launches {
-            if let Some(store) = configured_store(launch)? {
-                let index = stores
-                    .iter()
-                    .position(|source| *source == store)
-                    .ok_or_else(|| {
-                        unavailable(format!(
-                            "missing object store backup for {}",
-                            store.display()
-                        ))
-                    })?;
-                let directory = root.join(format!("store-{index}"));
-                let _old = launch.environment.insert(
-                    "IGGY_TIERED_STORAGE_PATH".into(),
-                    directory.display().to_string(),
-                );
-            }
+            store::isolate(launch, root, stores)?;
             isolate_nodes(launch, ports)?;
         }
         Ok(settings)
@@ -580,28 +589,17 @@ impl LocalRestartExecutor {
         check: LedgerCheck<'_>,
     ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
         let templates = clone_launches(&self.settings.launches, build, root)?;
-        let source = backup.clone();
-        let directory = root.to_path_buf();
         let reserve = plan
             .backup
             .reserve
             .checked_add(swap::growth(plan)?)
             .ok_or_else(swap::overflow)?;
-        tokio::task::spawn_blocking(move || {
-            prepare_clones(&templates, &source, &directory, reserve)
-        })
-        .await
-        .map_err(|error| worker_failure(&error))??;
+        prepare_clones(&templates, backup, root, reserve).await?;
         let (ports, mut listeners) = reserve_ports(self.control.slots())?;
         let settings = self.isolated(build, root, &plan.backup.object_stores, &ports)?;
         let launches = settings.launches.clone();
         let isolated = Self::new(settings)?;
-        let mut metadata = MetadataPosition(0);
-        for launch in &launches {
-            metadata = metadata.max(metadata_position(
-                &run_preflight(launch, self.settings.boot_budget).await?,
-            ));
-        }
+        let metadata = clone_preflight(&launches, check, self.settings.boot_budget).await?;
         let mut supervisor = Supervisor::new(launches.clone())?;
         let mut processes = BTreeMap::new();
         store_ports(root, &ports)?;
@@ -633,6 +631,10 @@ impl LocalRestartExecutor {
             let before = backup.slots.get(&launch.slot).map_or(0, |copy| copy.bytes);
             let after = staging::tree_bytes(&launch.data_directory)?;
             growth = growth.max(after.saturating_sub(before));
+        }
+        for (index, store) in backup.object_stores.iter().enumerate() {
+            let after = staging::tree_bytes(&root.join(format!("store-{index}")))?;
+            growth = growth.max(after.saturating_sub(store.bytes));
         }
         Ok((served, metadata, growth))
     }
@@ -896,6 +898,8 @@ impl RestartExecutor for LocalRestartExecutor {
         generation: PlanGeneration,
     ) -> Result<(), ExecutorError> {
         self.prepare_workspace(plan, generation)?;
+        let _bytes = swap::check_restart(&plan.slots, &plan.backup)
+            .map_err(|error| unavailable(error.to_string()))?;
         let accepted = &plan
             .assessment
             .as_ref()
@@ -975,10 +979,19 @@ impl RestartExecutor for LocalRestartExecutor {
                 ));
             }
             crate::supervisor::verify_inherited_lease(launch, process)?;
-            let log =
-                fs::metadata(&launch.log_file).map_err(|error| unavailable(error.to_string()))?;
-            let stdout = fs::metadata(format!("/proc/{}/fd/1", process.pid.0))
-                .map_err(|error| unavailable(error.to_string()))?;
+            let log = fs::metadata(&launch.log_file).map_err(|error| {
+                unavailable(format!(
+                    "cannot inspect the boot log {} for {slot}: {error}",
+                    launch.log_file.display()
+                ))
+            })?;
+            let stdout =
+                fs::metadata(format!("/proc/{}/fd/1", process.pid.0)).map_err(|error| {
+                    unavailable(format!(
+                        "cannot inspect stdout of PID {} on {slot}: {error}",
+                        process.pid.0
+                    ))
+                })?;
             if (log.dev(), log.ino()) != (stdout.dev(), stdout.ino())
                 || logged_wire(&launch.log_file) != Some(build.identity.key.wire.0)
                 || supervisor.probe(process)? != ProcessState::Running
@@ -1161,6 +1174,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 ),
             ));
         }
+        self.check_growth(plan, backup, growth)?;
         verify_originals(plan, backup).await?;
         store_recovery(plan, generation, backup, &cutoff)?;
         Ok(RehearsalReport {
@@ -1168,6 +1182,15 @@ impl RestartExecutor for LocalRestartExecutor {
             metadata,
             growth,
         })
+    }
+
+    fn check_growth(
+        &self,
+        plan: &CoordinatedPlan,
+        backup: &BackupRecord,
+        growth: u64,
+    ) -> Result<(), ExecutorError> {
+        swap::check_live_space(backup, plan.backup.reserve, growth)
     }
 
     async fn preflight(
@@ -1343,6 +1366,7 @@ fn store_recovery(
         generation,
         backup: backup.clone(),
         cutoff: cutoff.clone(),
+        canaries_verified: true,
         build: plan.source.clone(),
         slots: plan
             .slots
@@ -1400,25 +1424,40 @@ fn check_reservation(root: &Path, plan: &CoordinatedPlan) -> Result<(), Executor
 
 fn reserve_rehearsal(root: &Path, plan: &CoordinatedPlan) -> Result<(), ExecutorError> {
     let failed = |error| unavailable(format!("cannot reserve {}: {error}", root.display()));
+    let marker = root.with_extension("owner");
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return check_reservation(root, plan);
+            if marker.try_exists().map_err(failed)? || marker.is_symlink() {
+                return check_reservation(root, plan);
+            }
+            if !staging::entry_metadata(root)?.is_dir()
+                || fs::read_dir(root).map_err(failed)?.next().is_some()
+            {
+                return Err(unavailable(format!(
+                    "{} is not an empty rehearsal directory",
+                    root.display()
+                )));
+            }
         }
         Err(error) => return Err(failed(error)),
     }
-    let marker = root.with_extension("owner");
     let digest = reservation(root, plan)?;
-    let owner = File::create_new(marker).map_err(failed)?;
-    std::io::Write::write_all(&mut &owner, &digest.0).map_err(failed)?;
-    owner
-        .sync_all()
-        .and_then(|()| File::open(root)?.sync_all())
-        .and_then(|()| File::open(&plan.backup.rehearsal)?.sync_all())
+    let mut owner = tempfile::NamedTempFile::new_in(&plan.backup.rehearsal).map_err(failed)?;
+    std::io::Write::write_all(&mut owner, &digest.0).map_err(failed)?;
+    owner.as_file().sync_all().map_err(failed)?;
+    File::open(root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(failed)?;
+    let _published = owner
+        .persist_noclobber(marker)
+        .map_err(|error| failed(error.error))?;
+    File::open(&plan.backup.rehearsal)
+        .and_then(|directory| directory.sync_all())
         .map_err(failed)
 }
 
-fn prepare_clones(
+async fn prepare_clones(
     launches: &[SlotLaunch],
     backup: &BackupRecord,
     root: &Path,
@@ -1437,18 +1476,27 @@ fn prepare_clones(
         .try_fold(reserve, |total, copy| {
             total.checked_add(copy.bytes).ok_or_else(swap::overflow)
         })?;
-    let available = fs2::available_space(root)
-        .map_err(|source| refused(ExecutorRefusal::Unavailable, source.to_string()))?;
+    let available = fs2::available_space(root).map_err(|source| {
+        unavailable(format!(
+            "cannot measure free space at {}: {source}",
+            root.display()
+        ))
+    })?;
     if required > available {
         return Err(StagingError::InsufficientSpace {
+            path: root.to_owned(),
             required,
             available,
         }
         .into());
     }
+    let mut jobs = Vec::with_capacity(backup.object_stores.len() + launches.len());
     for (index, copy) in backup.object_stores.iter().enumerate() {
-        let directory = root.join(format!("store-{index}"));
-        staging::rehearsal_copy(&copy.generation, copy.manifest, &directory)?;
+        jobs.push((
+            copy.generation.clone(),
+            copy.manifest,
+            root.join(format!("store-{index}")),
+        ));
     }
     for launch in launches {
         let copy = backup.slots.get(&launch.slot).ok_or_else(|| {
@@ -1457,8 +1505,17 @@ fn prepare_clones(
                 format!("the backup has no copy of {}", launch.slot),
             )
         })?;
-        staging::rehearsal_copy(&copy.generation, copy.manifest, &launch.data_directory)?;
+        jobs.push((
+            copy.generation.clone(),
+            copy.manifest,
+            launch.data_directory.clone(),
+        ));
     }
+    let _copied = run_file_jobs(jobs, |(source, manifest, directory)| {
+        staging::rehearsal_copy(&source, manifest, &directory)?;
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -1480,10 +1537,6 @@ fn backup_capacity(
             ),
         ),
     ] {
-        fs::create_dir_all(root).map_err(|error| RestartError::Io {
-            path: root.clone(),
-            source: error,
-        })?;
         let resolved = fs::canonicalize(root).map_err(|source| RestartError::Io {
             path: root.clone(),
             source,
@@ -1674,7 +1727,7 @@ fn rehearsal_roster(
     mut slots: BTreeSet<NodeSlot>,
 ) -> Result<Vec<RosterNode>, ExecutorError> {
     let config = launch_config(launch)?;
-    for name in ["metadata.formation", "metadata.bootstrap"] {
+    for name in ["metadata.formation", "metadata.bootstrap", "join.record"] {
         let record = launch.data_directory.join(name);
         if record
             .try_exists()
@@ -1825,40 +1878,14 @@ fn store_ports(root: &Path, ports: &Ports) -> Result<(), ExecutorError> {
     // Reconstruct interrupted launches without saving credentials or other environment values.
     let path = root.join(CLONE_PORTS);
     let temporary = path.with_extension("tmp");
-    let file = File::create(&temporary).map_err(|error| unavailable(error.to_string()))?;
-    serde_json::to_writer(&file, ports).map_err(|error| unavailable(error.to_string()))?;
+    let file = File::create(&temporary)
+        .map_err(|error| unavailable(format!("cannot create {}: {error}", temporary.display())))?;
+    serde_json::to_writer(&file, ports)
+        .map_err(|error| unavailable(format!("cannot write {}: {error}", temporary.display())))?;
     file.sync_all()
         .and_then(|()| fs::rename(temporary, &path))
         .and_then(|()| File::open(root)?.sync_all())
         .map_err(|error| unavailable(format!("cannot record {}: {error}", path.display())))
-}
-
-fn configured_store(launch: &SlotLaunch) -> Result<Option<PathBuf>, ExecutorError> {
-    let config = launch_config(launch)?;
-    let entry = |key: &str| config.get("tiered_storage")?.get(key)?.as_str();
-    let backend = launch
-        .environment
-        .get("IGGY_TIERED_STORAGE_BACKEND")
-        .map(String::as_str)
-        .or_else(|| entry("backend"))
-        .unwrap_or("none");
-    match backend {
-        "none" => Ok(None),
-        "fs" => launch
-            .environment
-            .get("IGGY_TIERED_STORAGE_PATH")
-            .map(String::as_str)
-            .or_else(|| entry("path"))
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(Some)
-            .ok_or_else(|| {
-                unavailable("a rehearsal requires an absolute filesystem store path".into())
-            }),
-        _ => Err(unavailable(format!(
-            "cannot isolate the {backend} object store during rehearsal"
-        ))),
-    }
 }
 
 /// The launches of `build` on clones below `root`, forced away from every original path.
@@ -1883,6 +1910,12 @@ fn clone_launches(
                 DATA_PATH_VARIABLE.to_owned(),
                 directory.display().to_string(),
             );
+            let _logging = launch.environment.insert(
+                "IGGY_LOGGING_PATH".into(),
+                root.join(format!("logs-{}", launch.slot.0))
+                    .display()
+                    .to_string(),
+            );
             launch.log_file = root.join(format!("node-{}.log", launch.slot.0));
             launch.working_directory.clone_from(&directory);
             launch.data_directory = directory;
@@ -1891,11 +1924,42 @@ fn clone_launches(
         .collect()
 }
 
+async fn clone_preflight(
+    launches: &[SlotLaunch],
+    check: LedgerCheck<'_>,
+    budget: Duration,
+) -> Result<MetadataPosition, ExecutorError> {
+    // Only the source reports supply the recovery point. Each real disk still runs the target preflight.
+    if !matches!(check, LedgerCheck::Stable) {
+        return Ok(MetadataPosition(0));
+    }
+    let positions = run_jobs(launches.to_vec(), move |launch| async move {
+        Ok(metadata_position(&run_preflight(&launch, budget).await?))
+    })
+    .await?;
+    Ok(positions.into_iter().max().unwrap_or(MetadataPosition(0)))
+}
+
 /// Keep stores in their recorded order. Drain started work on failure before cancellation can restart the source.
 async fn run_file_jobs<T: Send + 'static, U: Send + 'static>(
     jobs: Vec<T>,
     run: impl Fn(T) -> Result<U, ExecutorError> + Copy + Send + 'static,
 ) -> Result<Vec<U>, ExecutorError> {
+    run_jobs(jobs, move |job| async move {
+        tokio::task::spawn_blocking(move || run(job))
+            .await
+            .map_err(|error| worker_failure(&error))?
+    })
+    .await
+}
+
+async fn run_jobs<T: Send + 'static, U: Send + 'static, F>(
+    jobs: Vec<T>,
+    run: impl Fn(T) -> F + Copy + Send + 'static,
+) -> Result<Vec<U>, ExecutorError>
+where
+    F: Future<Output = Result<U, ExecutorError>> + Send + 'static,
+{
     let mut jobs = jobs.into_iter().enumerate();
     let mut workers = JoinSet::new();
     let mut completed = BTreeMap::new();
@@ -1905,7 +1969,7 @@ async fn run_file_jobs<T: Send + 'static, U: Send + 'static>(
             let Some((index, job)) = jobs.next() else {
                 break;
             };
-            let _task = workers.spawn_blocking(move || run(job).map(|result| (index, result)));
+            let _task = workers.spawn(async move { run(job).await.map(|result| (index, result)) });
         }
         let Some(result) = workers.join_next().await else {
             break;
@@ -2186,13 +2250,20 @@ mod tests {
             data_directory: data.clone(),
             working_directory: data,
             log_file: root.path().join("log"),
-            environment: BTreeMap::from([(DATA_PATH_VARIABLE.into(), ".".into())]),
+            environment: BTreeMap::from([
+                (DATA_PATH_VARIABLE.into(), ".".into()),
+                ("IGGY_LOGGING_PATH".into(), "/production/logs".into()),
+            ]),
             configuration: None,
             arguments: Vec::new(),
         };
         let base = [launch];
         let embedded = clone_launches(&base, &build, &rehearsal).unwrap();
         assert_eq!(embedded[0].environment[CONFIG_PATH_VARIABLE], "/dev/null");
+        assert_eq!(
+            Path::new(&embedded[0].environment["IGGY_LOGGING_PATH"]),
+            rehearsal.join("logs-0")
+        );
         fs::create_dir_all(root.path().join("core/server")).unwrap();
         let live = root.path().join("core/server/config.toml");
         fs::write(&live, "[tiered_storage]\nbackend='fs'\npath='/planned'").unwrap();
@@ -2202,8 +2273,40 @@ mod tests {
             live
         );
         assert_eq!(
-            configured_store(&clones[0]).unwrap(),
-            Some(PathBuf::from("/planned"))
+            store::configured_store(&clones[0])
+                .unwrap()
+                .unwrap()
+                .directory,
+            PathBuf::from("/planned/iggy")
+        );
+    }
+
+    #[tokio::test]
+    async fn given_two_clone_sets_when_rehearsing_should_only_preflight_the_source() {
+        let root = TempDir::new().unwrap();
+        let launch = |slot, op| SlotLaunch {
+            slot: NodeSlot(slot),
+            executable: PathBuf::from("/bin/echo"),
+            data_directory: root.path().to_owned(),
+            working_directory: root.path().to_owned(),
+            log_file: root.path().join("log"),
+            environment: BTreeMap::new(),
+            configuration: None,
+            arguments: vec![format!("preflight passed, applied op {op}")],
+        };
+        let mut launches = [launch(0, 9), launch(1, 21), launch(2, 4)];
+        let budget = Duration::from_secs(5);
+        let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget)
+            .await
+            .unwrap();
+        assert_eq!(metadata, MetadataPosition(21));
+        launches[0].executable = root.path().join("absent");
+        let target = LedgerCheck::Exact(&Ledger::default());
+        let _position = clone_preflight(&launches, target, budget).await.unwrap();
+        assert!(
+            clone_preflight(&launches, LedgerCheck::Stable, budget)
+                .await
+                .is_err()
         );
     }
 

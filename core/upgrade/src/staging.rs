@@ -195,8 +195,10 @@ pub enum StagingError {
     #[error("{0} already exists and is no published copy of this source")]
     GenerationExists(PathBuf),
     /// The destination cannot hold the copy.
-    #[error("the copy needs {required} bytes but {available} are available")]
+    #[error("the copy at {path} needs {required} bytes but {available} are available")]
     InsufficientSpace {
+        /// The volume or directory receiving the copy.
+        path: PathBuf,
         /// Bytes the copy needs, reserve included.
         required: u64,
         /// Bytes the volume or quota offers.
@@ -768,35 +770,68 @@ pub(crate) fn remaining_bytes(source: &Path, generation: &Path) -> Result<u64, S
     let source = fs::canonicalize(source).map_err(io_at(source))?;
     let generation = resolve_generation(generation)?;
     let paths = Paths::checked(&source, &generation)?;
-    let inventory = scan(&source)?;
-    if generation.try_exists().map_err(io_at(&generation))? {
-        let _published = published(&generation, &paths.manifest, &inventory)?;
-        return Ok(0);
-    }
-    if paths
-        .manifest
-        .try_exists()
-        .map_err(io_at(&paths.manifest))?
+    if generation.try_exists().map_err(io_at(&generation))?
+        || paths
+            .manifest
+            .try_exists()
+            .map_err(io_at(&paths.manifest))?
     {
-        check_plan(&paths.plan, &paths.staging, &inventory)?;
-        let (manifest, _) = read_manifest(&paths.manifest)?;
-        if !describes(&manifest, &inventory) {
-            return Err(StagingError::StaleManifest(paths.manifest));
-        }
-        verify_tree(&source, &manifest)?;
-        verify_tree(&paths.staging, &manifest)?;
+        // Publication needs no more file space. Stage validates the manifest
+        // and both trees before a caller can use the copy.
         return Ok(0);
     }
-    let copied = load_progress(&paths, &inventory)?.unwrap_or_default();
-    inventory
-        .entries
-        .iter()
-        .filter(|entry| !copied.contains_key(&entry.path))
-        .try_fold(record_space(&inventory)?, |bytes, entry| {
-            bytes
-                .checked_add(entry.kind.allocated_bytes())
-                .ok_or_else(|| StagingError::ManifestTooLarge(paths.manifest.clone()))
-        })
+    let inventory = scan(&source)?;
+    let partial = paths.staging.try_exists().map_err(io_at(&paths.staging))?;
+    if partial {
+        check_plan(&paths.plan, &paths.staging, &inventory)?;
+    }
+    let mut required = record_space(&inventory)?;
+    for entry in &inventory.entries {
+        let bytes = entry.kind.allocated_bytes();
+        let occupied = if partial && matches!(entry.kind, ScannedKind::File { .. }) {
+            let path = paths.staging.join(&entry.path);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {
+                    metadata.blocks().saturating_mul(512)
+                }
+                Ok(_) => 0,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(io_at(&path)(error)),
+            }
+        } else {
+            0
+        };
+        required = required
+            .checked_add(bytes.saturating_sub(occupied))
+            .ok_or_else(|| StagingError::ManifestTooLarge(paths.manifest.clone()))?;
+    }
+    Ok(required)
+}
+
+/// Detect replacement or in-place changes after the byte comparison, including
+/// a same-length rewrite that restores the original modification time.
+pub(crate) fn tree_stamp(root: &Path) -> Result<Digest, StagingError> {
+    let mut stamp = blake3::Hasher::new();
+    let directory = entry_metadata(root)?;
+    let _root = stamp
+        .update(&directory.mode().to_le_bytes())
+        .update(&directory.uid().to_le_bytes())
+        .update(&directory.gid().to_le_bytes());
+    for relative in scan_paths(root)? {
+        let path = root.join(&relative);
+        let found = fs::symlink_metadata(&path).map_err(io_at(&path))?;
+        let _updated = stamp
+            .update(relative.as_bytes())
+            .update(&[0])
+            .update(&found.dev().to_le_bytes())
+            .update(&found.ino().to_le_bytes())
+            .update(&found.len().to_le_bytes())
+            .update(&found.ctime().to_le_bytes())
+            .update(&found.ctime_nsec().to_le_bytes())
+            .update(&found.mtime().to_le_bytes())
+            .update(&found.mtime_nsec().to_le_bytes());
+    }
+    Ok(Digest(*stamp.finalize().as_bytes()))
 }
 
 fn check_capacity(
@@ -820,6 +855,7 @@ fn check_capacity(
         && total.saturating_add(records) > quota
     {
         return Err(StagingError::InsufficientSpace {
+            path: request.generation.clone(),
             required: total.saturating_add(records),
             available: quota,
         });
@@ -830,6 +866,7 @@ fn check_capacity(
         .saturating_add(request.reserve);
     if required > available {
         return Err(StagingError::InsufficientSpace {
+            path: request.generation.clone(),
             required,
             available,
         });

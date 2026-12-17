@@ -16,6 +16,43 @@
 // under the License.
 
 use super::*;
+use crate::migration::roots::extend_root;
+
+#[test]
+fn given_a_committed_deletion_when_recording_the_range_should_preserve_and_check_the_watermark() {
+    let source = manifest();
+    let mut partitions = source.partitions.clone();
+    partitions[0].deleted_up_to_offset = 39;
+    let valid = Manifest::new(identity(), catalog(), partitions.clone()).unwrap();
+    assert_ne!(valid.digest, source.digest);
+    assert_eq!(Manifest::decode(&valid.encode()).unwrap(), valid);
+    partitions[0].deleted_up_to_offset = 40;
+    assert!(matches!(
+        Manifest::new(identity(), catalog(), partitions),
+        Err(RecordError::DeletedPrefix { .. })
+    ));
+}
+
+#[test]
+fn given_a_copy_in_progress_when_hashing_a_chunk_should_preserve_both_digests() {
+    let source = manifest();
+    let partition = key(1, 2, 0);
+    let previous = genesis(source.digest, partition);
+    let original = chunk(&source, partition, 0, previous, 40, 3);
+    let root = Digest([5; 32]);
+    let expected = original.messages.iter().fold(root, extend_root);
+    let (built, extended) = MessageChunk::new_with_root(
+        source.digest,
+        partition,
+        0,
+        previous,
+        original.messages.clone(),
+        Some(root),
+    )
+    .unwrap();
+    assert_eq!(built, original);
+    assert_eq!(extended, Some(expected));
+}
 
 #[test]
 fn given_every_record_when_round_tripping_should_decode_what_was_encoded() {
@@ -540,14 +577,17 @@ fn catalog() -> Catalog {
 fn descriptors(first: RetainedRange) -> Vec<PartitionDescriptor> {
     vec![
         PartitionDescriptor {
+            deleted_up_to_offset: 0,
             key: key(1, 2, 0),
             retained: first,
         },
         PartitionDescriptor {
+            deleted_up_to_offset: 0,
             key: key(1, 2, 1),
             retained: RetainedRange::NeverWritten,
         },
         PartitionDescriptor {
+            deleted_up_to_offset: 0,
             key: key(1, 7, 0),
             retained: RetainedRange::Emptied {
                 next_offset: MessageOffset(12),
@@ -678,6 +718,29 @@ fn given_external_group_offsets_when_hashing_should_distinguish_them_from_native
     assert_ne!(before, record.digest());
     record.external_groups.push(record.external_groups[0]);
     assert!(OffsetsRecord::decode(&record.encode()).is_err());
+}
+
+#[test]
+fn given_the_same_ends_when_the_first_message_is_omitted_should_change_the_signed_root() {
+    let source = manifest();
+    let partition = key(1, 2, 0);
+    let first = chunk(
+        &source,
+        partition,
+        0,
+        genesis(source.digest, partition),
+        40,
+        3,
+    );
+    let mut record = final_manifest(&source, &first, &offsets(&source, partition));
+    let signed = record.fence_root().unwrap();
+    record.partitions[0].retained =
+        RetainedRange::Messages(OffsetInterval::new(MessageOffset(41), MessageOffset(42)).unwrap());
+    assert_ne!(record.fence_root().unwrap(), signed);
+    assert!(matches!(
+        record.validate(&source),
+        Err(RecordError::FinalMismatch { .. })
+    ));
 }
 
 #[test]

@@ -35,6 +35,7 @@ hex = { workspace = true }
 iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
+iggy_object_store = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 semver = { workspace = true }

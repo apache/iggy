@@ -626,15 +626,22 @@ where
     if manage.request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
+    let authorize = || {
+        let user_id = user_id.ok_or(IggyError::Unauthorized)?;
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .users()
+            .authorize(|permissions| permissions.manage_cluster(user_id))
+    };
     if matches!(manage.action, WireClusterAction::ActivateRelease { .. })
         || manage.action.is_migration()
     {
-        let users = shard.plane.metadata().mux_stm.users();
-        if !user_id.is_some_and(|user_id| {
-            users
-                .authorize(|permissioner| permissioner.manage_cluster(user_id))
-                .is_ok()
-        }) {
+        authorize()?;
+        if matches!(manage.action, WireClusterAction::ImportCatalog(_))
+            && user_id != Some(DEFAULT_ROOT_USER_ID)
+        {
             return Err(IggyError::Unauthorized);
         }
         if !cluster.enabled {
@@ -665,15 +672,7 @@ where
     };
     let target = ReplicaEndpoint::new(admission.endpoint.ip.as_str(), admission.endpoint.replica)
         .map_err(|_| IggyError::InvalidFormat)?;
-    let users = shard.plane.metadata().mux_stm.users();
-    let authorized = user_id.is_some_and(|user_id| {
-        users
-            .authorize(|permissioner| permissioner.manage_cluster(user_id))
-            .is_ok()
-    });
-    if !authorized {
-        return Err(IggyError::Unauthorized);
-    }
+    authorize()?;
     if !cluster.enabled {
         return Err(IggyError::FeatureUnavailable);
     }

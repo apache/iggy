@@ -39,8 +39,10 @@ use metadata::permissioner::Permissioner;
 use metadata::stm::migration::{
     AttestingNode, ExportPhase, ImportPhase, MigrationError, MigrationOperation, MigrationRole,
 };
+use metadata::stm::stream::StreamsInner;
 use secrecy::zeroize::Zeroizing;
 use server_common::Message;
+use server_common::sharding::IggyNamespace;
 use shard::MetadataSubmit;
 use shard::migration_frame::Attestation;
 use std::pin::pin;
@@ -68,7 +70,7 @@ pub fn init_attestation_key(config: &ClusterMigrationConfig) -> Result<(), Attes
             .map_err(|source| AttestationKeyError::Read { source })?,
     );
     let text = std::str::from_utf8(bytes.trim_ascii()).map_err(|_| AttestationKeyError::Format)?;
-    let key = Zeroizing::new(parse_key(text).ok_or(AttestationKeyError::Format)?);
+    let key = Zeroizing::new(parse_key(text)?);
     // A later call keeps the key that the first one set.
     let _: Option<()> = ATTESTATION_KEY.set(*key).map_err(Zeroizing::new).ok();
     Ok(())
@@ -244,29 +246,25 @@ pub fn migration_operation(
     }
 }
 
-/// Why a migration refuses a partition request, if it does. An export
-/// refuses idempotent producer batches from its start and all application
-/// traffic once it seals.
-pub fn migration_refusal<B, MJ, S, SB>(
-    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+/// Check the migration gate and resolve local ownership in the same committed view.
+pub(super) fn write_placement(
+    state: &StreamsInner,
+    namespace: IggyNamespace,
+    node: u8,
     operation: Operation,
     body: &[u8],
-) -> Option<IggyError>
-where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    shard.plane.metadata().mux_stm.streams().read(|state| {
-        let migration = &state.cluster.migration;
-        if migration.refuses(operation) {
-            return Some(migration.refusal());
-        }
-        (operation == Operation::SendMessages && migration.exporting() && carries_producer(body))
-            .then_some(IggyError::ClusterMigrationProducerState)
-    })
+) -> Result<bool, IggyError> {
+    let migration = &state.cluster.migration;
+    if migration.refuses(operation) {
+        return Err(migration.refusal());
+    }
+    if operation == Operation::SendMessages && migration.exporting() && carries_producer(body) {
+        return Err(IggyError::ClusterMigrationProducerState);
+    }
+    Ok(state
+        .committed_partition(namespace)
+        .and_then(|partition| partition.members)
+        .is_none_or(|members| members.member(node).is_some()))
 }
 
 /// Whether a `SendMessages` body carries an idempotent producer batch.
@@ -286,10 +284,13 @@ fn carries_producer(body: &[u8]) -> bool {
         .is_some_and(|flags| flags & PRODUCER_PRESENT != 0)
 }
 
-fn parse_key(text: &str) -> Option<[u8; ATTESTATION_KEY_LEN]> {
+fn parse_key(text: &str) -> Result<[u8; ATTESTATION_KEY_LEN], AttestationKeyError> {
     let mut key = Zeroizing::new([0; ATTESTATION_KEY_LEN]);
-    hex::decode_to_slice(text, key.as_mut()).ok()?;
-    (*key != [0; ATTESTATION_KEY_LEN]).then_some(*key)
+    hex::decode_to_slice(text, key.as_mut()).map_err(|_| AttestationKeyError::Format)?;
+    if *key == [0; ATTESTATION_KEY_LEN] {
+        return Err(AttestationKeyError::Zero);
+    }
+    Ok(*key)
 }
 
 #[cfg(test)]

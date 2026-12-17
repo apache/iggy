@@ -1088,7 +1088,9 @@ impl IggyClient {
     /// # Errors
     ///
     /// As [`Self::send_binary_request_to_replica`], returning a transient error
-    /// immediately when the attempt would need a retry.
+    /// immediately when the attempt would need a retry. If the replica has
+    /// no ready link, the call can return [`IggyError::TransientNotAccepted`]
+    /// without sending the command. It does not wait for a link to become ready.
     pub async fn send_binary_request_to_replica_once(
         &self,
         code: u32,

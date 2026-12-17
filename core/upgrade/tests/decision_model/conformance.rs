@@ -20,7 +20,8 @@
 
 use super::spec::Guard;
 use super::{
-    Action, Decision, Explorer, Model, Spec, Stop, World, decision_with_one_signature, scripted,
+    Action, Decision, Explorer, Model, PREPARED, Spec, Stop, World, decision_with_one_signature,
+    scripted,
 };
 use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
@@ -131,6 +132,7 @@ fn record(history: &mut Vec<MigrationStepState>, effect: Effect, outcome: Outcom
             generation: PlanGeneration(1),
             step: StepNumber(step),
             request: RequestKey(u128::from(step)),
+            expected_revision: (effect == Effect::Capture).then_some(1),
             effect,
         },
         outcome: Some(outcome),
@@ -200,18 +202,125 @@ fn proof(other: u8) -> Outcome {
 }
 
 #[test]
-fn given_pending_or_proven_absent_capture_when_reconciling_should_not_start_another_capture_or_abort()
- {
+fn given_a_capture_already_aborting_when_attesting_should_bind_the_source_operation() {
     let mut history = Vec::new();
     record(&mut history, Effect::Reserve, Outcome::Reserved);
-    record(&mut history, Effect::Capture, Outcome::NotStarted);
-    for outcome in [None, Some(Outcome::NotStarted), Some(Outcome::Capturing(1))] {
-        let captured = matches!(outcome, Some(Outcome::Capturing(_)));
-        history[1].outcome = outcome;
-        assert!(Effect::Capture.admit(&history).is_err());
-        assert_eq!(Effect::Abort.admit(&history).is_ok(), captured);
-        assert!(Effect::SelectSource.admit(&history).is_err());
-        assert!(Effect::SelectTarget.admit(&history).is_err());
-        assert!(Effect::Grant.admit(&history).is_err());
+    record(&mut history, Effect::Capture, Outcome::CaptureAborting(1));
+    record(
+        &mut history,
+        Effect::Abort,
+        Outcome::Aborted(ClusterMigrationDecision {
+            grant: false,
+            op: 10,
+            checksum: 11,
+            digest: [1; 32].into(),
+        }),
+    );
+    let certificate = proof(1);
+    certificate
+        .validate_certificate(&history)
+        .expect("the original capture is attested");
+    record(&mut history, Effect::Attest, certificate);
+    assert!(Effect::SelectSource.admit(&history).is_ok());
+    assert!(Effect::SelectTarget.admit(&history).is_err());
+}
+
+#[test]
+fn given_a_grant_intent_when_resuming_should_never_dispatch_an_operator_abort() {
+    let spec = Spec::reference("durable grant intent");
+    let mut trace = PREPARED.to_vec();
+    trace.push(Action::RequestDecision {
+        decision: Decision::Grant,
+    });
+    let pending = scripted(&spec, &trace);
+    let model = Model { spec: &spec };
+    assert!(
+        model
+            .apply(
+                &pending,
+                Action::RequestDecision {
+                    decision: Decision::Abort
+                },
+                &mut false
+            )
+            .is_none()
+    );
+
+    let mut history = before_attestation(Decision::Grant);
+    let intent = history.pop().expect("grant recorded").intent;
+    assert_eq!(intent.effect, Effect::Grant);
+    assert!(Effect::Abort.admit(&history).is_ok());
+    history.push(MigrationStepState {
+        intent,
+        outcome: None,
+    });
+    assert!(Effect::Abort.admit(&history).is_err());
+}
+
+#[test]
+fn given_an_archived_certificate_when_one_field_changes_should_reject_it_without_live_verification()
+{
+    let history = before_attestation(Decision::Grant);
+    let Outcome::Certified(pair) = proof(1) else {
+        unreachable!()
+    };
+    let [first, second] = *pair;
+    let check =
+        |left, right| Outcome::Certified(Box::new([left, right])).validate_certificate(&history);
+    assert!(check(first, second).is_ok());
+    for altered in [
+        MigrationAttestation {
+            node_id: first.node_id,
+            ..second
+        },
+        MigrationAttestation {
+            storage_incarnation: first.storage_incarnation,
+            ..second
+        },
+        MigrationAttestation { boot: 0, ..second },
+        MigrationAttestation {
+            operation_id: 2,
+            ..second
+        },
+        MigrationAttestation {
+            decision_op: 11,
+            ..second
+        },
+        MigrationAttestation {
+            decision_checksum: 12,
+            ..second
+        },
+        MigrationAttestation {
+            configuration_epoch: 1,
+            ..second
+        },
+        MigrationAttestation {
+            decision_digest: [4; 32].into(),
+            ..second
+        },
+        MigrationAttestation {
+            challenge: [4; 32].into(),
+            ..second
+        },
+        MigrationAttestation {
+            mac: [0; 32].into(),
+            ..second
+        },
+    ] {
+        assert!(check(first, altered).is_err(), "{altered:?}");
     }
+    let empty = [0; 32].into();
+    assert!(
+        check(
+            MigrationAttestation {
+                challenge: empty,
+                ..first
+            },
+            MigrationAttestation {
+                challenge: empty,
+                ..second
+            }
+        )
+        .is_err()
+    );
 }
