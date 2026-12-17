@@ -153,17 +153,6 @@ impl From<RustClientInfoDetails> for ffi::ClientInfoDetails {
     }
 }
 
-impl TryFrom<Option<RustClientInfoDetails>> for ffi::ClientInfoDetails {
-    type Error = String;
-
-    fn try_from(client: Option<RustClientInfoDetails>) -> Result<Self, Self::Error> {
-        client.map_or_else(
-            || Err("client not found".to_string()),
-            |client| Ok(Self::from(client)),
-        )
-    }
-}
-
 impl From<RustIdentityInfo> for ffi::LoginInfo {
     fn from(identity: RustIdentityInfo) -> Self {
         let has_access_token = identity.access_token.is_some();
@@ -242,31 +231,13 @@ impl TryFrom<ffi::UserStatus> for RustUserStatus {
     }
 }
 
-impl TryFrom<Option<RustUserInfoDetails>> for ffi::UserInfoDetails {
-    type Error = String;
-
-    fn try_from(user: Option<RustUserInfoDetails>) -> Result<Self, Self::Error> {
-        user.map_or_else(
-            || Err("user not found".to_string()),
-            |user| Ok(Self::from(user)),
-        )
-    }
-}
-
-impl TryFrom<Option<RustConsumerOffsetInfo>> for ffi::ConsumerOffsetInfo {
-    type Error = String;
-
-    fn try_from(offset: Option<RustConsumerOffsetInfo>) -> Result<Self, Self::Error> {
-        offset.map_or_else(
-            || Err("consumer offset not found".to_string()),
-            |offset| {
-                Ok(Self {
-                    partition_id: offset.partition_id,
-                    current_offset: offset.current_offset,
-                    stored_offset: offset.stored_offset,
-                })
-            },
-        )
+impl From<RustConsumerOffsetInfo> for ffi::ConsumerOffsetInfo {
+    fn from(offset: RustConsumerOffsetInfo) -> Self {
+        Self {
+            partition_id: offset.partition_id,
+            current_offset: offset.current_offset,
+            stored_offset: offset.stored_offset,
+        }
     }
 }
 

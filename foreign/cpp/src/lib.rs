@@ -1764,6 +1764,7 @@ mod ffi {
             offset: u64,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        /// Empty when the consumer has no stored offset in the partition.
         fn get_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1772,7 +1773,7 @@ mod ffi {
             consumer_kind: String,
             consumer_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<ConsumerOffsetInfo>;
+        ) -> Result<Vec<ConsumerOffsetInfo>>;
         fn delete_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1993,11 +1994,12 @@ mod ffi {
         ) -> Result<SendMessagesResponse>;
         fn get_stats(self: &Client, error_info: &mut ErrorInfo) -> Result<Stats>;
         fn get_me(self: &Client, error_info: &mut ErrorInfo) -> Result<ClientInfoDetails>;
+        /// Empty when no connected client has the id.
         fn get_client(
             self: &Client,
             client_id: u32,
             error_info: &mut ErrorInfo,
-        ) -> Result<ClientInfoDetails>;
+        ) -> Result<Vec<ClientInfoDetails>>;
         fn get_clients(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<ClientInfo>>;
         /// Serves the option catalog of one scope, named "topic", "stream" or
         /// "user". A scope with no keys yet answers with an empty vector, which
@@ -2086,11 +2088,12 @@ mod ffi {
             segments_count: u32,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        /// Empty when the user does not exist.
         fn get_user(
             self: &Client,
             user_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<UserInfoDetails>;
+        ) -> Result<Vec<UserInfoDetails>>;
         fn get_users(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<UserInfo>>;
         fn get_users_page(
             self: &Client,
@@ -2231,7 +2234,13 @@ mod ffi {
             name: &str,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        // fn login_with_personal_access_token(self: &Client, token: String) -> Result<IdentityInfo>;
+        /// Signs the connected client in with a personal access token, as
+        /// `login_user` does with a password.
+        fn login_with_personal_access_token(
+            self: &Client,
+            token: String,
+            error_info: &mut ErrorInfo,
+        ) -> Result<LoginInfo>;
 
         unsafe fn delete_client(client: *mut Client);
 

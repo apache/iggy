@@ -385,11 +385,11 @@ Json GetConsumerOffset(const ClientCall &call, Args &args) {
     const auto partition = Unsigned32(args.Required("partition_id"), "partition_id");
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
-    // A missing offset fails in the bridge with no Iggy code, so the answer is code 0, not null.
-    return ConsumerOffsetJson(Sdk([&](ffi::ErrorInfo &info) {
+    const auto found = Sdk([&](ffi::ErrorInfo &info) {
         return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
                                                std::move(consumer.id), info);
-    }));
+    });
+    return found.empty() ? Json(nullptr) : ConsumerOffsetJson(found[0]);
 }
 
 Json DeleteConsumerOffset(const ClientCall &call, Args &args) {
@@ -604,8 +604,8 @@ Json GetMe(const ClientCall &call, Args &args) {
 Json GetClient(const ClientCall &call, Args &args) {
     const auto client_id = Unsigned32(args.Required("client_id"), "client_id");
     args.Finish();
-    // A missing client fails in the bridge with no Iggy code, so the answer is code 0, not null.
-    return ClientDetailsJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_client(client_id, info); }));
+    const auto found = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_client(client_id, info); });
+    return found.empty() ? Json(nullptr) : ClientDetailsJson(found[0]);
 }
 
 Json GetClients(const ClientCall &call, Args &args) {
@@ -650,7 +650,8 @@ Json CreateUser(const ClientCall &call, Args &args) {
 Json GetUser(const ClientCall &call, Args &args) {
     auto user = Identifier(args.Required("user_id"));
     args.Finish();
-    return UserJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_user(std::move(user), info); }));
+    const auto found = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_user(std::move(user), info); });
+    return found.empty() ? Json(nullptr) : UserJson(found[0]);
 }
 
 Json UpdateUser(const ClientCall &call, Args &args) {
@@ -741,6 +742,14 @@ Json DeletePersonalAccessToken(const ClientCall &call, Args &args) {
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) { call.client.delete_personal_access_token(name, info); });
     return nullptr;
+}
+
+Json LoginWithPersonalAccessToken(const ClientCall &call, Args &args) {
+    const auto token = Text(args.Required("token"), "token");
+    args.Finish();
+    const auto login =
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.login_with_personal_access_token(token, info); });
+    return {{"user_id", login.user_id}};
 }
 
 Json GetMetadataChanges(const ClientCall &call, Args &args) {
@@ -1505,6 +1514,7 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"get_personal_access_tokens", GetPersonalAccessTokens},
         {"create_personal_access_token", CreatePersonalAccessToken},
         {"delete_personal_access_token", DeletePersonalAccessToken},
+        {"login_with_personal_access_token", LoginWithPersonalAccessToken},
         {"get_metadata_changes", GetMetadataChanges},
         {"get_cluster_metadata", GetClusterMetadata},
         {"get_cluster_identity", GetClusterIdentity},
