@@ -192,7 +192,8 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
-    transfer_sources: RefCell<BTreeMap<u8, TransferSource>>,
+    /// Live journal gaps share the receiver queue without reserving a donor.
+    transfer_sources: RefCell<BTreeMap<Option<u8>, TransferSource>>,
     transfer_waiters: RefCell<BTreeMap<IggyNamespace, TransferWaiter>>,
     queued_for_slot: Cell<bool>,
     recovering_partitions: Cell<usize>,
@@ -234,7 +235,7 @@ where
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TransferWaiter {
-    node: u8,
+    donor: Option<u8>,
     priority: bool,
     retry_at: u64,
 }
@@ -472,7 +473,9 @@ impl<B: MessageBus, SB> Drop for IggyPartitions<B, SB> {
                 slots.receivers.set_waiting(self.shard_id, false);
             }
             for (&node, source) in self.transfer_sources.get_mut().iter() {
-                if source.queued {
+                if source.queued
+                    && let Some(node) = node
+                {
                     slots.donor_waiters(node).set_waiting(self.shard_id, false);
                 }
             }
@@ -581,19 +584,34 @@ where
     /// sessions are alive on this shard, while the node has no free slot
     /// left, when [`Self::with_transfer_slots`] set the node's count, or while
     /// `cap` sessions are alive on the node, when [`Self::with_transfer_space`]
-    /// set the node's reserve. The slot gives its counts back when it drops.
+    /// set the node's reserve. Queued shards have first claim on free slots,
+    /// including when a live journal gap escalates to a transfer.
+    /// The slot gives its counts back when it drops.
     #[must_use]
     pub fn try_transfer_slot(&self, cap: usize) -> Option<TransferSlot> {
-        TransferSlot::try_acquire(
+        // Count and take under one lock so two shards cannot both take a spare slot.
+        let receivers = self
+            .transfer_slots
+            .as_ref()
+            .map(|slots| slots.receivers.lock());
+        if let Some(queue) = &receivers {
+            let free = self.free_transfer_slots(cap);
+            if queue.len() >= free && !queue.iter().take(free).any(|&id| id == self.shard_id) {
+                return None;
+            }
+        }
+        let slot = TransferSlot::try_acquire(
             &self.transfers_inflight,
             self.transfer_space.as_ref(),
             self.transfer_slots.as_ref().map(|slots| &slots.available),
             cap,
-        )
+        )?;
+        drop(receivers);
+        self.yield_receive_turn();
+        Some(slot)
     }
 
-    /// Only missing materializations compete in this queue. A live log
-    /// can still heal through journal repair while it waits for a slot.
+    /// Only missing materializations also reserve a donor.
     pub fn try_recovery_slot(
         &self,
         cap: usize,
@@ -601,7 +619,7 @@ where
         namespace: IggyNamespace,
     ) -> Option<TransferSlot> {
         let mut sources = self.transfer_sources.borrow_mut();
-        let source = sources.entry(node).or_default();
+        let source = sources.entry(Some(node)).or_default();
         let now = self.tick_clock.now();
         if source.active.strong_count() != 0
             || source
@@ -615,20 +633,7 @@ where
         {
             return None;
         }
-        let mut slot = {
-            // Count and take under one lock so two shards cannot both take a spare slot.
-            let receivers = self
-                .transfer_slots
-                .as_ref()
-                .map(|slots| slots.receivers.lock());
-            if let Some(queue) = &receivers {
-                let free = self.free_transfer_slots(cap);
-                if queue.len() >= free && !queue.iter().take(free).any(|&id| id == self.shard_id) {
-                    return None;
-                }
-            }
-            self.try_transfer_slot(cap)?
-        };
+        let mut slot = self.try_transfer_slot(cap)?;
         slot.donor = Some(if let Some(turn) = source.exclusive.take() {
             turn
         } else {
@@ -643,8 +648,12 @@ where
             turn
         });
         source.active = Rc::downgrade(&slot.lease);
-        self.queue_for_slot(false);
         Some(slot)
+    }
+
+    /// Give up this shard's place when its retry cannot use a free slot.
+    pub fn yield_receive_turn(&self) {
+        self.queue_for_slot(false);
     }
 
     fn queue_for_slot(&self, ready: bool) {
@@ -671,7 +680,8 @@ where
             }
             // A shard may always see the last slot taken. Join the donor's
             // queue before checking capacity so the holder cannot cut in.
-            if source.exclusive.is_none()
+            if let Some(node) = node
+                && source.exclusive.is_none()
                 && let Some(slots) = &self.transfer_slots
             {
                 source.queue_if_ready(slots, node, self.shard_id, now);
@@ -688,7 +698,6 @@ where
                 oldest = Some(key);
             }
         }
-        // Only shards with an available donor compete for the next receive slot.
         self.queue_for_slot(ready);
         oldest.map(|(_, namespace)| namespace)
     }
@@ -703,12 +712,12 @@ where
     ) {
         if let Some(turn) = &previous.donor
             && let Some(waiter) = self.transfer_waiter(partition)
-            && waiter.node == turn.node
+            && waiter.donor == Some(turn.node)
         {
             // Only competing groups can renew each other's reservation on a slower donor.
             if turn.retries.get() >= reservation_window.saturating_add(turn.extra_retries) {
                 let mut sources = self.transfer_sources.borrow_mut();
-                let source = sources.entry(turn.node).or_default();
+                let source = sources.entry(waiter.donor).or_default();
                 if source
                     .waiting
                     .iter()
@@ -743,30 +752,34 @@ where
         }
         let mut sources = self.transfer_sources.borrow_mut();
         if let Some(old) = previous {
-            let source = sources.entry(old.node).or_default();
+            let source = sources.entry(old.donor).or_default();
             let key = (old.retry_at, namespace);
             let _: bool = source.waiting.remove(&key);
             if source.reserved == Some(key) {
                 source.reserved = None;
                 source.exclusive = None;
             }
-            if next.is_none_or(|waiter| waiter.node != old.node)
+            if let Some(node) = old.donor
+                && next.is_none_or(|waiter| waiter.donor != old.donor)
                 && let Some(slots) = &self.transfer_slots
             {
-                source.queue_if_ready(slots, old.node, self.shard_id, self.tick_clock.now());
+                source.queue_if_ready(slots, node, self.shard_id, self.tick_clock.now());
             }
         }
         if let Some(waiter) = next {
-            let source = sources.entry(waiter.node).or_default();
+            let source = sources.entry(waiter.donor).or_default();
             let key = (waiter.retry_at, namespace);
             let _: bool = source.waiting.insert(key);
+            let Some(node) = waiter.donor else {
+                return;
+            };
             // The first refusal still lets others use the source during backoff.
             if exclusive.is_some() || (waiter.priority && source.reserved.is_none()) {
                 source.reserved = Some(key);
                 source.exclusive = exclusive;
             }
             if let Some(slots) = &self.transfer_slots {
-                source.queue_if_ready(slots, waiter.node, self.shard_id, self.tick_clock.now());
+                source.queue_if_ready(slots, node, self.shard_id, self.tick_clock.now());
             }
         }
     }
@@ -2169,14 +2182,19 @@ where
         partition
             .transfer_rearm
             .filter(|_| {
-                partition.requires_state_transfer()
+                (partition.requires_state_transfer() || self.transfer_slots.is_some())
                     && partition.fatal().is_none()
                     && !self.is_tombstoned(&partition.namespace())
                     && partition.transfer().is_none()
             })
             .and_then(|pending| {
+                let donor = if partition.requires_state_transfer() {
+                    Some(partition.consensus().members().node(pending.peer)?)
+                } else {
+                    None
+                };
                 Some(TransferWaiter {
-                    node: partition.consensus().members().node(pending.peer)?,
+                    donor,
                     priority: pending.priority,
                     retry_at: pending.retry_at,
                 })

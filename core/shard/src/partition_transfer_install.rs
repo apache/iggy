@@ -70,6 +70,7 @@ where
         if self.shutting_down.get() || partition.is_shutting_down() {
             return;
         }
+        let partitions = self.plane.partitions();
         if partition.transfer_reads_store()
             && !self
                 .plane
@@ -87,6 +88,7 @@ where
                      it before it requests a state transfer"
                 );
             }
+            partitions.yield_receive_turn();
             partition.schedule_transfer_rearm(peer, self.repair_retry_ticks.get());
             return;
         }
@@ -100,7 +102,6 @@ where
                  state transfer"
             );
         }
-        let partitions = self.plane.partitions();
         partition.set_transfer(None);
         let slot = if partition.requires_state_transfer() {
             let Some(node) = partition.consensus().members().node(peer) else {

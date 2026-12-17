@@ -385,34 +385,77 @@ async fn given_one_receive_slot_when_two_sources_keep_refusing_should_try_the_th
     let _occupied: Vec<_> = (1..cap)
         .map(|_| partitions.try_transfer_slot(cap).unwrap())
         .collect();
-    try_third_source(&bus, &[&owner]).await;
+    try_third_source(&bus, &[&owner], [TransferNeed::Missing; 3]).await;
 }
 
 #[compio::test]
 async fn given_one_shared_slot_when_two_sources_keep_refusing_should_try_another_shards_source() {
+    Box::pin(try_other_shard(
+        TransferNeed::Missing,
+        TransferNeed::Missing,
+    ))
+    .await;
+}
+
+#[compio::test]
+async fn given_one_shared_slot_when_live_repairs_retry_should_admit_another_shards_missing_copy() {
+    Box::pin(try_other_shard(
+        TransferNeed::JournalGap,
+        TransferNeed::Missing,
+    ))
+    .await;
+}
+
+#[compio::test]
+async fn given_one_shared_slot_when_missing_copies_retry_should_admit_another_shards_live_repair() {
+    Box::pin(try_other_shard(
+        TransferNeed::Missing,
+        TransferNeed::JournalGap,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum TransferNeed {
+    Missing,
+    JournalGap,
+}
+
+async fn try_other_shard(retrying: TransferNeed, waiting: TransferNeed) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let slots = partitions::TransferSlots::new(1);
     let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
     let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
-    try_third_source(&bus, &[&first, &second]).await;
+    try_third_source(&bus, &[&first, &second], [retrying, retrying, waiting]).await;
 }
 
-async fn try_third_source(bus: &Rc<IggyMessageBus>, receivers: &[&IoTestShard]) {
+async fn try_third_source(
+    bus: &Rc<IggyMessageBus>,
+    receivers: &[&IoTestShard],
+    needs: [TransferNeed; 3],
+) {
     const MEMBERS: u8 = 4;
     let directory = tempfile::tempdir().unwrap();
     let sources = [REPAIR_PRIMARY, REPAIR_NEXT_PEER, MEMBERS - 1];
     let voters = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
     let first = receivers[0];
     let owners = [first, first, *receivers.last().unwrap()];
-    for ((namespace, peer), owner) in voters.into_iter().zip(sources).zip(owners) {
+    for (index, namespace) in voters.into_iter().enumerate() {
+        let peer = sources[index];
         let mut backup = repairing_replica(bus, namespace, (REPAIR_BACKUP, MEMBERS), peer, 0, 0);
-        mark_missing(&mut backup, directory.path()).await;
+        match needs[index] {
+            TransferNeed::Missing => mark_missing(&mut backup, directory.path()).await,
+            TransferNeed::JournalGap => {
+                backup.set_repair(None);
+                backup.consensus().advance_commit_max(1);
+            }
+        }
         backup
             .consensus()
             .observe_primary(u32::from(MEMBERS + peer), peer);
         assert_eq!(backup.consensus().primary_hint(), Some(peer));
         backup.schedule_transfer_rearm(peer, 0);
-        owner.plane.partitions().insert(namespace, backup);
+        owners[index].plane.partitions().insert(namespace, backup);
     }
     for _ in 0..voters.len() * 2 {
         for owner in receivers {
@@ -435,6 +478,52 @@ async fn try_third_source(bus: &Rc<IggyMessageBus>, receivers: &[&IoTestShard]) 
             .await;
     }
     panic!("the third source never received a request");
+}
+
+#[compio::test]
+async fn given_two_tiered_retries_when_the_store_is_down_should_let_another_shard_recover() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+    first
+        .plane
+        .metadata()
+        .applied_frontier()
+        .set_tiered_storage_ready(false);
+    let directory = tempfile::tempdir().unwrap();
+    let [one, two, local] = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
+    for (ns, delay) in [(one, 0), (two, 1)] {
+        let mut backup = repairing_backup(&bus, ns, 0, 0);
+        mark_missing(&mut backup, directory.path()).await;
+        backup.set_runtime_options(TopicRuntimeOptions {
+            tiered_storage: true,
+            ..Default::default()
+        });
+        backup.schedule_transfer_rearm(REPAIR_PRIMARY, delay);
+        first.plane.partitions().insert(ns, backup);
+    }
+    let mut backup = repairing_backup(&bus, local, 0, 0);
+    mark_missing(&mut backup, directory.path()).await;
+    backup.schedule_transfer_rearm(REPAIR_NEXT_PEER, 0);
+    second.plane.partitions().insert(local, backup);
+    assert!(first.tick_partitions(&mut Vec::new()).await.is_none());
+    for _ in 0..4 {
+        assert!(first.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(first.plane.partitions().transfers_inflight(), 0);
+        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+        if second
+            .plane
+            .partitions()
+            .peek_by_ns(&local)
+            .unwrap()
+            .transfer()
+            .is_some()
+        {
+            return;
+        }
+    }
+    panic!("tiered retries held a free slot while the store was down");
 }
 
 #[compio::test]
