@@ -159,7 +159,7 @@ permissions:
 jobs:
   resolve:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     outputs:
       skip: ${{ steps.resolve.outputs.skip }}
@@ -175,7 +175,26 @@ jobs:
           name: triage-event
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: payload/
+          # The Infra runner keeps the workspace between jobs and empties
+          # RUNNER_TEMP for each one, so no earlier job's file is read here.
+          path: ${{ runner.temp }}/payload/
+
+      # The ASF Infra image has no gh. RUNNER_TEMP is emptied for each job,
+      # so the binary does not stay on the shared host.
+      - name: Setup gh
+        run: |
+          if ! command -v gh >/dev/null 2>&1; then
+            GH_VERSION="2.107.0"
+            GH_CHECKSUM="3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270"
+            tarball="${RUNNER_TEMP}/gh.tar.gz"
+            curl -fsSL --retry 5 --retry-all-errors -o "$tarball" \
+              "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+            echo "${GH_CHECKSUM}  ${tarball}" | sha256sum -c -
+            mkdir -p "${RUNNER_TEMP}/bin"
+            tar -xzf "$tarball" -C "${RUNNER_TEMP}/bin" --strip-components=2 \
+              "gh_${GH_VERSION}_linux_amd64/bin/gh"
+            echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Resolve the trigger from the API
         id: resolve
@@ -227,7 +246,7 @@ jobs:
           # A fixed path, not a glob: the fork chooses its artifact's file
           # names, and jq prints the file name in an error, where it can run
           # as a workflow command.
-          f=payload/event.json
+          f="$RUNNER_TEMP/payload/event.json"
           if [[ "$UPSTREAM_EVENT" != workflow_dispatch && ! -f "$f" ]]; then
             echo "triage payload ${f} not found" >&2
             exit 1
@@ -413,7 +432,7 @@ jobs:
   apply:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     # Shared with PR Skill Review Post and pr-triage-reconcile.yml: no
     # whole-label replacement may overwrite another writer's change. Held by

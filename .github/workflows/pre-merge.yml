@@ -24,22 +24,33 @@
 # wait half an hour for a runner (INFRA-28560). The Infra runner takes the
 # common checks except License headers and Typos, change detection,
 # finalize_pr, and the Rust and SDK tasks listed in _rust.yml and
-# _test.yml. Everything else stays on GitHub-hosted runners.
+# _test.yml. The PR title check, PR Triage Collect and PR Triage Apply use
+# the same expression, because they also run for every pull request.
+# Everything else stays on GitHub-hosted runners.
 #
 # A pull request from a fork selects GitHub-hosted runners. This is routing,
 # not a security boundary: a fork can edit these files in its pull request,
 # so the approval policy for outside contributors is what keeps their code
-# off the Infra runner. Setting the repository variable ASF_INFRA_RUNNER to
-# false moves every job back to GitHub-hosted runners.
+# off the Infra runner. PR Triage Collect also starts from issue_comment
+# and PR Triage Apply from workflow_run. Both run the code of master and
+# select the Infra runner for every author. Setting the repository variable
+# ASF_INFRA_RUNNER to false moves every job back to GitHub-hosted runners.
 #
 # The Infra image has Ubuntu 24.04 and no sudo, and it lacks musl-tools and
-# the keyring tools that the Rust test shards install. Its runners share
+# the keyring tools that the Rust test shards install. It also lacks gh,
+# which PR Triage Apply installs into RUNNER_TEMP. Its runners share
 # HOME, /tmp, one Docker daemon and one host network. A job stays hosted
 # when it binds a fixed port, tags a shared Docker image, or keeps state in
 # the shared HOME or /tmp (Bazel, Miri, golangci-lint, typos, HawkEye,
-# setup-java). The CI artifact builds stay hosted too: the test archive and
-# the coverage data record paths of the machine that built them, and the
-# Rust cache keys include runner paths.
+# setup-java). The workspace also stays between jobs, so a job without a
+# checkout downloads its artifacts into RUNNER_TEMP, which the runner
+# empties for each job. A sparse checkout with cone mode off also stays
+# hosted (PR description, issue labeler): it sets core.sparseCheckout in
+# the local Git configuration, which later checkouts do not clear, so every
+# later job on that runner sees only the sparse files. The CI artifact
+# builds stay hosted too: the test archive and the coverage data record
+# paths of the machine that built them, and the Rust cache keys include
+# runner paths.
 
 name: Pre-merge
 on:
