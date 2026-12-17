@@ -198,7 +198,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_retention_removals",
-            "logical segment removals by partition retention, including failed file cleanup",
+            "logical segment removals by retention or DeleteSegments, including failed file cleanup",
             self.partition_retention_removals.clone(),
         );
         registry.register(

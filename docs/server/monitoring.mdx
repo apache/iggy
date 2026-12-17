@@ -113,7 +113,7 @@ Compare rates over the same interval on each shard. A node average can hide a si
   `partition_transfer_refusals_total` counts transient peer refusals and local rejections of stale offers. Hard peer failures are excluded. Compare the pull and install log times for the same `namespace_raw` with `partition_io_wait_depth`.
 - **Slow writes.** Compare publish latency with `pump_tick_lateness_seconds` and `pump_tick_duration_seconds`. The first measures the delay between the timer firing and the pump starting the tick. The second measures the time spent running the tick before the timer is armed again.
 - **Disk writes after producers stop.** Ending a session can require a replicated retirement operation. Compare `partition_wal_prepares_total`, `partition_wal_checkpoint_starts_total` by trigger, `partition_wal_checkpoints_total` and `partition_retention_removals_total` with disk activity.
-  Retention counts logical segment removals even if file cleanup fails. Check the logs for unlink errors and use filesystem and device measurements to attribute bytes.
+  `partition_retention_removals_total` counts logical segment removals from both retention and client `DeleteSegments` requests, even if file cleanup fails. Check the logs for unlink errors and use filesystem and device measurements to attribute bytes.
 
 For slow elections, enable debug logging for `iggy.shard.failover`. Compare `expired_tick` and `admitted_tick` for each local vote. With `priority=true`, a peer requested a view change early, so the replica prioritized its vote once its own heartbeat expired.
 
