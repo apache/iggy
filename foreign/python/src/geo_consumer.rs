@@ -1,0 +1,394 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::future::poll_fn;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use futures::executor::block_on;
+use futures::future::{BoxFuture, Either, select};
+use futures::{FutureExt, StreamExt};
+use iggy::prelude::{
+    GeoOrigin as RustGeoOrigin, GeoReadError as RustGeoReadError,
+    GeoReceivedMessage as RustGeoReceivedMessage, GeoSources as RustGeoSources,
+    IggyGeoConsumer as RustIggyGeoConsumer, IggyGeoConsumerBuilder,
+};
+use pyo3::exceptions::PyStopAsyncIteration;
+use pyo3::prelude::*;
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+
+use crate::client::{to_geo_read_error, to_runtime_error};
+use crate::event_loop::{future_into_py, on_event_loop};
+use crate::identifier::PyIdentifier;
+use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
+
+/// The topics of a geo topic that an `IggyGeoConsumer` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[gen_stub_pyclass_enum]
+#[pyclass(eq, frozen, hash, from_py_object)]
+pub enum GeoSources {
+    /// The topic in this cluster and each of its shadow topics.
+    Both,
+    /// Only the topic in this cluster: the messages written in this datacenter.
+    LocalOnly,
+    /// Only the shadow topics: the messages written in the other datacenters.
+    ShadowsOnly,
+}
+
+impl From<GeoSources> for RustGeoSources {
+    fn from(sources: GeoSources) -> Self {
+        match sources {
+            GeoSources::Both => Self::Both,
+            GeoSources::LocalOnly => Self::LocalOnly,
+            GeoSources::ShadowsOnly => Self::ShadowsOnly,
+        }
+    }
+}
+
+/// Where a message of an `IggyGeoConsumer` was written: the topic in this cluster, or the
+/// shadow topic that serves the log of another datacenter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[gen_stub_pyclass]
+#[pyclass(eq, frozen, hash, from_py_object)]
+pub struct GeoOrigin {
+    pub(crate) inner: RustGeoOrigin,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl GeoOrigin {
+    /// The origin of the datacenter that wrote the message: the `shadow_origin` of its shadow
+    /// stream. `None` for the topic in this cluster.
+    #[gen_stub(override_return_type(type_repr = "builtins.str | None"))]
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name()
+    }
+
+    /// Whether the message comes from the topic in this cluster.
+    #[getter]
+    const fn is_local(&self) -> bool {
+        self.inner.is_local()
+    }
+
+    /// Whether the message comes from a shadow topic.
+    #[getter]
+    const fn is_shadow(&self) -> bool {
+        self.inner.is_shadow()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("GeoOrigin({})", self.inner)
+    }
+}
+
+/// A message handed over by an `IggyGeoConsumer`, with the origin of the message.
+#[gen_stub_pyclass]
+#[pyclass(frozen)]
+pub struct GeoReceivedMessage {
+    /// The message itself.
+    #[pyo3(get)]
+    message: Py<ReceiveMessage>,
+    /// The offset of the newest message in the partition at the time it was polled.
+    #[pyo3(get)]
+    current_offset: u64,
+    /// The partition this message was read from, in the topic of its origin.
+    #[pyo3(get)]
+    partition_id: u32,
+    /// Where the message was written. Offsets and order hold within one origin and partition.
+    #[pyo3(get)]
+    origin: GeoOrigin,
+    checkpoint: Checkpoint,
+}
+
+impl GeoReceivedMessage {
+    fn new(py: Python<'_>, received: RustGeoReceivedMessage) -> PyResult<Self> {
+        let checkpoint = received.checkpoint();
+        Ok(Self {
+            current_offset: received.current_offset,
+            partition_id: received.partition_id,
+            origin: GeoOrigin {
+                inner: received.origin,
+            },
+            checkpoint: Checkpoint { inner: checkpoint },
+            message: Py::new(
+                py,
+                ReceiveMessage {
+                    inner: received.message,
+                    checkpoint,
+                },
+            )?,
+        })
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl GeoReceivedMessage {
+    /// The position after this message, to commit it and every earlier message of its partition
+    /// in its log with `IggyGeoConsumer.commit()`.
+    const fn checkpoint(&self) -> Checkpoint {
+        self.checkpoint
+    }
+}
+
+/// Reads a geo topic and its shadow topics as one stream of messages, through one consumer
+/// group name. Get one from `IggyClient.geo_consumer_group()`.
+///
+/// Each topic is a separate log with its own group of that name, its own offsets and its own
+/// partition assignment. Order holds within one origin and partition only. The consumer starts
+/// reading a shadow topic that appears and stops reading one that is gone while the application
+/// iterates. Call `shutdown()` before dropping it, or use it with `async with`.
+#[gen_stub_pyclass]
+#[pyclass]
+pub struct IggyGeoConsumer {
+    inner: Arc<Mutex<RustIggyGeoConsumer>>,
+    /// Held by the iteration that waits for a message. The consumer wakes one waiting task, so
+    /// a second iteration waits for its turn here.
+    turn: Arc<Mutex<()>>,
+    /// Set by `shutdown()` to end a parked iteration.
+    stopping: Arc<watch::Sender<bool>>,
+    name: String,
+    stream: PyIdentifier,
+    topic: PyIdentifier,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl IggyGeoConsumer {
+    /// Gets the name of the consumer group.
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Gets the identifier of the stream of the topic in this cluster.
+    fn stream(&self) -> PyIdentifier {
+        self.stream.clone()
+    }
+
+    /// Gets the identifier of the topic in this cluster.
+    fn topic(&self) -> PyIdentifier {
+        self.topic.clone()
+    }
+
+    /// Stores the offset of a checkpoint that this consumer yielded, in the log that yielded it,
+    /// as `IggyConsumer.commit()` does. It works also while an iteration waits for a message.
+    /// Raises `IggyError` with `InvalidCommand` (3) for a checkpoint that no log of this consumer
+    /// yielded, also one of a shadow topic that is gone, and the errors of
+    /// `IggyConsumer.commit()`.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    fn commit<'a>(&self, py: Python<'a>, checkpoint: &Checkpoint) -> PyResult<Bound<'a, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        let checkpoint = checkpoint.inner;
+        future_into_py(py, async move {
+            let commit = inner.lock().await.commit(checkpoint);
+            commit.await.map_err(to_runtime_error)
+        })
+    }
+
+    /// Counts a checkpoint that this consumer yielded under `CommitPolicy.Auto`, in the log that
+    /// yielded it, as `IggyConsumer.mark()` does. A running `seek()` finishes first.
+    /// Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
+    /// checkpoint that no log of this consumer yielded.
+    fn mark(&self, py: Python<'_>, checkpoint: &Checkpoint) -> PyResult<()> {
+        let checkpoint = checkpoint.inner;
+        // The holder of the lock can need the GIL, so this thread must not wait with it.
+        py.detach(|| block_on(self.inner.lock()).mark(checkpoint))
+            .map_err(to_runtime_error)
+    }
+
+    /// Sets the next read position of `partition_id` in the log of `origin`, as
+    /// `IggyConsumer.seek()` does. Take `origin` from the `GeoReadError` that stopped the
+    /// partition.
+    /// Raises `IggyError` with `InvalidCommand` (3) when the consumer reads no log of `origin`,
+    /// with `InvalidConfiguration` (2) after `shutdown()`, and the errors of
+    /// `IggyConsumer.seek()`.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    fn seek<'a>(
+        &self,
+        py: Python<'a>,
+        origin: &GeoOrigin,
+        partition_id: u32,
+        start: &PollingStrategy,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        let origin = origin.inner.clone();
+        let start = start.inner;
+        future_into_py(py, async move {
+            inner
+                .lock()
+                .await
+                .seek(&origin, partition_id, start)
+                .await
+                .map_err(to_runtime_error)
+        })
+    }
+
+    /// Shuts down the consumer of each log, as `IggyConsumer.shutdown()` does: each one stores
+    /// what its commit policy says and leaves its group. It ends a parked iteration at once,
+    /// which then raises `StopAsyncIteration`. Repeated calls are safe.
+    /// Raises the first error of the shutdowns. Every log shuts down whatever the others return.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    fn shutdown<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        future_into_py(py, self.shutting_down())
+    }
+
+    #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyGeoConsumer]", imports=("collections.abc")))]
+    fn __aenter__(this: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        future_into_py(py, async move { Ok(this) })
+    }
+
+    /// Shuts the consumer down as `shutdown()` does, also when the block raised.
+    #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[builtins.bool]", imports=("collections.abc")))]
+    fn __aexit__<'py>(
+        &self,
+        py: Python<'py>,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let shutting_down = self.shutting_down();
+        future_into_py(py, async move {
+            shutting_down.await?;
+            Ok(false)
+        })
+    }
+
+    /// Asynchronously iterate over `GeoReceivedMessage`s of every log.
+    /// Returns an async iterator that raises `StopAsyncIteration` after `shutdown()`, and a
+    /// `GeoReadError` for an error of one log or of the search for shadow topics. The consumer
+    /// stays usable after it and the other logs read on. Under `CommitPolicy.Auto`, a message
+    /// counts as `IggyConsumer.iter_messages()` says.
+    /// A cancelled iteration leaves its message for the next one.
+    #[gen_stub(override_return_type(type_repr="collections.abc.AsyncIterator[GeoReceivedMessage]", imports=("collections.abc")))]
+    fn iter_messages(&self) -> GeoReceivedMessageIterator {
+        GeoReceivedMessageIterator {
+            inner: Arc::clone(&self.inner),
+            turn: Arc::clone(&self.turn),
+            stopping: Arc::clone(&self.stopping),
+        }
+    }
+}
+
+impl IggyGeoConsumer {
+    fn shutting_down(&self) -> impl Future<Output = PyResult<()>> + use<> {
+        let _: bool = self.stopping.send_replace(true);
+        let inner = Arc::clone(&self.inner);
+        async move {
+            inner
+                .lock()
+                .await
+                .shutdown()
+                .await
+                .map_err(to_runtime_error)
+        }
+    }
+}
+
+#[pyclass]
+pub struct GeoReceivedMessageIterator {
+    inner: Arc<Mutex<RustIggyGeoConsumer>>,
+    turn: Arc<Mutex<()>>,
+    stopping: Arc<watch::Sender<bool>>,
+}
+
+#[pymethods]
+impl GeoReceivedMessageIterator {
+    // pyo3 builds no slot from an `async fn`, so the slot returns the coroutine of `_next`.
+    fn __anext__<'a>(slf: &Bound<'a, Self>) -> PyResult<Bound<'a, PyAny>> {
+        slf.call_method0("_next")
+    }
+
+    #[pyo3(name = "_next")]
+    async fn next_message(&self) -> PyResult<GeoReceivedMessage> {
+        let mut stopping = self.stopping.subscribe();
+        on_event_loop(async {
+            let next = async {
+                let _turn = self.turn.lock().await;
+                next_of(&self.inner).await
+            };
+            let stopped = stopping.wait_for(|stopping| *stopping);
+            match select(pin!(next), pin!(stopped)).await {
+                Either::Left((Some(Ok(received)), _)) => {
+                    Python::attach(|py| GeoReceivedMessage::new(py, received))
+                }
+                Either::Left((Some(Err(error)), _)) => Err(to_geo_read_error(error)),
+                Either::Left((None, _)) | Either::Right(_) => {
+                    Err(PyStopAsyncIteration::new_err("No more messages"))
+                }
+            }
+        })
+        .await
+    }
+
+    const fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+}
+
+/// The next item of the consumer. It holds the consumer only during a poll, so a commit, a mark
+/// or a seek can run while it waits.
+async fn next_of(
+    consumer: &Arc<Mutex<RustIggyGeoConsumer>>,
+) -> Option<Result<RustGeoReceivedMessage, RustGeoReadError>> {
+    let mut locking = None;
+    poll_fn(|cx| {
+        let mut consumer = ready!(poll_lock(consumer, &mut locking, cx));
+        consumer.poll_next_unpin(cx)
+    })
+    .await
+}
+
+fn poll_lock<T: Send + 'static>(
+    mutex: &Arc<Mutex<T>>,
+    locking: &mut Option<BoxFuture<'static, OwnedMutexGuard<T>>>,
+    cx: &mut Context<'_>,
+) -> Poll<OwnedMutexGuard<T>> {
+    let guard = ready!(
+        locking
+            .get_or_insert_with(|| Arc::clone(mutex).lock_owned().boxed())
+            .poll_unpin(cx)
+    );
+    *locking = None;
+    Poll::Ready(guard)
+}
+
+/// Builds the geo consumer and initializes it on the Rust runtime, which joins the group of the
+/// topic in this cluster.
+pub fn initialized_geo_consumer(
+    py: Python<'_>,
+    builder: IggyGeoConsumerBuilder,
+) -> PyResult<Bound<'_, PyAny>> {
+    let mut consumer = builder.build();
+    future_into_py(py, async move {
+        consumer.init().await.map_err(to_runtime_error)?;
+        Ok(IggyGeoConsumer {
+            name: consumer.name().to_owned(),
+            stream: PyIdentifier::try_from(consumer.stream())?,
+            topic: PyIdentifier::try_from(consumer.topic())?,
+            inner: Arc::new(Mutex::new(consumer)),
+            turn: Arc::default(),
+            stopping: Arc::new(watch::Sender::new(false)),
+        })
+    })
+}
