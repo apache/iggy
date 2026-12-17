@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::shedding::set_overloaded;
+use super::shedding::{send_to_sleep, set_overloaded};
 use super::*;
 
 fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
@@ -286,13 +286,7 @@ fn given_a_sleeping_backup_when_counting_handoffs_should_leave_it_asleep() {
     shard.begin_primary_handoff();
     answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
     let partitions = shard.plane.partitions();
-    partitions.settle(
-        &backup,
-        Some(partitions::WakeAt {
-            tick: u64::MAX,
-            micros: u64::MAX,
-        }),
-    );
+    send_to_sleep(&shard, &[backup]);
     shard.tick_primary_handoff();
     assert_eq!(partitions.primary_changes_in_flight(), 1);
     assert_eq!(partitions.sleeper(0, 1).unwrap().namespace, backup);

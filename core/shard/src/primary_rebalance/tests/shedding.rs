@@ -96,9 +96,13 @@ fn asleep(shard: &TestShard) -> Vec<IggyNamespace> {
         .collect()
 }
 
-fn send_to_sleep(shard: &TestShard, namespaces: &[IggyNamespace]) {
+pub(super) fn send_to_sleep(shard: &TestShard, namespaces: &[IggyNamespace]) {
+    let deadline = partitions::WakeAt {
+        tick: u64::MAX,
+        micros: u64::MAX,
+    };
     for namespace in namespaces {
-        shard.plane.partitions().settle(namespace, Some(u64::MAX));
+        shard.plane.partitions().settle(namespace, Some(deadline));
     }
 }
 
