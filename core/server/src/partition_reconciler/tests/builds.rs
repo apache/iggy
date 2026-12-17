@@ -84,8 +84,8 @@ async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_o
     shard.plane.partitions().refuse(refused, 1);
     ctx.mark_unbuilt(
         (0..2)
-            .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
-            .chain([refused]),
+            .map(|id| (IggyNamespace::new(0, 0, id), u64::try_from(id).unwrap() + 1))
+            .chain([(refused, 1)]),
     );
 
     assert_eq!(shard.metrics().partitions_awaiting_load_value(), 2);
@@ -131,7 +131,11 @@ async fn given_existing_copies_when_boot_hits_the_disk_limit_should_drain_loads_
     let names = (0..count)
         .map(|id| IggyNamespace::new(0, 0, id))
         .collect::<Vec<_>>();
-    ctx.mark_unbuilt(names.iter().copied());
+    ctx.mark_unbuilt(
+        names
+            .iter()
+            .map(|&ns| (ns, committed_target(&ctx, ns).unwrap().created_revision)),
+    );
     assert!(reconcile_once(&ctx).await);
     assert_eq!(partitions.len(), 0, "only the pump installs copies");
     assert!(
@@ -191,6 +195,33 @@ async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates
 }
 
 #[compio::test]
+async fn given_an_unbuilt_copy_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, ns) = recovered_copy(&tmp).await;
+    let revision = committed_target(&ctx, ns).unwrap().created_revision;
+    ctx.mark_unbuilt([(ns, revision)]);
+    let mux = &ctx.shard.plane.metadata().mux_stm;
+    seed_delete_topic(mux, 3, 0, 0);
+    seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    assert_eq!(
+        Box::pin(reconcile_namespace(
+            &ctx,
+            dates,
+            ns,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert!(loads.is_empty());
+    assert!(!Path::new(&ctx.config.get_partition_path(0, 0, 0)).exists());
+}
+
+#[compio::test]
 async fn given_a_failed_first_lookup_when_ids_return_should_not_adopt_unmarked_files() {
     let tmp = TempDir::new().unwrap();
     let (ctx, dates, ns) = recovered_copy(&tmp).await;
@@ -214,7 +245,7 @@ async fn given_a_failed_first_lookup_when_ids_return_should_not_adopt_unmarked_f
         Convergence::Pending
     );
     assert!(loads.is_empty());
-    assert_eq!(ctx.unbuilt_owned.borrow().get(&ns), Some(&Some(revision)));
+    assert_eq!(ctx.unbuilt_owned.borrow().get(&ns), Some(&revision));
 
     let mux = &ctx.shard.plane.metadata().mux_stm;
     seed_delete_topic(mux, 3, 0, 0);
@@ -345,7 +376,7 @@ async fn given_reused_ids_when_the_marker_read_fails_should_keep_the_queued_revi
         Convergence::Pending
     );
     assert!(next.is_empty());
-    assert_eq!(ctx.unbuilt_owned.borrow()[&ns], Some(revision));
+    assert_eq!(ctx.unbuilt_owned.borrow()[&ns], revision);
     assert!(marker.exists());
 
     std::fs::remove_file(marker).unwrap();
@@ -767,7 +798,7 @@ async fn given_unbuilt_encrypted_partition_when_its_stream_is_deleted_should_rem
         let ns = IggyNamespace::new(0, 0, 0);
         std::fs::create_dir_all(&partition_dir).expect("prior partition files");
         if boot_deferred {
-            ctx.mark_unbuilt([ns]);
+            ctx.mark_unbuilt([(ns, 1)]);
         } else {
             reconcile_pass(&ctx).await;
             assert!(

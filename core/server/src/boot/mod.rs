@@ -1783,7 +1783,7 @@ async fn start_shard_tasks(
     senders_for_notifier: Vec<TaggedSender>,
     metrics_for_notifier: ShardMetrics,
     recorded: Option<MetadataBootstrap>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<(Option<PumpHandle>, Rc<ReconcilerCtx>, StopSignals), ServerError> {
     let BuiltShard {
@@ -1990,7 +1990,7 @@ fn spawn_message_pump(
 /// build left unbuilt. Returns its context.
 fn start_reconciler(
     built: &BuiltShard<'_>,
-    unbuilt: Vec<IggyNamespace>,
+    unbuilt: Vec<(IggyNamespace, u64)>,
     chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
     reconcile_wake_rx: ShardReceiver<()>,
     reconcile_stop_rx: ShardReceiver<()>,
