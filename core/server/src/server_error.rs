@@ -16,11 +16,13 @@
 // under the License.
 
 use crate::shard_allocator::ShardingError;
-use consensus::{ConfigurationInstallError, VsrStateError};
+use consensus::{ConfigurationError, ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
 use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
-use partitions::{PartitionRecoveryError, SegmentInspectionError, StoreViewRequest};
+use partitions::{
+    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, StoreViewRequest,
+};
 use server_common::log::LogError;
 use server_common::sharding::IggyNamespace;
 use shard::ShardCtorError;
@@ -1222,6 +1224,14 @@ pub(crate) enum RefusalReason {
     SpecialFile(PathBuf),
     #[error("cannot inspect its storage layout: {0}")]
     Layout(io::Error),
+    #[error("its committed partition configuration is invalid")]
+    Configuration(#[source] ConfigurationError),
+    #[error("WAL recovery changes the verified prefix of {} through byte {bytes}", path.display())]
+    VerifiedPrefix { path: PathBuf, bytes: u64 },
+    #[error(
+        "its persisted singleton superblock commit_max {commit_max} exceeds the recovered WAL head {head}"
+    )]
+    MissingCommits { commit_max: u64, head: u64 },
     #[error(transparent)]
     Replay(partitions::inspection::ReplayError),
     /// An interrupted install cannot be rolled back to its backup.
@@ -1268,11 +1278,31 @@ pub(crate) enum RefusalReason {
     Offsets(IggyError),
     #[error("the initialized tiered partition has neither remote.chain nor a local log")]
     MissingChain,
-    #[error("the missing remote.chain cannot be rebuilt: {0}")]
-    ChainRebuild(String),
+    #[error(transparent)]
+    ChainLost(PartitionRecoveryRefusal),
+    #[error("the chain rebuild could not read local anchors")]
+    ChainAnchors(#[source] Box<ServerError>),
+    #[error("the required remote objects were not inspected")]
+    StoreUnverified,
+    #[error("the chain rebuild could not read the store")]
+    StoreRead(#[source] iggy_object_store::ObjectStoreError),
+    #[error("the store could not verify the segment at offset {start}: {error}")]
+    SegmentUnread { start: u64, error: String },
     /// A remote segment differs from what the filesystem store holds.
     #[error(transparent)]
     RemoteSegment(partitions::inspection::RemoteMismatch),
+}
+
+impl RefusalReason {
+    pub(crate) fn write_chain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")?;
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            write!(f, ": {error}")?;
+            cause = error.source();
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for PartitionRefusals {
@@ -1285,17 +1315,11 @@ impl fmt::Display for PartitionRefusals {
         for refusal in &self.0 {
             write!(
                 f,
-                "\n  {} (namespace {}) in {}: {}",
+                "\n  {} in {}: ",
                 PartitionCopy(refusal.namespace),
-                refusal.namespace.inner(),
-                refusal.path.display(),
-                refusal.reason
+                refusal.path.display()
             )?;
-            let mut cause = refusal.reason.source();
-            while let Some(error) = cause {
-                write!(f, ": {error}")?;
-                cause = error.source();
-            }
+            refusal.reason.write_chain(f)?;
         }
         Ok(())
     }
@@ -1308,10 +1332,11 @@ impl fmt::Display for PartitionCopy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "stream {} topic {} partition {}",
+            "stream {} topic {} partition {} (namespace {})",
             self.0.stream_id(),
             self.0.topic_id(),
-            self.0.partition_id()
+            self.0.partition_id(),
+            self.0.inner()
         )
     }
 }

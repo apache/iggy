@@ -121,7 +121,7 @@ jobs:
         with:
           lookup-only: ${{ inputs.warm-scaling-cache }}
           path: ${{ runner.temp }}/scaling-history/${{ steps.scaling.outputs.key }}
-          key: scaling-history-${{ runner.os }}-${{ runner.arch }}-${{ steps.scaling.outputs.key }}
+          key: scaling-history-${{ runner.os }}-${{ runner.arch }}-${{ matrix.partition }}-${{ steps.scaling.outputs.key }}
 
       - name: Scaling release compatibility
         if: matrix.task == 'test-scaling-compat' && (!inputs.warm-scaling-cache || steps.scaling_cache.outputs.cache-hit != 'true')

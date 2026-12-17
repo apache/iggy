@@ -1240,13 +1240,13 @@ fn assert_preflight_handles_damage(source: &Path) {
                     .len();
                 assert!(
                     report.contains(&format!(
-                        "Boot will truncate the metadata WAL at byte {cutoff} "
+                        "Boot would truncate the metadata WAL at byte {cutoff} "
                     )) && report.contains("leftover bytes shorter than a header"),
                     "missing tail repair in {report}"
                 );
             } else {
                 assert!(
-                    !report.contains("Boot will truncate the metadata WAL"),
+                    !report.contains("Boot would truncate the metadata WAL"),
                     "{case}: {report}"
                 );
             }

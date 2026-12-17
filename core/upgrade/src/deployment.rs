@@ -143,17 +143,37 @@ pub enum InvalidSetting {
     /// The HTTP path cannot name a metrics endpoint.
     #[error("cluster.metrics_path must be an absolute HTTP path")]
     MetricsPath,
-    /// A timeout is zero or the deadline cannot be represented.
-    #[error("invalid {name} {value}")]
+    /// The deployment refers to a file or directory relative to the launching shell.
+    #[error("{0} must be an absolute path")]
+    RelativePath(&'static str),
+    /// A configured wait is outside the supported range.
+    #[error("{name} must be in {minimum}..={maximum} ms, got {value} ms")]
     Duration {
         /// Setting name in the deployment file.
         name: &'static str,
         /// Configured number of milliseconds.
         value: u64,
+        /// Shortest permitted wait in milliseconds.
+        minimum: u64,
+        /// Longest permitted wait in milliseconds.
+        maximum: u64,
     },
-    /// A slot's address is malformed or repeats another endpoint.
-    #[error("duplicate or invalid endpoint on slot {0}")]
-    Endpoint(u8),
+    /// A slot needs a bare TCP address.
+    #[error("tcp on slot {0} must be a host and nonzero port, such as localhost:8090")]
+    Tcp(u8),
+    /// The HTTP address must be an origin without a trailing slash.
+    #[error(
+        "http on slot {0} must be an HTTP or HTTPS base URL without credentials, path, trailing slash, query or fragment"
+    )]
+    Http(u8),
+    /// Each endpoint may be used only once.
+    #[error("{field} on slot {slot} repeats an endpoint, each host and port pair must be unique")]
+    DuplicateEndpoint {
+        /// Address field in the slot configuration.
+        field: &'static str,
+        /// Node id of the second slot.
+        slot: u8,
+    },
     /// The replica argument conflicts with the configured slot.
     #[error("--replica-id does not match slot {0}")]
     ReplicaId(u8),
@@ -226,6 +246,7 @@ impl Deployment {
         if let Some(duplicate) = deployment.slots.iter().find(|slot| !seen.insert(slot.slot)) {
             return Err(DeploymentError::DuplicateSlot(duplicate.slot));
         }
+        deployment.validate(path)?;
         if let Some(shared) = deployment
             .slots
             .iter()
@@ -233,7 +254,6 @@ impl Deployment {
         {
             return Err(DeploymentError::JournalOnVolume(shared.slot));
         }
-        deployment.validate(path)?;
         Ok(deployment)
     }
 
@@ -245,48 +265,29 @@ impl Deployment {
         if self.slots.is_empty() {
             return Err(invalid(InvalidSetting::NoSlots));
         }
+        if !self.journal.is_absolute() {
+            return Err(invalid(InvalidSetting::RelativePath("journal")));
+        }
+        if let CredentialSource::File {
+            path: password_path,
+        } = &self.cluster.password
+            && !password_path.is_absolute()
+        {
+            return Err(invalid(InvalidSetting::RelativePath(
+                "cluster.password.path",
+            )));
+        }
         if !self.cluster.metrics_path.starts_with('/')
             || self.cluster.metrics_path.contains(['?', '#'])
         {
             return Err(invalid(InvalidSetting::MetricsPath));
         }
-        let policy = self.policy;
-        for (name, value) in [
-            ("poll_interval_ms", policy.poll_interval_ms),
-            ("stop_budget_ms", policy.stop_budget_ms),
-            ("rejoin_budget_ms", policy.rejoin_budget_ms),
-            ("request_budget_ms", policy.request_budget_ms),
-            ("stop_grace_ms", policy.stop_grace_ms),
-            ("call_timeout_ms", self.cluster.call_timeout_ms),
-        ] {
-            if value == 0
-                || std::time::Instant::now()
-                    .checked_add(Duration::from_millis(value))
-                    .is_none()
-            {
-                return Err(invalid(InvalidSetting::Duration { name, value }));
-            }
-        }
+        self.policy
+            .validate(self.cluster.call_timeout_ms)
+            .map_err(invalid)?;
         let mut endpoints = BTreeSet::new();
         for row in &self.slots {
-            for (url, tcp) in [
-                (format!("tcp://{}", row.tcp), true),
-                (row.http.clone(), false),
-            ] {
-                let endpoint = || invalid(InvalidSetting::Endpoint(row.slot));
-                let address = reqwest::Url::parse(&url).map_err(|_| endpoint())?;
-                let host = address.host_str().ok_or_else(endpoint)?;
-                let port = address
-                    .port_or_known_default()
-                    .filter(|port| *port != 0)
-                    .ok_or_else(endpoint)?;
-                if (!tcp && !matches!(address.scheme(), "http" | "https"))
-                    || (tcp && !matches!(address.path(), "" | "/"))
-                    || !endpoints.insert((host.to_owned(), port))
-                {
-                    return Err(endpoint());
-                }
-            }
+            row.validate_endpoints(&mut endpoints).map_err(invalid)?;
             for (index, arg) in row.arguments.iter().enumerate() {
                 let id = if arg == "--replica-id" {
                     row.arguments.get(index + 1).map_or("", String::as_str)
@@ -407,6 +408,88 @@ impl Deployment {
             installed_client_protocols: self.cluster.installed_client_protocols.clone(),
             accepted_modes: modes.iter().copied().collect(),
         }
+    }
+}
+
+impl PolicySettings {
+    fn validate(self, call_timeout_ms: u64) -> Result<(), InvalidSetting> {
+        const SECOND: u64 = 1_000;
+        const MINUTE: u64 = 60 * SECOND;
+        const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
+        for (name, value, minimum, maximum) in [
+            (
+                "policy.poll_interval_ms",
+                self.poll_interval_ms,
+                100,
+                MINUTE,
+            ),
+            ("policy.stop_budget_ms", self.stop_budget_ms, SECOND, DAY),
+            (
+                "policy.rejoin_budget_ms",
+                self.rejoin_budget_ms,
+                SECOND,
+                DAY,
+            ),
+            (
+                "policy.request_budget_ms",
+                self.request_budget_ms,
+                SECOND,
+                DAY,
+            ),
+            ("policy.stop_grace_ms", self.stop_grace_ms, SECOND, HOUR),
+            ("cluster.call_timeout_ms", call_timeout_ms, 100, HOUR),
+        ] {
+            if !(minimum..=maximum).contains(&value) {
+                return Err(InvalidSetting::Duration {
+                    name,
+                    value,
+                    minimum,
+                    maximum,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SlotSettings {
+    fn validate_endpoints(
+        &self,
+        endpoints: &mut BTreeSet<(String, u16)>,
+    ) -> Result<(), InvalidSetting> {
+        let tcp = format!("tcp://{}", self.tcp);
+        for (field, url, malformed) in [
+            ("tcp", tcp.as_str(), InvalidSetting::Tcp(self.slot)),
+            ("http", self.http.as_str(), InvalidSetting::Http(self.slot)),
+        ] {
+            let Some((scheme, authority)) = url.split_once("://") else {
+                return Err(malformed);
+            };
+            if (field == "http" && !matches!(scheme, "http" | "https"))
+                || authority.contains(['/', '\\', '?', '#', '@'])
+                || authority.ends_with(':')
+                || authority.chars().any(char::is_whitespace)
+            {
+                return Err(malformed);
+            }
+            let Ok(address) = reqwest::Url::parse(url) else {
+                return Err(malformed);
+            };
+            let (Some(host), Some(port)) = (
+                address.host_str(),
+                address.port_or_known_default().filter(|port| *port != 0),
+            ) else {
+                return Err(malformed);
+            };
+            if !endpoints.insert((host.to_ascii_lowercase(), port)) {
+                return Err(InvalidSetting::DuplicateEndpoint {
+                    field,
+                    slot: self.slot,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -685,6 +768,100 @@ mod tests {
                 matches!(result, Err(DeploymentError::Invalid { reason: ref actual, .. }) if *actual == reason),
                 "{result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn given_a_wait_outside_its_bounds_when_loading_should_name_the_range() {
+        for (field, minimum, maximum) in [
+            ("policy.poll_interval_ms", 100_u64, 60_000_u64),
+            ("policy.stop_budget_ms", 1000, 86_400_000),
+            ("policy.rejoin_budget_ms", 1000, 86_400_000),
+            ("policy.request_budget_ms", 1000, 86_400_000),
+            ("policy.stop_grace_ms", 1000, 3_600_000),
+            ("cluster.call_timeout_ms", 100, 3_600_000),
+        ] {
+            for value in [minimum - 1, minimum, maximum, maximum + 1] {
+                let mut deployment = toml::from_str::<Deployment>(SAMPLE).expect("deployment");
+                match field {
+                    "policy.poll_interval_ms" => deployment.policy.poll_interval_ms = value,
+                    "policy.stop_budget_ms" => deployment.policy.stop_budget_ms = value,
+                    "policy.rejoin_budget_ms" => deployment.policy.rejoin_budget_ms = value,
+                    "policy.request_budget_ms" => deployment.policy.request_budget_ms = value,
+                    "policy.stop_grace_ms" => deployment.policy.stop_grace_ms = value,
+                    _ => deployment.cluster.call_timeout_ms = value,
+                }
+                let result = deployment.validate(Path::new("deployment.toml"));
+                if (minimum..=maximum).contains(&value) {
+                    result.expect("inclusive boundary");
+                } else {
+                    let message = result.expect_err("invalid wait").to_string();
+                    assert!(message.contains(field), "{message}");
+                    assert!(
+                        message.contains(&format!("{minimum}..={maximum}")),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_relative_control_paths_when_loading_should_refuse_before_opening_files() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("deployment.toml");
+        for (field, text) in [
+            (
+                "journal",
+                SAMPLE.replace("/var/lib/iggy-upgrade/journal", "journal"),
+            ),
+            (
+                "cluster.password.path",
+                SAMPLE.replace(
+                    r#"source = "environment", variable = "IGGY_UPGRADE_PASSWORD""#,
+                    r#"source = "file", path = "password""#,
+                ),
+            ),
+        ] {
+            fs::write(&path, text).expect("write");
+            let message = Deployment::load(&path)
+                .expect_err("relative path")
+                .to_string();
+            assert!(
+                message.contains(field) && message.contains("absolute"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_http_endpoints_when_loading_should_accept_only_a_base_without_a_path() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("deployment.toml");
+        for (base, valid) in [
+            ("http://127.0.0.1:3000", true),
+            ("https://[::1]:3010", true),
+            ("https://example.com", true),
+            ("http://127.0.0.1:3000/", false),
+            ("http://127.0.0.1:3000/users", false),
+            ("http://127.0.0.1:3000/../", false),
+            ("http://127.0.0.1:3000?x", false),
+            ("http://127.0.0.1:3000#fragment", false),
+            ("https://invalid:secret@localhost", false),
+            ("http://127.0.0.1:8090", false),
+        ] {
+            fs::write(&path, SAMPLE.replace("http://127.0.0.1:3000", base)).expect("write");
+            let result = Deployment::load(&path);
+            if valid {
+                let _deployment = result.expect("supported base");
+            } else {
+                let message = result.expect_err("invalid base").to_string();
+                assert!(
+                    message.contains("http") && message.contains("slot 1"),
+                    "{message}"
+                );
+                assert!(!message.contains("secret"), "{message}");
+            }
         }
     }
 

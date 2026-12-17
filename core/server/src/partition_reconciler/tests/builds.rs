@@ -16,8 +16,29 @@
 // under the License.
 
 use super::*;
+use crate::partition_reconciler::partitions_awaiting_load;
 
 const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+#[compio::test]
+async fn given_a_fenced_copy_when_rebuilding_should_keep_counting_it_until_mounted() {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = shard.plane.partitions();
+    partitions.refuse(namespace, 2);
+    assert_eq!(partitions_awaiting_load(&ctx), Some(1));
+    partitions.untombstone(&namespace);
+    assert_eq!(partitions_awaiting_load(&ctx), Some(1));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert_eq!(partitions_awaiting_load(&ctx), Some(0));
+}
 
 #[compio::test]
 async fn given_a_refused_assigned_copy_when_reporting_rejoin_should_keep_the_slot_blocked() {

@@ -19,7 +19,7 @@ use crate::ids::{
     ClusterLifetime, Digest, DiskIncarnation, GroupNamespace, MetadataPosition, NodeSlot,
 };
 use crate::matrix::{DeploymentProfile, Route, RouteSearch, StepMode, SupportMatrix};
-use crate::release::ReleaseKey;
+use crate::release::{ActivationLevel, ReleaseKey};
 use iggy_binary_protocol::namespace::METADATA_GROUP;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,8 @@ pub struct GroupEvidence {
     pub voters: BTreeSet<NodeSlot>,
     /// Voters whose copy is loaded, trusted and in sync this round.
     pub eligible: BTreeSet<NodeSlot>,
+    /// Voters whose copy could not be sampled. Node outages are reported once per slot.
+    pub unobserved: BTreeSet<NodeSlot>,
     /// An operation that holds the group, such as a move.
     pub busy: Option<String>,
 }
@@ -109,6 +111,8 @@ pub struct GroupEvidence {
 pub struct VolumeCapacity {
     /// All slots that use this volume, including shared backup volumes.
     pub slots: BTreeSet<NodeSlot>,
+    /// The observed filesystem identifier, such as `st_dev` on the supervisor host.
+    pub filesystem: u64,
     /// The mount point or device of the volume.
     pub volume: String,
     /// Bytes available now, after earlier reservations.
@@ -119,7 +123,9 @@ pub struct VolumeCapacity {
     pub reserve: u64,
 }
 
-/// A verified set of backups that the deployment can return to.
+/// A coordinated backup verified by the caller.
+///
+/// The assessment binds the backup to the cluster lifetime and each slot's disk. The caller must also verify the metadata history, build compatibility and any object-store roots at the same recovery point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryPoint {
     /// The label of the coordinated backup.
@@ -137,6 +143,12 @@ pub struct RecoveryPoint {
 pub struct DeploymentObservation {
     /// The metadata log lifetime.
     pub lifetime: ClusterLifetime,
+    /// The release level published in committed metadata.
+    pub activation_level: ActivationLevel,
+    /// The target of an active request in committed metadata, if present.
+    pub pending_activation: Option<ActivationLevel>,
+    /// Whether replica authentication is enabled across the observed deployment.
+    pub replica_auth: bool,
     /// Every slot, voters and learners.
     pub slots: Vec<SlotObservation>,
     /// The revision of every committed group, independent of the sampled reports.
@@ -283,7 +295,7 @@ pub struct Assessment {
     pub source: Option<ReleaseKey>,
     /// Every route the matrix offers, feasible or refused with a reason.
     pub routes: RouteSearch,
-    /// The first feasible route in the operator's preference order.
+    /// The shortest feasible route that minimizes both interruption and rollback cost.
     pub selected: Option<Route>,
     /// What blocks the selected route on this deployment.
     pub blockers: Vec<Blocker>,
@@ -444,7 +456,13 @@ pub fn assess(
             digest,
         });
     };
-    let routes = matrix.routes(source_key, &request.target, &request.profile);
+    release_blockers(request, observation, &mut blockers);
+    let profile = DeploymentProfile {
+        activation_level: observation.activation_level,
+        replica_auth: observation.replica_auth,
+        ..request.profile.clone()
+    };
+    let routes = matrix.routes(source_key, &request.target, &profile);
     let selected = match preferred_route(&routes) {
         Preference::None => {
             blockers.push(Blocker {
@@ -478,6 +496,32 @@ pub fn assess(
     })
 }
 
+fn release_blockers(
+    request: &AssessmentRequest,
+    observation: &DeploymentObservation,
+    blockers: &mut Vec<Blocker>,
+) {
+    if observation.activation_level != request.profile.activation_level
+        || observation.activation_level.0 == 0
+    {
+        blockers.push(incomplete(format!(
+            "published activation level {}",
+            observation.activation_level.0
+        )));
+    }
+    if observation.replica_auth != request.profile.replica_auth {
+        blockers.push(incomplete("replica authentication".to_owned()));
+    }
+    if let Some(target) = observation.pending_activation {
+        blockers.push(Blocker {
+            kind: BlockerKind::PendingOperation,
+            owner: BlockerOwner::Operator,
+            subject: format!("activation to level {}", target.0),
+            next_action: NextAction::FinishOperation,
+        });
+    }
+}
+
 /// A route that is no worse in interruption and in rollback than every other, then the shortest.
 /// When the least disruptive routes recover worse, the operator chooses.
 fn preferred_route(routes: &RouteSearch) -> Preference {
@@ -500,6 +544,15 @@ fn preferred_route(routes: &RouteSearch) -> Preference {
         })
 }
 
+const fn incomplete(subject: String) -> Blocker {
+    Blocker {
+        kind: BlockerKind::IncompleteObservation,
+        owner: BlockerOwner::Operator,
+        subject,
+        next_action: NextAction::ObserveAgain,
+    }
+}
+
 fn evidence_blockers(
     observation: &DeploymentObservation,
     modes: &BTreeSet<StepMode>,
@@ -517,12 +570,12 @@ fn evidence_blockers(
         .iter()
         .map(|group| group.namespace)
         .collect();
-    let incomplete = |subject| Blocker {
-        kind: BlockerKind::IncompleteObservation,
-        owner: BlockerOwner::Operator,
-        subject,
-        next_action: NextAction::ObserveAgain,
-    };
+    let ready: BTreeSet<_> = observation
+        .slots
+        .iter()
+        .filter(|slot| slot.health == SlotHealth::Ready)
+        .map(|slot| slot.slot)
+        .collect();
     let metadata = GroupNamespace(METADATA_GROUP);
     if !observation.committed_groups.contains_key(&metadata) {
         blockers.push(incomplete(metadata.to_string()));
@@ -532,16 +585,16 @@ fn evidence_blockers(
             blockers.push(incomplete(namespace.to_string()));
         }
     }
+    let mut disks = BTreeSet::new();
     for slot in &observation.slots {
         if slot.slot.0 >= CLUSTER_NODE_SLOTS {
             blockers.push(incomplete(slot.slot.to_string()));
         }
-        if slot.disk.0 == 0 {
+        if slot.disk.0 == 0 || !disks.insert(slot.disk) {
             blockers.push(incomplete(format!("disk for {}", slot.slot)));
         }
     }
-    let stopped = modes.contains(&StepMode::CoordinatedRestart)
-        || modes.contains(&StepMode::OfflineConversion);
+    let stopped = modes.contains(&StepMode::CoordinatedRestart);
     if stopped {
         let covered: BTreeSet<_> = observation
             .volumes
@@ -565,13 +618,23 @@ fn evidence_blockers(
             .voters
             .difference(&voters)
             .chain(group.eligible.difference(&group.voters))
+            .chain(
+                group
+                    .unobserved
+                    .iter()
+                    .filter(|slot| ready.contains(slot) || !group.voters.contains(slot)),
+            )
         {
             blockers.push(incomplete(format!("{} on {slot}", group.namespace)));
         }
-        if !modes.contains(&StepMode::Rolling) && !group.voters.is_subset(&group.eligible) {
+        if group
+            .voters
+            .difference(&group.eligible)
+            .any(|slot| ready.contains(slot) && !group.unobserved.contains(slot))
+        {
             blockers.push(Blocker {
                 kind: BlockerKind::GroupDegraded,
-                owner: BlockerOwner::Cluster,
+                owner: BlockerOwner::Operator,
                 subject: group.namespace.to_string(),
                 next_action: NextAction::RestoreHealth,
             });
@@ -632,8 +695,7 @@ fn deployment_blockers(
     if modes.contains(&StepMode::Rolling) {
         rolling_blockers(observation, blockers);
     }
-    let stops_everything = modes.contains(&StepMode::CoordinatedRestart)
-        || modes.contains(&StepMode::OfflineConversion);
+    let stops_everything = modes.contains(&StepMode::CoordinatedRestart);
     if stops_everything
         && !observation.slots.iter().any(|slot| slot.disk.0 == 0)
         && !observation.recovery_point.as_ref().is_some_and(|point| {
@@ -723,12 +785,6 @@ fn rolling_blockers(observation: &DeploymentObservation, blockers: &mut Vec<Bloc
             continue;
         }
         if !group.eligible.is_superset(&group.voters) {
-            blockers.push(Blocker {
-                kind: BlockerKind::GroupDegraded,
-                owner: BlockerOwner::Operator,
-                subject: group.namespace.to_string(),
-                next_action: NextAction::RestoreHealth,
-            });
             continue;
         }
         let spans = |members: &BTreeSet<NodeSlot>| {
@@ -775,10 +831,13 @@ struct DigestInputs<'inputs> {
     request: &'inputs AssessmentRequest,
     matrix: &'inputs SupportMatrix,
     lifetime: ClusterLifetime,
+    activation_level: ActivationLevel,
+    pending_activation: Option<ActivationLevel>,
+    replica_auth: bool,
     slots: Vec<DigestSlot<'inputs>>,
     committed_groups: &'inputs BTreeMap<GroupNamespace, GroupRevision>,
     groups: Vec<(GroupNamespace, GroupRevision, &'inputs BTreeSet<NodeSlot>)>,
-    volumes: BTreeMap<&'inputs str, &'inputs BTreeSet<NodeSlot>>,
+    volumes: BTreeMap<&'inputs str, (u64, &'inputs BTreeSet<NodeSlot>)>,
     recovery_point: Option<&'inputs RecoveryPoint>,
     control: &'inputs ControlProof,
 }
@@ -830,10 +889,12 @@ fn input_digest(
         return Err(AssessmentError::DuplicateGroup(pair[0].0));
     }
     let mut volumes = BTreeMap::new();
+    let mut filesystems = BTreeSet::new();
     for volume in &observation.volumes {
-        if volumes
-            .insert(volume.volume.as_str(), &volume.slots)
-            .is_some()
+        if !filesystems.insert(volume.filesystem)
+            || volumes
+                .insert(volume.volume.as_str(), (volume.filesystem, &volume.slots))
+                .is_some()
         {
             return Err(AssessmentError::DuplicateVolume(volume.volume.clone()));
         }
@@ -842,6 +903,9 @@ fn input_digest(
         request,
         matrix,
         lifetime: observation.lifetime,
+        activation_level: observation.activation_level,
+        pending_activation: observation.pending_activation,
+        replica_auth: observation.replica_auth,
         slots,
         committed_groups: &observation.committed_groups,
         groups,

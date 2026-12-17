@@ -29,6 +29,7 @@ revision_14=d0a4133384f64ec927153c770a03d2d0b5e9566e  # PR 5301
 revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
 revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
+revision_edge_9="server-0.10.1-edge.9"
 
 partition=${SCALING_COMPAT_PARTITION:-all}
 case "$partition" in
@@ -39,11 +40,11 @@ case "$partition" in
     ;;
 esac
 
-# Both wire 17 and wire 18 have an edge.11 build. Select by both fields
+# Both wire 18 and wire 19 have an edge.11 build. Select by both fields
 # and let the restart test verify each binary's protocol ceiling.
 protocol_build() {
   local release="0.10.1-edge.$1" ref
-  local wire='pub const REPLICA_WIRE_REVISION: u32 = 17;'
+  local wire='pub const REPLICA_WIRE_REVISION: u32 = 18;'
   if grep -Fxq "version = \"$release\"" "$repo/core/server/Cargo.toml" &&
     grep -Fxq "$wire" "$repo/core/binary_protocol/src/version.rs"; then
     echo candidate
@@ -52,12 +53,13 @@ protocol_build() {
   while read -r ref; do
     if git -C "$repo" show "$ref:core/server/Cargo.toml" | grep -Fx "version = \"$release\"" >/dev/null &&
       git -C "$repo" show "$ref:core/binary_protocol/src/version.rs" | grep -Fx "$wire" >/dev/null &&
-      git -C "$repo" cat-file -e "$ref:core/server/src/build_identity.rs" 2>/dev/null; then
+      git -C "$repo" show "$ref:core/server/src/build_identity.rs" 2>/dev/null | grep -F 'pub checkpoint_written: u8,' >/dev/null &&
+      ! git -C "$repo" show "$ref:core/server/src/build_identity.rs" | grep -F 'pub snapshot_migration:' >/dev/null; then
       echo "$ref"
       return
     fi
   done < <(git -C "$repo" rev-list --topo-order HEAD)
-  echo "Missing wire 17 source for $release" >&2
+  echo "Missing wire 18 source for $release" >&2
   return 1
 }
 
@@ -66,28 +68,6 @@ protocol_target=""
 if [[ "$partition" != storage ]]; then
   protocol_source=$(protocol_build 10)
   protocol_target=$(protocol_build 11)
-fi
-
-cache_key="$(
-  {
-    rustc -vV
-    printf '%s\n' "$partition" "$protocol_source" "$protocol_target"
-    cat "${BASH_SOURCE[0]}"
-  } | sha256sum | cut -d' ' -f1
-)"
-if [[ "$#" == 1 && "$1" == "--cache-key" ]]; then
-  echo "$cache_key"
-  exit 0
-fi
-
-cargo_options=(--locked)
-if [[ "${1:-}" == "--offline" ]]; then
-  cargo_options+=(--offline)
-  shift
-fi
-if [[ $# != 0 ]]; then
-  echo "Usage: $0 [--offline | --cache-key]" >&2
-  exit 2
 fi
 
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
@@ -116,7 +96,6 @@ trap 'exit 129' HUP
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_TERM_COLOR=never
 export IGGY_TEST_LOGS_DIR="$scratch/test_logs"
-history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 export IGGY_LOGGING_LEVEL=info
 unset RUST_LOG
 
@@ -126,7 +105,7 @@ readback="$storage::given_baseline_data_directory_when_booted_by_build_under_tes
 marker="$storage::given_a_tiered_data_directory_when_a_baseline_with_another_storage_format_boots_on_it_should_refuse_it_unchanged"
 preflight="$storage::given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation"
 links=cluster::release_compatibility::given_authenticated_replica_links_when_revisions_differ_should_reject_both_slot_assignments
-voters=cluster::partition_move_storage::audit_stopped_three_voter_cluster
+voters=$(<"$repo/core/upgrade/src/stopped_revision_10.txt")
 learner=cluster::membership_admin::audit_bound_learner_across_release_restart
 checkpointed_learner=cluster::membership_admin::given_a_checkpointed_learner_binding_when_restarting_on_another_build_should_keep_the_same_disk
 refused_grants=cluster::membership_admin::given_cancelled_and_expired_grants_when_restarting_on_another_build_should_refuse_both_joiners
@@ -138,10 +117,10 @@ existing_geo=server::geo_grow_partitions_fs::given_an_existing_revision_eight_sh
 growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition
 activation=cluster::release_activation
 stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
-chain=cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record
-protocol_restart=$(sed -n 's/^pub const PROTOCOL_RESTART_EVIDENCE: &str = "\(.*\)";$/\1/p' "$repo/core/upgrade/src/catalog.rs")
-test -n "$protocol_restart"
-coordinated_restore=given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup
+chain=$(<"$repo/core/upgrade/src/stopped_chain.txt")
+coordinated_restore=$(<"$repo/core/upgrade/src/coordinated_restore.txt")
+coordinated_restore=${coordinated_restore##*::}
+protocol_restart=$(<"$repo/core/upgrade/src/protocol_restart.txt")
 
 build_server() (
   cd "$1"
@@ -214,6 +193,29 @@ settle_source_segments() {
     drop(client);\n    harness.restart_cluster().await.unwrap();\n    let client = harness.tcp_root_client().await.unwrap();' "$test_source"
 }
 
+cache_key="$(
+  {
+    rustc -vV
+    declare -p "${!revision_@}" protocol_source protocol_target
+    declare -f build_server build_tests build_historical settle_source_segments
+  } | sha256sum | cut -d' ' -f1
+)"
+if [[ "$#" == 1 && "$1" == "--cache-key" ]]; then
+  echo "$cache_key"
+  exit 0
+fi
+
+cargo_options=(--locked)
+if [[ "${1:-}" == "--offline" ]]; then
+  cargo_options+=(--offline)
+  shift
+fi
+if [[ $# != 0 ]]; then
+  echo "Usage: $0 [--offline | --cache-key]" >&2
+  exit 2
+fi
+
+history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 passed_cases=0
 refused_cases=0
 evidence_cases=0
@@ -271,7 +273,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_11_wire_19_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -381,9 +383,11 @@ if [[ "$partition" != storage ]]; then
   build_historical 15 "$revision_15"
   build_historical 16 "$revision_16"
   build_historical 17 "$revision_17"
+  build_historical 17 "$revision_edge_9" edge9
+  "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
   for build in "$protocol_source" "$protocol_target"; do
     if [[ "$build" != candidate ]]; then
-      build_historical 17 "$build" "$build"
+      build_historical 18 "$build" "$build"
     fi
   done
 fi
@@ -427,6 +431,9 @@ select_build() {
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
     revision="${3:-$build}"
+    if [[ "$build" == edge9 ]]; then
+      revision=17
+    fi
   fi
   export "AUDIT_${side}_SERVER=$server" "AUDIT_${side}_CONFIG=$config" "AUDIT_${side}_REVISION=$revision"
 }
@@ -543,9 +550,9 @@ if [[ "$partition" == all ]]; then
 fi
 
 
-select_build OLD "$protocol_source" 17
-select_build NEW "$protocol_target" 17
-candidate_case 'Wire 17 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
+select_build OLD "$protocol_source" 18
+select_build NEW "$protocol_target" 18
+candidate_case 'Wire 18 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
 use_pair 14 15
@@ -557,14 +564,15 @@ candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters'
 for edge in 4 10 11; do
   case "$edge" in
     4) select_build OLD 17 ;;
-    10) select_build OLD "$protocol_source" 17 ;;
-    11) select_build OLD "$protocol_target" 17 ;;
+    10) select_build OLD "$protocol_source" 18 ;;
+    11) select_build OLD "$protocol_target" 18 ;;
   esac
   select_build NEW candidate
-  restart="cluster::partition_move_storage::given_edge_${edge}_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks"
-  grep -Fq "$restart" "$repo/core/upgrade/src/catalog.rs"
-  candidate_case "Wire 17 edge.$edge to wire 18 edge.11 stopped restart" "$restart" ignored evidence
+  restart=$(<"$repo/core/upgrade/src/edge_${edge}_restart.txt")
+  candidate_case "Edge.$edge to wire 19 edge.11 stopped restart" "$restart" ignored evidence
 done
+use_pair edge9 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain
@@ -572,8 +580,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 10 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 10 cases passed" >&2
+if [[ $evidence_cases != 11 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 11 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (10 exact test executions including the wire 17 protocol change and all three wire 17 builds restarting on wire 18).'
+report 'Upgrade evidence passed (11 exact test executions including the wire 18 protocol change and four stopped builds restarting on wire 19).'

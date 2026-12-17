@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::ids::Digest;
 use iggy_binary_protocol::version::ProtocolVersion;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// A replica wire revision, which only identical revisions share on a link.
@@ -142,6 +142,25 @@ impl SnapshotFormats {
     }
 }
 
+/// Partition consumer-offset checkpoint versions in the ICO1 format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CheckpointFormats {
+    /// Oldest checkpoint this build reads.
+    pub min_readable: u8,
+    /// Checkpoint written before activation.
+    pub written: u8,
+    /// Checkpoint written after activation.
+    pub activated: u8,
+}
+
+impl CheckpointFormats {
+    /// Whether this build reads a checkpoint of this version.
+    #[must_use]
+    pub fn reads(self, version: u8) -> bool {
+        (self.min_readable..=self.written.max(self.activated)).contains(&version)
+    }
+}
+
 /// What a build is, as its own executable reports it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ReleaseIdentity {
@@ -153,6 +172,10 @@ pub struct ReleaseIdentity {
     pub storage_marker: StorageMarker,
     /// The metadata snapshot formats.
     pub snapshots: SnapshotFormats,
+    /// The partition checkpoint formats.
+    pub checkpoints: CheckpointFormats,
+    /// Stable releases listed by this executable's compatibility row.
+    pub compatible_releases: BTreeSet<Version>,
     /// The magic of the client table the build writes.
     pub client_table_magic: String,
     /// The magic of the state manifest the build writes.
@@ -197,9 +220,9 @@ pub enum LinkRefusal {
 
 impl ReleaseIdentity {
     /// Whether `self` and `other` can share a cluster, as the replica
-    /// handshake decides with `listed` as the compiled compatibility rows.
+    /// handshake decides from each executable's reported compatibility row.
     #[must_use]
-    pub fn link(&self, other: &Self, listed: impl Fn(&Version) -> Vec<Version>) -> LinkVerdict {
+    pub fn link(&self, other: &Self) -> LinkVerdict {
         let same_inputs = self.key == other.key
             && self.protocol.maximum == other.protocol.maximum
             && self.storage_marker == other.storage_marker;
@@ -214,8 +237,8 @@ impl ReleaseIdentity {
             Some(LinkRefusal::ClientProtocol)
         } else if !self.key.is_stable() || !other.key.is_stable() {
             Some(LinkRefusal::EdgeBuild)
-        } else if !listed(&self.key.server).contains(&other.key.server)
-            && !listed(&other.key.server).contains(&self.key.server)
+        } else if !self.compatible_releases.contains(&other.key.server)
+            && !other.compatible_releases.contains(&self.key.server)
         {
             Some(LinkRefusal::NotListed)
         } else {
@@ -225,39 +248,9 @@ impl ReleaseIdentity {
     }
 }
 
-/// The platform an executable was built for.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Platform {
-    /// The operating system, as `std::env::consts::OS` names it.
-    pub os: String,
-    /// The architecture, as `std::env::consts::ARCH` names it.
-    pub arch: String,
-}
-
-/// Where an artifact came from. Private evidence, never operator output.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Provenance {
-    /// The source revision the executable was built from, when known.
-    pub source_revision: Option<String>,
-    /// A label the operator gave the artifact.
-    pub label: String,
-}
-
-/// One immutable input artifact: an executable with its reported identity.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ArtifactManifest {
-    /// The identity the executable reported.
-    pub identity: ReleaseIdentity,
-    /// The digest of the executable bytes.
-    pub executable: Digest,
-    /// The platform of the executable.
-    pub platform: Platform,
-    /// Where the executable came from.
-    pub provenance: Provenance,
-}
-
 /// The JSON line `iggy-server --build-identity` prints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReportedIdentity {
     /// Version of the build identity JSON.
     pub format: u8,
@@ -280,6 +273,14 @@ pub struct ReportedIdentity {
     /// Snapshot format while a migration record is held. Older builds omit it.
     #[serde(default)]
     pub snapshot_migration: u32,
+    /// Oldest readable partition checkpoint.
+    pub checkpoint_min_readable: u8,
+    /// Partition checkpoint written before activation.
+    pub checkpoint_written: u8,
+    /// Partition checkpoint written after activation.
+    pub checkpoint_activated: u8,
+    /// The server's compiled compatibility row.
+    pub compatible_releases: BTreeSet<Version>,
     /// Highest activatable release level.
     pub activation_level: u32,
     /// Client table magic.
@@ -318,7 +319,7 @@ impl std::str::FromStr for ReleaseIdentity {
         }
 
         let schema: Schema = serde_json::from_str(line)?;
-        if schema.format != 1 {
+        if !matches!(schema.format, 1 | 2) {
             return Err(IdentityError::Format(schema.format));
         }
         Self::try_from(serde_json::from_str::<ReportedIdentity>(line)?)
@@ -329,7 +330,7 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
     type Error = IdentityError;
 
     fn try_from(reported: ReportedIdentity) -> Result<Self, Self::Error> {
-        if reported.format != 1 {
+        if !matches!(reported.format, 1 | 2) {
             return Err(IdentityError::Format(reported.format));
         }
         Ok(Self {
@@ -346,6 +347,12 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
                 activated: reported.snapshot_activated,
                 migration: reported.snapshot_migration,
             },
+            checkpoints: CheckpointFormats {
+                min_readable: reported.checkpoint_min_readable,
+                written: reported.checkpoint_written,
+                activated: reported.checkpoint_activated,
+            },
+            compatible_releases: reported.compatible_releases,
             client_table_magic: reported.client_table_magic,
             state_manifest_magic: reported.state_manifest_magic,
             activation_level: ActivationLevel(reported.activation_level),
@@ -379,7 +386,7 @@ mod tests {
 
     #[test]
     fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {
-        let line = r#"{"format":1,"server":"0.10.1-edge.10","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
+        let line = r#"{"format":2,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"server":"0.10.1-edge.10","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
         let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
         let identity = ReleaseIdentity::try_from(reported).expect("identity");
         assert!(identity.exporter);
@@ -388,13 +395,13 @@ mod tests {
 
     #[test]
     fn given_an_unknown_format_when_fields_changed_should_report_the_unsupported_version_first() {
-        let result = r#"{"format":2,"version":"future"}"#.parse::<ReleaseIdentity>();
-        assert!(matches!(result, Err(IdentityError::Format(2))));
+        let result = r#"{"format":3,"version":"future"}"#.parse::<ReleaseIdentity>();
+        assert!(matches!(result, Err(IdentityError::Format(3))));
     }
 
     #[test]
     fn given_a_reported_build_identity_when_converting_should_keep_every_format() {
-        let line = r#"{"format":1,"server":"0.10.1-edge.4","replica_wire_revision":17,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}"#;
+        let line = r#"{"format":1,"server":"0.10.1-edge.4","replica_wire_revision":17,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}"#;
         let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
 
         let identity = ReleaseIdentity::try_from(reported).expect("identity");
@@ -414,6 +421,8 @@ mod tests {
                     activated: 26,
                     migration: 0,
                 },
+                checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
+                compatible_releases: BTreeSet::new(),
                 client_table_magic: "ICT6".to_owned(),
                 state_manifest_magic: "ISM1".to_owned(),
                 activation_level: ActivationLevel(2),
@@ -445,31 +454,21 @@ mod tests {
     #[test]
     fn given_a_row_on_either_side_when_linking_stable_releases_should_list_them() {
         let older = stable("1.2.0", 17);
-        let newer = stable("1.2.1", 17);
-        let listed_by_newer = |release: &Version| {
-            if *release == newer.key.server {
-                vec![older.key.server.clone()]
-            } else {
-                Vec::new()
-            }
-        };
-
-        assert_eq!(newer.link(&older, listed_by_newer), LinkVerdict::Listed);
-        assert_eq!(older.link(&newer, listed_by_newer), LinkVerdict::Listed);
+        let mut newer = stable("1.2.1", 17);
         assert_eq!(
-            older.link(&newer, |_| Vec::new()),
+            older.link(&newer),
             LinkVerdict::Incompatible(LinkRefusal::NotListed)
         );
-        assert_eq!(
-            older.link(&older.clone(), |_| Vec::new()),
-            LinkVerdict::SameIdentity
-        );
+        assert!(newer.compatible_releases.insert(older.key.server.clone()));
+        assert_eq!(newer.link(&older), LinkVerdict::Listed);
+        assert_eq!(older.link(&newer), LinkVerdict::Listed);
+        assert_eq!(older.link(&older), LinkVerdict::SameIdentity);
     }
 
     #[test]
     fn given_builds_that_differ_in_a_hello_input_when_linking_should_name_the_first_refusal() {
-        let base = stable("1.2.0", 17);
-        let listing_everything = |_: &Version| vec![Version::new(1, 2, 0), Version::new(1, 2, 1)];
+        let mut base = stable("1.2.0", 17);
+        assert!(base.compatible_releases.insert(Version::new(1, 2, 1)));
         let other_wire = ReleaseIdentity {
             key: ReleaseKey::parse("1.2.1", 18).expect("key"),
             ..base.clone()
@@ -498,10 +497,7 @@ mod tests {
             (other_protocol, LinkRefusal::ClientProtocol),
             (edge, LinkRefusal::EdgeBuild),
         ] {
-            assert_eq!(
-                base.link(&other, listing_everything),
-                LinkVerdict::Incompatible(refusal)
-            );
+            assert_eq!(base.link(&other), LinkVerdict::Incompatible(refusal));
         }
     }
 
@@ -519,6 +515,8 @@ mod tests {
                 activated: 26,
                 migration: 0,
             },
+            checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
+            compatible_releases: BTreeSet::new(),
             client_table_magic: "ICT6".to_owned(),
             state_manifest_magic: "ISM1".to_owned(),
             activation_level: ActivationLevel(2),
@@ -530,7 +528,7 @@ mod tests {
     #[test]
     fn given_an_unparsable_version_when_converting_should_refuse() {
         let reported = ReportedIdentity {
-            format: 1,
+            format: 2,
             server: "not a version".to_owned(),
             replica_wire_revision: 17,
             protocol_minimum: 0,
@@ -540,6 +538,10 @@ mod tests {
             snapshot_written: 0,
             snapshot_activated: 0,
             snapshot_migration: 0,
+            checkpoint_min_readable: 0,
+            checkpoint_written: 0,
+            checkpoint_activated: 0,
+            compatible_releases: BTreeSet::new(),
             activation_level: 0,
             client_table_magic: String::new(),
             state_manifest_magic: String::new(),

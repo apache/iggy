@@ -297,7 +297,7 @@ fn launch(root: &Path, slot: u8) -> SlotLaunch {
 fn reported_candidate() -> ReportedIdentity {
     let candidate = candidate_identity().expect("candidate");
     ReportedIdentity {
-        format: 1,
+        format: 2,
         server: candidate.key.server.to_string(),
         replica_wire_revision: candidate.key.wire.0,
         protocol_minimum: candidate.protocol.minimum,
@@ -307,6 +307,10 @@ fn reported_candidate() -> ReportedIdentity {
         snapshot_written: candidate.snapshots.written,
         snapshot_activated: candidate.snapshots.activated,
         snapshot_migration: candidate.snapshots.migration,
+        checkpoint_min_readable: candidate.checkpoints.min_readable,
+        checkpoint_written: candidate.checkpoints.written,
+        checkpoint_activated: candidate.checkpoints.activated,
+        compatible_releases: candidate.compatible_releases.clone(),
         activation_level: candidate.activation_level.0,
         client_table_magic: candidate.client_table_magic,
         state_manifest_magic: candidate.state_manifest_magic,
@@ -529,12 +533,25 @@ fn given_a_silent_probe_when_the_deadline_expires_should_kill_and_reap_the_child
 
 #[cfg(target_os = "linux")]
 #[test]
-fn given_a_fresh_flag_when_configuring_the_supervisor_should_refuse_the_launch() {
+fn given_a_destructive_flag_when_configuring_the_supervisor_should_refuse_the_launch() {
     let root = TempDir::new().unwrap();
-    for flag in ["-f", "--fresh"] {
+    for arguments in [
+        &["-f"][..],
+        &["--fresh"],
+        &["--lost-voter", "2"],
+        &["--lost-voter=2"],
+    ] {
         let mut settings = launch(root.path(), 1);
-        settings.arguments.push(flag.into());
-        assert!(Supervisor::new([settings]).is_err(), "{flag}");
+        settings
+            .arguments
+            .extend(arguments.iter().map(|arg| (*arg).to_owned()));
+        assert!(
+            matches!(
+                Supervisor::new([settings]),
+                Err(SupervisorError::FreshStart(_) | SupervisorError::LostVoter(_))
+            ),
+            "{arguments:?}"
+        );
     }
 }
 
@@ -690,7 +707,7 @@ async fn given_a_changed_executable_or_environment_when_verifying_a_stop_should_
     assert!(matches!(
         executor.verify_launch(slot, &selected, configuration).await,
         Err(ExecutorError::Refused {
-            kind: ExecutorRefusal::Unavailable,
+            kind: ExecutorRefusal::ConfigurationChanged,
             ..
         })
     ));

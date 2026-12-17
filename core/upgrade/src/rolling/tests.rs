@@ -753,6 +753,88 @@ async fn given_a_running_build_without_identity_when_surveying_should_explain_th
 }
 
 #[tokio::test]
+async fn given_a_different_local_disk_when_surveying_should_refuse_the_plan() {
+    let cluster = world(3);
+    let mut executor = world(3);
+    let slot = NodeSlot(2);
+    cluster.apply(Twist::SwapDisk(slot, DiskIncarnation(999)));
+    let observed = survey(&cluster, &mut executor).await.unwrap();
+    assert!(
+        matches!(observed.missing_evidence.get(&slot), Some(ControlError::Evidence(ControlFailure::Supervisor(node, _))) if *node == slot)
+    );
+    assert!(rolling_plan(&observed, target(), None).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_swapped_local_disk_after_survey_when_rolling_should_halt_before_any_stop() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    {
+        let mut state = world.state();
+        let node = state.nodes.get_mut(&NodeSlot(2)).unwrap();
+        node.reported_disk = Some(node.disk);
+        node.disk = DiskIncarnation(999);
+        drop(state);
+    }
+    let RollProgress::Halted(halt) = controller.drive(false).await.unwrap() else {
+        panic!("a replaced disk must block the stop");
+    };
+    assert_eq!(halt.cause, RecoveryCause::WrongDisk);
+    assert_eq!(halt.choice, RecoveryChoice::ReattachDiskThenResume);
+    assert_eq!(world.snapshot().events, []);
+}
+
+#[tokio::test]
+async fn given_launch_drift_when_stopping_or_starting_should_preserve_the_recovery_cause() {
+    for (kind, cause, choice) in [
+        (
+            ExecutorRefusal::ConfigurationChanged,
+            RecoveryCause::ConfigurationChanged,
+            RecoveryChoice::FixThenResume,
+        ),
+        (
+            ExecutorRefusal::ExecutableChanged,
+            RecoveryCause::ExecutableChanged,
+            RecoveryChoice::RestoreExecutableThenResume,
+        ),
+    ] {
+        for starting in [false, true] {
+            let world = world(3);
+            let directory = TempDir::new().unwrap();
+            let mut controller = planned(&world, directory.path(), None).await;
+            let error = ExecutorError::Refused {
+                kind,
+                detail: kind.to_string(),
+            };
+            let slot = NodeSlot(2);
+            if starting {
+                let plan = controller.open_plan().unwrap();
+                let intent = controller
+                    .intend(
+                        IntendedEffect::StartProcess {
+                            executable: plan.plan.target.digest,
+                        },
+                        ExpectedPrior::default(),
+                        StepTarget {
+                            slot,
+                            disk: planned_disk(&plan, slot).unwrap(),
+                            boot: None,
+                        },
+                    )
+                    .unwrap();
+                controller.start_failed(&intent, &error).unwrap();
+            } else {
+                controller.supervisor_halt(slot, &error).unwrap();
+            }
+            let recovery = controller.open_plan().unwrap().recovery.unwrap();
+            assert_eq!(recovery.cause, cause);
+            assert_eq!(recovery.choice, choice);
+        }
+    }
+}
+
+#[tokio::test]
 async fn given_a_mismatched_http_pid_when_surveying_should_block_before_opening_a_window() {
     let cluster = world(3);
     let mut executor = world(3);
@@ -1381,6 +1463,29 @@ async fn given_cancelled_source_exit_when_closing_should_never_launch_target() {
             assert_eq!(world.snapshot().events, Vec::<Event>::new());
             assert!(resumed.open_plan().unwrap().outstanding().is_some());
         }
+        let slot = NodeSlot(2);
+        world.apply(Twist::ExternalRestart(slot));
+        let mut resumed = controller_over(&world, directory.path());
+        world.apply(Twist::SwapDisk(slot, DiskIncarnation(999)));
+        assert!(matches!(
+            resumed.drive(true).await.unwrap(),
+            RollProgress::Halted(_)
+        ));
+        world.state().nodes.get_mut(&slot).unwrap().reported_disk = None;
+        world.state().nodes.get_mut(&slot).unwrap().untrusted_log = 1;
+        assert!(matches!(
+            resumed.drive(true).await.unwrap(),
+            RollProgress::Halted(_)
+        ));
+        world.state().nodes.get_mut(&slot).unwrap().untrusted_log = 0;
+        assert_eq!(resumed.drive(true).await.unwrap(), RollProgress::Cancelled);
+        let state = world.snapshot();
+        assert_eq!(state.active, None);
+        assert_eq!(state.events, Vec::<Event>::new());
+        assert_eq!(
+            steps(&resumed).last().unwrap().intent.target.boot,
+            state.nodes[&slot].process.map(|process| process.boot)
+        );
     }
 }
 
@@ -1494,4 +1599,72 @@ async fn given_an_election_during_final_checks_when_finishing_should_require_fre
         RollProgress::Completed
     );
     assert_eq!(world.snapshot().events, events);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_roleless_members_and_a_catching_up_voter_when_finishing_should_retry_only_the_voters()
+ {
+    for lag in [0, 1] {
+        let world = world(4);
+        let roleless = NodeSlot(4);
+        world.state().nodes.get_mut(&roleless).unwrap().role = MemberRole::None;
+        let directory = TempDir::new().unwrap();
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.fault(Call::Cancel, 3, Fault::CrashAfter);
+        tokio::select! {
+            result = controller.drive(false) => panic!("expected crash, got {result:?}"),
+            () = world.crashed() => {}
+        }
+        world
+            .state()
+            .nodes
+            .get_mut(&NodeSlot(3))
+            .unwrap()
+            .catching_up = lag;
+        world.twist_next(Call::Evidence, Twist::Lose(roleless));
+        assert_eq!(
+            controller.drive(true).await.unwrap(),
+            RollProgress::Completed
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committed_cancel_when_closing_should_record_the_revision_without_waiting() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    controller.open(NodeSlot(2)).await.unwrap();
+    controller.request_cancel().unwrap();
+    let before = Instant::now();
+    controller.close(NodeSlot(2)).await.unwrap();
+    assert_eq!(before, Instant::now());
+    assert!(matches!(
+        steps(&controller).last().unwrap().outcome,
+        Some(StepOutcome::MaintenanceClosed {revision}) if revision.0==world.snapshot().revision
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_stop_when_the_window_is_unsafe_should_defer_the_launch_check() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Stop, 1, Fault::CrashBefore);
+    tokio::select! {
+        result = controller.drive(false) => panic!("expected crash, got {result:?}"),
+        () = world.crashed() => {}
+    }
+    world.state().unsafe_reads = u32::MAX;
+    world.state().releases.clear();
+    let RollProgress::Halted(halt) = controller.drive(true).await.unwrap() else {
+        panic!("the stop must remain unresolved");
+    };
+    assert_eq!(halt.cause, RecoveryCause::StopOutcomeUnknown);
+    world.state().unsafe_reads = 0;
+    let RollProgress::Halted(changed) = controller.drive(true).await.unwrap() else {
+        panic!("the changed launch must block dispatch");
+    };
+    assert!(changed.detail.contains("the fake launch changed"));
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
 }

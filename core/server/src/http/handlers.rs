@@ -2574,16 +2574,15 @@ pub(in crate::http) async fn get_cluster_members(
     State(state): State<HttpState>,
     identity: Identity,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> Result<Json<ClusterMembers>, ReadError> {
+) -> Result<(HeaderMap, Json<ClusterMembers>), ReadError> {
     let rule = Permissioner::get_cluster_members;
     let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
     let (page, evidence) = SendWrapper::new(read).await?;
     let request = GetClusterMembersRequest { page };
     let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
         .map_err(ReadError::Rejected)?;
-    ClusterMembers::try_from(response)
-        .map(Json)
-        .map_err(ReadError::Rejected)
+    let members = ClusterMembers::try_from(response).map_err(ReadError::Rejected)?;
+    Ok((state.release_headers(), Json(members)))
 }
 
 /// `GET /cluster/operations/active`: the operation in progress, with one

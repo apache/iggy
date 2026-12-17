@@ -50,7 +50,7 @@ fn given_a_claimed_rolling_step_between_wire_revisions_when_assessing_should_ref
     let historical = historical_identities().expect("catalog");
     let mut steps = compiled_matrix().expect("catalog").steps().to_vec();
     steps.push(step(wire_key(15), wire_key(16), StepMode::Rolling, true));
-    let matrix = SupportMatrix::new(steps, historical, BTreeMap::new()).unwrap();
+    let matrix = SupportMatrix::new(steps, historical).unwrap();
     let request = request(wire_key(16), &[StepMode::Rolling]);
 
     let assessment = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
@@ -116,8 +116,7 @@ fn given_a_chain_through_an_unknown_build_when_assessing_should_refuse_the_missi
         .into_iter()
         .filter_map(|release| complete.identity(&illustrative_key(release)).cloned())
         .collect();
-    let matrix =
-        SupportMatrix::new(complete.steps().to_vec(), identities, BTreeMap::new()).unwrap();
+    let matrix = SupportMatrix::new(complete.steps().to_vec(), identities).unwrap();
     let request = AssessmentRequest {
         target: illustrative_key(3),
         ..request(illustrative_key(3), &[StepMode::CoordinatedRestart])
@@ -157,7 +156,7 @@ fn given_a_shorter_pause_with_a_weaker_way_back_when_assessing_should_let_the_op
                 .cloned()
         })
         .collect();
-    let matrix = SupportMatrix::new(steps, identities, BTreeMap::new()).unwrap();
+    let matrix = SupportMatrix::new(steps, identities).unwrap();
     let both = AssessmentRequest {
         target: illustrative_key(2),
         ..request(
@@ -275,11 +274,17 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
         named,
         vec![
             (
+                BlockerKind::GroupDegraded,
+                "stream 0 topic 0 partition 3".to_owned()
+            ),
+            (
                 BlockerKind::RackLoss,
                 GroupNamespace(METADATA_GROUP).to_string()
             ),
-            (BlockerKind::GroupTooSmall, "group 2".to_owned()),
-            (BlockerKind::GroupDegraded, "group 3".to_owned()),
+            (
+                BlockerKind::GroupTooSmall,
+                "stream 0 topic 0 partition 2".to_owned()
+            ),
         ]
     );
 }
@@ -342,6 +347,7 @@ fn given_an_activated_deployment_when_assessing_a_step_from_an_unactivated_build
     let mut request = request(wire_key(13), &[StepMode::CoordinatedRestart]);
     request.profile.activation_level = ActivationLevel(2);
     let observation = DeploymentObservation {
+        activation_level: ActivationLevel(2),
         slots: slots(&wire_key(12)),
         ..observation(15)
     };
@@ -374,6 +380,9 @@ fn request(target: ReleaseKey, modes: &[StepMode]) -> AssessmentRequest {
 fn observation(wire: u32) -> DeploymentObservation {
     DeploymentObservation {
         lifetime: ClusterLifetime(7),
+        activation_level: ActivationLevel(1),
+        pending_activation: None,
+        replica_auth: true,
         slots: slots(&wire_key(wire)),
         committed_groups: BTreeMap::from([
             (GroupNamespace(METADATA_GROUP), revision(METADATA_GROUP)),
@@ -386,6 +395,7 @@ fn observation(wire: u32) -> DeploymentObservation {
         pending_operations: Vec::new(),
         volumes: vec![VolumeCapacity {
             slots: BTreeSet::from([NodeSlot(0), NodeSlot(1), NodeSlot(2)]),
+            filesystem: 7,
             volume: "/var/lib/iggy".to_owned(),
             available: 1_000,
             required: 400,
@@ -434,6 +444,7 @@ fn group(namespace: u64, voters: &[u8], eligible: &[u8]) -> GroupEvidence {
         namespace: GroupNamespace(namespace),
         revision: revision(namespace),
         voters: voters.iter().copied().map(NodeSlot).collect(),
+        unobserved: BTreeSet::new(),
         eligible: eligible.iter().copied().map(NodeSlot).collect(),
         busy: None,
     }
@@ -484,6 +495,8 @@ fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
             activated: 26,
             migration: 0,
         },
+        checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
+        compatible_releases: BTreeSet::new(),
         client_table_magic: "ICT6".to_owned(),
         state_manifest_magic: "ISM1".to_owned(),
         activation_level: ActivationLevel(2),
@@ -522,7 +535,6 @@ fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
             identity(2, true),
             identity(3, true),
         ],
-        BTreeMap::new(),
     )
     .unwrap()
 }
@@ -623,7 +635,7 @@ fn given_missing_or_degraded_evidence_when_planning_a_restart_should_identify_wh
     for subject in [
         &GroupNamespace(METADATA_GROUP).to_string(),
         "volume for node 2",
-        "group 9 on node 1",
+        "stream 0 topic 0 partition 9 on node 1",
     ] {
         assert!(
             evidence
@@ -673,19 +685,14 @@ fn given_conflicting_identity_or_step_definitions_when_compiling_should_name_the
     let mut conflicting = build.clone();
     conflicting.exporter = false;
     assert!(matches!(
-        SupportMatrix::new(vec![], [build.clone(), conflicting], BTreeMap::new()),
+        SupportMatrix::new(vec![], [build.clone(), conflicting]),
         Err(MatrixError::Identity(_))
     ));
     assert!(matches!(
-        SupportMatrix::new(vec![first.clone(), other], [build.clone()], BTreeMap::new()),
+        SupportMatrix::new(vec![first.clone(), other], [build.clone()]),
         Err(MatrixError::Step { .. })
     ));
-    let matrix = SupportMatrix::new(
-        vec![first.clone(), first],
-        [build.clone(), build],
-        BTreeMap::new(),
-    )
-    .unwrap();
+    let matrix = SupportMatrix::new(vec![first.clone(), first], [build.clone(), build]).unwrap();
     assert_eq!(matrix.steps().len(), 1);
 }
 
@@ -710,7 +717,7 @@ fn given_a_seventh_hop_when_searching_should_only_report_a_limit_for_an_eligible
             key: illustrative_key(id),
             ..initial.clone()
         });
-        let matrix = SupportMatrix::new(steps, identities, BTreeMap::new()).unwrap();
+        let matrix = SupportMatrix::new(steps, identities).unwrap();
         let request = request(illustrative_key(8), &[StepMode::CoordinatedRestart]);
         let routes = matrix.routes(&illustrative_key(1), &request.target, &request.profile);
         assert_eq!(routes.feasible.len(), 0);
@@ -842,6 +849,7 @@ fn given_a_new_volume_or_binding_when_reassessing_should_require_another_plan() 
         assess(&matrix, &request, evidence, &exclusive()).unwrap()
     };
     let mut backup = snapshot.volumes[0].clone();
+    backup.filesystem = 8;
     backup.volume = "/backup".to_owned();
     snapshot.volumes.push(backup);
     let original = assessment(&snapshot);
@@ -981,14 +989,231 @@ fn given_negotiating_clients_when_assessing_revision_12_should_match_login_and_s
 }
 
 #[test]
-fn given_wire_17_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
-    let source = ReleaseKey::parse("0.10.1-edge.10", 17).unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.11", 17).unwrap();
+fn given_an_unknown_source_when_searching_should_name_the_missing_identity() {
+    let source = illustrative_key(1);
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(17), &[StepMode::CoordinatedRestart]);
+    let search = matrix.routes(&source, &request.target, &request.profile);
+    assert_eq!(
+        search.refused[0].reason,
+        RouteRefusal::UnknownIdentity(source)
+    );
+}
+
+#[test]
+fn given_a_published_edge_9_source_when_assessing_should_offer_a_tested_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(
+        crate::catalog::candidate_identity().unwrap().key,
+        &[StepMode::CoordinatedRestart],
+    );
+    let snapshot = DeploymentObservation {
+        slots: slots(&ReleaseKey::parse("0.10.1-edge.9", 17).unwrap()),
+        ..observation(17)
+    };
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert!(assessment.is_executable(), "{}", assessment.explain());
+    let route = assessment.selected.unwrap();
+    assert_eq!(route.steps.len(), 1);
+    assert_eq!(
+        route.steps[0].qualification,
+        Qualification::Qualified {
+            evidence: vec![crate::catalog::STOPPED_VOTERS_EVIDENCE.to_owned()]
+        }
+    );
+}
+
+#[test]
+fn given_a_qualified_reverse_restart_when_assessing_should_refuse_the_wire_downgrade() {
+    let matrix = SupportMatrix::new(
+        vec![step(
+            wire_key(17),
+            wire_key(16),
+            StepMode::CoordinatedRestart,
+            true,
+        )],
+        historical_identities().unwrap(),
+    )
+    .unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let assessment = assess(&matrix, &request, &observation(17), &exclusive()).unwrap();
+    assert!(!assessment.is_executable());
+}
+
+#[test]
+fn given_an_unsupported_epoch_client_when_refused_should_show_only_the_login_version() {
+    let matrix = compiled_matrix().unwrap();
+    let mut request = request(wire_key(17), &[StepMode::CoordinatedRestart]);
+    let protocol = pack_protocol_version(0, 12, 6);
+    let registration = protocol | iggy_binary_protocol::ROUTES_BY_EPOCH;
+    for client in [
+        ClientProtocol::Fixed(registration),
+        ClientProtocol::Negotiated {
+            registration,
+            minimum: protocol,
+            maximum: protocol,
+        },
+    ] {
+        request.profile.installed_client_protocols = BTreeSet::from([client]);
+        let result = assess(&matrix, &request, &observation(16), &exclusive()).unwrap();
+        assert!(result.explain().contains("protocol 0.12.6,"));
+    }
+}
+
+#[test]
+fn given_a_cloned_disk_when_the_backup_also_matches_should_refuse_the_second_slot() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let duplicate = snapshot.slots[0].disk;
+    snapshot.slots[1].disk = duplicate;
+    let _previous = snapshot
+        .recovery_point
+        .as_mut()
+        .unwrap()
+        .disks
+        .insert(NodeSlot(1), duplicate);
+    assert!(
+        !assess(&matrix, &request, &snapshot, &exclusive())
+            .unwrap()
+            .is_executable()
+    );
+}
+
+#[test]
+fn given_an_aliased_volume_when_assessing_should_refuse_duplicate_capacity() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let mut alias = snapshot.volumes[0].clone();
+    alias.volume = "/alias".into();
+    snapshot.volumes.push(alias);
+    assert!(matches!(
+        assess(&matrix, &request, &snapshot, &exclusive()),
+        Err(AssessmentError::DuplicateVolume(_))
+    ));
+}
+
+#[test]
+fn given_multiple_unhealthy_copies_when_explaining_should_fold_slot_outages_only() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    snapshot.slots[0].health = SlotHealth::Unreachable;
+    for group in &mut snapshot.groups {
+        assert!(group.eligible.remove(&NodeSlot(0)));
+    }
+    assert!(snapshot.groups[1].eligible.remove(&NodeSlot(1)));
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert_eq!(assessment.blockers.len(), 2);
+    assert!(
+        assessment
+            .explain()
+            .contains("group_degraded on stream 0 topic 0 partition 9, owner operator")
+    );
+    assert_eq!(
+        assessment
+            .explain()
+            .matches("unhealthy_slot on node 0")
+            .count(),
+        1
+    );
+    assert_eq!(GroupNamespace(METADATA_GROUP).to_string(), "metadata group");
+    assert_eq!(
+        GroupNamespace(12_886_999_041).to_string(),
+        "stream 3 topic 2 partition 1"
+    );
+}
+
+#[test]
+fn given_activation_or_auth_drift_when_reassessing_should_block_and_change_the_digest() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(
+        crate::catalog::candidate_identity().unwrap().key,
+        &[StepMode::CoordinatedRestart],
+    );
+    for wire in [14, 17] {
+        let baseline = observation(wire);
+        let evaluate = |snapshot: &DeploymentObservation| {
+            assess(&matrix, &request, snapshot, &exclusive()).unwrap()
+        };
+        let initial = evaluate(&baseline);
+        assert!(initial.is_executable(), "{}", initial.explain());
+        for changed in [
+            DeploymentObservation {
+                pending_activation: Some(ActivationLevel(2)),
+                ..baseline.clone()
+            },
+            DeploymentObservation {
+                activation_level: ActivationLevel(2),
+                ..baseline.clone()
+            },
+            DeploymentObservation {
+                replica_auth: false,
+                ..baseline
+            },
+        ] {
+            let reassessed = evaluate(&changed);
+            assert!(!reassessed.is_executable());
+            assert!(initial.verify_unchanged(&reassessed).is_err());
+        }
+    }
+}
+
+#[test]
+fn given_an_unobserved_copy_on_a_ready_slot_when_assessing_should_request_another_observation() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    assert!(snapshot.groups[1].eligible.remove(&NodeSlot(1)));
+    assert!(snapshot.groups[1].unobserved.insert(NodeSlot(1)));
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert_eq!(assessment.blockers.len(), 1);
+    assert_eq!(
+        assessment.blockers[0].kind,
+        BlockerKind::IncompleteObservation
+    );
+    assert_eq!(assessment.blockers[0].next_action, NextAction::ObserveAgain);
+}
+
+#[test]
+fn given_an_unreadable_partition_checkpoint_when_planning_a_restart_should_refuse_it() {
+    let source = wire_key(15);
+    let target = wire_key(16);
+    let mut identities = historical_identities().unwrap();
+    let destination = identities
+        .iter_mut()
+        .find(|identity| identity.key == target)
+        .unwrap();
+    destination.checkpoints.min_readable = 10;
+    let matrix = SupportMatrix::new(
+        vec![step(
+            source.clone(),
+            target.clone(),
+            StepMode::CoordinatedRestart,
+            true,
+        )],
+        identities,
+    )
+    .unwrap();
+    let request = request(target, &[StepMode::CoordinatedRestart]);
+    let search = matrix.routes(&source, &request.target, &request.profile);
+    assert_eq!(search.feasible, Vec::<Route>::new());
+    assert_eq!(
+        search.refused[0].reason,
+        RouteRefusal::PersistedFormatChanged
+    );
+}
+
+#[test]
+fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
+    let source = ReleaseKey::parse("0.10.1-edge.10", 18).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
     let matrix = compiled_matrix().unwrap();
     let from = matrix.identity(&source).unwrap();
     let to = matrix.identity(&target).unwrap();
     assert_eq!(
-        from.link(to, |_| Vec::new()),
+        from.link(to),
         crate::release::LinkVerdict::Incompatible(crate::release::LinkRefusal::ClientProtocol)
     );
     let rolling = request(target.clone(), &[StepMode::Rolling]);
@@ -1019,11 +1244,13 @@ fn given_wire_17_and_a_new_client_protocol_when_planning_should_require_coordina
 }
 
 #[test]
-fn given_wire_17_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence() {
+fn given_wire_17_and_18_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
+ {
     let matrix = compiled_matrix().unwrap();
-    let candidate = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
+    let candidate = ReleaseKey::parse("0.10.1-edge.11", 19).unwrap();
     for edge in [4, 10, 11] {
-        let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), 17).unwrap();
+        let wire = if edge == 4 { 17 } else { 18 };
+        let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), wire).unwrap();
         let direct = matrix
             .steps()
             .iter()
@@ -1035,7 +1262,7 @@ fn given_wire_17_builds_when_qualifying_stopped_restarts_should_require_exact_di
             panic!("missing evidence for {source}");
         };
         let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_17_when_restarting_on_edge_11_wire_18_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_11_wire_19_should_reopen_all_three_disks"
         );
         assert!(evidence.contains(&expected), "{source}: {evidence:?}");
         assert_eq!(
