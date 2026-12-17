@@ -236,6 +236,9 @@ impl IggyConsumerBuilder {
     ///
     /// Only a consumer group reads them: `init()` refuses a standalone consumer. The options of
     /// this builder apply to the group's consumer of each topic. Set them before this call.
+    /// [`do_not_create_consumer_group_if_not_exists`](Self::do_not_create_consumer_group_if_not_exists)
+    /// applies only to the topic in this cluster: the consumer always creates a missing group on
+    /// a shadow topic.
     ///
     /// [`IggyGeoConsumer`]: crate::prelude::IggyGeoConsumer
     #[must_use]

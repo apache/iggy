@@ -1333,6 +1333,8 @@ impl LogCatalog for ClientCatalog {
             let mut consumer = consumer
                 .stream(Identifier::named(&stream)?)
                 .topic(Identifier::named(&topic)?)
+                // The application cannot create the group before the shadow topic appears.
+                .create_consumer_group_if_not_exists()
                 .build();
             consumer.init_found().await?;
             Ok(Box::new(consumer) as Box<dyn LogConsumer>)

@@ -210,6 +210,36 @@ async fn given_a_group_reading_the_topic_with_its_shadows_when_it_moves_to_the_o
     }
 }
 
+#[tokio::test]
+async fn given_group_creation_disabled_when_a_shadow_topic_appears_should_create_its_group_and_read_it()
+ {
+    let pair = started_pair().await;
+    create_topic(pair.a()).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    create_group(&client_a, &named(STREAM)).await;
+    let mut consumer = consumer_builder(&client_a)
+        .do_not_create_consumer_group_if_not_exists()
+        .with_shadows()
+        .discovery_interval(NonZeroIggyDuration::new(DISCOVERY_INTERVAL).expect("an interval"))
+        .build();
+    consumer.init().await.expect("the geo consumer starts");
+
+    create_topic(pair.b()).await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    produce(&client_b, pair.b().origin(), 0..MESSAGES).await;
+    let mut read = Read::new();
+    consume(
+        &mut consumer,
+        pair.a().origin(),
+        PARTITIONS * MESSAGES,
+        &mut read,
+    )
+    .await;
+    consumer.shutdown().await.expect("the consumer shuts down");
+
+    assert_read(&read, &[pair.b().origin()]);
+}
+
 async fn started_pair() -> GeoClusterPair {
     let mut pair = GeoClusterPair::builder()
         .extra_env("IGGY_GEO_POSITIONS_PUBLISH_INTERVAL", "250ms")
@@ -239,7 +269,16 @@ async fn create_topic(cluster: &GeoCluster) -> TopicDetails {
 /// The group's geo consumer in the cluster of `client`, over the topic and
 /// its shadow topics. It commits each message itself.
 async fn geo_consumer(client: &IggyClient) -> IggyGeoConsumer {
-    let mut consumer = client
+    let mut consumer = consumer_builder(client)
+        .with_shadows()
+        .discovery_interval(NonZeroIggyDuration::new(DISCOVERY_INTERVAL).expect("an interval"))
+        .build();
+    consumer.init().await.expect("the geo consumer starts");
+    consumer
+}
+
+fn consumer_builder(client: &IggyClient) -> IggyConsumerBuilder {
+    client
         .consumer_group(GROUP, STREAM, TOPIC)
         .expect("a consumer group")
         .poll_options(PollOptions {
@@ -247,11 +286,6 @@ async fn geo_consumer(client: &IggyClient) -> IggyGeoConsumer {
             commit: CommitPolicy::Manual,
             ..PollOptions::wait(IggyDuration::ONE_SECOND)
         })
-        .with_shadows()
-        .discovery_interval(NonZeroIggyDuration::new(DISCOVERY_INTERVAL).expect("an interval"))
-        .build();
-    consumer.init().await.expect("the geo consumer starts");
-    consumer
 }
 
 /// Reads `count` messages with `consumer` of the cluster of `local`, commits
