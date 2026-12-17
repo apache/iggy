@@ -27,7 +27,7 @@ public partial class IggyConsumer : IGeoLogConsumer
         return await NextBatchAsync(token, true) is not null;
     }
 
-    bool IGeoLogConsumer.TryTakeHeld([NotNullWhen(true)] out ReceivedMessage? message)
+    bool IGeoLogConsumer.TryTakeHeld(GeoOrigin origin, object log, [NotNullWhen(true)] out GeoReceivedMessage? message)
     {
         message = null;
         if (IsDisposed || Volatile.Read(ref _currentBatch) is not { } batch || !CanDeliver(batch))
@@ -39,13 +39,14 @@ public partial class IggyConsumer : IGeoLogConsumer
         var response = batch.Messages[index];
         var checkpoint = batch.CheckpointAt(index)!;
         Hand(checkpoint, index == batch.Messages.Count - 1);
-        message = new ReceivedMessage
+        message = new GeoReceivedMessage
         {
+            Origin = origin,
             Message = response,
             CurrentOffset = response.Header.Offset,
             PartitionId = batch.PartitionId,
             Context = batch.Context,
-            Checkpoint = checkpoint
+            Checkpoint = new GeoCheckpoint(origin, log, checkpoint)
         };
         return true;
     }

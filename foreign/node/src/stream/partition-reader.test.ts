@@ -3541,6 +3541,30 @@ describe('partition reader', () => {
       `${settled.length} of ${syncs.length} syncs came ${SETTLED_AFTER_MS} to ${SETTLED_UNTIL_MS} ms after the start`);
   });
 
+  for (const [when, passes, joins, leaves] of [['before', 0, 1, 0], ['during', 1, 2, 1]] as const) {
+    it(`refuses a topic that was replaced ${when} a rejoin`, async () => {
+      const topic = new FakeTopic(0n);
+      topic.assigned = [1];
+      const client = topic.client();
+      let checks = 0;
+      const reader = await PartitionReader.open(async () => client, {
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 60_000
+      }, async () => {
+        checks += 1;
+        if (checks > passes) throw responseError(0, 2010);
+      });
+      try {
+        await once(topic.emitter, 'synced');
+        topic.forgottenRefusal = 5009;
+        await assert.rejects(reader.next({ signal: AbortSignal.timeout(5_000) }),
+          (error: ReadError) => (error.error as ResponseError).errorCode === 2010);
+        assert.deepEqual([topic.joins.length, topic.leaves], [joins, leaves]);
+      } finally {
+        await reader.close();
+      }
+    });
+  }
+
   it('joins again and syncs at once when a read finds the member gone, without waiting for the pause', async () => {
     const topic = new FakeTopic(0n);
     topic.assigned = [1];

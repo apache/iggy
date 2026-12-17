@@ -35,8 +35,8 @@ internal interface IGeoLogConsumer
     /// </summary>
     Task<bool> HoldAsync(CancellationToken token);
 
-    /// <summary>Hands over a held message without a wait. Never runs at the same time as <see cref="HoldAsync" />.</summary>
-    bool TryTakeHeld([NotNullWhen(true)] out ReceivedMessage? message);
+    /// <summary>Hands over a held message of <paramref name="log" /> without a wait. Never runs at the same time as <see cref="HoldAsync" />.</summary>
+    bool TryTakeHeld(GeoOrigin origin, object log, [NotNullWhen(true)] out GeoReceivedMessage? message);
 
     void CountProcessed();
     Task CommitAsync(Checkpoint checkpoint, CancellationToken token);
@@ -64,7 +64,11 @@ internal interface IGeoCatalog
     /// </summary>
     Task<ShadowTopic?> FindTopicAsync(ShadowStream shadow, string topic, CancellationToken token);
 
-    Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId);
+    /// <summary>
+    ///     Opens the consumer of the topic that <see cref="FindTopicAsync" /> found. After a lost session the consumer
+    ///     joins again only while that call still returns <paramref name="found" />.
+    /// </summary>
+    Task<IGeoLogConsumer> OpenShadowAsync(ShadowStream shadow, string topic, ShadowTopic found);
     Task CloseAsync();
 }
 
@@ -162,6 +166,21 @@ internal sealed class ClientGeoCatalog(
             return null;
         }
 
+        var count = 0;
+        foreach (var held in stream.Topics)
+        {
+            count++;
+            if (held.Name == topic)
+            {
+                return new ShadowTopic(held.Id, held.CreatedAt);
+            }
+        }
+
+        if (count >= stream.TopicsCount)
+        {
+            return null;
+        }
+
         var found = await client.GetTopicByIdAsync(streamId, Identifier.String(topic), token);
         return found is null ? null : new ShadowTopic(found.Id, found.CreatedAt);
     }
@@ -171,9 +190,17 @@ internal sealed class ClientGeoCatalog(
     ///     A cancel in the middle would leave a member that nobody owns, so nothing cancels it.
     ///     The ids let the reader leave its group after the peer renames the stream or the topic.
     /// </summary>
-    public Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId)
+    public Task<IGeoLogConsumer> OpenShadowAsync(ShadowStream shadow, string topic, ShadowTopic found)
     {
-        return OpenAsync(Identifier.Numeric(streamId), Identifier.Numeric(topicId), true, CancellationToken.None);
+        return OpenAsync(Identifier.Numeric(shadow.Id), Identifier.Numeric(found.Id), true, CancellationToken.None,
+            async token =>
+            {
+                if (await FindTopicAsync(shadow, topic, token) != found)
+                {
+                    throw VsrError.Exception(VsrError.TOPIC_NAME_NOT_FOUND,
+                        $"Stream {shadow.Name} no longer holds the topic {topic} that the consumer joined.");
+                }
+            });
     }
 
     public async Task CloseAsync()
@@ -206,7 +233,7 @@ internal sealed class ClientGeoCatalog(
     }
 
     private async Task<IGeoLogConsumer> OpenAsync(Identifier stream, Identifier topic, bool createsGroup,
-        CancellationToken token)
+        CancellationToken token, Func<CancellationToken, Task>? rejoinCheck = null)
     {
         var consumer = new IggyConsumer(client, new IggyConsumerConfig
         {
@@ -217,7 +244,8 @@ internal sealed class ClientGeoCatalog(
             CreateConsumerGroupIfNotExists = createsGroup,
             PollingStrategy = config.PollingStrategy,
             PollOptions = config.PollOptions,
-            RetryInterval = config.RetryInterval
+            RetryInterval = config.RetryInterval,
+            RejoinCheck = rejoinCheck
         }, loggerFactory);
         await consumer.InitAsync(token);
         return consumer;

@@ -216,11 +216,11 @@ func (c *fakeCatalog) findTopic(_ context.Context, shadow shadowStream, _ string
 	return shadowTopic{}, false, nil
 }
 
-func (c *fakeCatalog) openShadow(_ context.Context, stream, _ uint32) (logConsumer, error) {
+func (c *fakeCatalog) openShadow(_ context.Context, shadow shadowStream, _ string, _ shadowTopic) (logConsumer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for origin, log := range c.shadows {
-		if c.streamIDs[origin] == stream {
+		if c.streamIDs[origin] == shadow.id {
 			c.opened[origin]++
 			if err := c.openErr[origin]; err != nil {
 				return nil, err

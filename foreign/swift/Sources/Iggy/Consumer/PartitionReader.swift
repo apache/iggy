@@ -265,6 +265,11 @@ public actor PartitionReader: AsyncSequence {
     /// out and can come back on its own.
     private var canRead = true
     private var joinedGroup = false
+    /// Runs before and after each join that follows the first one, and its
+    /// error refuses the join. Another stream or topic can have taken a
+    /// numeric id while the client had no session.
+    private let rejoinCheck: (@Sendable () async throws -> Void)?
+    private var hasJoined = false
     /// The session of the last join of the reader. For a member that the
     /// application joins, the last session that ``prepare()`` saw.
     private var joinedSessionScope: UInt64?
@@ -479,7 +484,10 @@ public actor PartitionReader: AsyncSequence {
         case close(deadline: ContinuousClock.Instant)
     }
 
-    init(client: IggyClient, streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration) throws {
+    init(
+        client: IggyClient, streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration,
+        rejoinCheck: (@Sendable () async throws -> Void)? = nil
+    ) throws {
         try configuration.validate(group: consumer.kind == .consumerGroup)
         id = Self.lastReaderID.withLockedValue { last in
             last += 1
@@ -489,6 +497,7 @@ public actor PartitionReader: AsyncSequence {
         self.streamID = streamID
         self.topicID = topicID
         self.consumer = consumer
+        self.rejoinCheck = rejoinCheck
         var configuration = configuration
         if configuration.start.kind == .first {
             // Without a stored offset the server answers `next` from offset zero.
@@ -708,12 +717,7 @@ public actor PartitionReader: AsyncSequence {
         if isGroup, configuration.autoJoinConsumerGroup, (try? await membership.lock()) != nil {
             defer { membership.unlock() }
             joinedGroup = false
-            do {
-                try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
-            } catch {
-                abandonIfUncertain(error)
-                logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
-            }
+            await leaveGroup()
         }
         eventsTask?.cancel()
         eventsTask = nil
@@ -1069,6 +1073,8 @@ public actor PartitionReader: AsyncSequence {
         if isClosed || (joinedGroup && joinedSessionScope == client.core.groupState.sessionScope) {
             return
         }
+        let check = hasJoined ? rejoinCheck : nil
+        try await check?()
         do {
             if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
                 guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
@@ -1089,6 +1095,13 @@ public actor PartitionReader: AsyncSequence {
             abandonIfUncertain(error)
             throw error
         }
+        do {
+            try await check?()
+        } catch {
+            await leaveGroup()
+            throw error
+        }
+        hasJoined = true
         joinedGroup = true
         joinedSessionScope = client.core.groupState.sessionScope
         assignmentSyncPause = nil
@@ -1096,6 +1109,15 @@ public actor PartitionReader: AsyncSequence {
         // retry wait start again, as at the epoch rewind in the Rust SDK.
         notOwnedRefusals.removeAll()
         pausedUntil.removeAll()
+    }
+
+    private func leaveGroup() async {
+        do {
+            try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
+        } catch {
+            abandonIfUncertain(error)
+            logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
+        }
     }
 
     /// A group write with an unknown outcome blocks every later metadata

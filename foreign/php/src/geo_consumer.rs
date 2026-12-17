@@ -265,7 +265,13 @@ impl GeoMessageIterator {
         // consumer for the next iteration.
         let next = runtime().block_on(async {
             match idle_timeout {
-                Some(idle_timeout) => timeout(idle_timeout, consumer.next()).await.ok().flatten(),
+                Some(idle_timeout) => {
+                    let next = timeout(idle_timeout, consumer.next()).await;
+                    if next.is_err() {
+                        consumer.end_wait();
+                    }
+                    next.ok().flatten()
+                }
                 None => consumer.next().await,
             }
         });

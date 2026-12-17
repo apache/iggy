@@ -773,16 +773,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
         if (_assignment is not null)
         {
-            try
-            {
-                await _client.LeaveConsumerGroupAsync(_settings.StreamId, _settings.TopicId,
-                    _settings.Consumer.ConsumerId);
-            }
-            catch (Exception error)
-            {
-                await AbandonLostAsync(error);
-                _logger.LogWarning(error, "The partition reader could not leave its consumer group.");
-            }
+            await LeaveGroupAsync();
         }
 
         lock (_gate)
@@ -1207,6 +1198,45 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
+    private async Task RejoinAsync(CancellationToken token)
+    {
+        if (_settings.RejoinCheck is { } check)
+        {
+            await check(token);
+        }
+
+        await JoinGroupAsync(_client, _logger, _settings.StreamId, _settings.TopicId, _settings.Consumer.ConsumerId,
+            token);
+        if (_settings.RejoinCheck is not { } recheck)
+        {
+            return;
+        }
+
+        try
+        {
+            await recheck(token);
+        }
+        catch
+        {
+            await LeaveGroupAsync();
+            throw;
+        }
+    }
+
+    private async Task LeaveGroupAsync()
+    {
+        try
+        {
+            await _client.LeaveConsumerGroupAsync(_settings.StreamId, _settings.TopicId,
+                _settings.Consumer.ConsumerId);
+        }
+        catch (Exception error)
+        {
+            await AbandonLostAsync(error);
+            _logger.LogWarning(error, "The partition reader could not leave its consumer group.");
+        }
+    }
+
     private async Task RefreshAssignmentAsync(CancellationToken token)
     {
         var session = Session;
@@ -1218,8 +1248,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
         if (join)
         {
-            await JoinGroupAsync(_client, _logger, _settings.StreamId, _settings.TopicId,
-                _settings.Consumer.ConsumerId, token);
+            await RejoinAsync(token);
         }
 
         lock (_gate)

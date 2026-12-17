@@ -348,6 +348,11 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   /** A refusal 5009 showed that the assignment may have moved, so the next pass syncs at once. */
   private syncRequested = false;
   /** A read found the member gone, so the next pass joins again before it syncs. */
+  /**
+   * Runs before and after each join that follows the first one, and its error refuses the join. Another stream or
+   * topic can have taken a numeric id while the client had no session.
+   */
+  private rejoinCheck?: () => Promise<void>;
   private memberLost = false;
   /** The pause after the last sync before the next one is due. */
   private syncPause = ASSIGNMENT_SETTLE_PAUSE_MS;
@@ -428,7 +433,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * landed anyway keeps its member in the group until the session ends. A
    * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
-  static async open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
+  static async open(
+    getClient: ClientProvider, request: PartitionReaderRequest, rejoinCheck?: () => Promise<void>
+  ): Promise<PartitionReader> {
     PartitionReader.validate(request);
     const group = request.consumer.kind === ConsumerKind.Group;
     const partitions = request.partitions ?? [];
@@ -445,6 +452,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       }
     }
     const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
+    reader.rejoinCheck = rejoinCheck;
     const onSessionReset = () => {
       reader.sessionResets += 1;
       // A reset drops every cached route, and the primaries may have moved meanwhile.
@@ -907,15 +915,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     } finally {
       clearTimeout(timer);
     }
-    if (this.group) {
-      try {
-        await leaveGroup(this.getClient)({ streamId: this.request.streamId, topicId: this.request.topicId,
-          groupId: this.request.consumer.id });
-      } catch (error) {
-        // The session or the member may be gone already, which ends the membership too.
-        await this.abandonLost(error);
-      }
-    }
+    if (this.group) await this.leave();
     this.queue.length = 0;
     if (failure !== undefined) throw failure;
   }
@@ -1233,6 +1233,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    */
   private async join(): Promise<void> {
     const { streamId, topicId, consumer } = this.request;
+    await this.rejoinCheck?.();
     try {
       await joinGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
     } catch (error) {
@@ -1240,6 +1241,23 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (error instanceof OperationUncertainError) this.memberLost = true;
       await this.abandonLost(error);
       throw error;
+    }
+    try {
+      await this.rejoinCheck?.();
+    } catch (error) {
+      this.memberLost = true;
+      await this.leave();
+      throw error;
+    }
+  }
+
+  private async leave(): Promise<void> {
+    const { streamId, topicId, consumer } = this.request;
+    try {
+      await leaveGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
+    } catch (error) {
+      // The session or the member may be gone already, which ends the membership too.
+      await this.abandonLost(error);
     }
   }
 

@@ -198,7 +198,7 @@ private actor FakeCatalog: GeoCatalog {
         return ShadowTopic(id: 0, createdAt: IggyTimestamp(microseconds: createdAt))
     }
 
-    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer {
+    func openShadow(_ shadow: ShadowStream, topic: String, found: ShadowTopic) async throws -> any GeoLogConsumer {
         opened += 1
         if let openFailure {
             throw openFailure

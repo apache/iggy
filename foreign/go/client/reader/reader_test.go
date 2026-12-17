@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2473,6 +2474,37 @@ func TestPartitionReader_AbandonsALeaveWithAnUnknownOutcomeOnClose(t *testing.T)
 	assert.Equal(t, []uint64{uncertainOperation}, client.abandoned)
 	assert.Nil(t, client.metadataBlocked, "the metadata writes of the client go on")
 	assert.Equal(t, "leave", client.membership[len(client.membership)-1])
+}
+
+// The check passes before the join and finds another topic after it, so the
+// member leaves again.
+func TestPartitionReader_LeavesATopicThatWasReplacedDuringARejoin(t *testing.T) {
+	client := newFakeClient()
+	var checks atomic.Int32
+	memberWith(t, client, nil, WithPollOptions(waitOneSecond), func(cfg *config) {
+		cfg.rejoinCheck = func(context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			return ierror.ErrTopicIdNotFound
+		}
+	})
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.syncs) > 0
+	}, testTimeout, 5*time.Millisecond, "the first sync reads the assignment")
+	client.mu.Lock()
+	client.memberMissing = true
+	client.mu.Unlock()
+	// A sync that waits already for the next assignment misses no member.
+	client.assignments <- []uint32{1}
+
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return slices.Equal(client.membership, []string{"join", "join", "leave"})
+	}, testTimeout, 5*time.Millisecond, "the reader joins again and leaves")
 }
 
 // rejoinUncertainly makes a sync of a group reader after its first one miss

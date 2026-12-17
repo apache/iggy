@@ -161,7 +161,8 @@ public partial class IggyConsumer : IAsyncDisposable
                 .WithStart(_config.PollingStrategy)
                 .WithOptions(_config.PollOptions)
                 .WithLoggerFactory(_loggerFactory)
-                .CountingMessages();
+                .CountingMessages()
+                .WithRejoinCheck(_config.RejoinCheck);
             if (consumer.Type == ConsumerType.Consumer)
             {
                 builder.WithPartitions([.. _config.Partitions]);

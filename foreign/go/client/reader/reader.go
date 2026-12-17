@@ -112,6 +112,10 @@ type config struct {
 	prefetchMessages uint32
 	retryInterval    time.Duration
 	logger           *slog.Logger
+	// rejoinCheck runs before and after each join that follows the first one, and
+	// its error refuses the join. Another stream or topic can have taken a
+	// numeric ID while the client had no session.
+	rejoinCheck func(ctx context.Context) error
 }
 
 // WithPartitions sets the partitions of a standalone consumer, which requires
@@ -2225,7 +2229,7 @@ func (r *PartitionReader) refreshAssignment() {
 	assignment, err := r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 	lost := err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
 	if lost {
-		if err = r.join(r.run); err == nil {
+		if err = r.rejoin(); err == nil {
 			assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 		} else {
 			// A join with an unknown outcome blocks the metadata writes of the
@@ -2267,6 +2271,26 @@ func (r *PartitionReader) refreshAssignment() {
 	r.broadcastLocked()
 	r.mu.Unlock()
 	r.signal()
+}
+
+// rejoin joins the group again after a lost membership, unless the check of the
+// config refuses it.
+func (r *PartitionReader) rejoin() error {
+	check := r.config.rejoinCheck
+	if check == nil {
+		return r.join(r.run)
+	}
+	if err := check(r.run); err != nil {
+		return err
+	}
+	if err := r.join(r.run); err != nil {
+		return err
+	}
+	err := check(r.run)
+	if err != nil {
+		r.abandonUncertain(r.client.LeaveConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id))
+	}
+	return err
 }
 
 // join joins the group. The server refuses the join of a missing group with

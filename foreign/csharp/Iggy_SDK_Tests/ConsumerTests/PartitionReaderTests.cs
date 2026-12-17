@@ -3697,6 +3697,42 @@ public sealed class PartitionReaderTests
     }
 
     /// <summary>
+    ///     Another topic took the id while the client had no membership. The check finds it before the join, or after
+    ///     it, where the member leaves again.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 1, 0)]
+    [InlineData(1, 2, 1)]
+    public async Task given_a_replaced_topic_when_joining_again_should_refuse_it(int passes, int joins, int leaves)
+    {
+        using var cluster = new ReaderCluster(1) { Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var checks = 0;
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100) })
+            .WithRetryInterval(RetryInterval)
+            .WithRejoinCheck(_ => Interlocked.Increment(ref checks) > passes
+                ? Task.FromException(VsrError.Exception(VsrError.TOPIC_NAME_NOT_FOUND, "replaced"))
+                : Task.CompletedTask)
+            .BuildAsync(Token);
+        try
+        {
+            await reader.NextAsync(Token);
+            cluster.MemberForgotten = true;
+
+            var error = await NextErrorAsync(reader);
+
+            Assert.Equal(VsrError.TOPIC_NAME_NOT_FOUND,
+                Assert.IsType<IggyInvalidStatusCodeException>(error.InnerException).StatusCode);
+            Assert.Equal((joins, leaves), (cluster.Joins, cluster.Leaves));
+        }
+        finally
+        {
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    /// <summary>
     ///     The group forgot the member and stays deleted, so the server refuses the join of the reader. The reader
     ///     hides only the sync that found no member. The refused join is an error of the whole reader.
     /// </summary>

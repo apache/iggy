@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -42,7 +43,9 @@ type logCatalog interface {
 	// findTopic returns the topic named topic in shadow, or false when the stream
 	// of that id has another name or origin, or holds none.
 	findTopic(ctx context.Context, shadow shadowStream, topic string) (shadowTopic, bool, error)
-	openShadow(ctx context.Context, stream, topic uint32) (logConsumer, error)
+	// openShadow opens the consumer of the topic that findTopic found. After a lost
+	// session the consumer joins again only while findTopic still returns found.
+	openShadow(ctx context.Context, shadow shadowStream, topic string, found shadowTopic) (logConsumer, error)
 }
 
 // logConsumer is what a geo consumer needs of the IggyConsumer of one topic.
@@ -178,6 +181,14 @@ func (c *clientCatalog) findTopic(ctx context.Context, shadow shadowStream, topi
 	if origin, ok := stream.ShadowOrigin(); !ok || origin != shadow.origin {
 		return shadowTopic{}, false, nil
 	}
+	for _, held := range stream.Topics {
+		if held.Name == topic {
+			return shadowTopic{id: held.Id, createdAt: held.CreatedAt}, true, nil
+		}
+	}
+	if len(stream.Topics) >= int(stream.TopicsCount) {
+		return shadowTopic{}, false, nil
+	}
 	topicId, err := iggcon.NewIdentifier(topic)
 	if err != nil {
 		return shadowTopic{}, false, err
@@ -194,23 +205,32 @@ func (c *clientCatalog) findTopic(ctx context.Context, shadow shadowStream, topi
 
 // openShadow names the stream and the topic by id, so that the reader still
 // leaves its group after the peer renames one of them.
-func (c *clientCatalog) openShadow(ctx context.Context, stream, topic uint32) (logConsumer, error) {
-	streamId, err := iggcon.NewIdentifier(stream)
+func (c *clientCatalog) openShadow(ctx context.Context, shadow shadowStream, topic string, found shadowTopic) (logConsumer, error) {
+	streamId, err := iggcon.NewIdentifier(shadow.id)
 	if err != nil {
 		return nil, err
 	}
-	topicId, err := iggcon.NewIdentifier(topic)
+	topicId, err := iggcon.NewIdentifier(found.id)
 	if err != nil {
 		return nil, err
 	}
 	if err := c.createGroup(ctx, streamId, topicId); err != nil {
 		return nil, err
 	}
-	return c.open(ctx, streamId, topicId)
+	return c.open(ctx, streamId, topicId, func(cfg *config) {
+		cfg.rejoinCheck = func(ctx context.Context) error {
+			current, holds, err := c.findTopic(ctx, shadow, topic)
+			if err == nil && (!holds || current != found) {
+				err = ierror.TopicNameNotFound{TopicName: topic, StreamId: shadow.name}
+			}
+			return err
+		}
+	})
 }
 
-func (c *clientCatalog) open(ctx context.Context, streamId, topicId iggcon.Identifier) (logConsumer, error) {
-	consumer, err := NewIggyConsumer(ctx, c.client, streamId, topicId, c.consumer, c.options...)
+func (c *clientCatalog) open(ctx context.Context, streamId, topicId iggcon.Identifier, extra ...Option) (logConsumer, error) {
+	options := append(slices.Clone(c.options), extra...)
+	consumer, err := NewIggyConsumer(ctx, c.client, streamId, topicId, c.consumer, options...)
 	if err != nil {
 		return nil, err
 	}

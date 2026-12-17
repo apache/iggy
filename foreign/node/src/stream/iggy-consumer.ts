@@ -288,7 +288,7 @@ export const openConsumer = (getClient: ClientProvider) =>
 export const openConsumerGroup = (getClient: ClientProvider) =>
   async ({
     name, streamId, topicId, start, options, onError, createGroup = true
-  }: ConsumerGroupRequest): Promise<IggyConsumer> => {
+  }: ConsumerGroupRequest, rejoinCheck?: () => Promise<void>): Promise<IggyConsumer> => {
     if (createGroup) {
       try {
         await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
@@ -301,5 +301,5 @@ export const openConsumerGroup = (getClient: ClientProvider) =>
     }
     return new IggyConsumer(await PartitionReader.open(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options
-    }), afterOf(options), onError);
+    }, rejoinCheck), afterOf(options), onError);
   };

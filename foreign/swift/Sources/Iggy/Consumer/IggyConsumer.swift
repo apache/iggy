@@ -64,6 +64,7 @@ public actor IggyConsumer: AsyncSequence {
     private let client: IggyClient
     private let configuration: ConsumerConfiguration
     private let logger: Logger
+    private let rejoinCheck: (@Sendable () async throws -> Void)?
     private let reading = AsyncMutex()
     private(set) var reader: PartitionReader?
     private var initialization: Task<Void, any Error>?
@@ -80,7 +81,7 @@ public actor IggyConsumer: AsyncSequence {
 
     init(
         client: IggyClient, name: String, consumer: Consumer, streamID: Identifier, topicID: Identifier, partitions: [UInt32]?,
-        configuration: ConsumerConfiguration
+        configuration: ConsumerConfiguration, rejoinCheck: (@Sendable () async throws -> Void)? = nil
     ) throws {
         try configuration.validate()
         try configuration.reader(partitions: partitions).validate(group: consumer.kind == .consumerGroup)
@@ -91,6 +92,7 @@ public actor IggyConsumer: AsyncSequence {
         self.topicID = topicID
         self.partitions = partitions
         self.configuration = configuration
+        self.rejoinCheck = rejoinCheck
         logger = client.logger
     }
 
@@ -143,8 +145,10 @@ public actor IggyConsumer: AsyncSequence {
     private func start() async throws {
         logger.info("Initializing the consumer", metadata: metadata)
         try await waitForStreamAndTopic()
-        let built = try await client.reader(
-            streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions))
+        let built = try PartitionReader(
+            client: client, streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions),
+            rejoinCheck: rejoinCheck)
+        try await built.start()
         guard !isShutDown else {
             try? await built.close()
             return

@@ -564,7 +564,7 @@ public actor IggyGeoConsumer: AsyncSequence {
     private func join(_ shadow: ShadowStream, topic: String) async {
         do {
             if let found = try await catalog.findTopic(shadow: shadow, topic: topic), !isShutDown {
-                let consumer = try await catalog.openShadow(streamID: shadow.id, topicID: found.id)
+                let consumer = try await catalog.openShadow(shadow, topic: topic, found: found)
                 let log = Log(origin: .shadow(shadow.origin), stream: shadow.name, topic: topic, shadow: (shadow.id, found), consumer: consumer)
                 // Another stream or topic can have taken the id before the
                 // consumer joined.

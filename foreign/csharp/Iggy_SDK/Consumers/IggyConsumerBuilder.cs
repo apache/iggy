@@ -23,6 +23,7 @@ using Apache.Iggy.Exceptions;
 using Apache.Iggy.Factory;
 using Apache.Iggy.IggyClient;
 using Apache.Iggy.Kinds;
+using Apache.Iggy.Utils;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -304,6 +305,9 @@ public class IggyConsumerBuilder
             throw new InvalidOperationException(
                 "A geo consumer joins a group of the same name on each topic, so its group needs a name.");
         }
+
+        // Each shadow topic would refuse the name later, and the consumer would wait for a message without end.
+        _ = WireName.ByteCount(name, "The name of the consumer group");
 
         var loggerFactory = config.LoggerFactory ?? NullLoggerFactory.Instance;
         var client = config.CreateIggyClient ? CreateClient() : IggyClient!;

@@ -390,6 +390,8 @@ public sealed class IggyGeoConsumerTests
             () => Builder(Consumer.Group("billing")).WithShadows().WithSources((GeoSources)7).Build());
         Assert.Throws<InvalidOperationException>(() => Builder(Consumer.Group("billing"))
             .WithPollingStrategy(PollingStrategy.Continuation(0, MessagePolling.Offset, 1, default)).WithShadows().Build());
+        Assert.Throws<ArgumentException>(() => Builder(Consumer.Group(1)).WithConsumerGroup(new string('é', 128), false)
+            .WithShadows().WithSources(GeoSources.ShadowsOnly).Build());
         Assert.Equal("billing", Builder(Consumer.Group("billing")).WithShadows().Build().Name);
     }
 
@@ -526,7 +528,7 @@ public sealed class IggyGeoConsumerTests
             }
         }
 
-        public bool TryTakeHeld([NotNullWhen(true)] out ReceivedMessage? message)
+        public bool TryTakeHeld(GeoOrigin origin, object log, [NotNullWhen(true)] out GeoReceivedMessage? message)
         {
             message = null;
             lock (_gate)
@@ -539,12 +541,13 @@ public sealed class IggyGeoConsumerTests
 
                 _items.Dequeue();
                 Handed++;
-                message = new ReceivedMessage
+                message = new GeoReceivedMessage
                 {
+                    Origin = origin,
                     Message = null!,
                     CurrentOffset = 0,
                     PartitionId = partition,
-                    Checkpoint = new Checkpoint(partition, 0, default)
+                    Checkpoint = new GeoCheckpoint(origin, log, new Checkpoint(partition, 0, default))
                 };
                 return true;
             }
@@ -664,7 +667,7 @@ public sealed class IggyGeoConsumerTests
             return Task.FromResult<ShadowTopic?>(TopicGone || !Shadows.ContainsKey(shadow.Origin) ? null : new ShadowTopic(0, CreatedAt));
         }
 
-        public Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId)
+        public Task<IGeoLogConsumer> OpenShadowAsync(ShadowStream shadow, string topic, ShadowTopic found)
         {
             Interlocked.Increment(ref _opened);
             if (OpenError is { } error)

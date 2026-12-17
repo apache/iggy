@@ -45,6 +45,9 @@ public class IggyConsumerConfig<T> : IggyConsumerConfig
 /// </summary>
 public class IggyConsumerConfig
 {
+    /// <inheritdoc cref="ReaderSettings.RejoinCheck" />
+    internal Func<CancellationToken, Task>? RejoinCheck { get; init; }
+
     /// <summary>A copy that later changes of this configuration do not reach.</summary>
     internal IggyConsumerConfig Copy()
     {

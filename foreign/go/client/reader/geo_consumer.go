@@ -606,7 +606,7 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	var consumer logConsumer
 	found, holds, err := g.catalog.findTopic(g.run, shadow, topic)
 	if err == nil && holds && g.run.Err() == nil {
-		consumer, err = g.catalog.openShadow(ctx, shadow.id, found.id)
+		consumer, err = g.catalog.openShadow(ctx, shadow, topic, found)
 	}
 	// Another stream or topic can have taken the id before the consumer joined.
 	replaced := false

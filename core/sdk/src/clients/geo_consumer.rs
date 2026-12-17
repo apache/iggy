@@ -27,9 +27,10 @@ use futures::{FutureExt, Stream, StreamExt};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Checkpoint, ConsumerGroupClientState, IdKind, Identifier, IggyError, IggyMessage,
-    NamedPageQuery, PageQuery, PollingStrategy, StreamClient, TopicClient, TopicType,
+    IggyTimestamp, NamedPageQuery, PageQuery, PollingStrategy, StreamClient, TopicClient,
+    TopicType,
 };
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::future::poll_fn;
@@ -303,13 +304,15 @@ pub struct IggyGeoConsumer {
     joining: BTreeSet<String>,
     /// Shadow streams that refused to open, by name.
     refused: HashMap<String, Refused>,
-    /// Shadow streams whose consumer reported its stream or topic missing, with that error, by
-    /// name. A check after the next search drops each one that is gone, and reports the others.
-    missing: HashMap<String, GeoReadError>,
-    /// The checks of `missing` streams, whether each still holds the topic.
-    checks: FuturesUnordered<BoxFuture<'static, (String, bool)>>,
-    /// The shadow streams of `checks`, by name.
-    checking: BTreeSet<String>,
+    /// The errors of logs whose consumer reported its stream or topic missing, by the key of
+    /// the log. A check after the next search drops each one that is gone, and reports the
+    /// others.
+    missing: HashMap<u64, GeoReadError>,
+    /// The checks of the shadow topics read now. Each search starts one for each, because a
+    /// consumer that owns no partition never reads and so never finds its topic gone.
+    checks: FuturesUnordered<BoxFuture<'static, Checked>>,
+    /// The logs of `checks`, by key.
+    checking: BTreeSet<u64>,
     listing_failed: bool,
     errors: VecDeque<GeoReadError>,
     /// The shutdowns of the consumers of shadows that are gone.
@@ -453,7 +456,7 @@ impl IggyGeoConsumer {
     fn adopt(&mut self, started: Started) {
         let names = Arc::new(started.names);
         if let Some(local) = started.local {
-            self.add_log(GeoOrigin::local(), names.stream.clone(), local);
+            self.add_log(GeoOrigin::local(), names.stream.clone(), None, local);
         }
         if self.sources.reads_shadows() {
             self.search = Some(self.start_search());
@@ -592,7 +595,13 @@ impl IggyGeoConsumer {
     }
 
     /// Adds a log, ready for its first poll.
-    fn add_log(&mut self, origin: GeoOrigin, stream: String, consumer: Box<dyn LogConsumer>) {
+    fn add_log(
+        &mut self,
+        origin: GeoOrigin,
+        stream: String,
+        shadow: Option<OpenShadow>,
+        consumer: Box<dyn LogConsumer>,
+    ) {
         let key = self.next_key;
         self.next_key += 1;
         let wake = Arc::new(LogWake {
@@ -605,6 +614,7 @@ impl IggyGeoConsumer {
             key,
             origin,
             stream,
+            shadow,
             reader: consumer.reader_id(),
             waker: waker(Arc::clone(&wake)),
             wake,
@@ -627,6 +637,7 @@ impl IggyGeoConsumer {
         if self.last_yielded == Some(log.key) {
             self.last_yielded = None;
         }
+        let _: Option<GeoReadError> = self.missing.remove(&log.key);
         log
     }
 
@@ -685,8 +696,8 @@ impl IggyGeoConsumer {
         let open = self
             .logs
             .iter()
-            .filter(|log| log.origin.is_shadow())
-            .map(|log| log.stream.clone())
+            .filter_map(|log| log.shadow.as_ref())
+            .map(|shadow| (shadow.stream.name.clone(), shadow.stream.id))
             .collect();
         let skipped = self
             .refused
@@ -717,17 +728,27 @@ impl IggyGeoConsumer {
                 self.refused
                     .retain(|stream, _| listing.listed.contains(stream));
                 for stream in listing.gone {
-                    let _: Option<GeoReadError> = self.missing.remove(&stream);
-                    self.drop_shadow(&stream);
+                    let gone = self
+                        .logs
+                        .iter()
+                        .position(|log| log.origin.is_shadow() && log.stream == stream);
+                    if let Some(index) = gone {
+                        self.drop_shadow(index);
+                    }
                 }
                 let names = self.refresh_names(listing.names);
-                for stream in self.missing.keys() {
-                    if self.checking.insert(stream.clone()) {
+                for log in &self.logs {
+                    let Some(shadow) = &log.shadow else {
+                        continue;
+                    };
+                    if self.checking.insert(log.key) {
                         self.checks.push(
                             check(
                                 Arc::clone(&self.catalog),
-                                stream.clone(),
+                                log.key,
+                                shadow.clone(),
                                 names.topic.clone(),
+                                self.missing.contains_key(&log.key),
                             )
                             .boxed(),
                         );
@@ -772,13 +793,21 @@ impl IggyGeoConsumer {
         while let Poll::Ready(Some((shadow, joined))) = self.joins.poll_next_unpin(cx) {
             let _: bool = self.joining.remove(&shadow.name);
             match joined {
-                Joined::Opened(consumer) => {
+                Joined::Opened(topic, consumer) => {
                     let _: Option<Refused> = self.refused.remove(&shadow.name);
                     info!(
                         "Geo consumer: {} reads the shadow stream: {} of origin: {}.",
                         self.name, shadow.name, shadow.origin
                     );
-                    self.add_log(GeoOrigin::shadow(&shadow.origin), shadow.name, consumer);
+                    self.add_log(
+                        GeoOrigin::shadow(&shadow.origin),
+                        shadow.name.clone(),
+                        Some(OpenShadow {
+                            stream: shadow,
+                            topic,
+                        }),
+                        consumer,
+                    );
                 }
                 Joined::Refused(error) => self.refuse(shadow, error),
                 Joined::Absent => {}
@@ -786,18 +815,20 @@ impl IggyGeoConsumer {
         }
     }
 
-    /// Applies each check of a missing shadow that ended: drops the shadow when it is gone,
-    /// and reports the error of its consumer when it is not.
+    /// Applies each check that ended: drops the shadow when it no longer holds its topic, and
+    /// reports the error of its consumer that waited for the check when it does.
     fn poll_checks(&mut self, cx: &mut Context<'_>) {
-        while let Poll::Ready(Some((stream, holds_topic))) = self.checks.poll_next_unpin(cx) {
-            let _: bool = self.checking.remove(&stream);
-            let Some(error) = self.missing.remove(&stream) else {
+        while let Poll::Ready(Some(checked)) = self.checks.poll_next_unpin(cx) {
+            let _: bool = self.checking.remove(&checked.key);
+            let Some(index) = self.logs.iter().position(|log| log.key == checked.key) else {
                 continue;
             };
-            if holds_topic {
+            if !checked.holds_topic {
+                self.drop_shadow(index);
+            } else if checked.reports
+                && let Some(error) = self.missing.remove(&checked.key)
+            {
                 self.errors.push_back(error);
-            } else {
-                self.drop_shadow(&stream);
             }
         }
     }
@@ -826,15 +857,8 @@ impl IggyGeoConsumer {
         refused.retry_at = deadline(now, self.discovery_interval.saturating_mul(backoff));
     }
 
-    /// Stops reading the shadow stream `stream`, whose stream or topic is gone.
-    fn drop_shadow(&mut self, stream: &str) {
-        let Some(index) = self
-            .logs
-            .iter()
-            .position(|log| log.origin.is_shadow() && log.stream == stream)
-        else {
-            return;
-        };
+    /// Stops reading the shadow log at `index`, whose stream or topic is gone or replaced.
+    fn drop_shadow(&mut self, index: usize) {
         let log = self.remove_log(index);
         info!(
             "Geo consumer: {} stops reading the shadow stream: {} of origin: {}, which no longer holds the topic.",
@@ -884,8 +908,7 @@ impl IggyGeoConsumer {
                             "Geo consumer: {} checks the shadow stream: {} after its next search. {error}",
                             self.name, log.stream
                         );
-                        let _: Option<GeoReadError> =
-                            self.missing.insert(log.stream.clone(), error);
+                        let _: Option<GeoReadError> = self.missing.insert(key, error);
                         if retried.contains(&key) {
                             deferred.push(key);
                         } else {
@@ -914,6 +937,41 @@ impl IggyGeoConsumer {
         }
         polled
     }
+
+    fn poll_item(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<GeoReceivedMessage, GeoReadError>>> {
+        self.count_uncounted();
+        self.poll_search(cx);
+        self.poll_joins(cx);
+        self.poll_checks(cx);
+        self.poll_closing(cx);
+        if let Some(error) = self.errors.pop_front() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        self.poll_logs(cx)
+    }
+
+    /// Queues each log whose reads commit and wait for a poll, because the next poll has to ask
+    /// for them again.
+    fn pause_logs(&self) {
+        for log in &self.logs {
+            if log.consumer.end_wait() {
+                log.wake.enqueue();
+            }
+        }
+    }
+
+    /// For the language bindings: the caller stopped waiting without a result. With
+    /// `CommitPolicy::OnRead`, no log starts another read until the next poll, as after a
+    /// message. A read would commit messages that nobody waits for.
+    #[doc(hidden)]
+    pub fn end_wait(&self) {
+        self.pause_logs();
+        // Another waiter can have polled since.
+        self.ready.task.wake();
+    }
 }
 
 /// Yields the messages of every log, one at a time, taking turns between the logs.
@@ -941,15 +999,11 @@ impl Stream for IggyGeoConsumer {
                 ))));
             }
         }
-        consumer.count_uncounted();
-        consumer.poll_search(cx);
-        consumer.poll_joins(cx);
-        consumer.poll_checks(cx);
-        consumer.poll_closing(cx);
-        if let Some(error) = consumer.errors.pop_front() {
-            return Poll::Ready(Some(Err(error)));
+        let item = consumer.poll_item(cx);
+        if item.is_ready() {
+            consumer.pause_logs();
         }
-        consumer.poll_logs(cx)
+        item
     }
 }
 
@@ -960,6 +1014,8 @@ struct Log {
     origin: GeoOrigin,
     /// The name of the stream of the topic: the stream of the consumer, or a shadow stream.
     stream: String,
+    /// What the log was opened on, `None` for the topic in this cluster.
+    shadow: Option<OpenShadow>,
     reader: u64,
     wake: Arc<LogWake>,
     /// The waker of `wake`, which the consumer is polled with.
@@ -1042,7 +1098,7 @@ struct Started {
 
 /// How the join of one shadow topic ended.
 enum Joined {
-    Opened(Box<dyn LogConsumer>),
+    Opened(ShadowTopic, Box<dyn LogConsumer>),
     Refused(IggyError),
     /// The shadow stream does not hold the topic, or is gone.
     Absent,
@@ -1079,6 +1135,28 @@ pub(crate) struct ShadowStream {
     pub(crate) origin: String,
 }
 
+/// Tells a topic from another one that took its name or its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShadowTopic {
+    pub(crate) id: u32,
+    pub(crate) created_at: IggyTimestamp,
+}
+
+/// The stream and the topic that a shadow log reads.
+#[derive(Debug, Clone)]
+struct OpenShadow {
+    stream: ShadowStream,
+    topic: ShadowTopic,
+}
+
+/// How the check of one shadow log ended.
+struct Checked {
+    key: u64,
+    holds_topic: bool,
+    /// Whether an error of the log waited for this check.
+    reports: bool,
+}
+
 /// What one search for shadow topics found.
 struct Listing {
     /// The names of the stream and the topic at the time of the search.
@@ -1087,7 +1165,7 @@ struct Listing {
     listed: BTreeSet<String>,
     /// Shadow streams to join.
     new: Vec<ShadowStream>,
-    /// Shadow streams read so far that are no longer listed.
+    /// Shadow streams read so far that are no longer listed under the same id.
     gone: Vec<String>,
 }
 
@@ -1105,6 +1183,8 @@ pub(crate) trait LogConsumer:
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>>;
     fn count_uncounted(&mut self);
+    /// As [`IggyConsumer::end_wait`].
+    fn end_wait(&self) -> bool;
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>>;
 }
 
@@ -1139,21 +1219,21 @@ pub(crate) trait LogCatalog: Send + Sync {
     fn names(&self) -> BoxFuture<'static, Result<TopicNames, IggyError>>;
     /// Every shadow stream in the list of the streams that the user may read.
     fn shadow_streams(&self) -> BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>>;
-    fn holds_topic(&self, stream: &str, topic: &str)
-    -> BoxFuture<'static, Result<bool, IggyError>>;
-    /// The id of the topic in `shadow`, when the stream of that id still has its name and its
+    /// The topic named `topic` in `shadow`, when the stream of that id still has its name and its
     /// origin and holds the topic.
     fn find_topic(
         &self,
         shadow: &ShadowStream,
         topic: &str,
-    ) -> BoxFuture<'static, Result<Option<u32>, IggyError>>;
+    ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>>;
     /// Opens the consumer of the topic in `shadow`, which `find_topic` found. The ids let it
-    /// leave its group after the peer renames the stream or the topic.
+    /// leave its group after the peer renames the stream or the topic. After a lost session it
+    /// joins again only while `find_topic` still finds `found`.
     fn open_shadow(
         &self,
         shadow: &ShadowStream,
-        topic_id: u32,
+        topic: &str,
+        found: ShadowTopic,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>>;
 }
 
@@ -1180,6 +1260,10 @@ impl LogConsumer for IggyConsumer {
 
     fn count_uncounted(&mut self) {
         Self::count_uncounted(self);
+    }
+
+    fn end_wait(&self) -> bool {
+        Self::end_wait(self)
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>> {
@@ -1309,49 +1393,14 @@ impl LogCatalog for ClientCatalog {
         .boxed()
     }
 
-    fn holds_topic(
-        &self,
-        stream: &str,
-        topic: &str,
-    ) -> BoxFuture<'static, Result<bool, IggyError>> {
-        let client = self.consumer.client();
-        let (stream, topic) = (stream.to_owned(), topic.to_owned());
-        async move {
-            let topic = client
-                .read()
-                .await
-                .get_topic(&Identifier::named(&stream)?, &Identifier::named(&topic)?)
-                .await?;
-            Ok(topic.is_some())
-        }
-        .boxed()
-    }
-
     fn find_topic(
         &self,
         shadow: &ShadowStream,
         topic: &str,
-    ) -> BoxFuture<'static, Result<Option<u32>, IggyError>> {
+    ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>> {
         let client = self.consumer.client();
         let (shadow, topic) = (shadow.clone(), topic.to_owned());
-        async move {
-            let stream_id = Identifier::numeric(shadow.id)?;
-            let stream = client.read().await.get_stream(&stream_id).await?;
-            let same_stream = stream.is_some_and(|stream| {
-                stream.name == shadow.name
-                    && stream.shadow_origin().as_ref() == Some(&shadow.origin)
-            });
-            if !same_stream {
-                return Ok(None);
-            }
-            let topic = client
-                .read()
-                .await
-                .get_topic(&stream_id, &Identifier::named(&topic)?)
-                .await?;
-            Ok(topic.map(|topic| topic.id))
-        }
-        .boxed()
+        async move { find_shadow_topic(&client, &shadow, &topic).await }.boxed()
     }
 
     #[expect(
@@ -1361,22 +1410,72 @@ impl LogCatalog for ClientCatalog {
     fn open_shadow(
         &self,
         shadow: &ShadowStream,
-        topic_id: u32,
+        topic: &str,
+        found: ShadowTopic,
     ) -> BoxFuture<'static, Result<Box<dyn LogConsumer>, IggyError>> {
         let consumer = self.consumer.clone();
-        let stream_id = shadow.id;
+        let client = consumer.client();
+        let (shadow, topic) = (shadow.clone(), topic.to_owned());
         async move {
             let mut consumer = consumer
-                .stream(Identifier::numeric(stream_id)?)
-                .topic(Identifier::numeric(topic_id)?)
+                .stream(Identifier::numeric(shadow.id)?)
+                .topic(Identifier::numeric(found.id)?)
                 // The application cannot create the group before the shadow topic appears.
                 .create_consumer_group_if_not_exists()
                 .build();
+            consumer.check_rejoins(Box::new(move || {
+                check_found(client.clone(), shadow.clone(), topic.clone(), found).boxed()
+            }));
             consumer.init_found().await?;
             Ok(Box::new(consumer) as Box<dyn LogConsumer>)
         }
         .boxed()
     }
+}
+
+async fn find_shadow_topic(
+    client: &IggyRwLock<ClientWrapper>,
+    shadow: &ShadowStream,
+    topic: &str,
+) -> Result<Option<ShadowTopic>, IggyError> {
+    let stream_id = Identifier::numeric(shadow.id)?;
+    let stream = client.read().await.get_stream(&stream_id).await?;
+    let Some(stream) = stream.filter(|stream| {
+        stream.name == shadow.name && stream.shadow_origin().as_ref() == Some(&shadow.origin)
+    }) else {
+        return Ok(None);
+    };
+    if let Some(found) = stream.topics.iter().find(|found| found.name == topic) {
+        return Ok(Some(ShadowTopic {
+            id: found.id,
+            created_at: found.created_at,
+        }));
+    }
+    if stream.topics.len() >= stream.topics_count as usize {
+        return Ok(None);
+    }
+    let found = client
+        .read()
+        .await
+        .get_topic(&stream_id, &Identifier::named(topic)?)
+        .await?;
+    Ok(found.map(|found| ShadowTopic {
+        id: found.id,
+        created_at: found.created_at,
+    }))
+}
+
+/// Refuses as a missing topic when `shadow` no longer holds `found` under the name `topic`.
+async fn check_found(
+    client: IggyRwLock<ClientWrapper>,
+    shadow: ShadowStream,
+    topic: String,
+    found: ShadowTopic,
+) -> Result<(), IggyError> {
+    if find_shadow_topic(&client, &shadow, &topic).await? == Some(found) {
+        return Ok(());
+    }
+    Err(IggyError::TopicNameNotFound(topic, shadow.name))
 }
 
 type SharedListing = Shared<BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>>>;
@@ -1570,7 +1669,7 @@ async fn close(
     for join in joins {
         shutdowns.push(
             async move {
-                let (shadow, Joined::Opened(consumer)) = join.await else {
+                let (shadow, Joined::Opened(_, consumer)) = join.await else {
                     return None;
                 };
                 Some(shut_down(GeoOrigin::shadow(&shadow.origin), shadow.name, consumer).await)
@@ -1618,11 +1717,11 @@ async fn shut_down(
 }
 
 /// Looks up the names, lists the streams, and sorts the shadow streams of the topic. `open`
-/// names the shadow streams read now, and `skipped` those not to join now: joining, closing,
+/// has the name and the id of each shadow stream read now, and `skipped` those not to join now: joining, closing,
 /// or refused and not due again.
 async fn search(
     catalog: Arc<dyn LogCatalog>,
-    open: BTreeSet<String>,
+    open: BTreeMap<String, u32>,
     skipped: BTreeSet<String>,
 ) -> Result<Listing, IggyError> {
     let names = catalog.names().await?;
@@ -1634,13 +1733,17 @@ async fn search(
         .collect();
     let gone = open
         .iter()
-        .filter(|stream| !shadows.iter().any(|shadow| shadow.name == **stream))
-        .cloned()
+        .filter(|(name, id)| {
+            !shadows
+                .iter()
+                .any(|shadow| shadow.name == **name && shadow.id == **id)
+        })
+        .map(|(name, _)| name.clone())
         .collect();
     let listed = shadows.iter().map(|shadow| shadow.name.clone()).collect();
     let new = shadows
         .into_iter()
-        .filter(|shadow| !open.contains(&shadow.name) && !skipped.contains(&shadow.name))
+        .filter(|shadow| !open.contains_key(&shadow.name) && !skipped.contains(&shadow.name))
         .collect();
     Ok(Listing {
         names,
@@ -1650,14 +1753,24 @@ async fn search(
     })
 }
 
-/// Whether the shadow stream `stream` still holds `topic`. An error other than a missing
+/// Whether `shadow` still holds its topic under the name `topic`. An error other than a missing
 /// stream or topic counts as holding it, so the error of its consumer is reported.
-async fn check(catalog: Arc<dyn LogCatalog>, stream: String, topic: String) -> (String, bool) {
-    let holds_topic = match catalog.holds_topic(&stream, &topic).await {
-        Ok(holds_topic) => holds_topic,
+async fn check(
+    catalog: Arc<dyn LogCatalog>,
+    key: u64,
+    shadow: OpenShadow,
+    topic: String,
+    reports: bool,
+) -> Checked {
+    let holds_topic = match catalog.find_topic(&shadow.stream, &topic).await {
+        Ok(found) => found == Some(shadow.topic),
         Err(error) => !names_missing_log(&error),
     };
-    (stream, holds_topic)
+    Checked {
+        key,
+        holds_topic,
+        reports,
+    }
 }
 
 /// Opens the consumer of the topic in `shadow`, which joins its group there, when the stream
@@ -1668,7 +1781,7 @@ async fn join(
     topic: String,
 ) -> (ShadowStream, Joined) {
     let joined = match open_found(catalog.as_ref(), &shadow, &topic).await {
-        Ok(Some(consumer)) => Joined::Opened(consumer),
+        Ok(Some((topic, consumer))) => Joined::Opened(topic, consumer),
         Ok(None) => Joined::Absent,
         Err(error) if names_missing_log(&error) => Joined::Absent,
         Err(error) => Joined::Refused(error),
@@ -1682,14 +1795,14 @@ async fn open_found(
     catalog: &dyn LogCatalog,
     shadow: &ShadowStream,
     topic: &str,
-) -> Result<Option<Box<dyn LogConsumer>>, IggyError> {
-    let Some(topic_id) = catalog.find_topic(shadow, topic).await? else {
+) -> Result<Option<(ShadowTopic, Box<dyn LogConsumer>)>, IggyError> {
+    let Some(opening) = catalog.find_topic(shadow, topic).await? else {
         return Ok(None);
     };
-    let mut consumer = catalog.open_shadow(shadow, topic_id).await?;
+    let mut consumer = catalog.open_shadow(shadow, topic, opening).await?;
     let found = catalog.find_topic(shadow, topic).await;
-    if matches!(found, Ok(Some(found)) if found == topic_id) {
-        return Ok(Some(consumer));
+    if matches!(found, Ok(Some(found)) if found == opening) {
+        return Ok(Some((opening, consumer)));
     }
     if let Err(error) = consumer.shutdown().await {
         warn!(

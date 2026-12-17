@@ -166,7 +166,7 @@ class FakeCatalog implements GeoCatalog {
     return !this.topicGone && id === SHADOW_ID && this.shadows.has(origin) ? { id: 0, createdAt: this.createdAt } : undefined;
   }
 
-  async openShadow(streamId: number) {
+  async openShadow({ id: streamId }: { id: number }) {
     this.opened += 1;
     if (this.openError) throw this.openError;
     const log = this.find(streamId)!;

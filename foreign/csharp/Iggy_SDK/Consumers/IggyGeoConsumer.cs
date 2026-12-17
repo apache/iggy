@@ -564,7 +564,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             if (await _catalog.FindTopicAsync(shadow, topic, _run.Token) is { } found &&
                 !_run.IsCancellationRequested)
             {
-                var consumer = await _catalog.OpenShadowAsync(shadow.Id, found.Id);
+                var consumer = await _catalog.OpenShadowAsync(shadow, topic, found);
                 log = new GeoLog(GeoOrigin.Shadow(shadow.Origin), new GeoTopicNames(shadow.Name, topic), shadow.Id,
                     found, consumer);
                 // Another stream or topic can have taken the id before the consumer joined.
@@ -729,6 +729,12 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
             lock (_gate)
             {
+                // Nobody resumes a log that parks after its drop.
+                if (log.Dropped || _closing)
+                {
+                    break;
+                }
+
                 if (failure is not { ReadError.IsRetried: true })
                 {
                     refill = log.Park();
@@ -854,7 +860,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         }
     }
 
-    private async Task<GeoReceivedMessage?> NextAsync(CancellationToken token)
+    private async ValueTask<GeoReceivedMessage?> NextAsync(CancellationToken token)
     {
         lock (_gate)
         {
@@ -925,7 +931,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                 throw failure;
             }
 
-            if (!log.Consumer.TryTakeHeld(out var received))
+            if (!log.Consumer.TryTakeHeld(log.Origin, log.Token, out var message))
             {
                 Resume(log);
                 continue;
@@ -933,15 +939,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
             _turn = index + 1;
             _lastHanded = log;
-            return new GeoReceivedMessage
-            {
-                Origin = log.Origin,
-                Message = received.Message,
-                CurrentOffset = received.CurrentOffset,
-                PartitionId = received.PartitionId,
-                Context = received.Context,
-                Checkpoint = new GeoCheckpoint(log.Origin, log.Token, received.Checkpoint!)
-            };
+            return message;
         }
 
         return null;

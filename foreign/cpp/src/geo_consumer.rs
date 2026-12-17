@@ -97,7 +97,10 @@ impl GeoConsumer {
                 Err(format!("Could not consume a message: {error}"))
             }
             Ok(None) => Err(format!("Could not consume a message: {CLOSED}")),
-            Err(_) => Ok(Vec::new()),
+            Err(_) => {
+                consumer.end_wait();
+                Ok(Vec::new())
+            }
         }
     }
 

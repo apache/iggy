@@ -149,7 +149,11 @@ export type GeoCatalog = {
    * has another name or origin, or holds none.
    */
   findTopic(shadow: ShadowStream, topic: string): Promise<ShadowTopic | undefined>,
-  openShadow(streamId: number, topicId: number): Promise<GeoLogConsumer>
+  /**
+   * Opens the consumer of the topic that `findTopic` found. After a lost session the consumer joins again only while
+   * `findTopic` still returns it.
+   */
+  openShadow(shadow: ShadowStream, topic: string, found: ShadowTopic): Promise<GeoLogConsumer>
 };
 
 /** One topic that a geo consumer reads, through its own consumer. */
@@ -405,7 +409,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     try {
       const found = await this.catalog.findTopic(shadow, topic);
       if (!found || this.closing) return;
-      const consumer = await this.catalog.openShadow(id, found.id);
+      const consumer = await this.catalog.openShadow(shadow, topic, found);
       const log = { origin, stream: name, topic, consumer, shadow: { streamId: id, topic: found } };
       // Another stream or topic can have taken the id before the consumer joined.
       let joined: ShadowTopic | undefined;
@@ -650,6 +654,15 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
   };
   const nameOfId = async (id: Id, find: () => Promise<{ name: string }>) =>
     typeof id === 'string' ? id : (await find()).name;
+  const findTopic = async (shadow: ShadowStream, topicName: string): Promise<ShadowTopic | undefined> => {
+    // Another stream can take the id of a deleted one.
+    const holder = await getStream(getClient)({ streamId: shadow.id });
+    if (holder?.name !== shadow.name || holder.shadowOrigin !== shadow.origin) return undefined;
+    let found: { id: number, createdAt: Date } | null | undefined = holder.topics.find(({ name }) => name === topicName);
+    if (!found && holder.topics.length < holder.topicsCount)
+      found = await getTopic(getClient)({ streamId: shadow.id, topicId: topicName });
+    return found ? { id: found.id, createdAt: found.createdAt.getTime() } : undefined;
+  };
   return {
     findLocal: async () => {
       const { name: streamName, shadowOrigin } = await stream();
@@ -669,16 +682,14 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
       } while (cursor);
       return shadows;
     },
-    findTopic: async (shadow, topicName) => {
-      // Another stream can take the id of a deleted one.
-      const holder = await getStream(getClient)({ streamId: shadow.id });
-      if (holder?.name !== shadow.name || holder.shadowOrigin !== shadow.origin) return undefined;
-      const found = await getTopic(getClient)({ streamId: shadow.id, topicId: topicName });
-      return found ? { id: found.id, createdAt: found.createdAt.getTime() } : undefined;
-    },
+    findTopic,
     // An application cannot create the group before the shadow topic appears. The ids let the reader leave its group
     // after the peer renames the stream or the topic.
-    openShadow: (shadow, shadowTopic) => open({ name, streamId: shadow, topicId: shadowTopic, start, options })
+    openShadow: (shadow, topicName, found) =>
+      open({ name, streamId: shadow.id, topicId: found.id, start, options }, async () => {
+        const current = await findTopic(shadow, topicName);
+        if (!isSame(current, found)) throw responseError(0, TOPIC_ID_NOT_FOUND, `${topicName} of ${shadow.name}`);
+      })
   };
 };
 

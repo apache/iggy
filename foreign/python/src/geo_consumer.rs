@@ -264,7 +264,13 @@ impl IggyGeoConsumer {
 
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyGeoConsumer]", imports=("collections.abc")))]
     fn __aenter__(this: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        future_into_py(py, async move { Ok(this) })
+        // A cancel while the entry waits would skip `__aexit__`, so this future is done already.
+        let future = py
+            .import("asyncio")?
+            .call_method0("get_running_loop")?
+            .call_method0("create_future")?;
+        let _: Bound<'_, PyAny> = future.call_method1("set_result", (this,))?;
+        Ok(future)
     }
 
     /// Shuts the consumer down as `shutdown()` does, also when the block raised.
@@ -358,15 +364,33 @@ impl GeoReceivedMessageIterator {
 /// The next item of the consumer. It holds the consumer only during a poll, so a commit, a mark
 /// or a seek can run while it waits.
 async fn next_of(
-    consumer: &Mutex<RustIggyGeoConsumer>,
+    consumer: &Arc<Mutex<RustIggyGeoConsumer>>,
 ) -> Option<Result<RustGeoReceivedMessage, RustGeoReadError>> {
+    let mut waiting = Waiting(Some(Arc::clone(consumer)));
     let mut locking = pin!(consumer.lock());
     poll_fn(|cx| {
         let mut locked = ready!(locking.as_mut().poll(cx));
         locking.set(consumer.lock());
-        locked.poll_next_unpin(cx)
+        let polled = locked.poll_next_unpin(cx);
+        drop(locked);
+        if polled.is_ready() {
+            waiting.0 = None;
+        }
+        polled
     })
     .await
+}
+
+/// Ends the wait of an iteration that the caller cancelled, so the consumer commits no message
+/// that nobody asks for.
+struct Waiting(Option<Arc<Mutex<RustIggyGeoConsumer>>>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(consumer) = self.0.take() {
+            drop(get_runtime().spawn(async move { consumer.lock().await.end_wait() }));
+        }
+    }
 }
 
 /// The coroutine that builds the geo consumer and joins the group of the topic in this cluster.

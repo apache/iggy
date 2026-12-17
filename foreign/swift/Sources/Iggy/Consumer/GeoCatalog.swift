@@ -75,7 +75,10 @@ protocol GeoCatalog: Sendable {
     /// The topic named `topic` in `shadow`, nil when the stream of that id has
     /// another name or origin, or holds none.
     func findTopic(shadow: ShadowStream, topic: String) async throws -> ShadowTopic?
-    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer
+    /// Opens the consumer of the topic that `findTopic` found. After a lost
+    /// session the consumer joins again only while `findTopic` still returns
+    /// `found`.
+    func openShadow(_ shadow: ShadowStream, topic: String, found: ShadowTopic) async throws -> any GeoLogConsumer
 }
 
 struct ClientGeoCatalog: GeoCatalog {
@@ -131,7 +134,10 @@ struct ClientGeoCatalog: GeoCatalog {
         else {
             return nil
         }
-        guard let found = try await client.getTopic(streamID: streamID, topicID: Identifier(named: topic)) else {
+        if let held = stream.topics.first(where: { $0.name.hasSameBytes(as: topic) }) {
+            return ShadowTopic(id: held.id, createdAt: held.createdAt)
+        }
+        guard stream.topics.count < Int(stream.topicsCount), let found = try await client.getTopic(streamID: streamID, topicID: Identifier(named: topic)) else {
             return nil
         }
         return ShadowTopic(id: found.id, createdAt: found.createdAt)
@@ -139,14 +145,20 @@ struct ClientGeoCatalog: GeoCatalog {
 
     /// The ids let the reader leave its group after the peer renames the
     /// stream or the topic.
-    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer {
+    func openShadow(_ shadow: ShadowStream, topic: String, found: ShadowTopic) async throws -> any GeoLogConsumer {
         var configuration = configuration
         // An application cannot create the group before the shadow topic
         // appears.
         configuration.createConsumerGroupIfNotExists = true
         configuration.initRetries = nil
-        let consumer = try client.consumerGroup(
-            name: local.name, streamID: Identifier(numeric: streamID), topicID: Identifier(numeric: topicID), configuration: configuration)
+        let consumer = try IggyConsumer(
+            client: client, name: local.name, consumer: .group(try Identifier(named: local.name)), streamID: Identifier(numeric: shadow.id),
+            topicID: Identifier(numeric: found.id), partitions: nil, configuration: configuration,
+            rejoinCheck: {
+                guard try await findTopic(shadow: shadow, topic: topic) == found else {
+                    throw IggyError(.topicNameNotFound, context: "stream \(shadow.name) no longer holds the topic \(topic) that the consumer joined")
+                }
+            })
         try await consumer.initialize()
         return consumer
     }
