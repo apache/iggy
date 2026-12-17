@@ -1022,6 +1022,75 @@ async fn given_a_lost_checkpoint_notice_when_the_shard_ticks_should_flush_what_a
     assert!(partition.maintenance.is_idle());
 }
 
+/// An install removes the segments some steps before it clears the journal,
+/// and a checkpoint notice can arrive at any of them.
+#[compio::test]
+async fn given_a_flush_left_by_a_store_when_an_install_replaces_the_log_should_drop_it() {
+    let root = tempfile::tempdir().unwrap();
+    let completions = Rc::default();
+    let (mut partition, _, config) =
+        Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+    partition.commit_journal(&config).await;
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.maintenance.flush_after_checkpoint, Some(2));
+    let prepare = checksummed_segment_prepare(3, 0, 8, b"installed");
+    let wire = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        prepare_checksum: Some(prepare.header().checksum),
+        checkpoint_prepare: prepare.as_slice().to_vec(),
+        next_offset: 9,
+        ..Default::default()
+    };
+    partition
+        .queue_state_transfer_install(3, Vec::new(), &wire.encode(), 1)
+        .unwrap();
+    writer.await;
+
+    let mut installed = false;
+    for _ in 0..128 {
+        partition.schedule_held_flush();
+        assert_eq!(partition.maintenance.flush_through, None);
+        let _ = partition.persist_superblock_if_needed().await;
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Ready(plan) => {
+                execute_partition_io_plan(&mut partition, &config, plan).await;
+            }
+            crate::PartitionIoStep::Pending => persistence
+                .drain_with_timeout(compio::runtime::time::sleep)
+                .await
+                .unwrap(),
+            crate::PartitionIoStep::InstallFinished { outcome, .. } => {
+                assert_eq!(outcome.unwrap().applied_commit_op, 3);
+                installed = true;
+                break;
+            }
+            crate::PartitionIoStep::Progress => {}
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
+        }
+    }
+
+    assert!(installed);
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.maintenance.flush_after_checkpoint, None);
+}
+
+#[compio::test]
+async fn given_idle_maintenance_when_the_shard_ticks_should_allocate_nothing() {
+    let mut partition = test_partition();
+
+    partition.schedule_held_flush();
+    partition.flush_held_by_checkpoint(&repair_config()).await;
+
+    assert!(partition.maintenance.0.is_none());
+}
+
 #[compio::test]
 async fn given_no_io_lane_when_a_checkpoint_ends_should_flush_inline_and_queue_nothing() {
     for a_send_flushes_first in [false, true] {

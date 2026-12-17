@@ -895,6 +895,7 @@ where
         self.maintenance.checkpoint = None;
         self.maintenance.retention = None;
         self.maintenance.eviction = None;
+        self.maintenance.flush_after_checkpoint = None;
     }
 
     pub(super) fn capture_checkpoint_phase(

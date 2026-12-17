@@ -1517,15 +1517,22 @@ where
     }
 
     /// The op to flush through, once neither a checkpoint nor a commit is in
-    /// the way. `None` as well when another flush covered it meanwhile.
+    /// the way. `None` as well when another flush covered it meanwhile, and
+    /// during an install, which takes the segments away before the journal.
     fn take_held_flush(&mut self) -> Option<u64> {
+        // Through the shared borrow, since a mutable one boxes idle state.
+        let through = self.maintenance.flush_after_checkpoint?;
         if self.fatal.is_some()
+            || matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
             || self.pending_commit.is_some()
             || self.persistence_checkpoint_pending()
         {
             return None;
         }
-        let through = self.maintenance.flush_after_checkpoint.take()?;
+        self.maintenance.flush_after_checkpoint = None;
         // The shutdown flushes on its own.
         (!self.is_shutting_down() && self.materializable_prefix_len(through) > 0).then_some(through)
     }

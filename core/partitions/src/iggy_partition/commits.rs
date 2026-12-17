@@ -642,29 +642,15 @@ where
         {
             return false;
         }
-        let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
-        let journal_headers = self
-            .log
-            .journal()
-            .inner
-            .headers_for_commit(headers[0].op, headers.len());
-        let batch_stats = self.resolve_committed_batch_stats(&headers);
-        let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
-            return false;
-        };
         let has_sends = headers
             .iter()
             .any(|header| header.operation == Operation::SendMessages);
+        let control_ops_due = self.control_ops_due(config);
         let flush_due = if has_sends {
             self.should_persist_messages(config)
                 || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
         } else {
-            let due = self.control_ops_due(config);
-            if due && during_checkpoint {
-                // The flush would write the files that the checkpoint syncs.
-                self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
-            }
-            due && !during_checkpoint
+            control_ops_due && !during_checkpoint
         };
         // Replicated sends defer message materialization to maintenance. A
         // commit run containing offset writes still needs the partition's slot
@@ -681,6 +667,20 @@ where
                 .is_some_and(|last| last.op > running.through_op)
         {
             return false;
+        }
+        let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
+        let journal_headers = self
+            .log
+            .journal()
+            .inner
+            .headers_for_commit(headers[0].op, headers.len());
+        let batch_stats = self.resolve_committed_batch_stats(&headers);
+        let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
+            return false;
+        };
+        if !has_sends && control_ops_due && during_checkpoint {
+            // The flush would write the files that the checkpoint syncs.
+            self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
         }
         if flush_due
             && !materialize
