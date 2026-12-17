@@ -17,7 +17,7 @@
 // under the License.
 
 
-// Stubs for iggy-php
+// Stubs for iggy_php
 
 namespace Iggy {
     /**

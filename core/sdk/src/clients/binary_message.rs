@@ -163,24 +163,51 @@ impl IggyClient {
             return Err(IggyError::InvalidMessagesCount);
         }
 
-        if !partitioning.is_resolved()
-            && let Some(encryptor) = &self.encryptor
-        {
-            for message in &mut *messages {
-                message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
-                message.header.payload_length = u32::try_from(message.payload.len())
-                    .map_err(|_| IggyError::TooBigMessagePayload)?;
+        let owed = partitioning.enter_layer();
+        let result = async {
+            if owed {
+                // Before the encryption, so that a failed one never runs again on the messages
+                // that it did encrypt.
+                partitioning.transformed_layer();
+                self.encrypt_messages(messages)?;
+            }
+            super::with_client!(self, client => client.send_messages_with_partitioning(stream_id, topic_id, partitioning, messages).await)
+        }
+        .await;
+        partitioning.leave_layer();
+        result
+    }
 
-                if let Some(ref user_headers) = message.user_headers {
-                    let encrypted_headers = encryptor.encrypt(user_headers)?;
-                    message.header.user_headers_length = u32::try_from(encrypted_headers.len())
-                        .map_err(|_| IggyError::TooBigUserHeaders)?;
-                    message.user_headers = Some(Bytes::from(encrypted_headers));
-                }
+    /// [`Self::send_messages_with_partitioning`] without the send.
+    pub(crate) async fn transform_messages(
+        &self,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        if partitioning.enter_layer() {
+            partitioning.transformed_layer();
+            self.encrypt_messages(messages)?;
+        }
+        super::with_client!(self, client => client.transform_messages(partitioning, messages).await)
+    }
+
+    fn encrypt_messages(&self, messages: &mut [IggyMessage]) -> Result<(), IggyError> {
+        let Some(encryptor) = &self.encryptor else {
+            return Ok(());
+        };
+        for message in messages {
+            message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
+            message.header.payload_length = u32::try_from(message.payload.len())
+                .map_err(|_| IggyError::TooBigMessagePayload)?;
+
+            if let Some(ref user_headers) = message.user_headers {
+                let encrypted_headers = encryptor.encrypt(user_headers)?;
+                message.header.user_headers_length = u32::try_from(encrypted_headers.len())
+                    .map_err(|_| IggyError::TooBigUserHeaders)?;
+                message.user_headers = Some(Bytes::from(encrypted_headers));
             }
         }
-
-        super::with_client!(self, client => client.send_messages_with_partitioning(stream_id, topic_id, partitioning, messages).await)
+        Ok(())
     }
 }
 

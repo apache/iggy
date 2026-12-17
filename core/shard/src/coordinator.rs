@@ -59,6 +59,7 @@ use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerCon
 use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -82,6 +83,14 @@ pub struct ShardPlacement {
     pub(crate) delegated_clients: Gauge,
     /// Replica links installed on the shard. The bus of the shard counts them.
     pub installed_replica_links: Gauge,
+    /// 1 while the message pump of the shard runs too late to lead partitions.
+    /// Every shard of the node reads it, see `IggyShard::node_overloaded`.
+    pub pump_overloaded: Gauge,
+    /// When a partition of the shard last lost its primary on this node in a
+    /// view change the node did not ask for, on the bus clock in microseconds
+    /// plus one, or 0 if never. Every shard of the node reads it, see
+    /// `IggyShard::primary_probation`.
+    pub(crate) primary_lost_at_micros: AtomicU64,
 }
 
 /// Coordinator owned by shard 0 only.
@@ -752,6 +761,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: segment_size,
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size,
                 preallocate_segments: false,

@@ -773,6 +773,7 @@ class PublishSelection(unittest.TestCase):
         self.git("commit", "--allow-empty", "-m", "Release candidate B")
         self.git("remote", "add", "origin", str(self.remote))
         self.git("push", "origin", "HEAD:refs/heads/master")
+        self.config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
@@ -808,11 +809,11 @@ class PublishSelection(unittest.TestCase):
         (self.checkout / "scripts/extract-version.sh").write_text(
             'case "$1:$2" in\n' + "\n".join(extractor) + "\n*) exit 1 ;;\nesac\n")
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/publish.yml").read_text())
-        config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
         values = {
-            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(config).encode()).decode(),
+            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(self.config).encode()).decode(),
+            "inputs.use_latest_ci": "false",
             "inputs.publish_crates": ",".join(key for key in self.tags if key.startswith("rust-")),
             "inputs.publish_dockerhub": docker,
             "inputs.publish_other": ",".join(key.removeprefix("sdk-") for key in self.tags if key.startswith("sdk-")),
@@ -884,6 +885,22 @@ const console = { log() {} };
         result = self.plan()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not appear to be a git repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_missing_php_config_rejects_the_entire_publish_plan(self):
+        self.tags = {"sdk-go": self.tags["sdk-go"], "sdk-php": "php-sdk-1.2.3"}
+        del self.config["sdk-php"]
+        result = self.plan(automatic=False, docker="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sdk-php release definition", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_php_requires_a_manual_release_without_the_edge_docker_tag(self):
+        self.tags = {"sdk-php": "php-sdk-1.2.3"}
+        self.assertEqual(self.outputs(automatic=False, docker="")["has_php"], "true")
+        result = self.plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("create_edge_docker_tag=false", result.stderr)
         self.assertEqual(result.stdout, "")
 
 

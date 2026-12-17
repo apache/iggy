@@ -1813,7 +1813,7 @@ async fn recover_prepare_wal(
         &directory,
         namespace.inner(),
         partition_metadata.created_revision,
-        partitions::WalStorage::default(),
+        partitions::WalStorage::new(config.partition.disk_io),
         config.partition.wal_bytes_max.as_bytes_u64(),
         runtime_options
             .preallocate_segments
@@ -1891,6 +1891,7 @@ fn new_loaded_partition(
         ..
     } = *load;
     let mut partition = IggyPartition::new(load.partition_stats.clone(), consensus);
+    partition.set_disk_io(config.partition.disk_io);
     partition
         .register_builtin_state_machines()
         .map_err(ServerError::PartitionStateMachines)?;
@@ -2161,7 +2162,7 @@ async fn rebuild_lost_chain(
 
 /// The anchors beside the segments starting at `stems` and at `front`, by
 /// the start offset of the segment each stands beside.
-async fn read_anchors(
+pub async fn read_anchors(
     partition_dir: &str,
     stems: &[u64],
     front: u64,
@@ -2197,7 +2198,7 @@ async fn read_front_gap_start(
     if !segment.starts_after_gap {
         return Ok(None);
     }
-    read_gap_start(&messages_path, segment.start_offset)
+    read_gap_start(&messages_path, segment, partition.disk_io())
         .await
         .map_err(|source| ServerError::PartitionChainRebuildIo {
             dir: PathBuf::from(partition_dir),
@@ -2488,6 +2489,7 @@ pub async fn build_partition_fresh(
     )?;
 
     let mut partition = IggyPartition::new(stats, consensus);
+    partition.set_disk_io(config.partition.disk_io);
     partition
         .register_builtin_state_machines()
         .map_err(ServerError::PartitionStateMachines)?;
@@ -2801,9 +2803,7 @@ async fn open_recorded_group(
 
 /// Apply the `[partition]` limits of `config` to `partition`, and record its
 /// directory and incarnation. A loaded and a fresh partition get the same.
-/// `IggyPartition::new` disables retention for single-replica groups
-/// (nobody to serve), so the ring caps size only a multi-replica ring, and
-/// are inert while retention is off.
+/// The caps also bound the poll ring on a single direct I/O replica.
 fn configure_partition(
     partition: &mut IggyPartition<Rc<IggyMessageBus>>,
     config: &ServerConfig,
@@ -2882,7 +2882,7 @@ pub async fn clear_history_pending(
     {
         return Err(io_error(error));
     }
-    DiskStorage
+    DiskStorage::default()
         .sync_directory(Path::new(&directory))
         .await
         .map_err(io_error)
@@ -3011,7 +3011,7 @@ async fn read_storage_record(
         path: path.clone(),
         source,
     };
-    let file = match DiskStorage.open(&path, OpenMode::Read).await {
+    let file = match DiskStorage::default().open(&path, OpenMode::Read).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error)),
@@ -3126,7 +3126,7 @@ async fn persist_partition_hierarchy(
     let root = Path::new(data_root);
     let mut current = Path::new(partition_path);
     loop {
-        DiskStorage
+        DiskStorage::default()
             .sync_directory(current)
             .await
             .map_err(|_| ServerError::Iggy(Box::new(IggyError::CannotSyncFile)))?;

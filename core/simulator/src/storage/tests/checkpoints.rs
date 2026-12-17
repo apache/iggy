@@ -29,7 +29,7 @@ fn first_open_recovers_after_each_initialization_fault() {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let storage = storage_for_partition().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let _ = PartitionPrepareJournal::open_with_storage(
                         Path::new(WAL),
                         42,
@@ -279,7 +279,7 @@ fn failed_group_barrier_never_acknowledges_a_partial_batch() {
         for cut in 0..trace.len() {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 let (storage, persistence) = queued_batch(4).await;
-                storage.fail_at(cut, mode);
+                storage.fail_at(cut, mode.clone());
                 assert!(persistence.start());
                 Rc::clone(&persistence).run().await;
                 let acknowledged = persistence.is_durable_through(4);

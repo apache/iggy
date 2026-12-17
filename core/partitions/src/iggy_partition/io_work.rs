@@ -22,6 +22,7 @@ use super::{
     prepare_is_placed,
 };
 use crate::PartitionsConfig;
+use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
@@ -34,10 +35,17 @@ use server_common::send_messages::{decode_prepare_batch_trusted, stamp_prepare_f
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use consensus::Consensus;
 use journal::Journal;
 use tracing::warn;
+
+/// How long a primary transfer waits for the prepares in the pipeline to
+/// commit. The transfer refuses new requests meanwhile, and a starved primary
+/// commits late. Past the wait, the view change leaves the prepares to the next
+/// primary, as a failover does, and a client sends the same request there.
+const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -226,8 +234,9 @@ where
             || self.transition.is_some()
     }
 
-    /// Fence new admission while accepted history work drains for this grant.
-    /// Refusal leaves the current history owner unchanged.
+    /// Fence new admission while accepted history work drains for this grant,
+    /// and the prepares in the pipeline for `PRIMARY_TRANSFER_PIPELINE_WAIT`
+    /// at most. Refusal leaves the current history owner unchanged.
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
@@ -235,8 +244,11 @@ where
         {
             return false;
         }
+        let pipeline_until =
+            self.consensus.message_bus().monotonic_now() + PRIMARY_TRANSFER_PIPELINE_WAIT;
         self.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-            request,
+            request: Box::new(request),
+            pipeline_until,
             drain: None,
         });
         self.notify_io();
@@ -577,11 +589,11 @@ where
                 .await;
             return Ok(crate::PartitionIoStep::Progress);
         }
-        if matches!(
-            self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
-        ) && (self.consensus.commit_min() < self.consensus.commit_max()
-            || !self.consensus.pipeline_is_empty())
+        if let Some(PendingPartitionTransition::PrimaryTransfer { pipeline_until, .. }) =
+            &self.transition
+            && (self.consensus.commit_min() < self.consensus.commit_max()
+                || (!self.consensus.pipeline_is_empty()
+                    && self.consensus.message_bus().monotonic_now() < *pipeline_until))
         {
             // Commit selection refuses history transitions. This synchronous
             // window keeps admission fenced between pump events while draining
@@ -618,7 +630,7 @@ where
             if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) =
                 self.transition.take()
             {
-                return Ok(crate::PartitionIoStep::PrimaryTransfer(request));
+                return Ok(crate::PartitionIoStep::PrimaryTransfer(*request));
             }
             let next = self
                 .deferred_views
@@ -1595,23 +1607,32 @@ where
     /// batch headers, or `None` while the partition has committed nothing.
     ///
     /// Both counters are relaxed loads that retention also decrements, so this
-    /// is a hint and nothing reads it as a bound. Its one consumer sizes the
-    /// first read of a disk poll, where being wrong costs an extra read.
+    /// is a hint. It sizes the reads of a disk poll and what they reserve,
+    /// where being wrong costs an extra read or a shorter reply.
     pub(super) fn mean_encoded_message_size(&self) -> Option<u32> {
         let messages = self.stats.messages_count_inconsistent();
         let bytes = self.stats.size_bytes_inconsistent();
         (messages > 0).then(|| u32::try_from(bytes / messages).unwrap_or(u32::MAX))
     }
 
-    /// Widest observed committed batch, for the disk walk's chunk floor.
-    /// Recovered history starts unknown; each walk learns its own batch floor
-    /// when an incomplete batch requires an exact reread.
+    /// The bytes that a poll for `count` messages is expected to read, at
+    /// least what a read allocates for the widest batch the partition knows
+    /// of, as a read takes whole batches. `None` while the partition has
+    /// committed nothing.
     ///
-    /// A high-water, never lowered: retention cannot make an older batch
-    /// narrower, and the read path clamps it to the chunk ceiling anyway, so
-    /// the worst a stale value costs is the fixed-size read polls did before
-    /// they were sized at all.
-    pub(super) const fn widest_committed_batch(&self) -> u64 {
-        self.widest_batch_bytes.get()
+    /// An expectation, not a bound: a batch can be wider. A read that budgets
+    /// for it needs [`crate::PollPlan::with_first_batch_limit`].
+    #[must_use]
+    pub fn expected_poll_bytes(&self, count: u32) -> Option<u32> {
+        let selected =
+            u64::from(self.mean_encoded_message_size()?).saturating_mul(u64::from(count));
+        let bytes = match self.read_policy.widest_batch() {
+            0 => selected,
+            widest => {
+                let widest = usize::try_from(widest).unwrap_or(usize::MAX);
+                selected.max(prepare_allocation(widest) as u64)
+            }
+        };
+        Some(u32::try_from(bytes).unwrap_or(u32::MAX))
     }
 }

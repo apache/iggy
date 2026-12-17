@@ -504,7 +504,8 @@ partition's next primary pays it before serving sessions again, and refuses
 their requests and polls that commit their offset on read with
 `TransientNotAccepted` (58) until it has. `/metrics`
 reports `partitions_owing_retirement`, the partitions still refusing sessions
-for that reason, and `retirement_debts_paid`, the payments a node made.
+for that reason, and `retirement_debts_paid`, the debts that a node paid as the
+primary of a partition.
 
 A node that comes back with empty storage refuses to serve a factor-1
 partition created before it, because that data was only on this node and
@@ -922,6 +923,9 @@ logs that once. Each shard exports `object_store_parts_uploads_total`,
 `object_store_parts_uploads_aborted_total`, `object_store_parts_fallbacks_total`
 and `object_store_parts_sent_total`.
 
+The merged segments that the node builds from its copy of a geo peer share the
+slots of `jobs.parts_in_flight` for their part copies.
+
 A crash or a cancelled put can leave an upload in parts behind: the parts of an
 S3 multipart upload, which S3 keeps and charges for until it is aborted, or the
 temporary objects of a GCS upload. Shard 0 of the caught-up metadata primary
@@ -1042,7 +1046,14 @@ Each shard exports two gauges for its node:
   node that passed keeps passing through an outage.
 
 Uploads that fail on a store that answers the check show in
-`partition_segment_upload_lag_seconds`, not in these gauges.
+`partition_segment_upload_lag_seconds`, not in these gauges. It is the age of
+the oldest sealed segment that a partition still has to upload, taken once per
+pass of the segment cleaner (`data_maintenance.messages.interval`). A shard
+spreads the uploads of its partitions over most of the time in which they fill
+their next segments, so under a steady load the gauge rises to an estimated
+80 % of that time and falls back. It stays far below that on a shard that takes
+few writes, because uploads read at least 16 MiB/s. A value that keeps rising
+means that uploads are behind.
 
 The object holds two lines of text, and each line ends with a newline:
 
@@ -1117,10 +1128,15 @@ the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
 peer gives them. Empty, the default, copies every topic. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
-segments and bytes its copies stored (`geo_peer_copied_segments_total`,
-`geo_peer_copied_bytes_total`), the passes that stopped early
+segments its copies stored and the bytes they read from the peer's store
+(`geo_peer_copied_segments_total`, `geo_peer_copied_bytes_total`), the merged
+segments built inside this cluster's store from the copies of their sources
+(`geo_peer_composed_segments_total`, `geo_peer_composed_bytes_total`) and
+those copied from the peer instead (`geo_peer_compose_fallbacks_total`), the
+passes that stopped early
 (`geo_peer_copy_failures_total`), the segments served from the peer because
-their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+they waited 30 seconds for their copy
+(`geo_peer_copy_exposed_segments_total`), the copied
 objects it deleted
 (`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
 (`geo_peer_copy_behind_segments`).
@@ -1159,8 +1175,9 @@ The server never writes to a peer's store. Each shard reads a peer through a
 store that refuses every put, conditional create and delete before the request
 leaves the node. Read-only credentials are therefore enough. Each shard runs
 one tier service per peer, with the timeouts and job caps of
-`[tiered_storage]`. A slow peer takes no job slot of this cluster's store or of
-another peer.
+`[tiered_storage]`. A slow peer takes no job slot of another peer, and one of
+this cluster's store only while a copy of `keep_copy` streams through the node,
+see [Following peer manifests](#following-peer-manifests).
 
 When the node starts, shard 0 reads each peer's store identity object,
 `<prefix>/meta/identity`. After that it reads the object every minute. While the node
@@ -1384,9 +1401,15 @@ manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
-The listings and reads go to the peer's own tier service, in its
-housekeeping class. A slow or unreachable peer therefore takes no job slot of
-this cluster's store, and none that a poll of a shadow partition waits for.
+The listings and the reads of the manifests go to the peer's own tier service,
+in its housekeeping class. A slow or unreachable peer therefore holds none of
+them in a job slot of this cluster's store, nor in one that a poll of a shadow
+partition waits for. The copies that `keep_copy` makes are different. One that
+streams through the node holds a slot of `[tiered_storage.jobs] peer_copies` in
+the peer's service while it reads, and a slot of `jobs.uploads` in the service
+of this cluster's store while it puts what it reads. While a peer answers
+slowly, such copies can hold every upload slot of a shard, and the shard's own
+segment uploads wait for them.
 After a listing that fails, the node waits twice as long before the next
 one, up to a minute.
 
@@ -1782,6 +1805,18 @@ data may be discarded, delete and recreate it through the metadata API. This
 creates a new partition incarnation and removes the old data. Missing files
 alone are not evidence that discarding that data is safe. Do not create a WAL
 frontier or remove initialization records or recovery fences manually.
+
+## Direct I/O tests
+
+Use an ext4 or XFS directory for temporary files and the integration harness. A tmpfs mount can fail the direct I/O probe. Set `IGGY_REQUIRE_DIRECT_IO=1` to fail a test if the probe fails. `IGGY_PARTITION_DISK_IO=direct` also selects direct mode for the WAL recovery suite and the servers that the harness starts.
+
+```bash
+mkdir -p target/tmp
+export TMPDIR="$PWD/target/tmp" IGGY_REQUIRE_DIRECT_IO=1 IGGY_PARTITION_DISK_IO=direct
+cargo test -p server_common -p journal -p partitions --lib
+cargo build --bin iggy-server --bin iggy-mcp
+cargo test -p integration -- cluster::partition_state_transfer::disk_io
+```
 
 ## Validation limits
 

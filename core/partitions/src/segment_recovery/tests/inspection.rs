@@ -21,6 +21,7 @@ use super::segment_recovery_tests::{
 };
 use super::*;
 use journal::partition_journal::SegmentPosition;
+use server_common::disk_io::direct_test_supported;
 use std::fs;
 use tempfile::{TempDir, tempdir};
 
@@ -45,9 +46,34 @@ async fn given_intact_segments_when_inspecting_should_verify_every_batch_and_pla
 }
 
 #[compio::test]
+async fn given_direct_io_when_inspecting_should_verify_unaligned_batches_without_mutation() {
+    let mut fixture = Fixture::new();
+    if !direct_test_supported(Path::new(&fixture.directory)).await {
+        return;
+    }
+    fixture.config.disk_io = DiskIo::Direct;
+    let before = fixture.files();
+    let inspection = fixture.inspect(None).await.expect("intact segments");
+    assert_eq!((inspection.batches, inspection.messages), (5, 10));
+    assert_eq!(fixture.files(), before);
+
+    fixture.damage_payload(SEALED_START, 1);
+    let damaged = fixture.files();
+    assert!(matches!(
+        fixture.inspect_durable(None, true).await,
+        Err(SegmentInspectionError::DamagedBatch {
+            start_offset: SEALED_START,
+            ..
+        })
+    ));
+    assert_eq!(fixture.files(), damaged);
+}
+
+#[compio::test]
 async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
     let fixture = Fixture::new();
     let identity = PartitionIdentity {
+        disk_io: fixture.config.disk_io,
         partition_path: &fixture.directory,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -60,7 +86,10 @@ async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_wal
             either_shape: false,
             durable_segments,
             max_size: fixture.config.segment_size,
-            stage_index: false,
+            overlay: Some((
+                &ReadOnlyStorage::new(Path::new(&fixture.directory)).unwrap(),
+                Path::new(&fixture.directory),
+            )),
         };
         let mut scratch = ScanScratch::default();
         let plan = plan_local_segment(&load, SEALED_START, None, &mut scratch)
@@ -77,7 +106,7 @@ async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_wal
             .expect("verify both logs");
         assert_eq!((inspection.batches, inspection.messages), (5, 10));
         assert_eq!(inspection.verified_prefixes.len(), 2);
-        for (path, served) in inspection.verified_prefixes {
+        for (path, served, _) in inspection.verified_prefixes {
             assert_eq!(fs::metadata(path).unwrap().len(), served);
         }
     }
@@ -203,7 +232,7 @@ async fn given_damage_inside_the_prefix_a_checkpoint_covers_when_inspecting_shou
 }
 
 #[compio::test]
-async fn given_only_an_empty_segment_left_by_retention_when_inspecting_should_count_the_offsets_below_it_as_minted()
+async fn given_only_an_empty_segment_left_by_retention_when_inspecting_should_leave_the_frontier_to_durable_evidence()
  {
     let fixture = Fixture::new();
     for entry in fs::read_dir(&fixture.directory).expect("partition directory") {
@@ -216,7 +245,7 @@ async fn given_only_an_empty_segment_left_by_retention_when_inspecting_should_co
 
     assert_eq!(inspection.local_segments, 1);
     assert_eq!(inspection.messages, 0);
-    assert_eq!(inspection.next_offset, Some(RETAINED_START));
+    assert_eq!(inspection.next_offset, None);
     assert_eq!(fixture.files(), before);
 }
 
@@ -280,6 +309,7 @@ impl Fixture {
             durable_segments,
             checkpoint,
             SegmentFiles::Logs,
+            &ReadOnlyStorage::new(Path::new(&self.directory)).unwrap(),
         )
         .await
     }
@@ -309,4 +339,41 @@ impl Fixture {
             })
             .collect()
     }
+}
+
+#[compio::test]
+async fn given_a_log_restored_from_the_wal_when_inspecting_should_verify_its_checkpoint_prefix() {
+    let fixture = Fixture::new();
+    fixture.damage_payload(ACTIVE_START, 0);
+    let public = PathBuf::from(fixture.messages_path(ACTIVE_START));
+    let private = public.with_file_name("segment-1-6.log");
+    fs::rename(&public, &private).unwrap();
+    let before = fixture.files();
+    let overlay = ReadOnlyStorage::new(Path::new(&fixture.directory)).unwrap();
+    overlay.hard_link(&private, &public).await.unwrap();
+    let result = inspect_segments(
+        &fixture.config,
+        IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+        &fixture.directory,
+        false,
+        Some(SegmentPosition {
+            start_offset: ACTIVE_START,
+            length: fs::metadata(&private).unwrap().len(),
+            next_offset: 10,
+            first_timestamp: FIXTURE_TIMESTAMP,
+        }),
+        SegmentFiles::Logs,
+        &overlay,
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(SegmentInspectionError::Recovery(
+                PartitionRecoveryError::Refused { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(fixture.files(), before);
 }

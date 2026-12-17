@@ -136,7 +136,7 @@ struct Follow {
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
-    B: MessageBus + 'static,
+    B: MessageBus + Clone + 'static,
     T: ShardsTable,
     SB: SuperblockStore,
 {

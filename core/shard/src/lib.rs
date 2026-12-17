@@ -58,11 +58,12 @@ mod long_term_retention;
 mod long_term_rewrites;
 mod manifest_publishes;
 mod object_deletes;
+pub mod overload;
 mod peer_copies;
 pub use peer_copies::{
-    CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
-    PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
-    SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
+    ComposeFallback, CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS,
+    PeerCopyStore, PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL,
+    REMOVAL_MARKER_BODY, SERVER_SIDE_COPY_RETRY, ServerSideCopy, StoredPeerCopy, removal_fence,
 };
 pub mod link_holds;
 pub mod link_pulls;
@@ -101,7 +102,10 @@ pub use poll::deferred::{
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
+pub use primary_rebalance::{
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
+    SHED_PASS_INTERVAL,
+};
 
 pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
@@ -145,6 +149,7 @@ use metadata::{BoundSession, MetadataSubmitError};
 
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
 
+use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
 
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -152,7 +157,6 @@ use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -180,6 +184,7 @@ mod ticks;
 mod view_changes;
 mod view_fences;
 mod vsr_dispatch;
+mod warn_pace;
 
 use view_fences::{
     anchor_view_fence_from_start_view, anchor_view_fence_from_view_log, fence_view_window_below,
@@ -190,6 +195,7 @@ use vsr_dispatch::{
     dispatch_partition_wire_actions_batched, dispatch_vsr_actions, read_settings_of,
     send_replayed_prepare,
 };
+use warn_pace::WarnPace;
 
 /// The consensus planes of a shard, metadata and partitions, behind one mux
 /// that hands each frame to the plane of its group.
@@ -974,6 +980,8 @@ pub enum PartitionReadReply {
         context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
         /// The messages that the poll read, in offset order.
         fragments: PollFragments,
+        /// Reservation for a direct poll's head when no records carry it.
+        empty_permit: Option<Arc<BytePermit>>,
         /// The highest offset of the partition when the poll read it.
         current_offset: u64,
         /// The owning partition's encryptor, captured with the fragments.
@@ -1092,6 +1100,9 @@ const PARTITION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// poll that reaches it returns the messages it has, or asks for a retry.
 const COLD_POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const _: () = assert!(COLD_POLL_BUDGET.as_millis() * 2 <= PARTITION_READ_TIMEOUT.as_millis());
+// A poll that gave up on readahead still has to fetch the bytes itself.
+const _: () =
+    assert!(partitions::READ_AHEAD_WAIT_MAX.as_millis() * 2 <= COLD_POLL_BUDGET.as_millis());
 
 /// How long the owner shard holds a read of a partition that cannot serve it
 /// yet: one that it has not built or builds again, or a primary that still
@@ -1665,7 +1676,11 @@ pub enum LifecycleFrame {
     /// Serving views that changed, with the statuses of the partitions this
     /// node leads. A status with no node in sync retracts one this node
     /// stopped leading.
-    PartitionPlacementViews(Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>),
+    PartitionPlacementViews(
+        Vec<PartitionPlacementView>,
+        Vec<PartitionStatusEntry>,
+        Instant,
+    ),
     /// A rebalance probe or grant for a partition of this shard, which the
     /// metadata owner checked first.
     PrimaryRebalance(Box<primary_rebalance::LocalRebalance>),
@@ -1886,6 +1901,9 @@ pub enum LifecycleFrame {
         /// The shadow partitions to run a copy pass on.
         targets: Vec<PeerCopyTarget>,
     },
+    /// A copy pass in flight read or stored a version of the copy manifest of
+    /// its shadow partition, which the partition may serve at once.
+    PeerCopyStored(StoredPeerCopy),
     /// The result of a pass that a [`Self::PeerCopyPass`] started, sent by
     /// the task that ran it.
     PeerCopyFinished(Box<FinishedPeerCopy>),
@@ -2658,33 +2676,6 @@ enum ChunkReply {
     },
 }
 
-/// Shard ticks between two lines of one paced warning: ten seconds of
-/// [`CONSENSUS_TICK_INTERVAL`] ticks.
-const WARN_PACE_TICKS: u64 = 1_000;
-
-/// Rate limit for one recurring warning: at most one line per
-/// [`WARN_PACE_TICKS`]. Paced by shard ticks rather than wall-clock time, so a
-/// simulator replay logs the same lines.
-#[derive(Clone, Copy, Debug, Default)]
-struct WarnPace {
-    logged_at: Option<u64>,
-}
-
-impl WarnPace {
-    /// Whether a line may print at `tick`. Admitting one starts the next quiet
-    /// window.
-    fn admit(&mut self, tick: u64) -> bool {
-        if self
-            .logged_at
-            .is_some_and(|logged_at| tick.saturating_sub(logged_at) < WARN_PACE_TICKS)
-        {
-            return false;
-        }
-        self.logged_at = Some(tick);
-        true
-    }
-}
-
 /// One shard of a node: its consensus planes, the partitions that it owns
 /// and the channels to the other shards. Its message pump
 /// ([`Self::run_message_pump`]) is the only writer of its state.
@@ -2839,8 +2830,9 @@ where
     /// and in single-shard tests that bypass the coordinator.
     coordinator: Option<Rc<crate::coordinator::ShardZeroCoordinator>>,
 
-    /// Observability counters shared with the metrics registry.
-    metrics: crate::metrics::ShardMetrics,
+    /// Observability counters shared with the metrics registry. Boxed, as
+    /// building a shard moves it through futures by value.
+    metrics: Box<crate::metrics::ShardMetrics>,
 
     /// Late-bound `MetadataCommitTick` handler. `None` until reconciler
     /// wires it; pre-wire ticks drop with a metric bump.
@@ -2857,9 +2849,10 @@ where
     /// upload pass takes them from here.
     undelivered_segment_uploads: Rc<RefCell<Vec<FinishedSegmentUpload>>>,
 
-    /// What holds an upload back on this shard: the byte budget every upload
-    /// draws from, and the wait of each partition whose upload failed.
-    upload_pacing: RefCell<upload_pacing::UploadPacing>,
+    /// What holds an upload back on this shard: the slots and the read budget
+    /// that its uploads share, and the wait of each partition whose upload
+    /// failed. Boxed, so the futures that hold a shard by value stay small.
+    upload_pacing: Box<RefCell<upload_pacing::UploadPacing>>,
 
     /// Late-bound deleter of the objects of removed segments. `None` on a
     /// shard without an object store, where every delete pass is a no-op. No
@@ -3057,6 +3050,12 @@ where
     /// plane would alias; one sweep stale at worst.
     partition_repairs_inflight: Cell<usize>,
 
+    /// Partitions of this shard whose view change runs or whose primary
+    /// transfer waits for its drain, whoever started it. Republished by every
+    /// partition sweep, which visits each of them, and incremented as a
+    /// handoff starts one, for [`PARTITION_VIEW_CHANGES_INFLIGHT_MAX`].
+    partition_view_moves_inflight: Cell<usize>,
+
     /// Live gap debounce in consensus ticks: how long a group holds a hole
     /// before the tick opens a repair session for it. Shared by both planes.
     /// Defaults to [`partitions::REPAIR_RETRY_TICKS`]; the server overrides it
@@ -3074,6 +3073,7 @@ where
     partition_sleep_check_cursor: Cell<usize>,
     partition_missed_wakeup_warn: Cell<WarnPace>,
     primary_handoff: RefCell<primary_rebalance::PrimaryHandoff>,
+    pump_overload: overload::PumpOverload,
     replication_replay_cursor: Cell<Option<(u64, u8)>>,
     /// Namespaces whose report to shard 0 changed, oldest first, each once:
     /// [`partitions::SentReport::queued`] marks the queued ones.
@@ -4165,18 +4165,6 @@ where
     }
 }
 
-/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
-/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
-fn counters_hash(status: &PartitionStatusEntry) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        status.commit,
-        status.current_offset,
-        status.messages_count,
-        status.size_bytes,
-        status.segments_count,
-    ))
-}
-
 /// Floor under the gap detector's debounce, in ticks.
 ///
 /// The debounce reads `[cluster] repair_gap_debounce_interval`, and
@@ -5049,9 +5037,6 @@ where
     reconcile_partition_view_divergence(shard, partition, pending.as_ref()).await;
     anchor_view_fence_from_view_log(partition, pending.as_ref()).await;
 }
-
-#[cfg(test)]
-mod warn_pace_tests;
 
 #[cfg(test)]
 mod persist_gate_tests;

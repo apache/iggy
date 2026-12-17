@@ -32,6 +32,7 @@ use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{FRESH_UPLOAD_INTERVAL_MAX, IggyByteSize, IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use server_common::disk_io::BLOCK_SIZE;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -455,7 +456,8 @@ pub struct TierJobsConfig {
     #[serde(default = "default_demand_fetch_bytes")]
     #[config_env(leaf)]
     pub demand_fetch_bytes: IggyByteSize,
-    /// Segment uploads.
+    /// Uploads of sealed segments and the other puts of their job class, such
+    /// as manifests. Sealed segments leave one slot to the others.
     #[serde(default = "default_uploads")]
     pub uploads: u32,
     /// The bytes of the segments that uploads send. A segment larger than
@@ -488,10 +490,20 @@ pub struct TierJobsConfig {
     #[serde(default = "default_second_attempts")]
     pub second_attempts: u32,
     /// Parts of uploads in parts in flight at once, over all the uploads in
-    /// parts of the shard. An upload with no part in flight sends one even
-    /// when they are all taken.
+    /// parts of the shard, and the part copies of the merged segments that
+    /// the node builds from its copy of a geo peer. An upload or a build with
+    /// no part in flight sends one even when they are all taken.
     #[serde(default = "default_parts_in_flight")]
     pub parts_in_flight: u32,
+    /// Jobs of the copies of the segments of the geo peers that keep a copy,
+    /// in each tier service of a shard: the copies inside this cluster's
+    /// store, the builds of merged segments from them, and the objects of each
+    /// peer that stream through the node. A copy inside the store holds no
+    /// byte of the node, so these have slots of their own and never wait
+    /// behind a segment upload. The small reads and the manifest writes of
+    /// the copies have slots apart from them.
+    #[serde(default = "default_peer_copies")]
+    pub peer_copies: u32,
 }
 
 /// What the `mock_s3` backend adds to the time of each store call.
@@ -576,6 +588,7 @@ impl Default for TierJobsConfig {
             housekeeping: default_housekeeping(),
             second_attempts: default_second_attempts(),
             parts_in_flight: default_parts_in_flight(),
+            peer_copies: default_peer_copies(),
         }
     }
 }
@@ -652,7 +665,8 @@ impl Display for TierJobsConfig {
             f,
             "{{ demand_fetches: {}, demand_fetch_bytes: {}, uploads: {}, upload_bytes: {}, \
              fresh_uploads: {}, speculative_fetches: {}, speculative_fetch_bytes: {}, \
-             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {} }}",
+             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {}, \
+             peer_copies: {} }}",
             self.demand_fetches,
             self.demand_fetch_bytes,
             self.uploads,
@@ -664,6 +678,7 @@ impl Display for TierJobsConfig {
             self.housekeeping,
             self.second_attempts,
             self.parts_in_flight,
+            self.peer_copies,
         )
     }
 }
@@ -740,22 +755,17 @@ impl TieredStorageConfig {
             ("demand_fetches", jobs.demand_fetches),
             ("uploads", jobs.uploads),
             ("fresh_uploads", jobs.fresh_uploads),
-            ("speculative_fetches", jobs.speculative_fetches),
             ("deletes", jobs.deletes),
             ("housekeeping", jobs.housekeeping),
             ("second_attempts", jobs.second_attempts),
             ("parts_in_flight", jobs.parts_in_flight),
+            ("peer_copies", jobs.peer_copies),
         ];
         if let Some((name, _)) = counts.iter().find(|(_, count)| *count == 0) {
             return refuse(&format!("jobs.{name} must be greater than zero"));
         }
-        let bytes = [
-            ("demand_fetch_bytes", jobs.demand_fetch_bytes),
-            ("upload_bytes", jobs.upload_bytes),
-            ("speculative_fetch_bytes", jobs.speculative_fetch_bytes),
-        ];
-        if let Some((name, _)) = bytes.iter().find(|(_, size)| size.as_bytes_u64() == 0) {
-            return refuse(&format!("jobs.{name} must be greater than zero"));
+        if jobs.upload_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.upload_bytes must be greater than zero");
         }
         let durations = [
             ("request_timeout", self.request_timeout, TIMEOUT_BOUNDS),
@@ -847,11 +857,32 @@ impl TieredStorageConfig {
         Ok(())
     }
 
-    /// The block size, size and readahead of a cache that is on. A cache
-    /// that is off keeps nothing that reads fetch, and none of them take
-    /// effect. The messages give exact bytes: rounded, a value one byte past
-    /// a bound prints as the bound.
+    /// Direct reads use aligned blocks and demand permits even when the
+    /// object store or read cache is disabled.
+    pub(super) fn validate_direct_cache(&self) -> Result<(), ConfigurationError> {
+        let block = self.read_cache_block_size.as_bytes_u64();
+        if !(READ_CACHE_BLOCK_SIZE_MIN..=READ_CACHE_BLOCK_SIZE_MAX).contains(&block)
+            || !block.is_multiple_of(BLOCK_SIZE as u64)
+        {
+            return refuse(&format!(
+                "read_cache_block_size must be between {READ_CACHE_BLOCK_SIZE_MIN} and {READ_CACHE_BLOCK_SIZE_MAX} bytes in multiples of {BLOCK_SIZE} for partition.disk_io = direct"
+            ));
+        }
+        self.validate_read_cache()
+    }
+
+    /// Local and remote reads share these limits. Report exact bytes so a
+    /// value one byte past a bound does not round to the bound.
     fn validate_read_cache(&self) -> Result<(), ConfigurationError> {
+        if self.jobs.demand_fetch_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.demand_fetch_bytes must be greater than zero");
+        }
+        if self.jobs.speculative_fetch_bytes.as_bytes_u64() == 0 {
+            return refuse("jobs.speculative_fetch_bytes must be greater than zero");
+        }
+        if self.jobs.speculative_fetches == 0 {
+            return refuse("jobs.speculative_fetches must be greater than zero");
+        }
         let cache_size = self.read_cache_size.as_bytes_u64();
         if cache_size == 0 {
             return Ok(());
@@ -1081,6 +1112,10 @@ const fn default_second_attempts() -> u32 {
 }
 
 const fn default_parts_in_flight() -> u32 {
+    8
+}
+
+const fn default_peer_copies() -> u32 {
     8
 }
 
@@ -1346,6 +1381,24 @@ mod tests {
             config.read_cache_size, config.read_cache_block_size, config.read_ahead
         );
         assert!(config.to_string().contains(&printed), "{config}");
+    }
+
+    #[test]
+    fn given_direct_io_without_a_backend_when_cache_is_off_should_still_validate_block_size_and_budgets()
+     {
+        let mut config = read_cache("0", "64 KiB", "0");
+        config.backend = TieredStorageBackend::None;
+        config.jobs.demand_fetches = 0;
+        assert!(config.validate_direct_cache().is_ok());
+        assert!(config.validate_tuning().is_err());
+        config.read_cache_block_size = IggyByteSize::from(READ_CACHE_BLOCK_SIZE_MIN + 1);
+        assert!(config.validate_direct_cache().is_err());
+        config.read_cache_block_size = IggyByteSize::from(READ_CACHE_BLOCK_SIZE_MIN);
+        config.jobs.demand_fetch_bytes = IggyByteSize::from(0);
+        assert!(matches!(
+            config.validate_direct_cache(),
+            Err(ConfigurationError::InvalidConfigurationValue)
+        ));
     }
 
     fn read_cache(size: &str, block_size: &str, read_ahead: &str) -> TieredStorageConfig {
@@ -1852,6 +1905,26 @@ mod tests {
         ] {
             assert!(printed.contains(shown), "{shown} in {printed}");
         }
+    }
+
+    #[test]
+    fn given_the_peer_copies_key_when_reading_the_section_should_default_take_and_refuse_zero() {
+        let default: TieredStorageConfig =
+            serde_json::from_str(r#"{"backend": "s3", "bucket": "b", "region": "r"}"#).unwrap();
+        let set: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 32}}"#,
+        )
+        .unwrap();
+        let zero: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 0}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(default.jobs.peer_copies, 8);
+        assert!(default.to_string().contains("peer_copies: 8"), "{default}");
+        assert_eq!(set.jobs.peer_copies, 32);
+        assert!(set.validate().is_ok(), "{set}");
+        assert!(zero.validate().is_err(), "{zero}");
     }
 
     #[test]

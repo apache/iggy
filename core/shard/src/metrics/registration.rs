@@ -37,10 +37,13 @@ impl ShardMetrics {
         );
         self.register_persistence(registry);
         self.register_journal_budget(registry);
+        self.register_poll_window(registry);
         self.register_checkpoints(registry);
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
+        self.catch_up.register(registry);
+        self.prepare_receipts.register(registry);
         self.register_partition_io(registry);
 
         registry.register(
@@ -68,11 +71,40 @@ impl ShardMetrics {
             "how late each consensus tick of the message pump ran after its timer was due",
             self.pump_tick_lateness.clone(),
         );
+        registry.register(
+            "pump_overloaded",
+            "1 while the message pump of this shard runs too late for the node to lead partitions",
+            self.placement.pump_overloaded.clone(),
+        );
+        self.register_cache_reads(registry);
         self.register_remote_reads(registry);
         self.register_object_store(registry);
         self.register_geo_manifests(registry);
         self.register_geo_copies(registry);
         self.register_geo_positions(registry);
+    }
+
+    fn register_poll_window(&self, registry: &mut Registry) {
+        registry.register(
+            "partition_poll_window_offsets",
+            "message offsets covered by the in-memory poll window",
+            self.partition_poll_window_offsets.clone(),
+        );
+        registry.register(
+            "partition_poll_window_bytes",
+            "encoded bytes in the in-memory poll window",
+            self.partition_poll_window_bytes.clone(),
+        );
+        registry.register(
+            "polls_below_window",
+            "direct offset polls starting below the in-memory window",
+            self.polls_below_window.clone(),
+        );
+        registry.register(
+            "poll_window_read_bytes",
+            "bytes selected from the in-memory poll window",
+            self.poll_window_read_bytes.clone(),
+        );
     }
 
     fn register_partition_io(&self, registry: &mut Registry) {
@@ -666,6 +698,74 @@ impl ShardMetrics {
         );
     }
 
+    fn register_cache_reads(&self, registry: &mut Registry) {
+        registry.register(
+            "local_read_block_hits",
+            "local segment blocks read from the cache",
+            self.local_read_block_hits_total.clone(),
+        );
+        registry.register(
+            "local_read_block_misses",
+            "local segment blocks read from disk or shared with a concurrent disk read",
+            self.local_read_block_misses_total.clone(),
+        );
+        registry.register(
+            "local_read_block_evictions",
+            "local segment blocks evicted from the shared read cache",
+            self.local_read_block_evictions_total.clone(),
+        );
+        registry.register(
+            "remote_read_block_evictions",
+            "remote blocks and objects evicted from the shared read cache",
+            self.remote_read_block_evictions_total.clone(),
+        );
+        registry.register(
+            "local_read_ahead_hits",
+            "first reads of local blocks fetched ahead",
+            self.local_read_ahead_hits_total.clone(),
+        );
+        registry.register(
+            "read_ahead_unread_evictions",
+            "blocks evicted from readahead before the first read",
+            self.read_ahead_unread_evictions_total.clone(),
+        );
+        registry.register(
+            "poll_cache_hit_bytes",
+            "local poll bytes served from previously read blocks",
+            self.poll_cache_hit_bytes_total.clone(),
+        );
+        registry.register(
+            "poll_ahead_hit_bytes",
+            "local poll bytes served from blocks fetched ahead on their first read",
+            self.poll_ahead_hit_bytes_total.clone(),
+        );
+        registry.register(
+            "poll_device_read_bytes",
+            "local poll bytes requested on cache misses, including shared and failed reads",
+            self.poll_device_read_bytes_total.clone(),
+        );
+        registry.register(
+            "poll_bypass_read_bytes",
+            "local poll bytes read without cache admission",
+            self.poll_bypass_read_bytes_total.clone(),
+        );
+        registry.register(
+            "local_read_demand_bytes_in_flight",
+            "bytes reserved for direct reads serving polls",
+            self.local_read_demand_bytes_in_flight.clone(),
+        );
+        registry.register(
+            "local_read_ahead_bytes_in_flight",
+            "bytes reserved for direct readahead",
+            self.local_read_ahead_bytes_in_flight.clone(),
+        );
+        registry.register(
+            "read_cache_block_bytes_in_flight",
+            "bytes reserved by readers retaining local and remote blocks",
+            self.read_cache_block_bytes_in_flight.clone(),
+        );
+    }
+
     fn register_remote_reads(&self, registry: &mut Registry) {
         registry.register(
             "remote_read_block_hits",
@@ -700,7 +800,7 @@ impl ShardMetrics {
         );
         registry.register(
             "remote_read_cache_bytes",
-            "bytes of objects in the object store that the read cache holds",
+            "allocated bytes of local segments and remote objects in the shared read cache",
             self.remote_read_cache_bytes.clone(),
         );
         registry.register(
@@ -825,8 +925,23 @@ impl ShardMetrics {
         );
         registry.register(
             "geo_peer_copied_bytes",
-            "Bytes of the .log and .index objects of the geo peer that the copies here stored",
+            "Bytes of the .log and .index objects that the copies here read from the geo peer's store",
             self.geo_peer_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_segments",
+            "Merged segments of the geo peer whose .log the copies here joined from their own objects inside the store",
+            self.geo_peer_composed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_bytes",
+            "Bytes of the .log objects that the copies here joined from their own objects",
+            self.geo_peer_composed_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_compose_fallbacks",
+            "Merged segments of the geo peer that the copies here copied from the peer's store although they held segments it was merged of, by reason",
+            self.geo_peer_compose_fallbacks_total.clone(),
         );
         registry.register(
             "geo_peer_copy_failures",

@@ -15,15 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode, StorageEntry};
-use compio::fs::File;
+use crate::durable_storage::{
+    DiskStorage, DurableFile, DurableStorage, OpenMode, StorageEntry, normalized,
+};
+use server_common::disk_io::DataFile;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 /// A [`DurableStorage`] over one data directory that reads the disk and never
@@ -98,7 +100,7 @@ pub enum PlannedChange {
 /// A file of a [`ReadOnlyStorage`].
 pub struct ReadOnlyFile {
     inode: Rc<RefCell<Inode>>,
-    origin: Option<Rc<File>>,
+    origin: Option<Rc<DataFile>>,
     path: PathBuf,
     overlay: Rc<RefCell<Overlay>>,
 }
@@ -131,7 +133,7 @@ struct Inode {
     /// The disk file the bytes start from, `None` for a file the inspection created.
     origin: Option<PathBuf>,
     /// The open descriptor of `origin`, while a handle holds it.
-    descriptor: Weak<File>,
+    descriptor: Weak<DataFile>,
     /// The device and inode of `origin`, which its hard links share.
     disk_identity: Option<(u64, u64)>,
     /// Bytes of `origin` still visible below every truncation.
@@ -176,6 +178,19 @@ impl ReadOnlyStorage {
                 changes: Vec::new(),
             })),
         })
+    }
+
+    /// Return the disk file behind a name that WAL recovery republishes.
+    ///
+    /// # Errors
+    /// Fails if the name escapes the inspected root or has no disk contents.
+    pub fn backing_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let key = self.key(path)?;
+        match self.find(&key)? {
+            Found::File(inode) => inode.borrow().origin.clone().ok_or_else(|| not_found(&key)),
+            Found::DiskFile => Ok(key),
+            Found::Absent | Found::Directory => Err(not_found(&key)),
+        }
     }
 
     /// Confirm that the overlay still serves the verified prefix of a disk file.
@@ -242,9 +257,10 @@ impl ReadOnlyStorage {
     /// as recovery that republishes a name it already has.
     #[must_use]
     pub fn planned_changes(&self) -> Vec<PlannedChange> {
-        let changes = self.overlay.borrow().changes.clone();
-        changes
-            .into_iter()
+        self.overlay
+            .borrow()
+            .changes
+            .iter()
             .filter(|change| {
                 change
                     .paths()
@@ -252,6 +268,7 @@ impl ReadOnlyStorage {
                     .flatten()
                     .any(|path| self.differs(path))
             })
+            .cloned()
             .collect()
     }
 
@@ -405,7 +422,7 @@ impl ReadOnlyStorage {
         let origin = match (origin, open) {
             (_, Some(open)) => Some(open),
             (Some(origin), None) => {
-                let opened = Rc::new(DiskStorage.open(&origin, OpenMode::Read).await?);
+                let opened = Rc::new(DiskStorage::default().open(&origin, OpenMode::Read).await?);
                 inode.borrow_mut().descriptor = Rc::downgrade(&opened);
                 Some(opened)
             }
@@ -631,7 +648,7 @@ impl DurableStorage for ReadOnlyStorage {
         let mut names: BTreeMap<OsString, bool> = BTreeMap::new();
         match self.find(&key)? {
             Found::Directory if !fresh => {
-                for entry in DiskStorage.entries(&key).await? {
+                for entry in DiskStorage::default().entries(&key).await? {
                     let _: Option<bool> = names.insert(entry.name, entry.directory);
                 }
             }
@@ -831,8 +848,12 @@ async fn matching_prefix(retained: &Path, verified: &Path, bytes: u64) -> io::Re
         verified.display(),
         retained.display()
     );
-    let retained = DiskStorage.open(retained, OpenMode::Read).await?;
-    let verified = DiskStorage.open(verified, OpenMode::Read).await?;
+    let retained = DiskStorage::default()
+        .open(retained, OpenMode::Read)
+        .await?;
+    let verified = DiskStorage::default()
+        .open(verified, OpenMode::Read)
+        .await?;
     if retained.length().await? < bytes || verified.length().await? < bytes {
         return Ok(false);
     }
@@ -845,28 +866,6 @@ async fn matching_prefix(retained: &Path, verified: &Path, bytes: u64) -> io::Re
         offset += count as u64;
     }
     Ok(true)
-}
-
-/// `path` made absolute, with `.` and `..` resolved without touching the disk.
-fn normalized(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _: bool = normalized.pop();
-            }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component.as_os_str());
-            }
-        }
-    }
-    Ok(normalized)
 }
 
 fn outside(path: &Path) -> io::Error {

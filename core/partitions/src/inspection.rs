@@ -26,7 +26,10 @@ use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_sto
 use crate::segment_chain::SegmentRecord;
 use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
-use crate::state_machine::{CommandKind, MachineCommand, RegistrationError, StateMachines};
+use crate::state_machine::{
+    Applied, CommandKind, MachineCommand, PartitionStateMachine, RegistrationError, StateMachines,
+};
+use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, TIERED_FLOOR_MACHINE, TieredFloor};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError, TopicRuntimeOptions};
 use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
@@ -109,6 +112,29 @@ pub fn builtin_state_machines() -> Result<StateMachines, RegistrationError> {
     let mut machines = StateMachines::default();
     machines.register_builtins()?;
     Ok(machines)
+}
+
+/// The floor after boot applies the committed advances above the checkpoint.
+#[must_use]
+pub fn recovered_tiered_floor(
+    machines: &StateMachines,
+    prepares: &[Message<PrepareHeader>],
+    checkpoint: u64,
+    commit: u64,
+) -> Option<u64> {
+    let mut floor = *machines.machine::<TieredFloor>(TIERED_FLOOR_MACHINE)?;
+    for prepare in prepares {
+        let header = prepare.header();
+        if header.op > checkpoint
+            && header.op <= commit
+            && header.operation == Operation::StateMachineCommand
+            && let Ok(command) = MachineCommand::decode(prepare.body())
+            && command.kind == ADVANCE_TIERED_FLOOR
+        {
+            let _: Applied = floor.apply(header.op, command);
+        }
+    }
+    floor.tiered_up_to_offset()
 }
 
 /// Every recovered command that no machine in `machines` owns.

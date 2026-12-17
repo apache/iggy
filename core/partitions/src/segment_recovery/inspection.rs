@@ -17,19 +17,19 @@
 
 use super::file_scanner::FileScanner;
 use super::{
-    PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
-    ScanScratch, SegmentFiles, SegmentLoad, SweptDirectory, WalkedBatches, batch_verifies,
-    ensure_contiguous_chain, file_len, header_at, open_messages_file, plan_local_segment,
-    read_partition_chain, remote_segments, sweep_scratch_files_and_collect_offsets, tiered_prefix,
+    PartitionIdentity, PartitionRecoveryError, PlannedSegment, ScanScratch, SegmentFiles,
+    SegmentLoad, SegmentPlan, WalkedBatches, batch_verifies, file_len, header_at,
+    open_messages_file, plan_segments,
 };
 use crate::PartitionsConfig;
 use crate::segment::SegmentLocation;
-use crate::segment_chain::{Chain, SegmentRecord, chain_path};
+use crate::segment_chain::{SegmentRecord, chain_path};
 use journal::partition_journal::SegmentPosition;
+use journal::read_only_storage::ReadOnlyStorage;
 use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What boot's segment recovery would serve and change for one partition,
 /// found without changing a byte.
@@ -38,7 +38,17 @@ pub struct SegmentInspection {
     /// Segments whose `.log` is on this disk.
     pub local_segments: u64,
     /// The local logs and byte ranges verified before any planned changes.
-    pub verified_prefixes: Vec<(PathBuf, u64)>,
+    pub verified_prefixes: Vec<(PathBuf, u64, u64)>,
+    /// Local front and surviving anchors when a tiered chain needs reconstruction.
+    pub missing_chain: bool,
+    /// First offset of the recovered log.
+    pub first_start: Option<u64>,
+    /// Lower bound recorded by the first batch after a gap.
+    pub first_gap_start: Option<u64>,
+    /// Index or anchor offsets with no local log.
+    pub stems_without_log: Vec<u64>,
+    /// Start and end offsets of sealed local segments below the active tail.
+    pub local_sealed: Vec<(u64, u64)>,
     /// The chain records of the segments that left this disk.
     pub remote_segments: Vec<SegmentRecord>,
     /// Batches verified from the first byte of every local segment.
@@ -180,68 +190,58 @@ pub async fn inspect_segments(
     durable_segments: bool,
     checkpoint: Option<SegmentPosition>,
     files: SegmentFiles,
+    storage: &ReadOnlyStorage,
 ) -> Result<SegmentInspection, SegmentInspectionError> {
     let identity = PartitionIdentity {
+        disk_io: config.disk_io,
         partition_path,
         stream_id: namespace.stream_id(),
         topic_id: namespace.topic_id(),
         partition_id: namespace.partition_id(),
     };
-    let chain = read_partition_chain(identity).await?;
-    let remote = chain.as_ref().map_or_default(remote_segments);
-    let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
-    let SweptDirectory {
-        mut start_offsets,
-        swept,
-        ..
-    } = sweep_scratch_files_and_collect_offsets(partition_path, &remote, keep_front_stems, false)
-        .await?;
-    start_offsets.sort_unstable();
-    let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
-    if let Some(checkpoint) = checkpoint {
-        start_offsets.retain(|offset| {
-            *offset < checkpoint.next_offset || *offset == checkpoint.start_offset
-        });
-    }
-    let max_size = config.segment_size;
+    let directory = config.get_partition_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
     let load = SegmentLoad {
         identity,
         checkpoint,
         either_shape: files == SegmentFiles::EitherShape,
         durable_segments,
-        max_size,
-        stage_index: false,
+        max_size: config.segment_size,
+        overlay: Some((storage, Path::new(&directory))),
     };
-    let mut scratch = ScanScratch::default();
-    let mut planned = Vec::with_capacity(tiered.len() + start_offsets.len());
-    for record in &tiered {
-        planned.push(PlannedSegment::tiered(config, namespace, record, max_size));
-    }
-    for start_offset in start_offsets {
-        let previous_end = planned.last().map(|previous| previous.segment.end_offset);
-        planned.push(plan_local_segment(&load, start_offset, previous_end, &mut scratch).await?);
-    }
-    if let (Some(trim_point), Some(first)) =
-        (chain.as_ref().and_then(Chain::trim_point), planned.first())
-        && first.segment.start_offset > trim_point.saturating_add(1)
-    {
-        return Err(identity
-            .refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
-                first_start: first.segment.start_offset,
-                trim_point,
-            })
-            .into());
-    }
-    ensure_contiguous_chain(identity, &planned).await?;
-
+    let SegmentPlan {
+        chain,
+        planned,
+        stems_without_log,
+        swept,
+        tiered,
+        mut scratch,
+    } = plan_segments(config, namespace, files, &load).await?;
     let mut inspection = SegmentInspection {
         remote_segments: tiered,
+        missing_chain: files == SegmentFiles::TieredLogs && chain.is_none(),
+        first_start: planned.first().map(|plan| plan.segment.start_offset),
+        first_gap_start: planned.first().and_then(|plan| plan.gap_start),
+        stems_without_log,
         repairs: swept
             .into_iter()
             .map(|path| SegmentRepair::Sweep { path })
             .collect(),
         ..SegmentInspection::default()
     };
+    if inspection.missing_chain {
+        inspection.local_sealed = planned
+            .iter()
+            .rev()
+            .skip(1)
+            .filter(|plan| plan.segment.size.as_bytes_u64() > 0 && plan.segment.sealed)
+            .map(|plan| (plan.segment.start_offset, plan.segment.end_offset))
+            .rev()
+            .collect();
+    }
     if let Some(chain) = chain.as_ref().filter(|chain| chain.torn_tail) {
         let from = file_len(&chain_path(partition_path)).await?;
         inspection.repairs.push(SegmentRepair::CutChain {
@@ -305,13 +305,11 @@ async fn inspect_planned_segment(
         }
     }
     if served == 0 {
-        // An empty segment still proves every offset below its start was minted.
-        inspection.next_offset = inspection.next_offset.max(Some(start_offset));
         return Ok(());
     }
     inspection
         .verified_prefixes
-        .push((PathBuf::from(&plan.messages_path), served));
+        .push((PathBuf::from(&plan.messages_path), served, start_offset));
     let walked = match plan.verified {
         Some(verified) => verified,
         None => verify_batches(identity, plan, scratch).await?,

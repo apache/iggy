@@ -33,6 +33,7 @@ use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use server_common::{Message, SegmentStorage};
 use std::collections::BTreeSet;
@@ -284,8 +285,8 @@ where
     ///
     /// `prepares-{created_revision}/` holds `prepares-{generation}.wal`, the
     /// published `frontier`, and `segment-{generation}-{start_offset}.log` hard
-    /// links retaining message bodies. Replicated sends still incur buffered WAL
-    /// writes and link bookkeeping, but do not require an fsync before acknowledgement.
+    /// links retaining message bodies. In both I/O modes a replicated send
+    /// can be acknowledged while its WAL write is queued.
     /// Persisted messages, persisted consumer offsets and session retirement request
     /// sync barriers; checkpoints also sync before reclaiming history.
     ///
@@ -335,7 +336,7 @@ where
                 &directory,
                 self.namespace().inner(),
                 self.created_revision(),
-                crate::WalStorage::default(),
+                crate::WalStorage::new(self.disk_io()),
                 capacity,
                 self.runtime_options
                     .preallocate_segments
@@ -356,7 +357,14 @@ where
                     IggyError::StateFileCorrupted
                 })?;
         }
-        if !self.materialization_missing {
+        // An empty roster can clear the fence without installing a transfer.
+        // Its first direct append still needs a WAL-owned segment. Never adopt
+        // existing bodies while their history is unproven.
+        let empty_direct = self.disk_io() == DiskIo::Direct
+            && persistence.head() == 0
+            && matches!(self.log.segments().as_slice(), [segment]
+                if segment.start_offset == 0 && segment.size.as_bytes_u64() == 0);
+        if !self.materialization_missing || empty_direct {
             self.enable_segment_persistence(&persistence).await?;
         }
         self.restore_certified_log_view(&persistence).await?;
@@ -366,19 +374,18 @@ where
         self.workerless_offset_files.clear();
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
-        let commit = prepares
-            .iter()
-            .filter(|message| message.header().op != checkpoint)
-            .fold(checkpoint, |commit, message| {
-                commit.max(message.header().commit.min(head))
-            });
         if self.materialization_missing {
-            self.unreplayed_commit = commit;
+            self.unreplayed_commit = persistence.prepare_commit(&prepares);
+            self.log
+                .journal_mut()
+                .inner
+                .track_replay(&persistence, &prepares);
             self.persistence = Some(persistence);
             self.report_wal_backlog_to_reserve();
             self.consensus.resume_adopted_view();
             return Ok(());
         }
+        let commit = persistence.replay_commit(&prepares, self.consensus.replica_count());
         self.replay_recovered_prepares(persistence, prepares, checkpoint, head, commit)
             .await
     }
@@ -432,7 +439,7 @@ where
         prepares: Vec<Message<PrepareHeader>>,
         checkpoint: u64,
         head: u64,
-        mut commit: u64,
+        commit: u64,
     ) -> Result<(), IggyError> {
         for message in prepares {
             let header = *message.header();
@@ -443,7 +450,7 @@ where
                     persistence
                         .segment_reference(checkpoint)
                         .map(BodyPosition::from),
-                );
+                )?;
                 continue;
             }
             if header.operation == Operation::SendMessages {
@@ -457,9 +464,6 @@ where
         }
         self.forget_whole_end();
         if head > 0 {
-            if self.consensus.replica_count() == 1 {
-                commit = head;
-            }
             self.consensus.sequencer().set_sequence(head);
             if let Some(checksum) = persistence.checksum(head) {
                 self.consensus.set_last_prepare_checksum(checksum);
@@ -479,6 +483,7 @@ where
                 }
             });
         }
+        self.log.journal_mut().inner.track_replay(&persistence, &[]);
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.consensus.resume_adopted_view();
@@ -870,6 +875,7 @@ where
                 if checkpoint_op < through {
                     return Ok(None);
                 }
+                self.log.journal().inner.checkpoint_durable(checkpoint_op);
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Reclaim(checkpoint_op));
                 Ok(Some(crate::PartitionIoStep::Progress))
             }
@@ -1048,6 +1054,15 @@ where
         }
         if self.materialization_missing || !self.ensure_wal_view() {
             return;
+        }
+        if self
+            .pending_retry_checkpoint
+            .is_some_and(|through| persistence.checkpoint_op() >= through)
+        {
+            self.log
+                .journal()
+                .inner
+                .checkpoint_durable(persistence.checkpoint_op());
         }
         // The file lane must persist the superblock before WAL acks can advance.
         if self.superblock.is_some() && self.consensus.needs_superblock_persist() {

@@ -28,7 +28,7 @@ use iggy_common::{
 use quinn::{ConnectError, Endpoint};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,15 +46,26 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub enum Dialer {
     Tcp(Arc<TcpClientConfig>),
-    /// Every QUIC link of one client shares `endpoint`.
+    /// Every QUIC link of one client shares `endpoints`.
     Quic {
         config: Arc<QuicClientConfig>,
-        endpoint: OnceCell<Endpoint>,
+        endpoints: Box<QuicEndpoints>,
         client_config: quinn::ClientConfig,
     },
     WebSocket(Arc<WebSocketClientConfig>),
     #[cfg(test)]
     Scripted(test_support::ScriptedDialer),
+}
+
+/// The local sockets that a client dials QUIC from, each bound by the first
+/// dial that needs it.
+#[derive(Debug, Default)]
+pub struct QuicEndpoints {
+    /// Bound to the configured client address, or to any IPv4 one by default.
+    configured: OnceCell<Endpoint>,
+    /// An IPv4 address reaches no IPv6 server, so a client with the default
+    /// client address dials those servers from here.
+    ipv6: OnceCell<Endpoint>,
 }
 
 /// The server behind the TCP link of a slot, and the session of that link.
@@ -138,9 +149,9 @@ impl Dialer {
                 Self::Tcp(config) => dial_tcp(config, endpoint).await,
                 Self::Quic {
                     config,
-                    endpoint: quic,
+                    endpoints,
                     client_config,
-                } => dial_quic(config, quic, client_config, endpoint).await,
+                } => dial_quic(config, endpoints, client_config, endpoint).await,
                 Self::WebSocket(config) => dial_websocket(config, endpoint).await,
                 #[cfg(test)]
                 Self::Scripted(dialer) => dialer.dial(endpoint).await,
@@ -200,10 +211,12 @@ impl Dialer {
 
     /// Waits until every QUIC connection of the client is gone.
     pub(crate) async fn shutdown(&self) {
-        if let Self::Quic { endpoint, .. } = self
-            && let Some(endpoint) = endpoint.get()
-        {
-            endpoint.wait_idle().await;
+        if let Self::Quic { endpoints, .. } = self {
+            for endpoint in [&endpoints.configured, &endpoints.ipv6] {
+                if let Some(endpoint) = endpoint.get() {
+                    endpoint.wait_idle().await;
+                }
+            }
         }
     }
 }
@@ -254,30 +267,14 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
 
 async fn dial_quic(
     config: &QuicClientConfig,
-    quic: &OnceCell<Endpoint>,
+    endpoints: &QuicEndpoints,
     client_config: &quinn::ClientConfig,
     endpoint: &str,
 ) -> Result<Link, IggyError> {
     let address = resolve(endpoint).await?;
-    let quic = quic
-        .get_or_try_init(|| async {
-            let client_address = if address.is_ipv6()
-                && config.client_address == QuicClientConfig::default().client_address
-            {
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
-            } else {
-                config
-                    .client_address
-                    .parse::<SocketAddr>()
-                    .map_err(|_| IggyError::InvalidClientAddress)?
-            };
-            let mut quic_endpoint =
-                Endpoint::client(client_address).map_err(|_| IggyError::CannotCreateEndpoint)?;
-            quic_endpoint.set_default_client_config(client_config.clone());
-            Ok::<_, IggyError>(quic_endpoint)
-        })
-        .await?;
-    let connecting = quic
+    let connecting = endpoints
+        .reaching(address, config, client_config)
+        .await?
         .connect(address, &config.server_name)
         .map_err(|error| {
             error!("Failed to start a QUIC connection to {endpoint}: {error}");
@@ -348,6 +345,46 @@ async fn dial_websocket(config: &WebSocketClientConfig, endpoint: &str) -> Resul
         IggyError::CannotEstablishConnection
     })?;
     Ok(Link::Mux(MuxLink::websocket(websocket, address)))
+}
+
+impl QuicEndpoints {
+    /// The endpoint that dials `server`.
+    async fn reaching(
+        &self,
+        server: SocketAddr,
+        config: &QuicClientConfig,
+        client_config: &quinn::ClientConfig,
+    ) -> Result<&Endpoint, IggyError> {
+        let bind = |address: SocketAddr, failure: IggyError| async move {
+            let mut endpoint = Endpoint::client(address).map_err(|error| {
+                error!("Failed to bind a QUIC socket to {address}: {error}");
+                failure
+            })?;
+            endpoint.set_default_client_config(client_config.clone());
+            Ok(endpoint)
+        };
+        // A loopback socket reaches no server on another host.
+        let any_address = config.client_address == QuicClientConfig::default().client_address;
+        if any_address && server.is_ipv6() {
+            let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+            // A host without IPv6 can still reach the IPv4 servers.
+            return self
+                .ipv6
+                .get_or_try_init(|| bind(address, IggyError::CannotEstablishConnection))
+                .await;
+        }
+        let address = if any_address {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            config
+                .client_address
+                .parse()
+                .map_err(|_| IggyError::InvalidClientAddress)?
+        };
+        self.configured
+            .get_or_try_init(|| bind(address, IggyError::CannotCreateEndpoint))
+            .await
+    }
 }
 
 /// The first address of `endpoint`. A name that does not resolve now can
@@ -592,7 +629,7 @@ pub mod test_support {
 )]
 mod tests {
     use super::*;
-    use crate::links::test_support::{LOCALHOST, SERVER_NAME, quic_server};
+    use crate::links::test_support::{LOCALHOST, SERVER_NAME, quic_server, quic_server_on};
     use crate::websocket::websocket_client::WebSocketClient;
     use iggy_binary_protocol::{HEADER_SIZE, MAX_RECORD_REPLY_SIZE};
     use iggy_common::WebSocketConfig;
@@ -783,6 +820,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_failed_handshake_when_dialing_a_server_of_the_other_address_family_should_connect()
+     {
+        let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        if std::net::UdpSocket::bind(ipv6).is_err() {
+            eprintln!("skipped: this host has no IPv6 loopback");
+            return;
+        }
+        for (untrusted, trusted) in [(LOCALHOST, ipv6), (ipv6, LOCALHOST)] {
+            let (refusing, _certificate) = quic_server_on(untrusted);
+            let (accepting, certificate) = quic_server_on(trusted);
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate).unwrap();
+            let dialer = quic_dialer_trusting(
+                QuicClientConfig {
+                    server_name: SERVER_NAME.into(),
+                    ..Default::default()
+                },
+                roots,
+            );
+            let refused = refusing.local_addr().unwrap().to_string();
+            let reachable = accepting.local_addr().unwrap().to_string();
+
+            let (first, _) = tokio::join!(dialer.dial(&refused), async {
+                refusing.accept().await.unwrap().await
+            });
+            let (second, accepted) = tokio::join!(dialer.dial(&reachable), async {
+                accepting.accept().await.unwrap().await
+            });
+
+            assert_eq!(first.err(), Some(IggyError::CannotEstablishConnection));
+            assert!(second.is_ok(), "{second:?}");
+            assert!(accepted.is_ok(), "{accepted:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_address_when_binding_a_quic_socket_should_keep_all_but_the_default() {
+        let ipv4_server = SocketAddr::from(([192, 0, 2, 1], 8080));
+        let ipv6_server = "[2001:db8::1]:8080".parse().unwrap();
+        let default = QuicClientConfig::default().client_address;
+        let mut cases = vec![
+            (default.as_str(), ipv4_server, "0.0.0.0"),
+            ("127.0.0.1:00", ipv4_server, "127.0.0.1"),
+        ];
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            cases.extend([
+                (default.as_str(), ipv6_server, "::"),
+                ("[::1]:0", ipv6_server, "::1"),
+            ]);
+        }
+        for (client_address, server, bound) in cases {
+            let config = QuicClientConfig {
+                client_address: client_address.to_owned(),
+                ..Default::default()
+            };
+            let Dialer::Quic {
+                config,
+                endpoints,
+                client_config,
+            } = quic_dialer(config)
+            else {
+                unreachable!("the helper makes a QUIC dialer");
+            };
+
+            let endpoint = endpoints
+                .reaching(server, &config, &client_config)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                endpoint.local_addr().unwrap().ip().to_string(),
+                bound,
+                "{client_address} to {server}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn given_a_quic_response_buffer_when_limiting_replies_should_leave_room_for_the_header() {
         let quic = quic_dialer(QuicClientConfig {
             response_buffer_size: 1 << 20,
@@ -849,16 +964,17 @@ mod tests {
     }
 
     fn quic_dialer(config: QuicClientConfig) -> Dialer {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut endpoint = Endpoint::client(LOCALHOST).unwrap();
-        let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        endpoint.set_default_client_config(client_config.clone());
+        quic_dialer_trusting(config, roots)
+    }
+
+    fn quic_dialer_trusting(config: QuicClientConfig, roots: RootCertStore) -> Dialer {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Dialer::Quic {
             config: Arc::new(config),
-            endpoint: OnceCell::new_with(Some(endpoint)),
-            client_config,
+            endpoints: Box::default(),
+            client_config: quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
         }
     }
 }

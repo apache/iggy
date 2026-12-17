@@ -41,6 +41,9 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ServerError {
+    /// The streams volume failed the configured I/O mode's startup check.
+    #[error("partition disk I/O probe failed: {0}")]
+    DiskIoProbe(#[source] std::io::Error),
     /// Boot found a data directory in a storage format this build does not take:
     /// the marker file names another format, or files lie there without a marker.
     #[error(
@@ -1247,6 +1250,8 @@ pub(crate) enum RefusalReason {
     Offsets(IggyError),
     #[error("the initialized tiered partition has neither remote.chain nor a local log")]
     MissingChain,
+    #[error("the missing remote.chain cannot be rebuilt: {0}")]
+    ChainRebuild(String),
     /// A remote segment differs from what the filesystem store holds.
     #[error(transparent)]
     RemoteSegment(partitions::inspection::RemoteMismatch),
