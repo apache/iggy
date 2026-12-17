@@ -18,3 +18,7 @@
 export * from './consumer-stream.js';
 export * from './partition-reader.js';
 export * from './iggy-consumer.js';
+export {
+  GeoReadError, GeoSources, IggyGeoConsumer,
+  type GeoCheckpoint, type GeoConsumerGroupRequest, type GeoConsumerMessage, type GeoOrigin
+} from './iggy-geo-consumer.js';

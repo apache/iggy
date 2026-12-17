@@ -146,6 +146,38 @@ try {
 
 This loop waits for messages until it is stopped. It stores checkpoints after printing. The group has its own offsets, separate from a standalone consumer.
 
+### Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `client.geoConsumerGroup` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```typescript
+const consumer = await client.geoConsumerGroup({
+  name: 'billing',
+  streamId: 'orders',
+  topicId: 'payments',
+  onError: (error) => console.warn(error.message),
+});
+try {
+  for await (const received of consumer) {
+    const { origin } = received;
+    console.log(origin.kind === 'local' ? 'local' : origin.name, received.message.payload.toString('utf8'));
+    await consumer.commit(received.checkpoint);
+  }
+} finally {
+  await consumer.shutdown();
+}
+```
+
+| Parameter | Default | Behavior |
+| --- | --- | --- |
+| `sources` | `GeoSources.Both` | Read the topic in this cluster, its shadow topics, or both |
+| `discoveryInterval` | 5000 ms | How often the consumer looks for shadow topics that appeared or went away |
+| `onError` | None | Receives the errors that end no loop |
+
+The other parameters are those of `client.consumerGroup` and apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer creates a missing group. With `createGroup: false` it still creates the ones on shadow topics.
+
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadError`. Pass its `origin` to `seek` to move that partition, and start the loop again. The consumer refuses a topic in this cluster that is not a geo topic, and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ### Running the samples again
 
 All three samples can be run again without changes:

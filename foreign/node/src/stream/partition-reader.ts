@@ -1921,7 +1921,8 @@ export const openReader = (getClient: ClientProvider) =>
 
 type Resolvers = { promise: Promise<void>, resolve: () => void };
 
-const resolvers = (): Resolvers => {
+/** @internal A promise that its holder resolves. */
+export const resolvers = (): Resolvers => {
   let resolve!: () => void;
   const promise = new Promise<void>((settle) => { resolve = settle; });
   return { promise, resolve };
