@@ -47,6 +47,13 @@ struct FakePeer {
     /// The topic created at the ids of a topic right after the first
     /// `GetStream` listed that one, with its incarnation.
     replaced: BTreeMap<(u32, u32), (TopicResponse, u64)>,
+    /// The op of the metadata that served each first partition read.
+    partition_ops: BTreeMap<(u32, u32), u64>,
+    /// The minimum op of each `GetStream`.
+    stream_minimums: RefCell<Vec<u64>>,
+    /// The op that a lagging node applied. It answers every `GetStream` that
+    /// asks for no later one, with the topics before `replaced`.
+    lagging_at: Option<u64>,
     partition_reads: Cell<usize>,
     stream_reads: Cell<usize>,
     fail_partitions: Cell<bool>,
@@ -86,8 +93,11 @@ impl PeerCatalog for FakePeer {
     fn stream(
         &self,
         stream_id: u32,
+        minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
-        let read_before = self.stream_reads.replace(self.stream_reads.get() + 1) > 0;
+        self.stream_minimums.borrow_mut().push(minimum_metadata_op);
+        let read_before = self.stream_reads.replace(self.stream_reads.get() + 1) > 0
+            && self.lagging_at.is_none_or(|op| op < minimum_metadata_op);
         let mut found = self
             .streams
             .iter()
@@ -116,7 +126,15 @@ impl PeerCatalog for FakePeer {
         } else if self.refused.contains(&(stream_id, topic_id)) {
             Err(LinkError::from(IggyError::InvalidCommand))
         } else {
-            Ok(self.first_partition_of(stream_id, topic_id))
+            let mut found = self.first_partition_of(stream_id, topic_id);
+            if let Some(found) = &mut found {
+                found.context.metadata_op = self
+                    .partition_ops
+                    .get(&(stream_id, topic_id))
+                    .copied()
+                    .unwrap_or_default();
+            }
+            Ok(found)
         };
         Box::pin(async move { answer })
     }
@@ -469,6 +487,54 @@ fn given_a_topic_created_empty_when_it_grows_should_be_listed_from_then_on() {
     let reads = peer.partition_reads.get();
     run(&peer, &[key(1, 1, 41)], &mut incarnations).unwrap();
     assert_eq!(peer.partition_reads.get(), reads);
+}
+
+#[test]
+fn given_a_lagging_node_when_a_topic_was_created_again_should_not_confirm_the_old_one_there() {
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "linked", &geo(GeoMode::GeoLink)), 41)],
+    );
+    let mut created_again = topic(1, "other", &geo(GeoMode::GeoLink));
+    created_again.created_at = 500;
+    peer.replaced.insert((1, 1), (created_again, 77));
+    peer.partition_ops.insert((1, 1), 30);
+    peer.lagging_at = Some(29);
+    let mut incarnations = Incarnations::default();
+
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+
+    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+    assert!(incarnations.0.is_empty());
+    assert_eq!(*peer.stream_minimums.borrow(), vec![0, 30]);
+}
+
+#[test]
+fn given_several_topics_that_grew_from_empty_when_listed_should_confirm_them_with_one_read() {
+    let linked = geo(GeoMode::GeoLink);
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![
+            (topic(1, "a", &linked), 41),
+            (topic(2, "b", &linked), 42),
+            (topic(3, "c", &linked), 43),
+        ],
+    );
+    for (topic_id, op) in [(1, 20), (2, 31), (3, 25)] {
+        peer.partition_created_at.insert((1, topic_id), 900);
+        peer.partition_ops.insert((1, topic_id), op);
+    }
+    let mut recreated = topic(3, "c", &linked);
+    recreated.created_at = 800;
+    peer.replaced.insert((1, 3), (recreated, 99));
+
+    let listing = run(&peer, &[], &mut Incarnations::default()).unwrap();
+
+    let listed: Vec<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
+    assert_eq!(listed, vec![key(1, 1, 41), key(1, 2, 42)]);
+    assert_eq!(*peer.stream_minimums.borrow(), vec![0, 31]);
 }
 
 #[test]

@@ -96,6 +96,21 @@ pub enum LinkListError {
 #[derive(Debug, Clone, Default)]
 pub struct Incarnations(BTreeMap<(u32, u32), (u64, u64)>);
 
+impl Incarnations {
+    fn keep<'a>(
+        &mut self,
+        stream_id: u32,
+        topic: &'a TopicResponse,
+        revision: u64,
+        read: &mut StreamIncarnations<'a>,
+    ) {
+        let _: Option<(u64, u64)> = self
+            .0
+            .insert((stream_id, topic.id), (topic.created_at, revision));
+        read.found.push((topic, revision));
+    }
+}
+
 /// The reads a listing makes of the peer.
 pub trait PeerCatalog {
     fn streams(
@@ -103,10 +118,12 @@ pub trait PeerCatalog {
         cursor: Option<WirePageCursor>,
     ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>>;
 
-    /// `None` when the peer has no such stream.
+    /// The stream and its topics from metadata no older than
+    /// `minimum_metadata_op`. `None` when the peer has no such stream.
     fn stream(
         &self,
         stream_id: u32,
+        minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>>;
 
     /// The first partition of a topic. `None` when the peer has no such
@@ -136,14 +153,19 @@ impl PeerCatalog for PeerLink {
     fn stream(
         &self,
         stream_id: u32,
+        minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
         let request = GetStreamRequest {
             stream_id: WireIdentifier::numeric(stream_id),
         };
         Box::pin(async move {
-            self.call::<_, Maybe<GetStreamResponse>>(GET_STREAM_CODE, &request)
-                .await
-                .map(|found| found.0)
+            self.call_at::<_, Maybe<GetStreamResponse>>(
+                GET_STREAM_CODE,
+                &request,
+                minimum_metadata_op,
+            )
+            .await
+            .map(|found| found.0)
         })
     }
 
@@ -250,24 +272,16 @@ pub async fn list(
             if stream.topics_count == 0 || is_shadow_stream_name(stream.name.as_str()) {
                 continue;
             }
-            let Some(details) = catalog.stream(stream.id).await? else {
+            let Some(details) = catalog.stream(stream.id, 0).await? else {
                 continue;
             };
-            for topic in &details.topics {
-                if geo_link_options(topic).is_none() {
-                    continue;
-                }
-                let revision = match incarnation(catalog, incarnations, stream.id, topic).await {
-                    Ok(Some(revision)) => revision,
-                    Ok(None) => continue,
-                    // A refusal of this topic alone leaves the other topics
-                    // listed.
-                    Err(LinkError::Rejected(_)) => {
-                        let _: bool = unreadable.insert((stream.id, topic.id));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+            let read = read_incarnations(catalog, incarnations, &details).await?;
+            unreadable.extend(
+                read.unreadable
+                    .iter()
+                    .map(|topic_id| (stream.id, *topic_id)),
+            );
+            for (topic, revision) in read.found {
                 let _: bool = seen_topics.insert((stream.id, topic.id));
                 if let Some(object) =
                     topic_object(origin, cluster_uid, &details.stream, topic, revision, now)
@@ -311,49 +325,88 @@ pub async fn list(
     Ok(listing)
 }
 
-/// The incarnation of `topic`, from `incarnations` while its creation time
-/// stays the same, else from its first partition. `None` for a topic that
-/// went meanwhile or that has no partition yet.
+/// The `geo_link` topics of one stream, as far as the peer told their
+/// incarnations. A topic that went meanwhile or that has no partition yet is
+/// in neither list.
+#[derive(Default)]
+struct StreamIncarnations<'a> {
+    found: Vec<(&'a TopicResponse, u64)>,
+    /// The ids of the topics whose reads the peer refused.
+    unreadable: Vec<u32>,
+}
+
+/// The incarnation of each `geo_link` topic of `stream`, from `incarnations`
+/// while its creation time stays the same, else from its first partition. A
+/// refused read of one topic leaves the others readable.
 ///
 /// The peer reuses the ids of a deleted topic, so the partition can belong
 /// to another topic than the one `GetStream` listed. A create stamps the
 /// topic and its partitions alike, so equal times prove that it does not. A
 /// later partition is that of a topic created again, or of one created empty
 /// that grew since, and only reading the stream once more tells them apart.
-async fn incarnation(
+/// One such read settles all of them.
+async fn read_incarnations<'a>(
     catalog: &impl PeerCatalog,
     incarnations: &mut Incarnations,
-    stream_id: u32,
-    topic: &TopicResponse,
-) -> Result<Option<u64>, LinkError> {
-    if let Some((created_at, revision)) = incarnations.0.get(&(stream_id, topic.id))
-        && *created_at == topic.created_at
-    {
-        return Ok(Some(*revision));
+    stream: &'a GetStreamResponse,
+) -> Result<StreamIncarnations<'a>, LinkError> {
+    let stream_id = stream.stream.id;
+    let mut read = StreamIncarnations::default();
+    let mut unconfirmed = Vec::new();
+    let mut minimum_metadata_op = 0;
+    for topic in &stream.topics {
+        if geo_link_options(topic).is_none() {
+            continue;
+        }
+        if let Some((created_at, revision)) = incarnations.0.get(&(stream_id, topic.id))
+            && *created_at == topic.created_at
+        {
+            read.found.push((topic, *revision));
+            continue;
+        }
+        let first = match catalog.first_partition(stream_id, topic.id).await {
+            Ok(Some(first)) => first,
+            Ok(None) => continue,
+            Err(LinkError::Rejected(_)) => {
+                read.unreadable.push(topic.id);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let revision = first.context.incarnation;
+        match first.created_at.cmp(&topic.created_at) {
+            Ordering::Less => {}
+            Ordering::Equal => incarnations.keep(stream_id, topic, revision, &mut read),
+            Ordering::Greater => {
+                minimum_metadata_op = minimum_metadata_op.max(first.context.metadata_op);
+                unconfirmed.push((topic, revision));
+            }
+        }
     }
-    let Some(first) = catalog.first_partition(stream_id, topic.id).await? else {
-        return Ok(None);
-    };
-    let belongs = match first.created_at.cmp(&topic.created_at) {
-        Ordering::Less => false,
-        Ordering::Equal => true,
-        // The link never reads older metadata than it already saw, so a topic
-        // that is still there was there when its partition was read.
-        Ordering::Greater => catalog.stream(stream_id).await?.is_some_and(|stream| {
-            stream
-                .topics
-                .iter()
-                .any(|found| found.id == topic.id && found.created_at == topic.created_at)
-        }),
-    };
-    if !belongs {
-        return Ok(None);
+    if unconfirmed.is_empty() {
+        return Ok(read);
     }
-    let revision = first.context.incarnation;
-    let _: Option<(u64, u64)> = incarnations
-        .0
-        .insert((stream_id, topic.id), (topic.created_at, revision));
-    Ok(Some(revision))
+    // From metadata at least as new as each partition, a topic that is still
+    // there was there when its partition was read.
+    let current: BTreeMap<u32, u64> = match catalog.stream(stream_id, minimum_metadata_op).await {
+        Ok(found) => found
+            .into_iter()
+            .flat_map(|found| found.topics)
+            .map(|topic| (topic.id, topic.created_at))
+            .collect(),
+        Err(LinkError::Rejected(_)) => {
+            read.unreadable
+                .extend(unconfirmed.iter().map(|(topic, _)| topic.id));
+            return Ok(read);
+        }
+        Err(error) => return Err(error),
+    };
+    for (topic, revision) in unconfirmed {
+        if current.get(&topic.id) == Some(&topic.created_at) {
+            incarnations.keep(stream_id, topic, revision, &mut read);
+        }
+    }
+    Ok(read)
 }
 
 /// The options of `topic` when it is a `geo_link` topic.

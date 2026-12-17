@@ -325,7 +325,28 @@ impl PeerLink {
         code: u32,
         request: &R,
     ) -> Result<S, LinkError> {
-        let payload = self.cluster_exchange(code, request).await?;
+        let payload = self.cluster_exchange(code, request, 0).await?;
+        Ok(S::decode_from(payload.bytes())?)
+    }
+
+    /// [`Self::call`] for a read that no node may answer from metadata older
+    /// than `minimum_metadata_op`.
+    ///
+    /// Replies to reads do not raise what the link asks of later reads, so a
+    /// read that must not fall behind an earlier one names the op that the
+    /// earlier reply carried. Every attempt carries it, to whichever node.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn call_at<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        request: &R,
+        minimum_metadata_op: u64,
+    ) -> Result<S, LinkError> {
+        let payload = self
+            .cluster_exchange(code, request, minimum_metadata_op)
+            .await?;
         Ok(S::decode_from(payload.bytes())?)
     }
 
@@ -334,7 +355,7 @@ impl PeerLink {
     /// # Errors
     /// As [`Self::call`].
     pub async fn send<R: WireEncode>(&self, code: u32, request: &R) -> Result<(), LinkError> {
-        self.cluster_exchange(code, request).await.map(drop)
+        self.cluster_exchange(code, request, 0).await.map(drop)
     }
 
     /// Sends the request of command `code` to the primary of a partition and
@@ -629,6 +650,7 @@ impl PeerLink {
         &self,
         code: u32,
         request: &R,
+        minimum_metadata_op: u64,
     ) -> Result<Payload, LinkError> {
         let replicated = operation_for_code(code) != Operation::NonReplicated;
         let _lane = if replicated {
@@ -646,7 +668,11 @@ impl PeerLink {
             let context = if replicated {
                 PartitionContext::default()
             } else {
-                self.read_context()
+                let seen = self.read_context();
+                PartitionContext {
+                    metadata_op: seen.metadata_op.max(minimum_metadata_op),
+                    ..seen
+                }
             };
             let error = match self
                 .node_request(&node, code, context, (request, write.as_ref()), deadline)
