@@ -6528,6 +6528,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twox-hash",
+ "upgrade",
  "uuid",
  "wiremock",
  "zbus-secret-service-keyring-store",

@@ -142,7 +142,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let progress = &mut announcements.replicas[usize::from(entry.replica)];
         progress.record_service_reply(
             sent_tick,
-            !entry.acks_fenced() && !entry.storage_recovering() && !entry.leaving(),
+            !entry.acks_fenced() && !entry.storage_recovering() && !entry.copy_unavailable(),
         );
         drop(announcements);
         let mut evidence = self.quorum_evidence.borrow_mut();

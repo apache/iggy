@@ -1139,7 +1139,7 @@ pub(super) fn assert_storage_preflight(
     build: &ServerBuild,
     node: &integration::harness::ServerHandle,
     slot: usize,
-) {
+) -> String {
     let refused = build.storage_preflight(node, slot, &extra_static_voter());
     let diagnostic = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -1154,10 +1154,9 @@ pub(super) fn assert_storage_preflight(
         "replica {slot}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains(&format!("Replica {slot}, storage marker"))
-    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
 }
 
 #[cfg(target_os = "linux")]

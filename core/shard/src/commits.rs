@@ -109,7 +109,7 @@ where
                     &self.reply_outbox,
                     consensus,
                     &header,
-                    node.refuses_handoffs(),
+                    node.metadata_reply_flags(),
                 );
             }
             match outcome {
@@ -184,7 +184,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                node.refuses_handoff_of(partition),
+                node.partition_reply_flags(partition),
             );
         }
         match outcome {

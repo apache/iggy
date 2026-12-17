@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::ids::{ClusterLifetime, DiskIncarnation, MetadataPosition, NodeSlot};
+use crate::release::ActivationLevel;
 use async_trait::async_trait;
 use iggy::prelude::{
     CancelClusterOperation, Client, ClusterClient, ClusterCommittedRole, ClusterIdentity,
@@ -203,9 +204,23 @@ pub struct NodeEvidence {
     pub untrusted_log: i64,
 }
 
+/// The release state and replica authentication observed on the metadata primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseState {
+    /// Level published by committed metadata.
+    pub activation_level: ActivationLevel,
+    /// Target of an unfinished activation.
+    pub pending_activation: Option<ActivationLevel>,
+    /// Whether the node authenticates its replica connections.
+    pub replica_auth: bool,
+}
+
 /// The specific problem behind a failed cluster call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ControlFailure {
+    /// The metadata primary did not supply its release evidence.
+    #[error("{0} supplied no valid activation or replica authentication evidence")]
+    ReleaseState(NodeSlot),
     /// No endpoint was configured.
     #[error("no endpoint")]
     NoEndpoint,
@@ -239,6 +254,9 @@ pub enum ControlFailure {
     /// An endpoint belongs to another metadata log lifetime.
     #[error("cluster UID {1:032x} differs from the planned {0:032x}")]
     WrongCluster(u128, u128),
+    /// The endpoint disagrees with a previously observed cluster identity.
+    #[error("{0} reports cluster UID {2:032x}, expected {1:032x}")]
+    EndpointCluster(NodeSlot, u128, u128),
     /// Login returned no token.
     #[error("the login returned no token")]
     MissingToken,
@@ -294,6 +312,8 @@ pub enum ControlError {
 /// The server operations the rolling controller needs.
 #[async_trait]
 pub trait ClusterControl: Send + Sync {
+    /// Read release evidence at this membership revision on its primary.
+    async fn release_state(&self, members: &MembersView) -> Result<ReleaseState, ControlError>;
     /// The metadata log lifetime of the cluster.
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError>;
     /// The members, read from the current metadata primary.
@@ -456,15 +476,19 @@ impl SdkClusterControl {
         )
     }
 
-    fn verify_identity(&self, identity: &ClusterIdentity) -> Result<(), ControlError> {
+    fn verify_identity(
+        &self,
+        slot: NodeSlot,
+        identity: &ClusterIdentity,
+    ) -> Result<(), ControlError> {
         let found = identity
             .cluster_uid
             .map(u128::from)
             .ok_or(ControlError::Refused(ControlFailure::MissingUid))?;
         let expected = self.lifetime.get_or_init(|| ClusterLifetime(found));
         if expected.0 != found {
-            return Err(ControlError::Refused(ControlFailure::WrongCluster(
-                expected.0, found,
+            return Err(ControlError::Evidence(ControlFailure::EndpointCluster(
+                slot, expected.0, found,
             )));
         }
         Ok(())
@@ -481,7 +505,7 @@ impl SdkClusterControl {
             .json::<ClusterIdentity>()
             .await
             .map_err(ControlError::from)?;
-        self.verify_identity(&identity)?;
+        self.verify_identity(slot, &identity)?;
         self.get(slot, base, LOCAL_READ_PATH).await
     }
 
@@ -506,7 +530,10 @@ impl SdkClusterControl {
         let _: IdentityInfo = self
             .bounded(client.login_user(&self.credentials.username, &self.credentials.password))
             .await?;
-        self.verify_identity(&self.bounded(client.get_cluster_identity()).await?)?;
+        self.verify_identity(
+            endpoint.slot,
+            &self.bounded(client.get_cluster_identity()).await?,
+        )?;
         let session = Arc::new(client);
         let _: Option<Arc<TcpClient>> = self
             .sessions
@@ -774,12 +801,52 @@ impl SdkClusterControl {
 
 #[async_trait]
 impl ClusterControl for SdkClusterControl {
+    async fn release_state(&self, members: &MembersView) -> Result<ReleaseState, ControlError> {
+        let slot = members.observer;
+        let (base, _) = self.http_endpoint(slot)?;
+        let response = self.local_members(slot, base).await?;
+        let missing = || ControlError::Evidence(ControlFailure::ReleaseState(slot));
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(missing)
+        };
+        let activation_level = header("iggy-activation-level")?
+            .parse()
+            .map_err(|_| missing())?;
+        let pending: u32 = header("iggy-pending-activation")?
+            .parse()
+            .map_err(|_| missing())?;
+        let replica_auth = header("iggy-replica-auth")?
+            .parse()
+            .map_err(|_| missing())?;
+        let local = response
+            .json::<ClusterMembers>()
+            .await
+            .map_err(ControlError::from)?;
+        if local.observation.observer.get() != slot.0
+            || local.observation.observer_role != ClusterObserverRole::Primary
+            || local.observation.metadata_view != members.metadata_view
+            || local.revision != members.revision.0
+            || local.active_operation.map(OperationId) != members.active_operation
+        {
+            return Err(ControlError::Uncertain(ControlFailure::MembershipChanged));
+        }
+        Ok(ReleaseState {
+            activation_level: ActivationLevel(activation_level),
+            pending_activation: (pending != 0).then_some(ActivationLevel(pending)),
+            replica_auth,
+        })
+    }
+
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
         let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             match self.session(endpoint).await {
                 Ok(_) => {}
-                Err(error @ ControlError::Refused(ControlFailure::WrongCluster(..))) => {
+                Err(error @ ControlError::Evidence(ControlFailure::EndpointCluster(..))) => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -1146,11 +1213,15 @@ mod tests {
             geo_origin: None,
             cluster_uid: Some(uid.into()),
         };
-        control.verify_identity(&identity(10)).unwrap();
+        control.verify_identity(NodeSlot(0), &identity(10)).unwrap();
         assert_eq!(
-            control.verify_identity(&identity(20)),
-            Err(ControlError::Refused(ControlFailure::WrongCluster(10, 20)))
+            control.verify_identity(NodeSlot(1), &identity(20)),
+            Err(ControlError::Evidence(ControlFailure::EndpointCluster(
+                NodeSlot(1),
+                10,
+                20
+            )))
         );
-        control.verify_identity(&identity(10)).unwrap();
+        control.verify_identity(NodeSlot(0), &identity(10)).unwrap();
     }
 }

@@ -1084,12 +1084,18 @@ fn partitions_awaiting_load(ctx: &ReconcilerCtx) -> Option<usize> {
 }
 
 fn update_refusal(ctx: &ReconcilerCtx, namespace: IggyNamespace) {
-    if ctx.shard.plane.partitions().is_tombstoned(&namespace)
-        && committed_target(ctx, namespace).is_some()
-    {
+    let partitions = ctx.shard.plane.partitions();
+    let assigned = ctx.partition_shards.shard_for(&namespace) == ctx.shard.id
+        && committed_target(ctx, namespace).is_some();
+    if assigned && partitions.is_tombstoned(&namespace) {
         let _: bool = ctx.refused_targets.borrow_mut().insert(namespace);
     } else {
         let _: bool = ctx.refused_targets.borrow_mut().remove(&namespace);
+        if assigned {
+            partitions.await_load(namespace);
+        } else {
+            partitions.stop_awaiting_load(&namespace);
+        }
     }
 }
 

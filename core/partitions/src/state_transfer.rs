@@ -102,15 +102,18 @@ mod spills;
 
 /// Current state-transfer offsets format, including the prepare-chain anchor.
 pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
+/// Partition checkpoint version written before activation.
+///
 /// Version 6 dropped the purge generation that followed the version byte.
 /// Version 7 carries the installed consumer-group owners and history fence.
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
-pub(crate) const CONSUMER_OFFSETS_VERSION: u8 = 9;
-const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
-/// The oldest version that [`ConsumerOffsetsWire::decode`] reads. Version 8
+pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Version written once the release level has been activated.
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+/// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
-const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
+pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
 pub(crate) const SEGMENT_SWEEP_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 const RETRY_CHECKPOINT_MAGIC: [u8; 4] = *b"IRP2";

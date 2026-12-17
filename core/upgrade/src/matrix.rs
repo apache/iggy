@@ -19,9 +19,8 @@ use crate::release::{
     ActivationLevel, LinkRefusal, LinkVerdict, ProtocolRange, ReleaseIdentity, ReleaseKey,
 };
 use iggy_binary_protocol::ROUTES_BY_EPOCH;
-use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// The longest chain of steps a route search follows.
@@ -51,8 +50,6 @@ pub enum StepMode {
     Rolling,
     /// Stop every voter and learner, then restart all of them on the same disks.
     CoordinatedRestart,
-    /// Stop every node and rewrite the disks into a new generation with a qualified converter.
-    OfflineConversion,
     /// Copy the application state into an independent cluster and hand authority over once.
     OnlineTransfer,
 }
@@ -147,24 +144,24 @@ pub enum ClientProtocol {
 
 impl ClientProtocol {
     fn refused_by(self, target: &ReleaseIdentity) -> Option<u32> {
-        let accepts = |version| {
+        let refused_login = |version| {
             let login = if target.key.wire.0 >= FIRST_EPOCH_ROUTING_REVISION {
                 version & !ROUTES_BY_EPOCH
             } else {
                 version
             };
-            target.protocol.accepts(login)
+            (!target.protocol.accepts(login)).then_some(login)
         };
         match self {
-            Self::Fixed(version) => (!accepts(version)).then_some(version),
+            Self::Fixed(version) => refused_login(version),
             Self::Negotiated {
                 registration,
                 minimum,
                 maximum,
             } => {
                 let supported = ProtocolRange { minimum, maximum };
-                if !accepts(registration) {
-                    return Some(registration);
+                if let Some(login) = refused_login(registration) {
+                    return Some(login);
                 }
                 supported
                     .intersection(target.protocol)
@@ -267,7 +264,9 @@ pub enum RouteRefusal {
     },
     /// The storage markers differ, and no conversion qualifies the pair.
     StorageMarkerChanged,
-    /// The client table or state manifest differs.
+    /// A reverse restart needs independent replay evidence.
+    WireDowngrade,
+    /// The client table, state manifest or partition checkpoint is incompatible.
     PersistedFormatChanged,
     /// The step needs replica authentication, which the deployment has off.
     ReplicaAuthRequired,
@@ -302,21 +301,19 @@ pub struct RouteSearch {
 pub struct SupportMatrix {
     steps: Vec<MigrationStep>,
     identities: Vec<ReleaseIdentity>,
-    listed: BTreeMap<Version, Vec<Version>>,
 }
 
 #[derive(Deserialize)]
 struct MatrixFields {
     steps: Vec<MigrationStep>,
     identities: Vec<ReleaseIdentity>,
-    listed: BTreeMap<Version, Vec<Version>>,
 }
 
 impl TryFrom<MatrixFields> for SupportMatrix {
     type Error = MatrixError;
 
     fn try_from(fields: MatrixFields) -> Result<Self, Self::Error> {
-        Self::new(fields.steps, fields.identities, fields.listed)
+        Self::new(fields.steps, fields.identities)
     }
 }
 
@@ -352,7 +349,6 @@ impl SupportMatrix {
     pub fn new(
         mut steps: Vec<MigrationStep>,
         identities: impl IntoIterator<Item = ReleaseIdentity>,
-        listed: BTreeMap<Version, Vec<Version>>,
     ) -> Result<Self, MatrixError> {
         for step in &steps {
             if let Qualification::Qualified { evidence } = &step.qualification
@@ -386,11 +382,7 @@ impl SupportMatrix {
         {
             return Err(MatrixError::Identity(pair[0].key.clone()));
         }
-        Ok(Self {
-            steps,
-            identities,
-            listed,
-        })
+        Ok(Self { steps, identities })
     }
 
     /// The steps of the matrix in canonical order.
@@ -421,6 +413,13 @@ impl SupportMatrix {
             feasible: Vec::new(),
             refused: Vec::new(),
         };
+        if self.identity(source).is_none() {
+            search.refused.push(RefusedRoute {
+                steps: Vec::new(),
+                reason: RouteRefusal::UnknownIdentity(source.clone()),
+            });
+            return search;
+        }
         let mut path = Vec::new();
         let mut visited = BTreeSet::from([source.clone()]);
         let refusals: Vec<_> = self
@@ -518,13 +517,7 @@ impl SupportMatrix {
         let Some(to) = self.identity(&step.to) else {
             return Some(RouteRefusal::UnknownIdentity(step.to.clone()));
         };
-        if let Some(reason) = mode_refusal(
-            step.mode,
-            from,
-            to,
-            deployment.activation_level,
-            |release| self.listed.get(release).cloned().unwrap_or_default(),
-        ) {
+        if let Some(reason) = mode_refusal(step.mode, from, to, deployment.activation_level) {
             return Some(reason);
         }
         if step.conditions.requires_replica_auth && !deployment.replica_auth {
@@ -556,7 +549,6 @@ fn mode_refusal(
     from: &ReleaseIdentity,
     to: &ReleaseIdentity,
     level: ActivationLevel,
-    listed: impl Fn(&Version) -> Vec<Version>,
 ) -> Option<RouteRefusal> {
     let source_format = if level.0 > 1 {
         from.snapshots.newest()
@@ -564,18 +556,23 @@ fn mode_refusal(
         from.snapshots.written
     };
     match mode {
-        StepMode::Rolling => match from.link(to, listed) {
+        StepMode::Rolling => match from.link(to) {
             LinkVerdict::SameIdentity | LinkVerdict::Listed => None,
             LinkVerdict::Incompatible(refusal) => {
                 Some(RouteRefusal::MixedServiceRefused { refusal })
             }
         },
+        StepMode::CoordinatedRestart if to.key.wire < from.key.wire => {
+            Some(RouteRefusal::WireDowngrade)
+        }
         StepMode::CoordinatedRestart if from.storage_marker != to.storage_marker => {
             Some(RouteRefusal::StorageMarkerChanged)
         }
         StepMode::CoordinatedRestart
             if from.client_table_magic != to.client_table_magic
-                || from.state_manifest_magic != to.state_manifest_magic =>
+                || from.state_manifest_magic != to.state_manifest_magic
+                || !to.checkpoints.reads(from.checkpoints.written)
+                || (level.0 > 1 && !to.checkpoints.reads(from.checkpoints.activated)) =>
         {
             Some(RouteRefusal::PersistedFormatChanged)
         }
@@ -589,7 +586,7 @@ fn mode_refusal(
                 format: source_format,
             })
         }
-        StepMode::CoordinatedRestart | StepMode::OfflineConversion => None,
+        StepMode::CoordinatedRestart => None,
         StepMode::OnlineTransfer => {
             (!from.exporter || !to.importer).then_some(RouteRefusal::TransferUnsupported)
         }
@@ -617,9 +614,12 @@ impl fmt::Display for RouteRefusal {
                 )
             }
             Self::StorageMarkerChanged => formatter.write_str("the storage marker differs"),
-            Self::PersistedFormatChanged => {
-                formatter.write_str("the client table or state manifest differs")
+            Self::WireDowngrade => {
+                formatter.write_str("a reverse restart to an older wire revision is unqualified")
             }
+            Self::PersistedFormatChanged => formatter.write_str(
+                "the client table, state manifest or partition checkpoint is incompatible",
+            ),
             Self::ReplicaAuthRequired => write!(formatter, "the step needs replica authentication"),
             Self::ActivationLevelTooHigh { level, max } => write!(
                 formatter,

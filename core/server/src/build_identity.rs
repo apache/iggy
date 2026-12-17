@@ -25,8 +25,13 @@ use metadata::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
     SNAPSHOT_FORMAT_VERSION,
 };
+use partitions::state_transfer::{
+    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN,
+};
 use serde::Serialize;
 use std::fmt;
+
+use crate::release_compatibility::RELEASE_COMPATIBILITY;
 
 /// The formats and revisions this build reads and writes, printed by `--build-identity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -49,6 +54,14 @@ pub struct BuildIdentity {
     pub snapshot_written: u32,
     /// Metadata snapshot format written after activation.
     pub snapshot_activated: u32,
+    /// Oldest partition checkpoint version this build reads.
+    pub checkpoint_min_readable: u8,
+    /// Partition checkpoint version written before activation.
+    pub checkpoint_written: u8,
+    /// Partition checkpoint version written after activation.
+    pub checkpoint_activated: u8,
+    /// Releases the compiled compatibility row allows this build to join.
+    pub compatible_releases: &'static [&'static str],
     /// Highest release level this build can activate.
     pub activation_level: u32,
     /// Magic of the persisted client table.
@@ -73,6 +86,10 @@ impl BuildIdentity {
             snapshot_min_readable: MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
             snapshot_written: SNAPSHOT_FORMAT_VERSION,
             snapshot_activated: ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+            checkpoint_min_readable: CONSUMER_OFFSETS_VERSION_MIN,
+            checkpoint_written: CONSUMER_OFFSETS_VERSION,
+            checkpoint_activated: CONSUMER_OFFSETS_ACTIVATED_VERSION,
+            compatible_releases: RELEASE_COMPATIBILITY.compatible_with(crate::VERSION),
             activation_level: TARGET_RELEASE_LEVEL,
             client_table_magic: String::from_utf8_lossy(&CLIENT_TABLE_MAGIC).into_owned(),
             state_manifest_magic: String::from_utf8_lossy(&STATE_MANIFEST_MAGIC).into_owned(),
@@ -100,6 +117,35 @@ mod tests {
         assert_eq!(identity.storage_marker, "IGGY-METADATA-SEGMENTS-1");
         assert_eq!(identity.client_table_magic, "ICT6");
         assert_eq!(identity.state_manifest_magic, "ISM1");
-        assert!(identity.to_string().contains("\"replica_wire_revision\""));
+        assert_eq!(identity.format, 1);
+        let report = serde_json::to_value(identity).expect("build identity");
+        let mut keys: Vec<_> = report
+            .as_object()
+            .expect("JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "activation_level",
+                "checkpoint_activated",
+                "checkpoint_min_readable",
+                "checkpoint_written",
+                "client_table_magic",
+                "compatible_releases",
+                "format",
+                "protocol_maximum",
+                "protocol_minimum",
+                "replica_wire_revision",
+                "server",
+                "snapshot_activated",
+                "snapshot_min_readable",
+                "snapshot_written",
+                "state_manifest_magic",
+                "storage_marker",
+            ]
+        );
     }
 }

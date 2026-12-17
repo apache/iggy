@@ -81,6 +81,15 @@ pub enum RecoveryError {
         /// The first op whose entry does not connect.
         op: u64,
     },
+    /// A solo replica has no peer that can supply the missing commits.
+    SoloCommitGap {
+        /// The inspected metadata WAL.
+        path: PathBuf,
+        /// Highest commit recorded in the superblock.
+        commit_max: u64,
+        /// Highest commit proven by the snapshot and WAL.
+        watermark: u64,
+    },
     /// Opening or reading the durable superblock failed. `dir` is the metadata
     /// directory holding [`journal::superblock::SLOT_FILE_NAMES`]: `compio` attaches no
     /// path to its I/O errors, so without this the operator's chain ends in a bare
@@ -364,6 +373,15 @@ impl fmt::Display for RecoveryError {
                 "solo metadata journal {} does not connect at op {op}, refusing boot without changing the WAL",
                 path.display()
             ),
+            Self::SoloCommitGap {
+                path,
+                commit_max,
+                watermark,
+            } => write!(
+                f,
+                "solo metadata superblock commit_max {commit_max} exceeds the WAL watermark {watermark} in {}",
+                path.display()
+            ),
             Self::Superblock { dir, source } => write!(
                 f,
                 "recovery superblock error in {} ({} / {}): {source}",
@@ -403,24 +421,9 @@ impl fmt::Display for RecoveryError {
                  refusing boot",
                 dir.display()
             ),
-            Self::SuperblockUnreadable {
-                dir,
-                version: Some(version),
-            } => write!(
-                f,
-                "superblock in {} present but its format version {version} is unrecognized by \
-                 this build (a downgrade, or a corrupt version field): refusing boot",
-                dir.display()
-            ),
-            Self::SuperblockUnreadable { dir, version: None } => write!(
-                f,
-                "superblock present but a copy holds bytes that do not verify (bit-rot or a \
-                 checksum failure), so its latest generation cannot be established: refusing \
-                 boot; inspect {} and {} in {}",
-                SLOT_FILE_NAMES[0],
-                SLOT_FILE_NAMES[1],
-                dir.display()
-            ),
+            Self::SuperblockUnreadable { dir, version } => {
+                format_unreadable_superblock(f, dir, *version)
+            }
             Self::SuperblockIdentityMismatch {
                 dir,
                 field,
@@ -454,6 +457,30 @@ impl fmt::Display for RecoveryError {
     }
 }
 
+fn format_unreadable_superblock(
+    f: &mut fmt::Formatter<'_>,
+    dir: &Path,
+    version: Option<u16>,
+) -> fmt::Result {
+    match version {
+        Some(version) => write!(
+            f,
+            "superblock in {} present but its format version {version} is unrecognized by \
+                 this build (a downgrade, or a corrupt version field): refusing boot",
+            dir.display()
+        ),
+        None => write!(
+            f,
+            "superblock present but a copy holds bytes that do not verify (bit-rot or a \
+                 checksum failure), so its latest generation cannot be established: refusing \
+                 boot; inspect {} and {} in {}",
+            SLOT_FILE_NAMES[0],
+            SLOT_FILE_NAMES[1],
+            dir.display()
+        ),
+    }
+}
+
 impl std::error::Error for RecoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -471,6 +498,7 @@ impl std::error::Error for RecoveryError {
             | Self::SuperblockUnreadable { .. }
             | Self::SuperblockIdentityMismatch { .. }
             | Self::MetadataRepairPending { .. }
+            | Self::SoloCommitGap { .. }
             | Self::DisconnectedSoloJournal { .. } => None,
         }
     }
@@ -719,13 +747,13 @@ where
         recovered_state.as_ref(),
     )?;
     if solo
-        && recovered_state
-            .as_ref()
-            .is_some_and(|state| state.commit_max > commit_watermark)
+        && let Some(state) = &recovered_state
+        && state.commit_max > commit_watermark
     {
-        return Err(RecoveryError::DisconnectedSoloJournal {
+        return Err(RecoveryError::SoloCommitGap {
             path,
-            op: commit_watermark.saturating_add(1),
+            commit_max: state.commit_max,
+            watermark: commit_watermark,
         });
     }
     let last_journaled_op = headers

@@ -18,12 +18,12 @@
 use crate::cluster_control::{
     ClusterControl, ControlError, ControlFailure, MemberRole, MemberView, MembersView,
     MembershipRevision, MutationView, NodeEvidence, NodeHealth, OperationId, OperationView,
-    RequestKey, ServerBlocker, StopVerdict,
+    ReleaseState, RequestKey, ServerBlocker, StopVerdict,
 };
 use crate::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
 };
-use crate::release::ReleaseIdentity;
+use crate::release::{ActivationLevel, ReleaseIdentity};
 use crate::supervisor::{
     ExecutorError, ExecutorRefusal, KernelBoot, ProcessId, ProcessIdentity, ProcessState,
     SelectedExecutable, SlotExecutor, StartTicks, StopReport, boot_identity,
@@ -379,6 +379,14 @@ impl WorldState {
 
 #[async_trait]
 impl ClusterControl for FakeWorld {
+    async fn release_state(&self, _members: &MembersView) -> Result<ReleaseState, ControlError> {
+        Ok(ReleaseState {
+            activation_level: ActivationLevel(1),
+            pending_activation: None,
+            replica_auth: false,
+        })
+    }
+
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
         Ok(ClusterLifetime(7))
     }
@@ -679,6 +687,20 @@ impl SlotExecutor for FakeWorld {
             .collect())
     }
 
+    async fn verify_disk(
+        &self,
+        slot: NodeSlot,
+        disk: DiskIncarnation,
+    ) -> Result<(), ExecutorError> {
+        if self.state().nodes[&slot].disk != disk {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::WrongDisk,
+                detail: "wrong disk".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn verify_launch(
         &self,
         _slot: NodeSlot,
@@ -704,12 +726,7 @@ impl SlotExecutor for FakeWorld {
         disk: DiskIncarnation,
     ) -> Result<ProcessIdentity, ExecutorError> {
         assert_eq!(configuration, FAKE_CONFIGURATION);
-        if self.state().nodes[&slot].disk != disk {
-            return Err(ExecutorError::Refused {
-                kind: ExecutorRefusal::WrongDisk,
-                detail: "wrong disk".into(),
-            });
-        }
+        self.verify_disk(slot, disk).await?;
         let fault = self.enter(Call::Start);
         match fault {
             Some(Fault::CrashBefore) => self.crash().await,

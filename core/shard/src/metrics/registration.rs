@@ -262,7 +262,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partitions_awaiting_load",
-            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+            "assigned copies awaiting mount, including refused copies and rebuilds, or -1 until the inventory is known. Wait for \
              zero on every node, together with partitions_storage_recovering",
             self.partitions_awaiting_load.clone(),
         );

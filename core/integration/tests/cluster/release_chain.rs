@@ -28,8 +28,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use iggy::prelude::*;
-use iggy_binary_protocol::REPLICA_WIRE_REVISION;
+use iggy_binary_protocol::batch::decode_batch_slice;
+use iggy_binary_protocol::{REPLICA_WIRE_REVISION, WireUserHeaders};
+use iggy_common::wire_conversions::user_headers_from_wire;
 use iggy_common::{ClusterUid, HeaderKey, HeaderValue, UserHeaders};
+use integration::harness::disk::{self, SegmentReader};
 use integration::harness::{ServerHandle, TestHarness, TestServerConfig};
 use serial_test::parallel;
 use tokio::time::{Instant, sleep, timeout};
@@ -386,6 +389,26 @@ impl History {
             assert_stopped_cleanly(node);
             check_checkpoint_and_tail(&node.data_path(), &tail, slot);
         }
+        for partition in [self.origin, self.chain] {
+            let copies: Vec<_> = self
+                .harness
+                .all_servers()
+                .iter()
+                .enumerate()
+                .map(|(node, server)| Observation {
+                    node,
+                    records: stopped_records(&server.data_path(), partition),
+                })
+                .collect();
+            self.ledger
+                .reconcile(partition, self.boot, &copies)
+                .unwrap_or_else(|errors| {
+                    panic!(
+                        "boot {}: stopped copies of {partition:?}: {errors:?}",
+                        self.boot
+                    )
+                });
+        }
     }
 
     /// Preflight and boot the stopped disks on `target`, then check every record.
@@ -526,7 +549,13 @@ impl History {
         target.select(&mut self.harness);
         for (slot, node) in self.harness.all_servers().iter().enumerate() {
             let before = file_digests(&node.data_path());
-            assert_storage_preflight(&target.build, node, slot);
+            let report = assert_storage_preflight(&target.build, node, slot);
+            if !target.release.is_historical() {
+                assert!(
+                    report.lines().any(|line| line == "Awaiting history: 0."),
+                    "slot {slot}: {report}"
+                );
+            }
             assert_eq!(
                 file_digests(&node.data_path()),
                 before,
@@ -975,6 +1004,7 @@ async fn given_one_history_when_restarting_through_each_adjacent_revision_should
     }
     let mut history = History::form(&builds[0]).await;
     history.write_epoch(&builds[0], true).await;
+    history.verify(&builds[0]).await;
     let mut backup = None;
     for pair in builds.windows(2) {
         let (source, target) = (&pair[0], &pair[1]);
@@ -1121,6 +1151,40 @@ async fn read_partition(
             });
         }
     }
+}
+
+fn stopped_records(root: &Path, key: PartitionKey) -> Vec<ObservedRecord> {
+    let directory = root.join(format!(
+        "streams/{}/topics/{}/partitions/{}",
+        key.stream, key.topic, key.partition
+    ));
+    let reader = SegmentReader::new(root).expect("open the stopped disk");
+    let segments: BTreeSet<_> = fs::read_dir(&directory)
+        .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+        .map(|entry| entry.expect("segment entry").path())
+        .filter(|path| disk::is_segment_log(path))
+        .collect();
+    let mut records = Vec::new();
+    for path in segments {
+        let bytes = reader.read(&path).expect("read the stopped segment");
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            let batch = decode_batch_slice(rest)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            for message in &batch {
+                let headers = WireUserHeaders::from_bytes(message.user_headers.to_vec().into())
+                    .expect("decode the stored headers");
+                records.push(ObservedRecord {
+                    offset: batch.header.base_offset + u64::from(message.header.offset_delta),
+                    timestamp: batch.header.base_timestamp,
+                    payload: message.payload.to_vec(),
+                    headers: user_headers_from_wire(&headers).expect("read the stored headers"),
+                });
+            }
+            rest = &rest[batch.header.total_size()..];
+        }
+    }
+    records
 }
 
 fn check_checkpoint_and_tail(data: &Path, tail: &str, slot: usize) {
