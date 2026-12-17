@@ -33,8 +33,12 @@ use tracing::error;
 /// # What to do with it
 ///
 /// [`messages`](Self::messages) is the unconfirmed tail of the send. No further automatic retry will
-/// be attempted. Depending on [`cause`](Self::cause), the retry budget may be exhausted, the failure
-/// may be deliberately non-retriable, or encryption or partitioning may have failed before a request
+/// be attempted. A worker sends a refused write again and replays a write with an unknown outcome
+/// until the producer shuts down, so a refusal or an unknown outcome normally reaches the callback
+/// only from a write that failed after shutdown started. Two cases end an unknown outcome earlier
+/// with [`IggyError::OperationUncertain`]: the server refuses the replay for good, or the session
+/// that holds the request is lost. Depending on [`cause`](Self::cause), the retry
+/// budget may be exhausted, the failure may be deliberately non-retriable, or encryption or partitioning may have failed before a request
 /// was sent. The tail is not proof that nothing committed. A request can commit before its response
 /// is lost, and an HTTP confirmation decoding failure specifically occurs after a successful status.
 /// Resending `messages` is therefore an at-least-once operation and can create duplicates.

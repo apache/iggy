@@ -27,7 +27,9 @@
 )]
 
 use super::dial::test_support::{Accepted, ScriptedDialer};
-use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
+use super::test_support::{
+    DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, refusal_in_view, reply,
+};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
@@ -89,6 +91,8 @@ pub enum Answer {
     },
     /// A refusal with the status of this error.
     Refuse(IggyError),
+    /// A refusal with the status of this error from a replica in this view.
+    RefuseInView(IggyError, u32),
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
@@ -221,6 +225,15 @@ impl FakeCluster {
             .entry((endpoint.to_owned(), code))
             .or_default()
             .extend(answers);
+    }
+
+    /// Drops the answers that [`Self::script`] queued and no request took.
+    pub(crate) fn unscript(&self, endpoint: &str, code: u32) {
+        let _: Option<VecDeque<Answer>> = self
+            .script
+            .lock()
+            .unwrap()
+            .remove(&(endpoint.to_owned(), code));
     }
 
     /// Installs the owner of every group partition: its history, generation and installation op.
@@ -365,6 +378,9 @@ impl FakeCluster {
                         continue;
                     }
                     Answer::Refuse(error) => refusal(request.request, &error),
+                    Answer::RefuseInView(error, view) => {
+                        refusal_in_view(request.request, &error, view)
+                    }
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
@@ -567,7 +583,8 @@ impl FakeCluster {
         })
     }
 
-    fn roster(&self) -> Vec<u8> {
+    /// The body of the roster that the replicas send.
+    pub(crate) fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
             name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),

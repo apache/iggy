@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::*;
 use crate::error::ErrorClass;
 use crate::gcs::{GcsAuth, GcsConfig};
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::store::ObjectStore;
 
 /// Whether an error is the one that a case expects.
@@ -56,10 +56,6 @@ fn source(endpoint: &str) -> CopySource {
         endpoint: endpoint.to_owned(),
         bucket: "dc-a".to_owned(),
     }
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 fn rewrite_path() -> String {

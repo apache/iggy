@@ -167,6 +167,7 @@ fn config_env_listing_excludes_other_processes_variables() {
         "IGGY_CI_BUILD",
         "IGGY_HOME",
         "IGGY_PASSWORD",
+        "IGGY_REQUIRE_DIRECT_IO",
         "IGGY_TEST_CLEANUP_DISABLED",
         "IGGY_TEST_CLUSTER_NODES",
         "IGGY_TEST_LOGS_DIR",

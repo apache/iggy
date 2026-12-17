@@ -52,7 +52,8 @@ use iggy_binary_protocol::version::server_protocol;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     MAX_DEFERRED_POLL_TIMEOUT_US, QuicClientReconnectionConfig, TcpClientReconnectionConfig,
-    WebSocketClientReconnectionConfig, decode_session_binding, sign_in_request,
+    WebSocketClientReconnectionConfig, binary_operation_deadline, decode_session_binding,
+    server_endpoints, sign_in_request, with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -89,6 +90,11 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
+/// deadline, while a healthy node answers in milliseconds.
+const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A retired link closes this long after it left the table, if something
 /// still holds it. Every request that it carried is past its deadline by
@@ -173,7 +179,10 @@ pub struct ReplicaLinks {
 #[derive(Debug)]
 struct LinksShared {
     dialer: Dialer,
+    /// The first node of the configured server address.
     configured_endpoint: String,
+    /// Every node of the configured server address, in its order.
+    seed_endpoints: Vec<String>,
     policy: ReconnectPolicy,
     session: Arc<SessionOwner>,
     /// Never held across an await. The epoch of the session is read before
@@ -213,6 +222,8 @@ struct Table {
     roster: Vec<String>,
     /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
     clustered: bool,
+    /// Endpoints that left an explicit sign-in unanswered, which a sweep tries last.
+    passed: Vec<String>,
     /// The replica whose slot moved to a shared memory link. A client shares
     /// a host with at most one server of a cluster, so only the first slot
     /// that moves keeps the link. The claim stays until a disconnect, or
@@ -261,6 +272,8 @@ enum SlotStart {
 struct Bootstrap {
     endpoint: String,
     link: ReadyLink,
+    /// Whether an endpoint that no sign-in passed followed this one in its sweep.
+    followed: bool,
     /// `None` while the sweep still uses the link.
     watcher: Option<AbortHandle>,
 }
@@ -322,6 +335,13 @@ impl ReplicaLinks {
         session: Arc<SessionOwner>,
     ) -> Self {
         let (events, subscribers) = event_channel();
+        let seed_endpoints: Vec<String> = server_endpoints(&configured_endpoint)
+            .map(str::to_owned)
+            .collect();
+        let configured_endpoint = seed_endpoints
+            .first()
+            .cloned()
+            .unwrap_or(configured_endpoint);
         let table = Table {
             state: ClientState::Disconnected,
             shutdown_complete: false,
@@ -330,6 +350,7 @@ impl ReplicaLinks {
             metadata_primary: None,
             roster: Vec::new(),
             clustered: false,
+            passed: Vec::new(),
             ipc_replica: None,
             retired: Vec::new(),
             tcp_link_starts: 0,
@@ -338,6 +359,7 @@ impl ReplicaLinks {
             shared: Arc::new(LinksShared {
                 dialer,
                 configured_endpoint,
+                seed_endpoints,
                 policy,
                 session,
                 table: Mutex::new(table),
@@ -388,6 +410,56 @@ impl ReplicaLinks {
                 return result;
             }
         }
+    }
+
+    /// Runs the explicit sign-in `sign_in` until it ends. While the bootstrap
+    /// link of an unbound session has an endpoint after it, `sign_in` gets
+    /// [`ENDPOINT_SIGN_IN_TIMEOUT`] there, and a transient failure gives the
+    /// next endpoint its turn, as a sweep does for an automatic sign-in.
+    pub(crate) async fn sign_in_on_each_endpoint<T, F>(
+        &self,
+        mut sign_in: impl FnMut() -> F,
+    ) -> Result<T, IggyError>
+    where
+        F: Future<Output = Result<T, IggyError>>,
+    {
+        self.shared.table().passed.clear();
+        let result = loop {
+            if let Err(error) = self.prepare_sign_in().await {
+                break Err(error);
+            }
+            let Some(endpoint) = self.followed_bootstrap() else {
+                break sign_in().await;
+            };
+            let node_deadline = Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT;
+            match with_binary_deadline(node_deadline, sign_in()).await {
+                Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted) => {
+                    warn!("The sign-in on {endpoint} did not complete.");
+                    self.shared.pass_endpoint(&endpoint);
+                }
+                result => break result,
+            }
+        };
+        self.shared.table().passed.clear();
+        result
+    }
+
+    /// The endpoint of the bootstrap link that a sign-in of an unbound
+    /// session goes to, while an endpoint follows it.
+    fn followed_bootstrap(&self) -> Option<String> {
+        let epoch = self.shared.session.epoch();
+        if epoch.bound {
+            return None;
+        }
+        let table = self.shared.table();
+        let bootstrap = table
+            .bootstrap
+            .as_ref()
+            .filter(|bootstrap| bootstrap.followed)?;
+        table
+            .primary_link(epoch)
+            .filter(|ready| Arc::ptr_eq(&ready.link, &bootstrap.link.link))
+            .map(|_| bootstrap.endpoint.clone())
     }
 
     pub(crate) fn disconnect(&self) {
@@ -739,7 +811,7 @@ impl LinksShared {
             // The last sweep lost its caller halfway.
             self.disconnect();
         }
-        let (candidates, stopped) = {
+        let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
             let mut table = self.table();
             match table.state {
@@ -764,7 +836,7 @@ impl LinksShared {
                 ClientState::Disconnected | ClientState::Connecting => {}
             }
             table.state = ClientState::Connecting;
-            (self.candidates(&table.roster), table.clear())
+            (self.candidates(&table.roster, &table.passed), table.clear())
         };
         for link in &stopped {
             link.close();
@@ -774,8 +846,12 @@ impl LinksShared {
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
-            for endpoint in &candidates {
-                match self.try_endpoint(endpoint, automatic_sign_in).await {
+            for (index, endpoint) in candidates.iter().enumerate() {
+                let followed = index + 1 < unpassed;
+                match self
+                    .try_endpoint(endpoint, automatic_sign_in, followed)
+                    .await
+                {
                     Ok(()) => return Ok(()),
                     Err(Attempt::EndpointFailed) => {}
                     Err(Attempt::ConfigFault(error)) => config_fault = Some(error),
@@ -817,11 +893,13 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The configured endpoint, then the endpoints of the last roster, each
-    /// spelling once. Spellings need no name lookup, which can stall a sweep.
-    fn candidates(&self, roster: &[String]) -> Vec<String> {
+    /// The configured endpoints, then the endpoints of the last roster, each
+    /// spelling once, with those in `passed` moved to the end in that order,
+    /// and the number of endpoints before them. Spellings need no name
+    /// lookup, which can stall a sweep.
+    fn candidates(&self, roster: &[String], passed: &[String]) -> (Vec<String>, usize) {
         let mut candidates = vec![self.configured_endpoint.clone()];
-        for endpoint in roster {
+        for endpoint in self.seed_endpoints.iter().chain(roster) {
             if !candidates
                 .iter()
                 .any(|known| is_same_spelling(known, endpoint))
@@ -829,13 +907,28 @@ impl LinksShared {
                 candidates.push(endpoint.clone());
             }
         }
-        candidates
+        let passed_at = |endpoint: &String| {
+            passed
+                .iter()
+                .position(|known| is_same_spelling(known, endpoint))
+        };
+        let (mut candidates, mut tried): (Vec<String>, Vec<String>) = candidates
+            .into_iter()
+            .partition(|endpoint| passed_at(endpoint).is_none());
+        tried.sort_by_key(passed_at);
+        let unpassed = candidates.len();
+        candidates.append(&mut tried);
+        (candidates, unpassed)
     }
 
+    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
+    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
+    /// refusal, gives that endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
+        followed: bool,
     ) -> Result<(), Attempt> {
         sweeping(self.table().state).map_err(Attempt::Failed)?;
         info!("Connecting to {endpoint}...");
@@ -848,7 +941,7 @@ impl LinksShared {
             Err(IggyError::CannotEstablishConnection) => return Err(Attempt::EndpointFailed),
             Err(error) => return Err(Attempt::ConfigFault(error)),
         };
-        if let Err(error) = self.install_bootstrap(endpoint, &link) {
+        if let Err(error) = self.install_bootstrap(endpoint, &link, followed) {
             link.close();
             return Err(Attempt::Failed(error));
         }
@@ -858,8 +951,20 @@ impl LinksShared {
         if !self.session.epoch().bound {
             self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
         }
-        if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
-            if failure.link_lost {
+        let sign_in_deadline = followed.then(|| Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT);
+        let signed_in = within(
+            sign_in_deadline,
+            self.resume_or_sign_in(&link, automatic_sign_in),
+        )
+        .await;
+        if let Err(failure) = signed_in {
+            if failure.link_lost
+                || (followed
+                    && matches!(
+                        failure.error,
+                        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+                    ))
+            {
                 warn!(
                     "The sign-in on {endpoint} did not complete: {}",
                     failure.error
@@ -873,7 +978,7 @@ impl LinksShared {
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = self.refresh_roster(&link).await
+            && let Err(error) = within(sign_in_deadline, self.refresh_roster(&link)).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
             self.lose_bootstrap(&link);
@@ -899,7 +1004,12 @@ impl LinksShared {
         clippy::significant_drop_tightening,
         reason = "the bootstrap is installed under the lock that checked the state"
     )]
-    fn install_bootstrap(&self, endpoint: &str, link: &Arc<Link>) -> Result<(), IggyError> {
+    fn install_bootstrap(
+        &self,
+        endpoint: &str,
+        link: &Arc<Link>,
+        followed: bool,
+    ) -> Result<(), IggyError> {
         let mut table = self.table();
         sweeping(table.state)?;
         table.bootstrap = Some(Bootstrap {
@@ -908,11 +1018,30 @@ impl LinksShared {
                 link: Arc::clone(link),
                 bound_fence: None,
             },
+            followed,
             watcher: None,
         });
         table.count_tcp_start(link);
         table.state = ClientState::Connected;
         Ok(())
+    }
+
+    /// Closes the bootstrap link at `endpoint`, which left an explicit sign-in
+    /// unanswered, and makes every later sweep try that endpoint last.
+    fn pass_endpoint(&self, endpoint: &str) {
+        let link = {
+            let mut table = self.table();
+            table.passed.push(endpoint.to_owned());
+            table
+                .bootstrap
+                .as_ref()
+                .filter(|bootstrap| bootstrap.endpoint == endpoint)
+                .map(|bootstrap| Arc::clone(&bootstrap.link.link))
+        };
+        if let Some(link) = link {
+            link.close();
+            self.bootstrap_down(&link);
+        }
     }
 
     /// Drops a bootstrap link that its sign-in lost. The sweep goes on.
@@ -1105,7 +1234,7 @@ impl LinksShared {
         let info = self.session.sdk_version_info(SDK_VERSION)?;
         let declared = info.protocol_version;
         let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
             let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
@@ -1190,7 +1319,7 @@ impl LinksShared {
             link,
             BIND_SESSION_CODE,
             request.to_bytes(),
-            Instant::now() + BIND_TIMEOUT,
+            binary_operation_deadline().min(Instant::now() + BIND_TIMEOUT),
         )
         .await?;
         decode_session_binding(&identity, &reply)
@@ -1202,7 +1331,7 @@ impl LinksShared {
             link,
             GET_CLUSTER_METADATA_CODE,
             GetClusterMetadataRequest.to_bytes(),
-            Instant::now() + OPERATION_TIMEOUT,
+            binary_operation_deadline(),
         )
         .await?;
         let roster =
@@ -1213,7 +1342,9 @@ impl LinksShared {
 
     /// Rebuilds the slots from the roster that `via` carried. A removed
     /// replica or a moved endpoint retires its link, so the requests that
-    /// hold it finish first. A one-node roster uses the configured endpoint only until the client has seen a cluster. After a shrink it keeps the advertised endpoint.
+    /// hold it finish first. A one-node roster uses the endpoint that reached
+    /// the node only until the client has seen a cluster. After a shrink it
+    /// keeps the advertised endpoint.
     async fn apply_roster(
         self: &Arc<Self>,
         roster: &ClusterMetadata,
@@ -1238,20 +1369,24 @@ impl LinksShared {
             }
         }
         // A single node advertises its own view of its address, such as a
-        // bind address or a container name. Only the configured endpoint is
-        // known to reach it.
-        let clustered = {
+        // bind address or a container name. Only the endpoint that the client
+        // reached it at is known to reach it, and of several configured
+        // endpoints that can be any one.
+        let (clustered, reached) = {
             let table = self.table();
-            table.clustered
+            let clustered = table.clustered
                 || roster.nodes.len() > 1
                 || (!table.slots.is_empty()
-                    && wanted.keys().any(|id| !table.slots.contains_key(id)))
+                    && wanted.keys().any(|id| !table.slots.contains_key(id)));
+            let reached = table.reached_endpoint(&wanted);
+            drop(table);
+            (clustered, reached)
         };
         if !clustered
             && wanted.len() == 1
             && let Some(endpoint) = wanted.values_mut().next()
         {
-            endpoint.clone_from(&self.configured_endpoint);
+            *endpoint = reached.unwrap_or_else(|| self.configured_endpoint.clone());
         }
         let primary = roster
             .nodes
@@ -1894,6 +2029,19 @@ impl Table {
         }
     }
 
+    /// The endpoint that reached the node of the one-node roster `wanted`:
+    /// that of the bootstrap link, else the one its slot already has.
+    fn reached_endpoint(&self, wanted: &BTreeMap<u8, String>) -> Option<String> {
+        self.bootstrap
+            .as_ref()
+            .map(|bootstrap| &bootstrap.endpoint)
+            .or_else(|| {
+                let id = wanted.keys().next()?;
+                self.slots.get(id).map(|slot| &slot.endpoint)
+            })
+            .cloned()
+    }
+
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
         self.bootstrap
             .as_ref()
@@ -1995,6 +2143,14 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
     !epoch.bound || ready.bound_fence == Some(epoch.fence)
 }
 
+/// Runs `future` with every request of it bound by `deadline`, if any.
+async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
+    match deadline {
+        Some(deadline) => with_binary_deadline(deadline, future).await,
+        None => future.await,
+    }
+}
+
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
 const fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
@@ -2031,6 +2187,9 @@ const fn rejects_credentials(error: &IggyError) -> bool {
             | IggyError::InvalidFormat
     )
 }
+
+#[cfg(test)]
+mod sweep_failover_tests;
 
 #[cfg(test)]
 #[expect(

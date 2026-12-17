@@ -25,6 +25,7 @@ use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -34,6 +35,23 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Set before replaying a checkpoint or admitting a prepare.
+    pub fn set_disk_io(&mut self, mode: DiskIo) {
+        self.log.journal().inner.set_disk_io(mode);
+    }
+
+    /// The local mode for the segment bodies and partition WAL.
+    #[must_use]
+    pub const fn disk_io(&self) -> DiskIo {
+        self.log.journal().inner.disk_io()
+    }
+
+    /// Direct partitions must never open a buffered segment writer, even
+    /// before the WAL attaches during recovery.
+    pub(crate) fn uses_segment_bodies(&self) -> bool {
+        self.persistence.is_some() || self.disk_io() == DiskIo::Direct
+    }
+
     /// In-flight journal repair:
     /// set when the recovery handshake finds this replica behind the group's
     /// commit frontier, cleared when `RepairDone` completes the walk.
@@ -54,7 +72,66 @@ where
 
     /// Open a repair session, or close the open one with `None`.
     pub fn set_repair(&mut self, session: Option<RepairSession>) {
+        self.repair_unanswered_ticks = session.is_some().then_some(0);
         self.repair = session.map(Box::new);
+        self.repair_silent_retries = 0;
+        self.repair_peer_served = false;
+    }
+
+    /// Count one tick that the oldest unanswered request of the open repair
+    /// session waited.
+    pub const fn age_repair_request(&mut self) {
+        if let Some(ticks) = &mut self.repair_unanswered_ticks {
+            *ticks = ticks.saturating_add(1);
+        }
+    }
+
+    /// Note a request of the open repair session sent again. The wait still
+    /// counts from the oldest request that no frame answered.
+    pub const fn note_repair_request(&mut self) {
+        if self.repair_unanswered_ticks.is_none() {
+            self.repair_unanswered_ticks = Some(0);
+        }
+    }
+
+    /// Record how long the oldest unanswered request of the open repair
+    /// session waited for a repaired frame to arrive.
+    pub const fn note_repair_answer(&mut self) {
+        if let Some(ticks) = self.repair_unanswered_ticks.take() {
+            self.repair_answer_ticks = ticks;
+        }
+    }
+
+    /// The ticks that a stall retry waits at least: twice the wait of the
+    /// last answered request, up to [`crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX`]
+    /// doublings of `retry_ticks`. A replica starved of CPU takes the answer
+    /// out of its inbox seconds after the peer sent it, and a request sent
+    /// again meanwhile has the peer send the same window once more.
+    #[must_use]
+    pub const fn repair_answer_wait_ticks(&self, retry_ticks: u32) -> u32 {
+        let wait = self.repair_answer_ticks.saturating_mul(2);
+        let cap = retry_ticks.saturating_mul(1 << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX);
+        if wait < cap { wait } else { cap }
+    }
+
+    /// How many times the stall retry interval doubles before the next retry
+    /// of the open session: once per silent retry in a row, up to
+    /// [`crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX`].
+    #[must_use]
+    pub const fn repair_retry_backoff_shift(&self) -> u32 {
+        if self.repair_silent_retries < crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX {
+            self.repair_silent_retries
+        } else {
+            crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
+        }
+    }
+
+    /// Count a stall retry that the open session sent, once its peer served a
+    /// frame. A repaired frame clears the count.
+    pub const fn note_silent_repair_retry(&mut self) {
+        if self.repair_peer_served {
+            self.repair_silent_retries = self.repair_silent_retries.saturating_add(1);
+        }
     }
 
     /// Burn one repair stall round; `true` once the session spent the budget.

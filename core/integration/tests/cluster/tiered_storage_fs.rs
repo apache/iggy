@@ -170,7 +170,8 @@ async fn given_stored_segments_kept_on_the_primary_when_a_member_rebuilds_its_pa
             .expect("route the partition"),
     );
     // Views go round the nodes in order, so the survivors elect this member
-    // once the primary stops.
+    // once the primary dies. A primary that stops in order picks its successor
+    // and passes over a member that only just came back.
     let rebuilt = (primary + 1) % NODES;
     let (stored, active) = wait_for_stored_segments_kept_on(&harness, store.path(), primary).await;
 
@@ -204,7 +205,7 @@ async fn given_stored_segments_kept_on_the_primary_when_a_member_rebuilds_its_pa
     );
 
     drop(client);
-    harness.stop_node(primary).expect("stop the primary");
+    harness.kill_node(primary).expect("kill the primary");
     let client = wait_for_partition_primary(&harness, &stream, &topic, rebuilt).await;
     let deadline = Instant::now() + ELECTION_DEADLINE;
     while let Err(error) = read_every_message(&client, &stream, &topic).await {
@@ -285,7 +286,8 @@ async fn given_a_member_that_lost_its_chain_file_when_it_returns_should_serve_ev
             .expect("route the partition"),
     );
     // Views go round the nodes in order, so the survivors elect this member
-    // once the primary stops.
+    // once the primary dies. A primary that stops in order picks its successor
+    // and passes over a member that only just came back.
     let member = (primary + 1) % NODES;
 
     harness.stop_node(member).expect("stop the member");
@@ -319,7 +321,7 @@ async fn given_a_member_that_lost_its_chain_file_when_it_returns_should_serve_ev
     await_partition_rejoined(&harness, member).await;
 
     drop(client);
-    harness.stop_node(primary).expect("stop the primary");
+    harness.kill_node(primary).expect("kill the primary");
     let client = wait_for_partition_primary(&harness, &stream, &topic, member).await;
     let deadline = Instant::now() + ELECTION_DEADLINE;
     while let Err(error) = read_every_message(&client, &stream, &topic).await {

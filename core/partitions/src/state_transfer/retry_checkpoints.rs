@@ -27,6 +27,7 @@ use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use std::path::{Path, PathBuf};
 
 const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
@@ -269,7 +270,7 @@ fn decode_retry_checkpoint(
 }
 pub async fn write_retry_checkpoint(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
     let temporary = path.with_extension(RETRY_CHECKPOINT_TEMP_SUFFIX.trim_start_matches('.'));
-    write_staging_file(&temporary, bytes).await?;
+    write_staging_file(&temporary, bytes, DiskIo::Buffered).await?;
     compio::fs::rename(&temporary, path).await?;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -292,7 +293,7 @@ pub async fn reclaim_retry_checkpoint_files(
             "receipt checkpoint has no parent",
         )
     })?;
-    let entries = match DiskStorage.entries(directory).await {
+    let entries = match DiskStorage::default().entries(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -317,7 +318,7 @@ pub async fn reclaim_retry_checkpoint_files(
         if keep_current && path == current {
             continue;
         }
-        match DiskStorage.remove_file(&path).await {
+        match DiskStorage::default().remove_file(&path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -326,7 +327,7 @@ pub async fn reclaim_retry_checkpoint_files(
             }
         }
     }
-    DiskStorage.sync_directory(directory).await
+    DiskStorage::default().sync_directory(directory).await
 }
 
 #[cfg(test)]
