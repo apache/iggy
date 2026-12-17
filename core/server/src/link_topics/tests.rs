@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use futures::executor::block_on;
-use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
+use iggy_binary_protocol::namespace::MAX_PARTITIONS;
 use iggy_binary_protocol::{PartitionContext, WireName, WireOptions};
 use iggy_common::{IggyByteSize, IggyDuration, IggyError, TopicReadCache, TopicType};
 
@@ -36,17 +36,20 @@ struct FakePeer {
     streams: Vec<GetStreamResponse>,
     /// The incarnation of each topic by its ids.
     revisions: BTreeMap<(u32, u32), u64>,
-    /// Topics whose `GetTopic` the user may not read.
+    /// Topics that the user may not read.
     forbidden: BTreeSet<(u32, u32)>,
-    /// Topics whose `GetTopic` reply is too large to send.
-    too_large: BTreeSet<(u32, u32)>,
+    /// Topics whose partitions the peer refuses to read.
+    refused: BTreeSet<(u32, u32)>,
+    /// When the first partition of a topic was created, if not with it.
+    partition_created_at: BTreeMap<(u32, u32), u64>,
     /// Streams that `GetStreams` does not list.
     hidden: BTreeSet<u32>,
-    /// What `GetTopic` finds at the ids of a topic that `GetStream` lists:
-    /// a topic created there since, with its incarnation.
+    /// The topic created at the ids of a topic right after the first
+    /// `GetStream` listed that one, with its incarnation.
     replaced: BTreeMap<(u32, u32), (TopicResponse, u64)>,
-    topic_reads: Cell<usize>,
-    fail_topics: Cell<bool>,
+    partition_reads: Cell<usize>,
+    stream_reads: Cell<usize>,
+    fail_partitions: Cell<bool>,
     pages: RefCell<Vec<Option<WirePageCursor>>>,
 }
 
@@ -84,55 +87,55 @@ impl PeerCatalog for FakePeer {
         &self,
         stream_id: u32,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
-        let found = self
+        let read_before = self.stream_reads.replace(self.stream_reads.get() + 1) > 0;
+        let mut found = self
             .streams
             .iter()
             .find(|stream| stream.stream.id == stream_id)
             .cloned();
+        if let Some(found) = found.as_mut().filter(|_| read_before) {
+            for topic in &mut found.topics {
+                if let Some((created_again, _)) = self.replaced.get(&(stream_id, topic.id)) {
+                    *topic = created_again.clone();
+                }
+            }
+        }
         Box::pin(async move { Ok(found) })
     }
 
-    fn topic(
+    fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
-    ) -> LocalBoxFuture<'_, Result<Option<GetTopicResponse>, LinkError>> {
-        self.topic_reads.set(self.topic_reads.get() + 1);
-        let answer = if self.fail_topics.get() {
+    ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>> {
+        self.partition_reads.set(self.partition_reads.get() + 1);
+        let answer = if self.fail_partitions.get() {
             Err(LinkError::Unreachable)
         } else if self.forbidden.contains(&(stream_id, topic_id)) {
             Err(LinkError::Permission(IggyError::Unauthorized))
-        } else if self.too_large.contains(&(stream_id, topic_id)) {
-            Err(LinkError::from(IggyError::ReplyTooLarge))
+        } else if self.refused.contains(&(stream_id, topic_id)) {
+            Err(LinkError::from(IggyError::InvalidCommand))
         } else {
-            Ok(self.topic_of(stream_id, topic_id))
+            Ok(self.first_partition_of(stream_id, topic_id))
         };
         Box::pin(async move { answer })
     }
 }
 
 impl FakePeer {
-    fn topic_of(&self, stream_id: u32, topic_id: u32) -> Option<GetTopicResponse> {
-        if let Some((topic, revision)) = self.replaced.get(&(stream_id, topic_id)) {
-            return Some(GetTopicResponse {
-                topic: topic.clone(),
-                partitions: (0..topic.partitions_count)
-                    .map(|id| partition(id, *revision))
-                    .collect(),
-            });
+    fn first_partition_of(&self, stream_id: u32, topic_id: u32) -> Option<PartitionResponse> {
+        let ids = (stream_id, topic_id);
+        if let Some((topic, revision)) = self.replaced.get(&ids) {
+            return (topic.partitions_count > 0).then(|| partition(topic.created_at, *revision));
         }
         let stream = self
             .streams
             .iter()
             .find(|stream| stream.stream.id == stream_id)?;
         let topic = stream.topics.iter().find(|topic| topic.id == topic_id)?;
-        let revision = *self.revisions.get(&(stream_id, topic_id))?;
-        Some(GetTopicResponse {
-            topic: topic.clone(),
-            partitions: (0..topic.partitions_count)
-                .map(|id| partition(id, revision))
-                .collect(),
-        })
+        let created_at = self.partition_created_at.get(&ids).copied();
+        (topic.partitions_count > 0)
+            .then(|| partition(created_at.unwrap_or(topic.created_at), self.revisions[&ids]))
     }
 
     fn with_stream(mut self, id: u32, name: &str, topics: Vec<(TopicResponse, u64)>) -> Self {
@@ -157,10 +160,10 @@ impl FakePeer {
     }
 }
 
-fn partition(id: u32, revision: u64) -> PartitionResponse {
+fn partition(created_at: u64, revision: u64) -> PartitionResponse {
     PartitionResponse {
-        id,
-        created_at: 1,
+        id: 0,
+        created_at,
         segments_count: 1,
         current_offset: 0,
         size_bytes: 0,
@@ -285,6 +288,7 @@ fn given_a_topic_created_again_between_the_reads_when_listed_should_not_take_the
 
     // A geo_link topic of the same name created again is another topic too.
     peer.replaced.insert((1, 1), (linked_again, 78));
+    peer.stream_reads.set(0);
     let listing = run(&peer, &[], &mut incarnations).unwrap();
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
@@ -319,11 +323,11 @@ fn given_a_known_incarnation_when_listed_again_should_not_read_the_topic_again()
     );
     let mut incarnations = Incarnations::default();
     run(&peer, &[], &mut incarnations).unwrap();
-    let reads = peer.topic_reads.get();
+    let reads = peer.partition_reads.get();
 
     let listing = run(&peer, &[key(1, 1, 41)], &mut incarnations).unwrap();
 
-    assert_eq!(peer.topic_reads.get(), reads);
+    assert_eq!(peer.partition_reads.get(), reads);
     assert_eq!(listing.topics.len(), 1);
     assert_eq!(listing.gone, Vec::<TopicKey>::new());
 }
@@ -370,7 +374,8 @@ fn given_known_topics_that_the_user_cannot_list_or_read_when_listed_should_keep_
 }
 
 #[test]
-fn given_a_topic_too_large_to_read_when_listed_should_list_the_others_and_keep_it_unlisted() {
+fn given_a_topic_the_peer_refuses_to_read_when_listed_should_list_the_others_and_keep_it_unlisted()
+{
     let linked = geo(GeoMode::GeoLink);
     let mut peer = FakePeer::default()
         .with_stream(1, "orders", vec![(topic(1, "a", &linked), 41)])
@@ -379,7 +384,7 @@ fn given_a_topic_too_large_to_read_when_listed_should_list_the_others_and_keep_i
             "billing",
             vec![(topic(1, "b", &linked), 42), (topic(2, "c", &linked), 43)],
         );
-    peer.too_large.insert((2, 1));
+    peer.refused.insert((2, 1));
 
     let listing = run(&peer, &[key(2, 1, 42)], &mut Incarnations::default()).unwrap();
 
@@ -396,7 +401,7 @@ fn given_a_read_that_fails_when_listed_should_fail_the_whole_listing() {
         "orders",
         vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
     );
-    peer.fail_topics.set(true);
+    peer.fail_partitions.set(true);
 
     assert!(matches!(
         run(&peer, &[key(1, 1, 41)], &mut Incarnations::default()),
@@ -415,7 +420,7 @@ fn given_a_topic_that_added_partitions_when_listing_again_should_count_them_unde
     let mut incarnations = Incarnations::default();
     let first = run(&peer, &[], &mut incarnations).unwrap();
     assert_eq!(first.topics[0].partition_count, 2);
-    let reads = peer.topic_reads.get();
+    let reads = peer.partition_reads.get();
 
     peer.streams[0].topics[0].partitions_count = 4;
     let grown = run(&peer, &[key(1, 3, 41)], &mut incarnations).unwrap();
@@ -425,8 +430,59 @@ fn given_a_topic_that_added_partitions_when_listing_again_should_count_them_unde
     assert_eq!(grown.topics[0].partition_count, 4);
     assert!(grown.gone.is_empty() && grown.unlisted.is_empty());
     assert_eq!(
-        peer.topic_reads.get(),
+        peer.partition_reads.get(),
         reads,
         "a growth keeps the creation time, so the incarnation is not read again"
     );
+}
+
+#[test]
+fn given_a_topic_of_the_most_partitions_when_listed_should_count_them_after_one_partition_read() {
+    let mut largest = topic(1, "a", &geo(GeoMode::GeoLink));
+    largest.partitions_count = u32::try_from(MAX_PARTITIONS).unwrap();
+    let peer = FakePeer::default().with_stream(1, "orders", vec![(largest, 41)]);
+
+    let listing = run(&peer, &[], &mut Incarnations::default()).unwrap();
+
+    assert_eq!(listing.topics[0].key, key(1, 1, 41));
+    assert_eq!(listing.topics[0].partition_count as usize, MAX_PARTITIONS);
+    assert_eq!(peer.partition_reads.get(), 1);
+    assert_eq!(peer.stream_reads.get(), 1);
+}
+
+#[test]
+fn given_a_topic_created_empty_when_it_grows_should_be_listed_from_then_on() {
+    let mut empty = topic(1, "a", &geo(GeoMode::GeoLink));
+    empty.partitions_count = 0;
+    let mut peer = FakePeer::default().with_stream(1, "orders", vec![(empty, 41)]);
+    let mut incarnations = Incarnations::default();
+
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+
+    peer.streams[0].topics[0].partitions_count = 2;
+    peer.partition_created_at.insert((1, 1), 900);
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+
+    assert_eq!(listing.topics[0].key, key(1, 1, 41));
+    assert_eq!(listing.topics[0].partition_count, 2);
+    let reads = peer.partition_reads.get();
+    run(&peer, &[key(1, 1, 41)], &mut incarnations).unwrap();
+    assert_eq!(peer.partition_reads.get(), reads);
+}
+
+#[test]
+fn given_a_partition_older_than_its_topic_when_listed_should_not_take_its_incarnation() {
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
+    );
+    peer.partition_created_at.insert((1, 1), 1);
+    let mut incarnations = Incarnations::default();
+
+    let listing = run(&peer, &[], &mut incarnations).unwrap();
+
+    assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+    assert!(incarnations.0.is_empty());
 }

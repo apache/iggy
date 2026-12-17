@@ -20,31 +20,37 @@
 //! plans both routes alike, see [`crate::shadow_topics`].
 //!
 //! A listing pages the peer's streams with `GetStreams`, reads the topics of
-//! each stream with `GetStream`, and asks `GetTopic` for the incarnation of
-//! each `geo_link` topic it has not seen at that creation time. The peer
-//! lists only what the link's user may read, so a topic can drop out of a
-//! listing because a grant was revoked. A listing therefore asks `GetTopic`
-//! once more for each incarnation of a shadow topic that it lacks: only a
-//! topic that the peer no longer has, or has in another incarnation, is
-//! gone. One that the user may not read, or not list, stays as it is. Streams whose names start
-//! with the shadow prefix are the peer's own shadow streams, which are never
-//! adopted again.
+//! each stream with `GetStream`, and reads the incarnation of each
+//! `geo_link` topic it has not seen at that creation time off the topic's
+//! first partition. One partition is enough: every partition of a geo topic
+//! shares one incarnation, and its first partition is never deleted. A page
+//! of one also fits a reply however many partitions the topic has, which
+//! `GetTopic` does not.
+//!
+//! The peer lists only what the link's user may read, so a topic can drop
+//! out of a listing because a grant was revoked. A listing therefore reads
+//! the first partition once more for each incarnation of a shadow topic that
+//! it lacks: only a topic that the peer no longer has, or has in another
+//! incarnation, is gone. One that the user may not read, or not list, stays
+//! as it is. Streams whose names start with the shadow prefix are the peer's
+//! own shadow streams, which are never adopted again.
 //!
 //! What a listing finds counts only when the link held the session that the
 //! identity check ran in from its first call to its last.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::LocalBoxFuture;
-use iggy_binary_protocol::codes::{GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE};
+use iggy_binary_protocol::codes::{GET_PARTITIONS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE};
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageCursor, WirePageQuery};
+use iggy_binary_protocol::requests::partitions::GetPartitionsRequest;
 use iggy_binary_protocol::requests::streams::get_stream::GetStreamRequest;
 use iggy_binary_protocol::requests::streams::get_streams::GetStreamsRequest;
-use iggy_binary_protocol::requests::topics::get_topic::GetTopicRequest;
 use iggy_binary_protocol::responses::page::PageResponse;
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
-use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
+use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
 use iggy_binary_protocol::{WireDecode, WireError, WireIdentifier};
 use iggy_common::wire_conversions::resource_options_from_wire_split;
 use iggy_common::{
@@ -103,12 +109,13 @@ pub trait PeerCatalog {
         stream_id: u32,
     ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>>;
 
-    /// `None` when the peer has no such stream or topic.
-    fn topic(
+    /// The first partition of a topic. `None` when the peer has no such
+    /// stream or topic, or the topic has no partition.
+    fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
-    ) -> LocalBoxFuture<'_, Result<Option<GetTopicResponse>, LinkError>>;
+    ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>>;
 }
 
 impl PeerCatalog for PeerLink {
@@ -140,19 +147,30 @@ impl PeerCatalog for PeerLink {
         })
     }
 
-    fn topic(
+    fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
-    ) -> LocalBoxFuture<'_, Result<Option<GetTopicResponse>, LinkError>> {
-        let request = GetTopicRequest {
+    ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>> {
+        let request = GetPartitionsRequest {
             stream_id: WireIdentifier::numeric(stream_id),
             topic_id: WireIdentifier::numeric(topic_id),
+            page: WirePageQuery {
+                limit: 1,
+                ..WirePageQuery::default()
+            },
         };
         Box::pin(async move {
-            self.call::<_, Maybe<GetTopicResponse>>(GET_TOPIC_CODE, &request)
+            match self
+                .call::<_, PageResponse<PartitionResponse>>(GET_PARTITIONS_CODE, &request)
                 .await
-                .map(|found| found.0)
+            {
+                Ok(page) => Ok(page.items.into_iter().next()),
+                Err(LinkError::Rejected(
+                    IggyError::StreamIdNotFound(_) | IggyError::TopicIdNotFound(..),
+                )) => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 }
@@ -242,8 +260,8 @@ pub async fn list(
                 let revision = match incarnation(catalog, incarnations, stream.id, topic).await {
                     Ok(Some(revision)) => revision,
                     Ok(None) => continue,
-                    // A refusal of this topic alone, such as a reply too
-                    // large to send, leaves the other topics listed.
+                    // A refusal of this topic alone leaves the other topics
+                    // listed.
                     Err(LinkError::Rejected(_)) => {
                         let _: bool = unreadable.insert((stream.id, topic.id));
                         continue;
@@ -281,14 +299,12 @@ pub async fn list(
             listing.gone.push(*key);
             continue;
         }
-        match catalog.topic(stream_id, topic_id).await {
-            Ok(Some(found)) if revision_of(&found) == Some(key.created_revision) => {
+        match catalog.first_partition(stream_id, topic_id).await {
+            Ok(Some(first)) if first.context.incarnation == key.created_revision => {
                 listing.unlisted.push(*key);
             }
             Ok(_) => listing.gone.push(*key),
-            Err(LinkError::Permission(_) | LinkError::Rejected(IggyError::ReplyTooLarge)) => {
-                listing.unlisted.push(*key);
-            }
+            Err(LinkError::Permission(_)) => listing.unlisted.push(*key),
             Err(error) => return Err(error),
         }
     }
@@ -296,12 +312,14 @@ pub async fn list(
 }
 
 /// The incarnation of `topic`, from `incarnations` while its creation time
-/// stays the same, else from `GetTopic`. `None` for a topic that went
-/// meanwhile, or whose partitions do not share one incarnation.
+/// stays the same, else from its first partition. `None` for a topic that
+/// went meanwhile or that has no partition yet.
 ///
-/// The peer reuses the ids of a deleted topic, so `GetTopic` can find
-/// another topic than the one `GetStream` listed: its incarnation counts
-/// only when it is the same topic.
+/// The peer reuses the ids of a deleted topic, so the partition can belong
+/// to another topic than the one `GetStream` listed. A create stamps the
+/// topic and its partitions alike, so equal times prove that it does not. A
+/// later partition is that of a topic created again, or of one created empty
+/// that grew since, and only reading the stream once more tells them apart.
 async fn incarnation(
     catalog: &impl PeerCatalog,
     incarnations: &mut Incarnations,
@@ -313,37 +331,29 @@ async fn incarnation(
     {
         return Ok(Some(*revision));
     }
-    let Some(found) = catalog.topic(stream_id, topic.id).await? else {
+    let Some(first) = catalog.first_partition(stream_id, topic.id).await? else {
         return Ok(None);
     };
-    if !is_same_topic(&found.topic, topic) {
+    let belongs = match first.created_at.cmp(&topic.created_at) {
+        Ordering::Less => false,
+        Ordering::Equal => true,
+        // The link never reads older metadata than it already saw, so a topic
+        // that is still there was there when its partition was read.
+        Ordering::Greater => catalog.stream(stream_id).await?.is_some_and(|stream| {
+            stream
+                .topics
+                .iter()
+                .any(|found| found.id == topic.id && found.created_at == topic.created_at)
+        }),
+    };
+    if !belongs {
         return Ok(None);
     }
-    let Some(revision) = revision_of(&found) else {
-        return Ok(None);
-    };
+    let revision = first.context.incarnation;
     let _: Option<(u64, u64)> = incarnations
         .0
-        .insert((stream_id, topic.id), (found.topic.created_at, revision));
+        .insert((stream_id, topic.id), (topic.created_at, revision));
     Ok(Some(revision))
-}
-
-/// Whether `found` is the topic `listed`, and not one created again at its
-/// ids since.
-fn is_same_topic(found: &TopicResponse, listed: &TopicResponse) -> bool {
-    found.created_at == listed.created_at
-        && found.name == listed.name
-        && geo_link_options(found).is_some()
-}
-
-/// The incarnation that every partition of `topic` names.
-fn revision_of(topic: &GetTopicResponse) -> Option<u64> {
-    let revision = topic.partitions.first()?.context.incarnation;
-    topic
-        .partitions
-        .iter()
-        .all(|partition| partition.context.incarnation == revision)
-        .then_some(revision)
 }
 
 /// The options of `topic` when it is a `geo_link` topic.
