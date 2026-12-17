@@ -895,6 +895,408 @@ async fn given_a_version_lost_while_deep_checks_run_when_installing_should_keep_
     assert_eq!(std::fs::read(&log).unwrap(), original);
 }
 
+struct CancelledCheckStore {
+    store: Rc<MemoryStore>,
+    recheck: bool,
+    reached: RefCell<Option<oneshot::Sender<()>>>,
+    release: RefCell<Option<oneshot::Receiver<()>>>,
+}
+
+impl CancelledCheckStore {
+    async fn hold_once(&self) {
+        let gate = self.release.borrow_mut().take();
+        if let Some(gate) = gate {
+            self.reached.borrow_mut().take().unwrap().send(()).unwrap();
+            let _ = gate.await;
+        }
+    }
+}
+
+impl RemoteObjects for CancelledCheckStore {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        ObjectStore::get_range(&*self.store, key, range).boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            if !self.recheck {
+                self.hold_once().await;
+            }
+            ObjectStore::head(&*self.store, key).await
+        }
+        .boxed_local()
+    }
+
+    fn replacement_heads<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        _scope: iggy_object_store::TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        async move {
+            if self.recheck {
+                self.hold_once().await;
+            }
+            futures::future::try_join(self.head(log), self.head(index)).await
+        }
+        .boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_a_cancelled_isolated_remote_check_when_retrying_should_finish_without_leaving_a_backup()
+ {
+    let (_origin, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    for (with_wal, recheck, lose_object) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let records = segment_records(3);
+        let (config, mut receiver) = if with_wal {
+            Box::pin(receiver_with_wal(root.path(), &records)).await
+        } else {
+            let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+            Box::pin(commit_records(&mut receiver, 1, &records)).await;
+            (config, receiver)
+        };
+        let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+        let backup = directory.join(".install-backup");
+        let original = config.get_messages_path(1, 1, 0, 0);
+        let old_bytes = std::fs::read(&original).unwrap();
+        let (reached, waiting) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        attach(
+            &mut receiver,
+            Rc::new(CancelledCheckStore {
+                store: Rc::clone(&store),
+                recheck,
+                reached: RefCell::new(Some(reached)),
+                release: RefCell::new(Some(gate)),
+            }),
+        );
+        let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+        match compio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::select(
+                Box::pin(receiver.install_state_transfer_with_chain(
+                    &config,
+                    offer.commit_op,
+                    staged,
+                    &offer.offsets.1,
+                    Some(chain),
+                )),
+                waiting,
+            ),
+        )
+        .await
+        .unwrap()
+        {
+            futures::future::Either::Right((Ok(()), attempt)) => drop(attempt),
+            futures::future::Either::Left(_) | futures::future::Either::Right((Err(_), _)) => {
+                panic!("install completed before the remote check could be cancelled")
+            }
+        }
+        assert!(backup.is_dir());
+        assert_eq!(Path::new(&original).is_file(), !recheck);
+        assert!(
+            receiver.read_history_is_changing(),
+            "lost transition: with_wal={with_wal}, recheck={recheck}",
+        );
+        if let Some(wal) = &receiver.persistence {
+            assert!(!wal.has_capacity(1_024));
+        }
+        if lose_object {
+            lose(&store, 0, SegmentObject::Index).await;
+        }
+        let _ = release.send(());
+        let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+        let outcome = Box::pin(receiver.install_state_transfer_with_chain(
+            &config,
+            offer.commit_op,
+            staged,
+            &offer.offsets.1,
+            Some(chain),
+        ))
+        .await;
+        if lose_object {
+            assert!(matches!(
+                outcome,
+                Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+            ));
+            assert!(receiver.fatal().is_some());
+            assert!(backup.is_dir());
+            drop(receiver);
+            crate::install_backup::recover(&directory).await.unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), old_bytes);
+            assert!(!backup.exists());
+            continue;
+        }
+        assert_eq!(outcome.unwrap().applied_commit_op, offer.commit_op);
+        assert!(!receiver.read_history_is_changing());
+        if let Some(wal) = &receiver.persistence {
+            assert!(wal.has_capacity(1_024));
+            assert_eq!(wal.checkpoint_op(), offer.commit_op);
+        }
+        drop(receiver);
+        assert!(!backup.exists());
+        crate::install_backup::recover(&directory).await.unwrap();
+        assert!(!Path::new(&original).exists());
+        let recovered = Box::pin(reboot(&config)).await;
+        assert_eq!(recovered.log.active_segment().start_offset, 6);
+    }
+}
+
+async fn stage_install_logs<B: MessageBus>(
+    receiver: &IggyPartition<B>,
+    offer: &PartitionStateTransferOffer,
+) -> Vec<crate::state_transfer::StagedSegmentMeta> {
+    let mut staged = Vec::with_capacity(offer.segments.len());
+    for (source, bytes) in offer.segments.iter().zip(offered_segment_bytes(offer)) {
+        staged.push(
+            receiver
+                .spill_transfer_segment(&source.entry, bytes, None)
+                .await
+                .unwrap(),
+        );
+    }
+    staged
+}
+
+#[compio::test]
+async fn given_a_cancelled_install_during_wal_drain_when_retrying_should_release_the_drain() {
+    let (_origin, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) =
+        Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+    attach(&mut receiver, store);
+    let wal = receiver.persistence.as_ref().unwrap().clone();
+    wal.sync();
+    // Keep the queued sync from running until the first install is cancelled.
+    assert!(wal.start());
+    let writer = Rc::clone(&wal).run();
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    {
+        let mut install = Box::pin(receiver.install_state_transfer_with_chain(
+            &config,
+            offer.commit_op,
+            staged.clone(),
+            &offer.offsets.1,
+            Some(chain),
+        ));
+        assert!(futures::poll!(&mut install).is_pending());
+    }
+    assert!(!wal.has_capacity(1_024));
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    assert!(!directory.join(".install-backup").exists());
+    writer.await;
+    let outcome = Box::pin(receiver.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+        Some(chain),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(outcome.applied_commit_op, offer.commit_op);
+    assert!(wal.has_capacity(1_024));
+    assert!(!directory.join(".install-backup").exists());
+}
+
+#[compio::test]
+async fn given_a_cancelled_install_during_wal_reset_when_retrying_should_finish_the_swap() {
+    let (_origin, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) =
+        Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+    attach(&mut receiver, store);
+    let wal = receiver.persistence.as_ref().unwrap().clone();
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    {
+        let mut install = Box::pin(receiver.install_state_transfer_with_chain(
+            &config,
+            offer.commit_op,
+            staged,
+            &offer.offsets.1,
+            Some(chain),
+        ));
+        compio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::poll_fn(|cx| {
+                use std::future::Future as _;
+                use std::task::Poll;
+                assert!(install.as_mut().poll(cx).is_pending());
+                if wal.head() == offer.commit_op && !wal.is_written_through(offer.commit_op) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let backup = directory.join(".install-backup");
+    assert!(backup.exists());
+    assert!(!wal.has_capacity(1_024));
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let retry = Box::pin(receiver.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+        Some(chain),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(retry.applied_commit_op, offer.commit_op);
+    assert!(wal.has_capacity(1_024));
+    assert_eq!(wal.checkpoint_op(), offer.commit_op);
+    assert!(!backup.exists());
+}
+
+/// Checkpoint through `commit_op`: a checkpoint is what lets a rebooted
+/// replica see which ops committed.
+async fn checkpoint_through(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    commit_op: u64,
+) {
+    let wal = Rc::clone(receiver.persistence.as_ref().unwrap());
+    wal.request_checkpoint();
+    assert!(receiver.checkpoint_persistence(config).await.is_some());
+    for _ in 0..8 {
+        Box::pin(settle_partition_io(receiver, config)).await;
+        wal.drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+        receiver.drive_persistence().await;
+        if wal.checkpoint_op() == commit_op {
+            break;
+        }
+    }
+    assert_eq!(wal.checkpoint_op(), commit_op);
+}
+
+/// An isolated install cancelled after its first unlink still owns the
+/// staging names a new attempt reuses, so the new offer must not take over.
+/// The partition keeps that swap, with its WAL held, until boot recovery
+/// restores the backup.
+#[compio::test]
+async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recovery() {
+    let (_origin, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) =
+        Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+    attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+    Box::pin(checkpoint_through(&mut receiver, &config, 3)).await;
+    let wal = receiver.persistence.as_ref().unwrap().clone();
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let backup = directory.join(".install-backup");
+    let original = config.get_messages_path(1, 1, 0, 0);
+    let old_bytes = std::fs::read(&original).unwrap();
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    {
+        let mut install = Box::pin(receiver.install_state_transfer_with_chain(
+            &config,
+            offer.commit_op,
+            staged,
+            &offer.offsets.1,
+            Some(chain),
+        ));
+        compio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::poll_fn(|cx| {
+                use std::future::Future as _;
+                use std::task::Poll;
+                assert!(
+                    install.as_mut().poll(cx).is_pending(),
+                    "the install finished before its swap could be cancelled"
+                );
+                if Path::new(&original).exists() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(backup.is_dir());
+    assert!(
+        receiver.read_history_is_changing(),
+        "lost the cancelled swap"
+    );
+    assert!(!wal.has_capacity(1_024));
+
+    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let retry = Box::pin(receiver.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+        Some(chain),
+    ))
+    .await;
+    assert!(
+        matches!(
+            &retry,
+            Err(PartitionInstallError::SwapIo { source, .. })
+                if source.to_string() == "previous install must settle before replacement"
+        ),
+        "a new offer took over the unfinished swap: {retry:?}"
+    );
+    assert!(receiver.transition.is_some());
+    assert!(!wal.has_capacity(1_024));
+    assert!(backup.is_dir());
+    drop(wal);
+    drop(receiver);
+
+    crate::install_backup::recover(&directory).await.unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), old_bytes);
+    let mut recovered = Box::pin(super::linked_gap_files::reboot_with(&config, |_| {})).await;
+    assert_eq!(recovered.persistence.as_ref().unwrap().checkpoint_op(), 3);
+    assert_eq!(recovered.consensus().commit_min(), 3);
+    let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(0), 3)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 3));
+    attach(&mut recovered, store);
+    let staged = Box::pin(stage_install_logs(&recovered, &offer)).await;
+    let retried = Box::pin(recovered.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+        Some(chain),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(retried.applied_commit_op, offer.commit_op);
+    assert!(!backup.exists());
+    let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(2), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(2), 1));
+}
+
 #[compio::test]
 async fn given_a_lost_remote_replacement_after_wal_reset_when_recovering_should_restore_the_old_checkpoint()
  {

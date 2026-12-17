@@ -625,6 +625,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
             })
             .collect(),
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         scan: Some(scan),
         spill: None,

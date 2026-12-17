@@ -189,6 +189,8 @@ pub struct PartitionTransferSession {
     /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
     /// distinguishable from "still waiting").
     pub target_accepted: bool,
+    /// The accepted manifest carries a segment chain that can name local seals.
+    pub hash_seals: bool,
     /// Ticks since the last frame progress or chunk request. At the
     /// configured repair-retry threshold, the missing piece is requested
     /// again.
@@ -562,8 +564,8 @@ pub struct StagedSegmentMeta {
     /// The manifest checksum of the staged log, which the install keeps as
     /// the stamp of the installed segment.
     pub checksum: u64,
-    /// Hashes of the staged bytes, verified against any transferred seal.
-    pub hashes: SegmentHashes,
+    /// Hashes of the staged bytes, recorded when the offer carries a chain.
+    pub hashes: Option<SegmentHashes>,
     /// The staged log is a hard link to a sealed segment that this replica
     /// held, so the transfer neither pulled nor rewrote its payload.
     pub linked: bool,
@@ -637,7 +639,7 @@ impl StagedSegmentMeta {
     const fn from_walk(
         entry: &consensus::StateArtifact,
         stats: SegmentWalkStats,
-        hashes: SegmentHashes,
+        hashes: Option<SegmentHashes>,
         index_size: u64,
         log_staging: PathBuf,
         index_staging: PathBuf,
@@ -979,8 +981,9 @@ pub(crate) async fn walk_segment_payload(
     base_offset: u64,
     bytes: &[u8],
     long_term: bool,
-) -> Result<(SegmentWalkStats, Vec<u8>, SegmentHashes), SegmentWalkError> {
-    let mut walk = SegmentWalk::new(base_offset, long_term);
+    hash_seals: bool,
+) -> Result<(SegmentWalkStats, Vec<u8>, Option<SegmentHashes>), SegmentWalkError> {
+    let mut walk = SegmentWalk::new(base_offset, long_term, hash_seals);
     walk.advance(bytes).await?;
     walk.finish()
 }
@@ -1000,13 +1003,13 @@ pub(crate) struct SegmentWalk {
     position: usize,
     next_offset: u64,
     stats: Option<SegmentWalkStats>,
-    hasher: SegmentHasher,
+    hasher: Option<SegmentHasher>,
     index_bytes: Vec<u8>,
     indexed_position: Option<usize>,
 }
 
 impl SegmentWalk {
-    pub(crate) fn new(base_offset: u64, long_term: bool) -> Self {
+    pub(crate) fn new(base_offset: u64, long_term: bool, hash_seals: bool) -> Self {
         Self {
             long_term,
             placed: false,
@@ -1014,7 +1017,7 @@ impl SegmentWalk {
             position: 0,
             next_offset: base_offset,
             stats: None,
-            hasher: SegmentHasher::default(),
+            hasher: hash_seals.then(SegmentHasher::default),
             index_bytes: Vec::new(),
             indexed_position: None,
         }
@@ -1036,7 +1039,9 @@ impl SegmentWalk {
             // waiting out the whole pass. In a detached task, such as the prefix
             // seed read, the same yields let the pump run.
             if self.position - unhashed_start >= OFFER_HASH_CHUNK_LEN {
-                self.hasher.update(&bytes[unhashed_start..self.position]);
+                if let Some(hasher) = &mut self.hasher {
+                    hasher.update(&bytes[unhashed_start..self.position]);
+                }
                 unhashed_start = self.position;
                 yield_to_reactor().await;
             }
@@ -1144,13 +1149,21 @@ impl SegmentWalk {
             // `total_size()`.
             self.position += stored_len;
         }
-        self.hasher.update(&bytes[unhashed_start..self.position]);
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&bytes[unhashed_start..self.position]);
+        }
         Ok(())
     }
 
-    fn finish(self) -> Result<(SegmentWalkStats, Vec<u8>, SegmentHashes), SegmentWalkError> {
+    fn finish(
+        self,
+    ) -> Result<(SegmentWalkStats, Vec<u8>, Option<SegmentHashes>), SegmentWalkError> {
         self.stats.map_or(Err(SegmentWalkError::Empty), |stats| {
-            Ok((stats, self.index_bytes, self.hasher.finalize()))
+            Ok((
+                stats,
+                self.index_bytes,
+                self.hasher.as_ref().map(SegmentHasher::finalize),
+            ))
         })
     }
 }
@@ -2194,6 +2207,7 @@ pub(crate) struct PendingInstall {
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
     phase: InstallPhase,
+    inline_job: Option<futures::future::LocalBoxFuture<'static, crate::PartitionIoResult>>,
     drain: Option<crate::PersistenceDrain>,
     synced_files: BTreeSet<PathBuf>,
     directory_handle: Option<compio::fs::File>,
@@ -2222,7 +2236,11 @@ struct TransferredChain {
     /// What the partition keeps of it once the install is published.
     live: LiveChain,
     /// The segments planted without bytes, in offset order.
-    remote: Rc<[SegmentRecord]>,
+    #[expect(
+        clippy::rc_buffer,
+        reason = "share the existing buffer without allocating and copying all records into an Rc slice"
+    )]
+    remote: Rc<Vec<SegmentRecord>>,
 }
 
 struct ValidatedReplacements {
@@ -2235,6 +2253,7 @@ struct ValidatedReplacements {
 struct RemoteInstallCheck<T> {
     first_offset: u64,
     answer: futures::channel::oneshot::Receiver<Result<T, u64>>,
+    ready: Option<Result<T, u64>>,
     _scope: iggy_object_store::TierScope,
 }
 
@@ -2567,6 +2586,7 @@ pub(crate) async fn read_segment_prefix(
     entry: consensus::StateArtifact,
     len: u64,
     placed: bool,
+    hash_seals: bool,
     cancelled: &Cell<bool>,
     disk_io: DiskIo,
 ) -> std::io::Result<(Vec<u8>, SeededPrefix)> {
@@ -2596,7 +2616,7 @@ pub(crate) async fn read_segment_prefix(
         .await?;
         position = end;
     }
-    let mut walk = SegmentWalk::new(entry.frontier, placed);
+    let mut walk = SegmentWalk::new(entry.frontier, placed, hash_seals);
     let walk = walk.advance(&bytes).await.is_ok().then(|| Box::new(walk));
     Ok((bytes, SeededPrefix { len, hasher, walk }))
 }
@@ -2645,6 +2665,7 @@ struct SegmentSpillJob {
     disk_io: DiskIo,
     /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
+    hash_seals: bool,
     partition_dir: String,
     entry: consensus::StateArtifact,
     bytes: Vec<u8>,
@@ -2659,6 +2680,7 @@ impl SegmentSpillJob {
         let Self {
             disk_io,
             placed,
+            hash_seals,
             partition_dir,
             entry,
             bytes,
@@ -2689,7 +2711,10 @@ impl SegmentSpillJob {
                 frontier: entry.frontier,
             });
         }
-        let mut walk = walk.map_or_else(|| SegmentWalk::new(entry.frontier, placed), |walk| *walk);
+        let mut walk = walk.map_or_else(
+            || SegmentWalk::new(entry.frontier, placed, hash_seals),
+            |walk| *walk,
+        );
         walk.advance(&bytes).await.map_err(SpillError::Walk)?;
         let (stats, index_bytes, segment_digest) = walk.finish().map_err(SpillError::Walk)?;
         if cancelled.get() {
@@ -2747,6 +2772,7 @@ struct ReuseScanJob {
     disk_io: DiskIo,
     /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
+    hash_seals: bool,
     partition_dir: String,
     namespace_raw: u64,
     memoized: BTreeMap<u64, StagedSegmentMeta>,
@@ -2767,10 +2793,12 @@ impl ReuseScanJob {
                 complete = false;
                 break;
             }
-            let memoized = self
-                .memoized
-                .remove(&entry.frontier)
-                .filter(|meta| (meta.size, meta.checksum) == (entry.len, entry.checksum));
+            // A chained offer re-adopts a log without digests so that the batch
+            // walk and new digests cover the same verified bytes.
+            let memoized = self.memoized.remove(&entry.frontier).filter(|meta| {
+                (meta.size, meta.checksum) == (entry.len, entry.checksum)
+                    && (!self.hash_seals || meta.hashes.is_some())
+            });
             let meta = if let Some(meta) = memoized
                 && matches!(
                     compio::fs::metadata(&meta.log_staging).await,
@@ -2827,6 +2855,7 @@ impl ReuseScanJob {
                     entry,
                     self.namespace_raw,
                     self.placed,
+                    self.hash_seals,
                     self.disk_io,
                 )
                 .await
@@ -2835,9 +2864,15 @@ impl ReuseScanJob {
         }
         let (log_staging, _) = staging_paths(&self.partition_dir, entry.frontier);
         let bytes = read_reusable_segment(&log_staging, entry, self.disk_io).await?;
-        adopt_staged_segment(&self.partition_dir, entry, &bytes, self.placed)
-            .await
-            .ok()
+        adopt_staged_segment(
+            &self.partition_dir,
+            entry,
+            &bytes,
+            self.placed,
+            self.hash_seals,
+        )
+        .await
+        .ok()
     }
 }
 
@@ -2860,6 +2895,7 @@ impl HeldSegment {
         entry: &consensus::StateArtifact,
         namespace_raw: u64,
         placed: bool,
+        hash_seals: bool,
         disk_io: DiskIo,
     ) -> Option<StagedSegmentMeta> {
         let log_metadata = compio::fs::metadata(&self.log_path).await.ok()?;
@@ -2876,7 +2912,7 @@ impl HeldSegment {
             );
             return None;
         }
-        let mut meta = adopt_staged_segment(partition_dir, entry, &bytes, placed)
+        let mut meta = adopt_staged_segment(partition_dir, entry, &bytes, placed, hash_seals)
             .await
             .ok()?;
         meta.linked = true;
@@ -2900,10 +2936,12 @@ async fn adopt_staged_segment(
     entry: &consensus::StateArtifact,
     bytes: &[u8],
     placed: bool,
+    hash_seals: bool,
 ) -> Result<StagedSegmentMeta, SpillError> {
-    let (stats, index_bytes, hashes) = walk_segment_payload(entry.frontier, bytes, placed)
-        .await
-        .map_err(SpillError::Walk)?;
+    let (stats, index_bytes, hashes) =
+        walk_segment_payload(entry.frontier, bytes, placed, hash_seals)
+            .await
+            .map_err(SpillError::Walk)?;
     let (log_staging, index_staging) = staging_paths(partition_dir, entry.frontier);
     let index_size = index_bytes.len() as u64;
     write_staging_file(&index_staging, index_bytes, DiskIo::Buffered)

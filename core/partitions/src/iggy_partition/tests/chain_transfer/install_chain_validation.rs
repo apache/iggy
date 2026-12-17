@@ -17,8 +17,11 @@
 
 use super::*;
 use crate::PartitionPersistence;
-use crate::segment_chain::SegmentRecord;
-use crate::state_transfer::{ConsumerOffsetsWire, StagedSegmentMeta, read_segment_prefix};
+use crate::segment_chain::{SegmentHashes, SegmentRecord};
+use crate::state_transfer::{
+    ConsumerOffsetsWire, SpillError, StagedSegmentMeta, read_segment_prefix,
+};
+use consensus::state_manifest::artifact_kind;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -108,6 +111,19 @@ impl Transfer {
         ]
     }
 
+    async fn spill_pulled_tail(
+        &mut self,
+        entry: consensus::StateArtifact,
+        bytes: Vec<u8>,
+    ) -> Result<StagedSegmentMeta, SpillError> {
+        let spill = self
+            .receiver
+            .begin_transfer_segment_spill(&entry, bytes, None);
+        let _ = self.receiver.staging_work_ended.take().unwrap().await;
+        let spilled = spill.result.borrow_mut().take().unwrap()?;
+        Ok(self.receiver.accept_transfer_segment_spill(spilled))
+    }
+
     async fn stage_seeded_tail(&self, seal: SegmentRecord) -> Vec<StagedSegmentMeta> {
         let source = &self.offer.segments[0];
         let all = offered_segment_bytes(&self.offer).pop().unwrap();
@@ -118,6 +134,7 @@ impl Transfer {
             source.entry,
             prefix_len as u64,
             false,
+            true,
             &Cell::new(false),
             self.receiver.disk_io(),
         )
@@ -130,8 +147,11 @@ impl Transfer {
             .await
             .unwrap();
         assert_eq!(
-            (meta.hashes.blake3, meta.hashes.crc32c),
-            (seal.hash, seal.crc32c)
+            meta.hashes,
+            Some(SegmentHashes {
+                blake3: seal.hash,
+                crc32c: seal.crc32c
+            })
         );
         vec![meta]
     }
@@ -398,6 +418,102 @@ async fn given_a_seal_with_the_wrong_size_when_installing_should_refuse_it() {
 }
 
 #[compio::test]
+async fn given_a_chainless_pull_when_spilling_should_validate_without_seal_hashes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let entry = transfer.offer.segments[0].entry;
+    let bytes = offered_segment_bytes(&transfer.offer).pop().unwrap();
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+
+    assert!(matches!(
+        transfer.spill_pulled_tail(entry, damaged.clone()).await,
+        Err(SpillError::ManifestChecksum { frontier: 6 })
+    ));
+    let restamped =
+        consensus::StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, entry.frontier, &damaged);
+    assert!(matches!(
+        transfer.spill_pulled_tail(restamped, damaged).await,
+        Err(SpillError::Walk(_))
+    ));
+    let staged = transfer.spill_pulled_tail(entry, bytes).await.unwrap();
+    assert_eq!(staged.hashes, None);
+    let _ = transfer.receiver.reuse_scan_memo.borrow_mut().take();
+    let reused = Box::pin(reuse_scan(&mut transfer.receiver, &[entry])).await;
+    assert_eq!(reused, [(0, staged)]);
+}
+
+#[compio::test]
+async fn given_a_chainless_staged_log_when_a_chain_arrives_should_reuse_it_with_seal_hashes() {
+    for forget_memo in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
+        let entry = transfer.offer.segments[0].entry;
+        let bytes = offered_segment_bytes(&transfer.offer).pop().unwrap();
+        let staged = transfer.spill_pulled_tail(entry, bytes).await.unwrap();
+        assert_eq!(staged.hashes, None);
+        if forget_memo {
+            let _ = transfer.receiver.reuse_scan_memo.borrow_mut().take();
+        }
+
+        let manifest = transfer.offer.manifest();
+        let reused = Box::pin(reuse_scan(&mut transfer.receiver, &manifest)).await;
+        let [(0, reused)] = reused.as_slice() else {
+            panic!("the chained offer must not pull the staged log again");
+        };
+        assert_eq!(reused.log_staging, staged.log_staging);
+        assert!(!reused.linked);
+        let chain = offered_chain(&transfer.offer);
+        let seal = chain.records[1].segment().unwrap();
+        assert_eq!(
+            reused.hashes,
+            Some(SegmentHashes {
+                blake3: seal.hash,
+                crc32c: seal.crc32c
+            })
+        );
+        assert!(matches!(
+            transfer.receiver.queue_state_transfer_install_with_chain(
+                transfer.offer.commit_op,
+                vec![staged],
+                &transfer.offer.offsets.1,
+                Some(&chain.encode()),
+                0,
+            ),
+            Err(PartitionInstallError::SealedSegmentBytesMismatch { start_offset: 6 })
+        ));
+        Box::pin(transfer.receiver.install_state_transfer_with_chain(
+            &transfer.config,
+            transfer.offer.commit_op,
+            vec![reused.clone()],
+            &transfer.offer.offsets.1,
+            Some(&chain.encode()),
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+#[compio::test]
+async fn given_changed_chainless_staging_when_a_chain_arrives_should_not_reuse_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let entry = transfer.offer.segments[0].entry;
+    let bytes = offered_segment_bytes(&transfer.offer).pop().unwrap();
+    let staged = transfer.spill_pulled_tail(entry, bytes).await.unwrap();
+    let chain = offered_chain(&transfer.offer);
+    let other = different_segment_bytes(*chain.records[1].segment().unwrap());
+    std::fs::write(staged.log_staging, other).unwrap();
+
+    let manifest = transfer.offer.manifest();
+    let reused = Box::pin(reuse_scan(&mut transfer.receiver, &manifest)).await;
+    assert!(
+        reused.is_empty(),
+        "the staged log no longer matches the manifest"
+    );
+}
+
+#[compio::test]
 async fn given_a_hard_linked_log_when_its_offered_seal_names_other_bytes_should_refuse_it() {
     let root = tempfile::tempdir().unwrap();
     let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
@@ -416,36 +532,47 @@ async fn given_a_hard_linked_log_when_its_offered_seal_names_other_bytes_should_
     .unwrap();
 
     let manifest = transfer.offer.manifest();
+    let mut chainless = manifest.clone();
+    chainless.retain(|entry| entry.kind != artifact_kind::SEGMENT_CHAIN);
+    let reused = Box::pin(reuse_scan(&mut transfer.receiver, &chainless)).await;
+    let [(0, reused)] = reused.as_slice() else {
+        panic!("the chainless offer must reuse its sealed log");
+    };
+    assert!(reused.linked);
+    assert_eq!(reused.hashes, None);
+
     let staged = Box::pin(reuse_scan(&mut transfer.receiver, &manifest)).await;
     let [(_, reused)] = staged.as_slice() else {
         panic!("the receiver must reuse its sealed log");
     };
     assert!(reused.linked);
-    let bytes = different_segment_bytes(seal);
-    chain.records[1] = ChainRecord::Sealed(SegmentRecord {
-        hash: *blake3::hash(&bytes).as_bytes(),
-        crc32c: crc32c::crc32c(&bytes),
-        ..seal
-    });
-    chain
-        .records
-        .push(advanced(*chain.records[1].segment().unwrap()));
     let directory = transfer.partition_dir();
     let files = partition_files(&directory);
-    let result = transfer.receiver.queue_state_transfer_install_with_chain(
-        transfer.offer.commit_op,
-        vec![reused.clone()],
-        &offsets,
-        Some(&chain.encode()),
-        0,
-    );
-    assert!(
-        matches!(
-            result,
-            Err(PartitionInstallError::SealedSegmentBytesMismatch { start_offset: 6 })
-        ),
-        "stale seal must not be queued: {result:?}"
-    );
+    let mut wrong_blake3 = seal;
+    wrong_blake3.hash[0] ^= 1;
+    let wrong_crc32c = SegmentRecord {
+        crc32c: seal.crc32c ^ 1,
+        ..seal
+    };
+    for bad_seal in [wrong_blake3, wrong_crc32c] {
+        chain.records.truncate(2);
+        chain.records[1] = ChainRecord::Sealed(bad_seal);
+        chain.records.push(advanced(bad_seal));
+        let result = transfer.receiver.queue_state_transfer_install_with_chain(
+            transfer.offer.commit_op,
+            vec![reused.clone()],
+            &offsets,
+            Some(&chain.encode()),
+            0,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(PartitionInstallError::SealedSegmentBytesMismatch { start_offset: 6 })
+            ),
+            "stale seal must not be queued: {result:?}"
+        );
+    }
     assert!(transfer.receiver.transition.is_none());
     assert_eq!(partition_files(&directory), files);
 }

@@ -281,7 +281,7 @@ async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
-        hashes: crate::segment_chain::SegmentHashes::default(),
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -459,6 +459,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         artifact,
         prefix_len as u64,
         false,
+        false,
         &Cell::new(false),
         partition.disk_io(),
     )
@@ -466,15 +467,16 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
     .unwrap();
     bytes.extend_from_slice(&body[prefix_len..]);
 
-    let seeded = partition
-        .spill_transfer_segment(&artifact, bytes, Some(prefix))
-        .await
-        .unwrap();
+    let spill = partition.begin_transfer_segment_spill(&artifact, bytes, Some(prefix));
+    let _ = partition.staging_work_ended.take().unwrap().await;
+    let seeded =
+        partition.accept_transfer_segment_spill(spill.result.borrow_mut().take().unwrap().unwrap());
+    assert_eq!(seeded.hashes, None);
     let seeded_index = std::fs::read(&seeded.index_staging).unwrap();
-    let pulled = partition
-        .spill_transfer_segment(&artifact, body, None)
-        .await
-        .unwrap();
+    let spill = partition.begin_transfer_segment_spill(&artifact, body, None);
+    let _ = partition.staging_work_ended.take().unwrap().await;
+    let pulled =
+        partition.accept_transfer_segment_spill(spill.result.borrow_mut().take().unwrap().unwrap());
     assert_eq!(
         seeded, pulled,
         "the seeded spill must stage the same segment"
@@ -506,6 +508,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         artifact,
         prefix_len as u64,
         false,
+        true,
         &Cell::new(false),
         partition.disk_io(),
     )
@@ -549,6 +552,7 @@ async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_f
             },
         )],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,
@@ -614,6 +618,7 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
             },
         )],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,

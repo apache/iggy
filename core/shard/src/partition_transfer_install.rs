@@ -124,6 +124,7 @@ where
             commit_op: 0,
             artifacts: Vec::new(),
             target_accepted: false,
+            hash_seals: false,
             idle_ticks: 0,
             spill: None,
             scan: None,
@@ -645,6 +646,9 @@ where
             return;
         };
         session.target_accepted = true;
+        session.hash_seals = entries
+            .iter()
+            .any(|entry| entry.kind == consensus::artifact_kind::SEGMENT_CHAIN);
         session.commit_op = header.commit_op;
         session.scan = Some(scan);
         // No reservation here: the manifest's total is bounded only by

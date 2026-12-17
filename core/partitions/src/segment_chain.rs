@@ -797,9 +797,12 @@ impl LiveChain {
 
     /// The segments whose latest record is remote, in offset order.
     pub(crate) fn remote_segments(&self) -> Vec<SegmentRecord> {
-        self.seals()
-            .filter_map(|(segment, remote)| remote.then_some(*segment))
-            .collect()
+        let mut segments = Vec::with_capacity(self.remote.len());
+        segments.extend(
+            self.seals()
+                .filter_map(|(segment, remote)| remote.then_some(*segment)),
+        );
+        segments
     }
 }
 

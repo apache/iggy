@@ -239,6 +239,7 @@ fn given_contradicting_view_offered_while_transfer_fetching_when_transfer_refuse
             commit_op: 0,
             artifacts: Vec::new(),
             target_accepted: false,
+            hash_seals: false,
             idle_ticks: 0,
             spill: None,
             scan: None,

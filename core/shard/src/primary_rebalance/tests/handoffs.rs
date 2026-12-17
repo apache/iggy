@@ -86,6 +86,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
                         commit_op: 0,
                         artifacts: Vec::new(),
                         target_accepted: false,
+                        hash_seals: false,
                         idle_ticks: 0,
                         spill: None,
                         scan: None,
