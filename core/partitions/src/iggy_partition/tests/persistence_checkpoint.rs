@@ -987,6 +987,10 @@ async fn given_a_running_flush_when_a_later_send_commits_should_flush_the_send_b
     assert!(partition.begin_materialization(through, u64::MAX).unwrap());
 
     commit_a_send_after_the_store(&mut partition, &config).await;
+    assert!(
+        partition.select_persistable_commits(&config).is_empty(),
+        "the walk of a primary must not collect what the flush blocks"
+    );
     partition
         .consensus
         .with_pipeline_mut(consensus::LocalPipeline::clear);

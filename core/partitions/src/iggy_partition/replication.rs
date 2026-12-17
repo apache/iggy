@@ -805,6 +805,15 @@ where
             return Vec::new();
         };
         self.persist_repaired_prefix();
+        // `select_commit` would turn the whole run down, so the primary does not
+        // collect it again for each quorum that advances during the flush.
+        if self.running_flush_blocks_commit(
+            first.op,
+            first.operation == Operation::SendMessages,
+            config,
+        ) {
+            return Vec::new();
+        }
         let through = self.persistence.as_ref().map_or_else(
             || self.consensus.commit_max(),
             |persistence| self.consensus.commit_max().min(persistence.head()),
