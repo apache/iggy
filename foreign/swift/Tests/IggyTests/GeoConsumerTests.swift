@@ -223,7 +223,8 @@ private actor FakeCatalog: GeoCatalog {
 
 private func start(_ catalog: FakeCatalog, sources: GeoSources = .both, commitsOnRead: Bool = false) async throws -> IggyGeoConsumer {
     let consumer = IggyGeoConsumer(
-        name: "billing", sources: sources, discoveryInterval: discovery, catalog: catalog, commitsOnRead: commitsOnRead, logger: testLogger)
+        name: "billing", sources: sources, discoveryInterval: discovery, catalog: catalog, commitsOnRead: commitsOnRead,
+        countsAfterProcessing: true, logger: testLogger)
     try await consumer.initialize()
     return consumer
 }

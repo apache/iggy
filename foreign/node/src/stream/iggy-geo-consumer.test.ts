@@ -135,6 +135,9 @@ class FakeCatalog implements GeoCatalog {
   opened = 0;
   listError?: Error;
   openError?: Error;
+  /** Holds each shadow that opens until it resolves. */
+  openRelease?: Promise<void>;
+  listings = 0;
   /** Runs once, when the next shadow opens. */
   onOpen?: () => void;
   readonly shadows: Map<string, FakeLog>;
@@ -156,6 +159,7 @@ class FakeCatalog implements GeoCatalog {
   }
 
   async shadowStreams() {
+    this.listings += 1;
     if (this.listError) throw this.listError;
     return [
       { id: 99, name: '__shadow_dc-z_invoices', origin: 'dc-z' },
@@ -169,8 +173,10 @@ class FakeCatalog implements GeoCatalog {
 
   async openShadow({ id: streamId }: { id: number }) {
     this.opened += 1;
-    if (this.openError) throw this.openError;
+    const { openError } = this;
     const log = this.find(streamId)!;
+    await this.openRelease;
+    if (openError) throw openError;
     this.onOpen?.();
     this.onOpen = undefined;
     return log;
@@ -438,6 +444,26 @@ describe('IggyGeoConsumer', () => {
     assert.equal((await receive(consumer, 1)).length, 1);
     assert.equal(catalog.opened, 2);
   });
+
+  for (const refused of [false, true]) {
+    it(`drops a join that ${refused ? 'is refused' : 'ends'} after both clusters renamed the stream`, async () => {
+      const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': new FakeLog(1) });
+      if (refused) catalog.openError = new Error('the old name is refused');
+      let release!: () => void;
+      catalog.openRelease = new Promise((resolve) => { release = resolve; });
+      const { consumer, errors } = await open(catalog);
+      await until(() => catalog.opened === 1);
+      catalog.shadows.set('dc-b', new FakeLog(2));
+      catalog.stream = 'invoices';
+      catalog.openError = undefined;
+      const { listings } = catalog;
+      await until(() => catalog.listings >= listings + 2);
+      release();
+
+      assert.equal((await receive(consumer, 1))[0].partitionId, 2);
+      assert.deepEqual(errors, []);
+    });
+  }
 
   it('commits and marks in the topic that handed the message over', async () => {
     const shadow = new FakeLog(1);

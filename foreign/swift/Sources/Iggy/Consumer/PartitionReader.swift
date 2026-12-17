@@ -1077,9 +1077,14 @@ public actor PartitionReader: AsyncSequence {
         if isClosed || (joinedGroup && joinedSessionScope == client.core.groupState.sessionScope) {
             return
         }
+        // No sync starts until the join ends.
+        joinedGroup = false
         let check = hasJoined ? rejoinCheck : nil
         isUnchecked = check != nil
         try await check?()
+        // Taken before the join, so a session that replaces this one meanwhile
+        // joins again.
+        let session = client.core.groupState.sessionScope
         do {
             if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
                 guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
@@ -1109,7 +1114,7 @@ public actor PartitionReader: AsyncSequence {
         hasJoined = true
         isUnchecked = false
         joinedGroup = true
-        joinedSessionScope = client.core.groupState.sessionScope
+        joinedSessionScope = session
         assignmentSyncPause = nil
         // A refusal of the earlier membership says nothing of this one, so the count of refusals as not owned and every
         // retry wait start again, as at the epoch rewind in the Rust SDK.
@@ -1633,7 +1638,7 @@ public actor PartitionReader: AsyncSequence {
     /// Starts what the reader can read now, and a due lookup or sync, whether
     /// or not batches wait for ``next()``.
     private func dispatch() {
-        guard !isClosed else {
+        guard !isClosed, !isUnchecked else {
             return
         }
         if isGroup, assignmentSync == nil, joinedGroup || !configuration.autoJoinConsumerGroup, nextAssignmentSync <= .now {
@@ -1642,9 +1647,6 @@ public actor PartitionReader: AsyncSequence {
         // A sync can move the assignment, so the lookup groups what it left.
         if needsRegroup, !fetchGroups.isEmpty, assignmentSync == nil {
             lookUpGroups()
-        }
-        guard !isUnchecked else {
-            return
         }
         let now = ContinuousClock.now
         pausedUntil = pausedUntil.filter { $0.value > now }

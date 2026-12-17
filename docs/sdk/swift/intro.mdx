@@ -97,7 +97,7 @@ while true {
 
 Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `createConsumerGroupIfNotExists` decides about the one on the topic in this cluster.
 
-`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. It is `nil` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## Options, metadata and recovery
 

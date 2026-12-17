@@ -77,6 +77,9 @@ public actor IggyGeoConsumer: AsyncSequence {
         var resume: AsyncStream<Void>.Continuation?
         /// The wait for messages of a log whose reads store offsets.
         var demand: Task<Bool, any Error>?
+        /// Whether the consumer may hold a message, so a turn asks no consumer
+        /// that holds none.
+        var hasHeld = false
         var failure: GeoReadError?
         /// The error of a shadow whose stream or topic was missing. A check
         /// after the next search drops the log or reports the error.
@@ -101,6 +104,8 @@ public actor IggyGeoConsumer: AsyncSequence {
     /// A read stores the offset of its batch, so the topics read only while
     /// ``next()`` waits.
     private let commitsOnRead: Bool
+    /// A message counts once ``next()`` is called again.
+    private let countsAfterProcessing: Bool
     private let logger: Logger
     private let reading = AsyncMutex()
     private var initialization: Task<Void, any Error>?
@@ -112,9 +117,9 @@ public actor IggyGeoConsumer: AsyncSequence {
     private var work: [UInt64: Task<Void, Never>] = [:]
     private var nextWorkID: UInt64 = 0
     private var names = GeoTopicNames(stream: "", topic: "")
-    /// The ids of the shadow streams of the latest listing. A peer can rename
-    /// a stream, so its id names it here and below.
-    private var listed: Set<UInt32> = []
+    /// The shadow streams of the latest listing by id. A peer can rename a
+    /// stream, so its id names it here and below.
+    private var listed: [UInt32: ShadowStream] = [:]
     private var listingFailed = false
     private var logs: [Log] = []
     /// The index of the log that gets the next turn.
@@ -132,12 +137,16 @@ public actor IggyGeoConsumer: AsyncSequence {
     private var hasChanged = false
     private var changed: AsyncStream<Void>.Continuation?
 
-    init(name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool, logger: Logger) {
+    init(
+        name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool,
+        countsAfterProcessing: Bool, logger: Logger
+    ) {
         self.name = name
         self.sources = sources
         self.discoveryInterval = discoveryInterval
         self.catalog = catalog
         self.commitsOnRead = commitsOnRead
+        self.countsAfterProcessing = countsAfterProcessing
         self.logger = logger
     }
 
@@ -270,7 +279,9 @@ public actor IggyGeoConsumer: AsyncSequence {
         }
         if let last = lastHanded {
             // Kept during the wait, so a drop meanwhile still finds it.
-            await last.consumer.countUnprocessed()
+            if countsAfterProcessing {
+                await last.consumer.countUnprocessed()
+            }
             if let settled = lastHanded, settled.isDropped {
                 retire(settled)
             }
@@ -322,6 +333,11 @@ public actor IggyGeoConsumer: AsyncSequence {
                 resume(at: index)
                 throw failure
             }
+            guard logs[index].hasHeld else {
+                resume(at: index)
+                index += 1
+                continue
+            }
             let log = logs[index]
             turn = index + 1
             lastHanded = log
@@ -339,6 +355,7 @@ public actor IggyGeoConsumer: AsyncSequence {
             // A drop during the wait moves the other logs.
             let stayed = logs.indices.contains(index) && logs[index].token === log.token
             if let current = stayed ? index : position(of: log.token) {
+                logs[current].hasHeld = false
                 resume(at: current)
                 index = current + 1
             }
@@ -367,21 +384,28 @@ public actor IggyGeoConsumer: AsyncSequence {
             guard let index = position(of: token) else {
                 return
             }
-            let holding = Task { try await consumer.hold() }
+            let result: Result<Bool, any Error>
             if commitsOnRead {
+                let holding = Task { try await consumer.hold() }
                 if logs[index].isPaused {
                     holding.cancel()
                 }
                 logs[index].demand = holding
+                result = await holding.result
+            } else {
+                do {
+                    result = .success(try await consumer.hold())
+                } catch {
+                    result = .failure(error)
+                }
             }
-            let result = await holding.result
             guard let current = position(of: token) else {
                 return
             }
             logs[current].demand = nil
             switch result {
             case .success(true):
-                break
+                logs[current].hasHeld = true
             case .success(false):
                 return
             case .failure(is CancellationError):
@@ -509,9 +533,8 @@ public actor IggyGeoConsumer: AsyncSequence {
     private func follow(_ names: GeoTopicNames, _ found: [ShadowStream]) {
         rename(names)
         let shadows = found.filter { $0.name.hasSameBytes(as: "\(Self.shadowStreamPrefix)\($0.origin)_\(names.stream)") }
-        listed = Set(shadows.map(\.id))
-        refused = refused.filter { listed.contains($0.key) }
-        let found = Dictionary(shadows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        listed = Dictionary(shadows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        refused = refused.filter { listed[$0.key] != nil }
         var opened: Set<UInt32> = []
         for log in logs {
             guard let opening = log.shadow else {
@@ -519,7 +542,7 @@ public actor IggyGeoConsumer: AsyncSequence {
             }
             // The rejoin check of the reader knows the stream by the name that
             // it opened, so a renamed stream needs a new reader.
-            guard let shadow = found[opening.streamID], log.origin == .shadow(shadow.origin), shadow.name.hasSameBytes(as: log.stream) else {
+            guard let shadow = listed[opening.streamID], log.origin == .shadow(shadow.origin), shadow.name.hasSameBytes(as: log.stream) else {
                 drop(log.token)
                 continue
             }
@@ -584,7 +607,7 @@ public actor IggyGeoConsumer: AsyncSequence {
                     retire(log)
                     throw error
                 }
-                if joined != found || isShutDown || !listed.contains(shadow.id) || !topic.hasSameBytes(as: names.topic) {
+                if joined != found || isShutDown || !isCurrent(shadow, topic: topic) {
                     retire(log)
                 } else {
                     refused[shadow.id] = nil
@@ -592,11 +615,21 @@ public actor IggyGeoConsumer: AsyncSequence {
                 }
             }
         } catch {
-            if !isShutDown, !Self.isMissing(error) {
+            if !isShutDown, isCurrent(shadow, topic: topic), !Self.isMissing(error) {
                 refuse(shadow, error)
             }
         }
         joining.remove(shadow.id)
+    }
+
+    /// Whether the latest search found `shadow` and `topic`. A search during a
+    /// join can have found the stream or the topic renamed, or another stream
+    /// under the id.
+    private func isCurrent(_ shadow: ShadowStream, topic: String) -> Bool {
+        guard let found = listed[shadow.id] else {
+            return false
+        }
+        return found.name.hasSameBytes(as: shadow.name) && found.origin.hasSameBytes(as: shadow.origin) && topic.hasSameBytes(as: names.topic)
     }
 
     /// Reports the first refusal of `shadow`, and tries it again after a wait
@@ -741,6 +774,7 @@ extension IggyClient {
         let catalog = ClientGeoCatalog(client: self, local: local, configuration: configuration)
         return IggyGeoConsumer(
             name: name, sources: sources, discoveryInterval: discoveryInterval, catalog: catalog,
-            commitsOnRead: configuration.pollOptions.commitsOnRead, logger: logger)
+            commitsOnRead: configuration.pollOptions.commitsOnRead,
+            countsAfterProcessing: configuration.pollOptions.autoCommit?.after == .processing, logger: logger)
     }
 }

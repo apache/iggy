@@ -110,7 +110,7 @@ impl IggyConsumerBuilder {
 
     /// Sets the start of a partition without a position. Defaults to
     /// [`PollingStrategy::next()`]. `init()` refuses a continuation, because it belongs to one
-    /// partition. With [`CommitPolicy::OnRead`](iggy_common::CommitPolicy::OnRead), the start
+    /// partition. With [`CommitPolicy::OnRead`], the start
     /// applies only to a partition without a stored offset. A partition with one resumes after it.
     #[must_use]
     pub fn polling_strategy(self, polling_strategy: PollingStrategy) -> Self {
@@ -120,7 +120,7 @@ impl IggyConsumerBuilder {
         }
     }
 
-    /// Sets the limits of each request and the [`CommitPolicy`](iggy_common::CommitPolicy) of
+    /// Sets the limits of each request and the [`CommitPolicy`] of
     /// the consumer. Defaults to [`PollOptions::wait`] of five seconds: at most 1000 messages and
     /// a 1 MiB reply, and the application commits. A message larger than the reply limit comes
     /// alone in its reply.

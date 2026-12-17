@@ -433,7 +433,12 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * landed anyway keeps its member in the group until the session ends. A
    * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
-  static async open(
+  static open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
+    return PartitionReader.openChecked(getClient, request);
+  }
+
+  /** @internal As `open`, with a check that runs before and after each join that follows the first one. */
+  static async openChecked(
     getClient: ClientProvider, request: PartitionReaderRequest, rejoinCheck?: () => Promise<void>
   ): Promise<PartitionReader> {
     PartitionReader.validate(request);

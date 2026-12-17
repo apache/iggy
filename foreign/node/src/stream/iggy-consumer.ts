@@ -308,7 +308,7 @@ export const openCheckedConsumerGroup = (getClient: ClientProvider) =>
         if (!(error instanceof ResponseError && error.errorCode === CONSUMER_GROUP_NAME_ALREADY_EXISTS)) throw error;
       }
     }
-    return new IggyConsumer(await PartitionReader.open(getClient, {
+    return new IggyConsumer(await PartitionReader.openChecked(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options
     }, rejoinCheck), afterOf(options), onError);
   };

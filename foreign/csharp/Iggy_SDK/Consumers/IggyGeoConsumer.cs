@@ -106,7 +106,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     private GeoLog? _lastHanded;
 
     /// <summary>The ids of the shadow streams of the latest listing.</summary>
-    private HashSet<uint> _listed = [];
+    private Dictionary<uint, ShadowStream> _listed = [];
 
     private bool _listingFailed;
     private GeoTopicNames _names;
@@ -480,9 +480,8 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         var shadows = listed
             .Where(shadow => shadow.Name == $"{SHADOW_STREAM_PREFIX}{shadow.Origin}_{names.Stream}")
             .ToList();
-        var found = shadows.ToDictionary(shadow => shadow.Id);
-        _listed = [.. found.Keys];
-        foreach (var gone in _refused.Keys.Where(id => !_listed.Contains(id)).ToList())
+        _listed = shadows.ToDictionary(shadow => shadow.Id);
+        foreach (var gone in _refused.Keys.Where(id => !_listed.ContainsKey(id)).ToList())
         {
             _refused.Remove(gone);
         }
@@ -497,7 +496,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
             // The rejoin check of the reader knows the stream by the name that it opened, so a renamed stream needs a
             // new reader.
-            if (!found.TryGetValue(streamId, out var shadow) || shadow.Origin != log.Origin.Name ||
+            if (!_listed.TryGetValue(streamId, out var shadow) || shadow.Origin != log.Origin.Name ||
                 shadow.Name != log.Stream)
             {
                 Drop(log);
@@ -582,9 +581,11 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         lock (_gate)
         {
             _joining.Remove(shadow.Id);
+            // A search during the join can have found the stream or the topic renamed, or another stream under the id.
+            var current = _listed.TryGetValue(shadow.Id, out var listed) && listed == shadow && topic == _names.Topic;
             if (log is not null)
             {
-                if (replaced || _closing || !_listed.Contains(shadow.Id) || topic != _names.Topic)
+                if (replaced || _closing || !current)
                 {
                     Retire(log);
                 }
@@ -595,7 +596,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                 }
             }
 
-            if (failure is not null && !_closing && !IsMissing(failure))
+            if (failure is not null && current && !_closing && !IsMissing(failure))
             {
                 Refuse(shadow, failure);
             }
@@ -847,11 +848,6 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// </summary>
     private void Pause()
     {
-        if (!_onRead)
-        {
-            return;
-        }
-
         foreach (var log in _logs)
         {
             if (log.Demand is { } demand)
@@ -864,6 +860,8 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
     private async ValueTask<GeoReceivedMessage?> NextAsync(CancellationToken token)
     {
+        Task changed;
+        // No demand of an earlier call is left, so a message that a topic holds already needs no pause.
         lock (_gate)
         {
             var last = _lastHanded;
@@ -873,16 +871,29 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             {
                 Retire(last);
             }
+
+            if (_closing || token.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            if (Take() is { } message)
+            {
+                return message;
+            }
+
+            Demand();
+            changed = _changed.Task;
         }
 
         try
         {
-            while (!token.IsCancellationRequested)
+            while (true)
             {
-                Task changed;
+                await changed.WaitAsync(token);
                 lock (_gate)
                 {
-                    if (_closing)
+                    if (_closing || token.IsCancellationRequested)
                     {
                         return null;
                     }
@@ -895,8 +906,6 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                     Demand();
                     changed = _changed.Task;
                 }
-
-                await changed.WaitAsync(token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -904,9 +913,12 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         }
         finally
         {
-            lock (_gate)
+            if (_onRead)
             {
-                Pause();
+                lock (_gate)
+                {
+                    Pause();
+                }
             }
         }
 
@@ -1051,6 +1063,11 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         List<GeoReadException> errors;
         lock (_gate)
         {
+            if (_unpublished.Count == 0)
+            {
+                return;
+            }
+
             errors = [.. _unpublished];
             _unpublished.Clear();
         }

@@ -840,6 +840,30 @@ async fn given_a_topic_renamed_in_both_clusters_when_the_next_search_runs_should
     assert_eq!(catalog.opens_of(&shadow), 2);
 }
 
+/// The search took its list of the open shadows before the shadow joined, so only the new name
+/// tells it that the shadow is gone.
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_that_joined_during_a_search_when_it_finds_the_stream_renamed_should_close_the_shadow()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let opening = catalog.hold_opens(&old);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let listing = catalog.hold_listings();
+    catalog.rename_stream("invoices");
+    let listings = catalog.world().listings;
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+    assert_eq!(catalog.world().listings, listings + 1, "a search waits");
+    opening.open();
+    assert!(timeout(INTERVAL / 2, consumer.next()).await.is_err());
+    assert_eq!(catalog.opens_of(&old), 1);
+
+    listing.open();
+    assert!(timeout(INTERVAL / 2, consumer.next()).await.is_err());
+
+    assert!(catalog.log(&old).is_shut_down());
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_stream_renamed_while_a_shadow_joins_when_the_join_ends_should_close_its_consumer_and_read_nothing()
  {

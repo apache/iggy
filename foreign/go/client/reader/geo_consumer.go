@@ -180,7 +180,7 @@ type IggyGeoConsumer struct {
 	names    topicNames
 	// listed holds the shadow streams of the latest listing. The maps of shadow
 	// streams have their ids as keys, because a peer can rename a stream.
-	listed map[uint32]bool
+	listed map[uint32]shadowStream
 	logs   []*geoLog
 	// turn is the index in logs of the log that gets the next turn.
 	turn   int
@@ -220,7 +220,10 @@ type geoLog struct {
 	dropped bool
 	// parked marks that the log waits for refill, with a message, an error or
 	// nothing.
-	parked  bool
+	parked bool
+	// held is set while the consumer may hold a message, so a turn locks no
+	// consumer that holds none.
+	held    bool
 	failure *GeoReadError
 	// missing is the error of a shadow whose stream or topic was missing. The
 	// log reads nothing until a check after the next search drops it or
@@ -537,14 +540,12 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 	shadows = slices.DeleteFunc(shadows, func(shadow shadowStream) bool {
 		return shadow.name != shadowStreamPrefix+shadow.origin+"_"+names.stream
 	})
-	g.listed = make(map[uint32]bool, len(shadows))
-	listed := make(map[uint32]shadowStream, len(shadows))
+	g.listed = make(map[uint32]shadowStream, len(shadows))
 	for _, shadow := range shadows {
-		g.listed[shadow.id] = true
-		listed[shadow.id] = shadow
+		g.listed[shadow.id] = shadow
 	}
 	for id := range g.refused {
-		if !g.listed[id] {
+		if _, listed := g.listed[id]; !listed {
 			delete(g.refused, id)
 		}
 	}
@@ -553,7 +554,7 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 		if log.origin.IsLocal() {
 			continue
 		}
-		shadow := listed[log.streamID]
+		shadow := g.listed[log.streamID]
 		// The rejoin check of the reader knows the stream by the name that it
 		// opened, so a renamed stream needs a new reader.
 		if shadow.origin != log.origin.name || shadow.name != log.stream {
@@ -619,15 +620,18 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	origin := GeoOrigin{name: shadow.origin}
 	g.mu.Lock()
 	delete(g.joining, shadow.id)
+	// A search during the join can have found the stream or the topic renamed, or
+	// another stream under the id.
+	obsolete := g.listed[shadow.id] != shadow || topic != g.names.topic
 	switch {
 	case g.closing && consumer != nil:
 		g.mu.Unlock()
 		g.shutDown(ctx, origin, shadow.name, shadow.id, consumer, replaced)
 		return
 	case g.closing:
-	case consumer != nil && (replaced || !g.listed[shadow.id] || topic != g.names.topic):
+	case consumer != nil && (replaced || obsolete):
 		g.retireLocked(origin, shadow.name, shadow.id, consumer)
-		if err != nil && !missingLog(err) {
+		if err != nil && !obsolete && !missingLog(err) {
 			g.refuseLocked(shadow, err)
 		}
 	case consumer != nil:
@@ -635,7 +639,7 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 		g.addLogLocked(&geoLog{
 			origin: origin, stream: shadow.name, streamID: shadow.id, topic: topic, shadow: found, consumer: consumer,
 		})
-	case err != nil && !missingLog(err):
+	case err != nil && !obsolete && !missingLog(err):
 		g.refuseLocked(shadow, err)
 	}
 	g.mu.Unlock()
@@ -709,6 +713,7 @@ func (g *IggyGeoConsumer) hold(log *geoLog) {
 		}
 		g.mu.Lock()
 		log.parked = true
+		log.held = err == nil
 		if err != nil && (ctx.Err() == nil || !errors.Is(err, ctx.Err())) {
 			origin := log.origin
 			failure := &GeoReadError{Origin: &origin, Stream: log.stream, Err: err}
@@ -785,8 +790,13 @@ func (g *IggyGeoConsumer) takeLocked() (GeoReceivedMessage, error, bool) {
 			g.resumeLocked(log)
 			return GeoReceivedMessage{}, failure, true
 		}
+		if !log.held {
+			g.resumeLocked(log)
+			continue
+		}
 		received, ok := log.consumer.takeHeld()
 		if !ok {
+			log.held = false
 			g.resumeLocked(log)
 			continue
 		}

@@ -3547,7 +3547,7 @@ describe('partition reader', () => {
       topic.assigned = [1];
       const client = topic.client();
       let checks = 0;
-      const reader = await PartitionReader.open(async () => client, {
+      const reader = await PartitionReader.openChecked(async () => client, {
         streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 60_000
       }, async () => {
         checks += 1;
@@ -3572,7 +3572,7 @@ describe('partition reader', () => {
     let checks = 0;
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
-    const reader = await PartitionReader.open(async () => client, {
+    const reader = await PartitionReader.openChecked(async () => client, {
       streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 5
     }, async () => {
       checks += 1;

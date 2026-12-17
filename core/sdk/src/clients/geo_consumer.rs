@@ -287,6 +287,9 @@ pub struct IggyGeoConsumer {
     discovery_interval: Duration,
     /// Whether the reads of the logs commit, so only a waiting poll may start them.
     commits_on_read: bool,
+    /// Whether a log waits for messages since the last [`Self::pause_logs`], with
+    /// `commits_on_read`.
+    demanded: AtomicBool,
     catalog: Arc<dyn LogCatalog>,
     phase: Phase,
     /// The names that the shadow streams and topics derive from, known after `init` and
@@ -342,6 +345,7 @@ impl IggyGeoConsumer {
             sources,
             discovery_interval,
             commits_on_read,
+            demanded: AtomicBool::new(false),
             catalog,
             phase: Phase::New,
             names: None,
@@ -785,14 +789,8 @@ impl IggyGeoConsumer {
         for log in self.logs.iter_mut().filter(|log| log.origin.is_local()) {
             log.stream.clone_from(&names.stream);
         }
-        if self
-            .names
-            .as_ref()
-            .is_some_and(|current| current.topic != names.topic)
-        {
-            while let Some(index) = self.logs.iter().position(|log| log.shadow.is_some()) {
-                self.drop_shadow(index);
-            }
+        while let Some(index) = self.logs.iter().position(|log| log.shadow.is_some()) {
+            self.drop_shadow(index);
         }
         let names = Arc::new(names);
         self.names = Some(Arc::clone(&names));
@@ -925,7 +923,7 @@ impl IggyGeoConsumer {
             log.wake.queued.store(false, Ordering::SeqCst);
             let mut log_cx = Context::from_waker(&log.waker);
             match log.consumer.poll_next_unpin(&mut log_cx) {
-                Poll::Pending => {}
+                Poll::Pending => *self.demanded.get_mut() |= self.commits_on_read,
                 Poll::Ready(Some(Ok(received))) => {
                     // A ready poll leaves no wake behind.
                     log.wake.enqueue();
@@ -992,9 +990,10 @@ impl IggyGeoConsumer {
     /// Queues each log whose reads commit and wait for a poll, because the next poll has to ask
     /// for them again.
     fn pause_logs(&self) {
-        if !self.commits_on_read {
+        if !self.demanded.load(Ordering::Relaxed) {
             return;
         }
+        self.demanded.store(false, Ordering::Relaxed);
         for log in &self.logs {
             if log.consumer.end_wait() {
                 log.wake.enqueue();

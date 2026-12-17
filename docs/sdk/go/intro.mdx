@@ -295,7 +295,7 @@ for {
 
 The reader options after `GeoOptions` apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. Create the group on the topic in this cluster first. The consumer creates it on a shadow topic that has none.
 
-`Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin` of a `GeoReadError` to `Seek` to move a stopped partition. The consumer needs a group named by its name. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+`Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin` of a `GeoReadError` to `Seek` to move a stopped partition. `Origin` is a pointer and is `nil` when the search for shadow topics fails, so check it before you dereference it. The consumer needs a group named by its name. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## Connection strings and metadata
 

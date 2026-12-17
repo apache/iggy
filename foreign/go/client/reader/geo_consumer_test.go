@@ -166,6 +166,8 @@ type fakeCatalog struct {
 	// onOpen runs once, with the catalog locked, when the next shadow opens.
 	onOpen   func()
 	listings int
+	// openRelease, when set, holds each shadow that opens until it closes.
+	openRelease chan struct{}
 }
 
 func newFakeCatalog(local *fakeLog, shadows map[string]*fakeLog) *fakeCatalog {
@@ -217,6 +219,14 @@ func (c *fakeCatalog) findTopic(_ context.Context, shadow shadowStream, _ string
 }
 
 func (c *fakeCatalog) openShadow(_ context.Context, shadow shadowStream, _ string, _ shadowTopic) (logConsumer, error) {
+	log, err := c.open(shadow)
+	if c.openRelease != nil {
+		<-c.openRelease
+	}
+	return log, err
+}
+
+func (c *fakeCatalog) open(shadow shadowStream) (logConsumer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for origin, log := range c.shadows {
@@ -491,6 +501,45 @@ func TestIggyGeoConsumer_OpensAShadowStreamThatBothClustersRenamedAgain(t *testi
 	_, err := nextGeo(t, consumer)
 	require.NoError(t, err)
 	assert.Equal(t, 1, left, "the old reader left its group before the new one joined")
+}
+
+func TestIggyGeoConsumer_DropsAJoinThatEndsAfterBothClustersRenamedTheStream(t *testing.T) {
+	for name, refusal := range map[string]error{"opened": nil, "refused": ierror.ErrUnauthorized} {
+		t.Run(name, func(t *testing.T) {
+			old := newFakeLog(1)
+			catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": old})
+			catalog.openRelease = make(chan struct{})
+			if refusal != nil {
+				catalog.openErr["dc-b"] = refusal
+			}
+			consumer := startGeo(t, catalog, GeoSourcesBoth)
+			opens := func(count int) func() bool {
+				return func() bool {
+					catalog.mu.Lock()
+					defer catalog.mu.Unlock()
+					return catalog.opened["dc-b"] == count
+				}
+			}
+			require.Eventually(t, opens(1), testTimeout, time.Millisecond)
+			var listings int
+			catalog.change(func() {
+				catalog.local.names.stream = "invoices"
+				catalog.shadows["dc-b"] = newFakeLog(2)
+				delete(catalog.openErr, "dc-b")
+				listings = catalog.listings
+			})
+			require.Eventually(t, func() bool {
+				catalog.mu.Lock()
+				defer catalog.mu.Unlock()
+				return catalog.listings >= listings+2
+			}, testTimeout, time.Millisecond, "a search applied the new name")
+			close(catalog.openRelease)
+
+			message, err := nextGeo(t, consumer)
+			require.NoError(t, err, "nothing reports the refusal of the old name")
+			assert.Equal(t, uint32(2), message.PartitionID, "the old stream hands nothing over")
+		})
+	}
 }
 
 func TestIggyGeoConsumer_CommitsAndMarksInTheTopicThatHandedTheMessageOver(t *testing.T) {

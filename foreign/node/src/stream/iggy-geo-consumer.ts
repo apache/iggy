@@ -215,7 +215,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private readonly closeFailures: GeoReadError[] = [];
   private names: TopicNames = { stream: '', topic: '' };
   /** The ids of the shadow streams of the latest listing. */
-  private listed = new Set<number>();
+  private listed = new Map<number, ShadowStream>();
   private listingFailed = false;
   /**
    * The log of the message that the application works on. When it is dropped, its shutdown waits for the next message or
@@ -362,13 +362,12 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private follow(names: TopicNames, found: ShadowStream[]): void {
     this.rename(names);
     const shadows = found.filter(({ name, origin }) => name === `${SHADOW_STREAM_PREFIX}${origin}_${names.stream}`);
-    const listed = new Map(shadows.map((shadow) => [shadow.id, shadow]));
-    this.listed = new Set(listed.keys());
+    this.listed = new Map(shadows.map((shadow) => [shadow.id, shadow]));
     for (const id of [...this.refused.keys()]) if (!this.listed.has(id)) this.refused.delete(id);
     const opened = new Set<number>();
     for (const log of [...this.logs]) {
       if (!log.shadow) continue;
-      const shadow = listed.get(log.shadow.streamId);
+      const shadow = this.listed.get(log.shadow.streamId);
       // The rejoin check of the reader knows the stream by the name that it opened, so a renamed stream needs a new
       // reader.
       if (shadow?.origin !== nameOf(log.origin) || shadow.name !== log.stream) {
@@ -420,17 +419,26 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         this.retire(log);
         throw error;
       }
-      if (!isSame(joined, found) || this.closing || !this.listed.has(id) || topic !== this.names.topic) {
+      if (!isSame(joined, found) || this.closing || !this.isCurrent(shadow, topic)) {
         this.retire(log);
       } else {
         this.refused.delete(id);
         this.addLog(log);
       }
     } catch (error) {
-      if (!this.closing && !isMissing(error)) this.refuse(origin, shadow, error);
+      if (!this.closing && this.isCurrent(shadow, topic) && !isMissing(error)) this.refuse(origin, shadow, error);
     } finally {
       this.joining.delete(id);
     }
+  }
+
+  /**
+   * Whether the latest search found `shadow` and `topic`. A search during a join can have found the stream or the topic
+   * renamed, or another stream under the id.
+   */
+  private isCurrent({ id, name, origin }: ShadowStream, topic: string): boolean {
+    const listed = this.listed.get(id);
+    return listed?.name === name && listed.origin === origin && topic === this.names.topic;
   }
 
   /** Reports the first refusal of a shadow, and tries it again after a wait that grows with each refusal. */

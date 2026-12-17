@@ -296,6 +296,39 @@ public sealed class IggyGeoConsumerTests
         Assert.Equal((1, 2), (left, catalog.Opened));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task given_both_streams_renamed_during_a_join_when_it_ends_should_drop_it_without_an_error(bool refused)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalog = new FakeCatalog
+        {
+            Shadows = { ["dc-b"] = new FakeLog(1) },
+            OpenRelease = release.Task,
+            OpenError = refused ? new InvalidOperationException("the old name is refused") : null
+        };
+        await using var consumer = await StartAsync(catalog);
+        var errors = new ConcurrentQueue<Exception>();
+        consumer.SubscribeToErrorEvents(args =>
+        {
+            errors.Enqueue(args.Error);
+            return Task.CompletedTask;
+        });
+        await UntilAsync(() => catalog.Opened == 1);
+        catalog.Shadows["dc-b"] = new FakeLog(2);
+        catalog.OpenError = null;
+        catalog.Stream = "invoices";
+        var listings = catalog.Listings;
+        await UntilAsync(() => catalog.Listings >= listings + 2);
+        release.SetResult();
+
+        var message = Assert.Single(await ReceiveAsync(consumer, 1));
+
+        Assert.Equal(2u, message.PartitionId);
+        Assert.Empty(errors);
+    }
+
     [Fact]
     public async Task given_a_message_of_a_shadow_when_committing_should_use_the_topic_that_handed_it_over()
     {
@@ -628,6 +661,7 @@ public sealed class IggyGeoConsumerTests
         /// <summary>The id of the stream of the one shadow that a test has.</summary>
         private const uint SHADOW_ID = 7;
 
+        private int _listings;
         private int _opened;
 
         internal bool Closed { get; private set; }
@@ -641,6 +675,11 @@ public sealed class IggyGeoConsumerTests
         internal Action? OnOpen { get; set; }
 
         internal Exception? OpenError { get; set; }
+
+        /// <summary>Holds each shadow that opens until it ends.</summary>
+        internal Task OpenRelease { get; init; } = Task.CompletedTask;
+
+        internal int Listings => Volatile.Read(ref _listings);
         internal string? ShadowOrigin { get; init; }
         internal ConcurrentDictionary<string, FakeLog> Shadows { get; } = new();
         internal string Stream { get; set; } = "orders";
@@ -671,6 +710,7 @@ public sealed class IggyGeoConsumerTests
 
         public Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token)
         {
+            Interlocked.Increment(ref _listings);
             return ListError is { } error
                 ? Task.FromException<IReadOnlyList<ShadowStream>>(error)
                 : Task.FromResult<IReadOnlyList<ShadowStream>>(
@@ -685,18 +725,20 @@ public sealed class IggyGeoConsumerTests
             return Task.FromResult<ShadowTopic?>(TopicGone || !Shadows.ContainsKey(shadow.Origin) ? null : new ShadowTopic(0, CreatedAt));
         }
 
-        public Task<IGeoLogConsumer> OpenShadowAsync(ShadowStream shadow, string topic, ShadowTopic found)
+        public async Task<IGeoLogConsumer> OpenShadowAsync(ShadowStream shadow, string topic, ShadowTopic found)
         {
+            var error = OpenError;
+            var log = Shadows.Single().Value;
             Interlocked.Increment(ref _opened);
-            if (OpenError is { } error)
+            await OpenRelease;
+            if (error is not null)
             {
-                return Task.FromException<IGeoLogConsumer>(error);
+                throw error;
             }
 
-            var log = Shadows.Single().Value;
             OnOpen?.Invoke();
             OnOpen = null;
-            return Task.FromResult<IGeoLogConsumer>(log);
+            return log;
         }
 
         public Task CloseAsync()
