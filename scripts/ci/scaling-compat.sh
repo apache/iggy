@@ -28,9 +28,19 @@ revision_13=e2c6cb2a1c7e64f6db5988f3a68459b56e17ada5  # PR 5296
 revision_14=d0a4133384f64ec927153c770a03d2d0b5e9566e  # PR 5301
 revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 
+partition=${SCALING_COMPAT_PARTITION:-all}
+case "$partition" in
+  all | storage | upgrade) ;;
+  *)
+    echo "Unknown scaling compatibility partition: $partition" >&2
+    exit 2
+    ;;
+esac
+
 cache_key="$(
   {
     rustc -vV
+    printf '%s\n' "$partition"
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1
 )"
@@ -247,28 +257,33 @@ candidate_case() {
   set +m
 }
 
-build_historical 10 "$revision_10"
-build_historical 12 "$revision_12"
-build_historical 13 "$revision_13"
-build_historical 14 "$revision_14"
-build_historical 15 "$revision_15"
-use_baseline 10 seed-10
-serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
-test -s "$COMPAT_BASELINE_DATA.json"
-serial_case 'Revision 10 backup readback' "$scratch/10" "$history/10" "$readback"
-serial_case 'Revision 10 to 12 forward readback' "$scratch/12" "$history/12" "$readback"
+if [[ "$partition" != upgrade ]]; then
+  build_historical 10 "$revision_10"
+  build_historical 12 "$revision_12"
+  build_historical 13 "$revision_13"
+  use_baseline 10 seed-10
+  serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
+  test -s "$COMPAT_BASELINE_DATA.json"
+  serial_case 'Revision 10 backup readback' "$scratch/10" "$history/10" "$readback"
+  serial_case 'Revision 10 to 12 forward readback' "$scratch/12" "$history/12" "$readback"
 
-use_baseline 12 seed-12
-serial_case 'Revision 12 seed' "$scratch/12" "$history/12" "$seed"
-test -s "$COMPAT_BASELINE_DATA.json"
-serial_case 'Revision 12 same-build readback' "$scratch/12" "$history/12" "$readback"
-cmp "$scratch/seed-10/storage-format" "$scratch/seed-12/storage-format"
-serial_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$history/10" "$readback" \
-  'recovery snapshot error: snapshot format version 24 is incompatible with this build, which reads version 23'
+  use_baseline 12 seed-12
+  serial_case 'Revision 12 seed' "$scratch/12" "$history/12" "$seed"
+  test -s "$COMPAT_BASELINE_DATA.json"
+  serial_case 'Revision 12 same-build readback' "$scratch/12" "$history/12" "$readback"
+  cmp "$scratch/seed-10/storage-format" "$scratch/seed-12/storage-format"
+  serial_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$history/10" "$readback" \
+    'recovery snapshot error: snapshot format version 24 is incompatible with this build, which reads version 23'
 
-build_historical 8 "$revision_8"
-use_baseline 8 seed-12
-serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
+  build_historical 8 "$revision_8"
+  use_baseline 8 seed-12
+  serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
+fi
+
+if [[ "$partition" != storage ]]; then
+  build_historical 14 "$revision_14"
+  build_historical 15 "$revision_15"
+fi
 
 rm -rf -- "$scratch/history-target"
 candidate_build="$(realpath -m "${CARGO_TARGET_DIR:-$scratch/candidate-target}")"
@@ -310,81 +325,101 @@ use_pair() {
   select_build NEW "$2"
 }
 
-use_pair 10 12
-candidate_case 'Revision 10 and 12 authenticated replica links' "$links"
-use_pair 10 12
-candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
-use_pair 8 12
-candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
+if [[ "$partition" != upgrade ]]; then
+  use_pair 10 12
+  candidate_case 'Revision 10 and 12 authenticated replica links' "$links"
+  use_pair 10 12
+  candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
+  use_pair 8 12
+  candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
 
-use_baseline 10 seed-10
-use_pair 10 candidate
-candidate_case 'Revision 10 to candidate forward readback' "$readback"
-candidate_case 'Read-only storage preflight' "$preflight"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
-use_pair 8 candidate
-candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
-use_pair 8 12
-candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
-use_pair 8 12
-candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
-use_pair 8 12
-candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
-use_pair 10 candidate
-candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
+  use_baseline 10 seed-10
+  use_pair 10 candidate
+  candidate_case 'Revision 10 to candidate forward readback' "$readback"
+  candidate_case 'Read-only storage preflight' "$preflight"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
+  use_pair 8 candidate
+  candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
+  use_pair 8 12
+  candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
+  use_pair 8 12
+  candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
+  use_pair 8 12
+  candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
+  use_pair 10 candidate
+  candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
 
-use_pair 12 candidate
-candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
-  'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
-use_pair 12 candidate
-candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
-use_pair 12 candidate
-candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
-use_pair 12 12
-candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
-use_pair candidate 12
-candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
+  use_pair 12 candidate
+  candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
+    'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
+  use_pair 12 candidate
+  candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
+  use_pair 12 candidate
+  candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
+  use_pair 12 12
+  candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
+  use_pair candidate 12
+  candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
 
-use_pair 12 candidate
-candidate_case 'Revision 12 and candidate authenticated replica links' "$links"
+  use_pair 12 candidate
+  candidate_case 'Revision 12 and candidate authenticated replica links' "$links"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
+  use_pair 13 candidate
+  candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
+  use_pair 13 candidate
+  candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
+  wait_for_cases
+  use_pair 13 candidate
+  serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
+    "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
+  use_pair 13 candidate
+  serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
+    "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
+  use_pair 13 candidate
+  for case in \
+    given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
+    given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry \
+    given_an_offline_required_voter_when_the_coordinator_dies_before_dispatch_should_cancel \
+    given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume \
+    given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing \
+    given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry \
+    given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion; do
+    candidate_case "$case" "$activation::$case" active
+  done
+
+  wait_for_cases
+
+  if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
+    echo "Incomplete storage matrix: $passed_cases passed, $refused_cases expected refusals" >&2
+    exit 1
+  fi
+  report 'Storage compatibility passed (38 exact test executions including one expected refusal).'
+fi
+
+if [[ "$partition" == storage ]]; then
+  exit 0
+fi
+
 use_pair 15 candidate
 candidate_case 'Revision 15 and candidate authenticated replica links' "$links"
 use_pair 14 candidate
 candidate_case 'Revision 14 and candidate authenticated replica links' "$links"
-use_pair 13 candidate
-candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
-use_pair 13 candidate
-candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
-use_pair 13 candidate
-candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
-use_pair 13 candidate
-candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
 wait_for_cases
-use_pair 13 candidate
-serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
-  "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
-use_pair 13 candidate
-serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
-  "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
-use_pair 13 candidate
-for case in \
-  given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
-  given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry \
-  given_an_offline_required_voter_when_the_coordinator_dies_before_dispatch_should_cancel \
-  given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_should_refuse_cancellation_and_resume \
-  given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing \
-  given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry \
-  given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion; do
-  candidate_case "$case" "$activation::$case" active
-done
-
-wait_for_cases
-
-if [[ $passed_cases != 39 || $refused_cases != 1 ]]; then
-  echo "Incomplete scaling compatibility matrix: $passed_cases passed, $refused_cases expected refusals" >&2
+expected=2
+if [[ "$partition" == all ]]; then
+  expected=39
+fi
+if [[ $passed_cases != "$expected" ]]; then
+  echo "Incomplete scaling compatibility matrix: $passed_cases of $expected passed" >&2
   exit 1
 fi
-report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
+report 'Revision 14 and 15 authenticated replica-link assignments passed.'
+if [[ "$partition" == all ]]; then
+  report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
+fi
