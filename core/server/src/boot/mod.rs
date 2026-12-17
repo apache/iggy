@@ -1383,11 +1383,7 @@ async fn recover_owner_metadata(
         &recovered.restore,
         recorded.map(|record| &record.source),
     )?;
-    let voting_group = match &metadata_group {
-        Some(group) if group.learner.is_some() => None,
-        Some(group) => Some(group.configuration.members().len()),
-        None => Some(topology.replica_count),
-    };
+    let voting_group = metadata_voters(topology, metadata_group.as_ref());
     let snapshot_op = recovered
         .snapshot
         .as_ref()
@@ -1444,6 +1440,17 @@ async fn recover_owner_metadata(
         }),
         root_credentials,
     ))
+}
+
+const fn metadata_voters(
+    topology: &TcpTopology,
+    group: Option<&recovery::RestoredMetadataGroup>,
+) -> Option<u8> {
+    match group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    }
 }
 
 /// A learner has no voting group. A sole voter has no peer to answer a

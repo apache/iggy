@@ -48,18 +48,13 @@ use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
 use partitions::{
-    CREATED_REVISION_FILE, PartitionPathLayout, PartitionPersistence, PartitionsConfig,
-    SegmentFiles, SegmentInspection, inspect_segments, install_backup, object_prefix,
-    read_revision_record,
+    CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
+    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
+    SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
+    install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
 };
-use partitions::{
-    ChainLoss, LocalFront, RebuildInput, StoreViewRequest, chain_loss, read_store_view,
-    rebuild_front,
-};
-use partitions::{PartitionRecoveryError, SegmentInspectionError};
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
-use std::error::Error;
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
@@ -74,6 +69,7 @@ pub(super) struct PartitionsReport {
     refused: usize,
     repairable: Vec<(IggyNamespace, Vec<String>)>,
     awaiting: Vec<(IggyNamespace, RefusalReason)>,
+    unverified: Vec<(IggyNamespace, RefusalReason)>,
     deferred: Vec<(IggyNamespace, &'static str)>,
     fenced: Vec<IggyNamespace>,
     unmaterialized: Vec<IggyNamespace>,
@@ -97,6 +93,7 @@ enum Verdict {
     Intact(CopyFigures),
     Repairable(Vec<String>, CopyFigures),
     AwaitingHistory(RefusalReason),
+    ChainUnverified(RefusalReason),
     Deferred(&'static str),
     Fenced,
     Unmaterialized,
@@ -107,30 +104,25 @@ struct LocatedCopy {
     storage: ReadOnlyStorage,
     /// The directory boot reads the segments and the superblock from.
     effective: PathBuf,
+    directory: PathBuf,
     wal_directory: PathBuf,
     history_required: bool,
 }
 
 impl LocatedCopy {
     async fn check_verified_logs(&self, segments: &SegmentInspection) -> Result<(), RefusalReason> {
-        let directory = self.wal_directory.parent().ok_or_else(|| {
-            RefusalReason::Layout(io::Error::other("missing partition directory"))
-        })?;
         for (verified, bytes, start_offset) in &segments.verified_prefixes {
             let name = format!("{start_offset:020}.log");
             if !self
                 .storage
-                .preserves_prefix(&directory.join(name), verified, *bytes)
+                .preserves_prefix(&self.directory.join(name), verified, *bytes)
                 .await
                 .map_err(RefusalReason::Layout)?
             {
-                return Err(RefusalReason::Layout(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "WAL recovery changes the verified prefix of {} through byte {bytes}",
-                        verified.display()
-                    ),
-                )));
+                return Err(RefusalReason::VerifiedPrefix {
+                    path: verified.clone(),
+                    bytes: *bytes,
+                });
             }
         }
         Ok(())
@@ -161,7 +153,6 @@ struct Preflight<'a> {
     config: &'a ServerConfig,
     topology: &'a TcpTopology,
     dates: StorageDates,
-    root: PathBuf,
     store: Option<(FsStore, KeyLayout)>,
 }
 
@@ -176,18 +167,10 @@ pub(super) async fn inspect_partition_copies(
     config: &ServerConfig,
     topology: &TcpTopology,
     streams: &Streams,
-    disk: iggy_common::StorageIncarnation,
+    dates: StorageDates,
 ) -> Result<PartitionsReport, ServerError> {
     refuse_retired_durability(streams)?;
     refuse_unreadable_topics(streams)?;
-    let streams_path = PathBuf::from(config.get_streams_path());
-    let root = if streams_path.is_dir() {
-        streams_path
-    } else {
-        PathBuf::from(config.get_system_path())
-    };
-    let mut dates = StorageDates::read(&config.get_system_path()).await?;
-    dates.incarnation = Some(disk);
     let store = match config.tiered_storage.backend {
         TieredStorageBackend::Fs => Some((
             FsStore::foreign(PathBuf::from(&config.tiered_storage.path)),
@@ -202,17 +185,12 @@ pub(super) async fn inspect_partition_copies(
         config,
         topology,
         dates,
-        root,
         store,
     };
     let mut report = PartitionsReport::default();
     let mut refusals = Vec::new();
     for copy in owned_copies(streams, topology) {
-        eprintln!(
-            "Inspecting {} (namespace {})",
-            PartitionCopy(copy.namespace),
-            copy.namespace.inner()
-        );
+        eprintln!("Inspecting {}", PartitionCopy(copy.namespace));
         let mut machines = builtin_state_machines().map_err(ServerError::PartitionStateMachines)?;
         match preflight.inspect_copy(&copy, &mut machines).await {
             Ok(Verdict::Intact(figures)) => {
@@ -224,6 +202,9 @@ pub(super) async fn inspect_partition_copies(
                 report.add(figures);
             }
             Ok(Verdict::AwaitingHistory(reason)) => report.awaiting.push((copy.namespace, reason)),
+            Ok(Verdict::ChainUnverified(reason)) => {
+                report.unverified.push((copy.namespace, reason));
+            }
             Ok(Verdict::Deferred(reason)) => report.deferred.push((copy.namespace, reason)),
             Ok(Verdict::Fenced) => report.fenced.push(copy.namespace),
             Ok(Verdict::Unmaterialized) => report.unmaterialized.push(copy.namespace),
@@ -260,7 +241,7 @@ impl Preflight<'_> {
             copy.movement.as_ref(),
             self.topology.replica_count,
         )
-        .map_err(|error| RefusalReason::Layout(io::Error::other(error)))?;
+        .map_err(RefusalReason::Configuration)?;
         let replicated = placement.replica_count() > 1;
         let result = self
             .inspect_history(copy, machines, &placement, initialized, replicated)
@@ -291,7 +272,7 @@ impl Preflight<'_> {
         if initialized && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
-                .entries(&self.partition_directory(copy.namespace))
+                .entries(&located.directory)
                 .await
                 .map_err(RefusalReason::Layout)?;
             if !entries.iter().any(|entry| {
@@ -389,12 +370,7 @@ impl Preflight<'_> {
         if directory.is_symlink() {
             return Err(RefusalReason::SymbolicLink(directory));
         }
-        let storage = ReadOnlyStorage::new(&self.root).map_err(RefusalReason::Layout)?;
-        if !storage
-            .exists(&directory)
-            .await
-            .map_err(RefusalReason::Layout)?
-        {
+        if !directory.try_exists().map_err(RefusalReason::Layout)? {
             return if history_required || joins_history {
                 Err(RefusalReason::MissingCopy)
             } else {
@@ -402,6 +378,7 @@ impl Preflight<'_> {
             };
         }
         refuse_links(&directory)?;
+        let storage = ReadOnlyStorage::new(&directory).map_err(RefusalReason::Layout)?;
         let backup = install_backup_path(&directory);
         let interrupted = storage
             .exists(&backup)
@@ -451,6 +428,7 @@ impl Preflight<'_> {
                     directory.clone()
                 },
                 wal_directory: directory.join(format!("prepares-{created_revision}")),
+                directory,
                 storage,
                 history_required,
             })),
@@ -542,10 +520,24 @@ impl Preflight<'_> {
             copy.linked,
         )
         .map_err(RefusalReason::Replay)?;
+        let commit_max = recovered.map_or(0, |state| state.commit_max);
+        let head = persistence.head();
+        if replicas == 1 && commit_max > head {
+            if metadata.configuration_epoch == 0
+                && runtime.topic.durability.is_persisted()
+                && runtime.topic.consumer_offset_durability.is_persisted()
+            {
+                return Err(RefusalReason::MissingCommits { commit_max, head });
+            }
+            eprintln!(
+                "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
+                PartitionCopy(*namespace)
+            );
+        }
         let proven_commit = persistence.replay_commit(&prepares, replicas);
         Ok(WalFacts {
-            head: persistence.head(),
-            proven_commit: proven_commit.max(recovered.map_or(0, |state| state.commit_max)),
+            head,
+            proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
             segment_checkpoint: persistence.segment_checkpoint(),
@@ -714,13 +706,11 @@ impl Preflight<'_> {
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => return Ok(None),
-            ChainLoss::Refuse(_) => return Err(RefusalReason::MissingChain),
+            ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
         let Some((store, layout)) = &self.store else {
-            return Err(RefusalReason::ChainRebuild(
-                "the required remote objects were not inspected".into(),
-            ));
+            return Err(RefusalReason::StoreUnverified);
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
         let created_revision = copy.metadata.created_revision;
@@ -739,14 +729,14 @@ impl Preflight<'_> {
         };
         let view = read_store_view(store, layout, request)
             .await
-            .map_err(|error| RefusalReason::ChainRebuild(error.to_string()))?;
+            .map_err(RefusalReason::StoreRead)?;
         let anchors = read_anchors(
             &located.effective.to_string_lossy(),
             &segments.stems_without_log,
             front,
         )
         .await
-        .map_err(|error| RefusalReason::ChainRebuild(error.to_string()))?;
+        .map_err(|error| RefusalReason::ChainAnchors(Box::new(error)))?;
         let rebuilt = rebuild_front(
             &view,
             &RebuildInput {
@@ -758,7 +748,12 @@ impl Preflight<'_> {
                 front_gap_start: segments.first_gap_start,
             },
         )
-        .map_err(|error| RefusalReason::ChainRebuild(format!("{error:?}")))?;
+        .map_err(|error| match error {
+            RebuildFailure::Lost(lost) => RefusalReason::ChainLost(lost.into()),
+            RebuildFailure::Unread { start, error } => {
+                RefusalReason::SegmentUnread { start, error }
+            }
+        })?;
         for record in rebuilt.records {
             if let ChainRecord::Remote(segment) = record {
                 segments.remote_segments.push(segment);
@@ -841,6 +836,7 @@ impl fmt::Display for PartitionsReport {
             + self.refused
             + self.repairable.len()
             + self.awaiting.len()
+            + self.unverified.len()
             + self.deferred.len()
             + self.fenced.len()
             + self.unmaterialized.len();
@@ -851,12 +847,7 @@ impl fmt::Display for PartitionsReport {
         )?;
         write!(f, "\nRepairable by boot: {}.", self.repairable.len())?;
         for (namespace, changes) in &self.repairable {
-            write!(
-                f,
-                "\n  {} (namespace {})",
-                PartitionCopy(*namespace),
-                namespace.inner()
-            )?;
+            write!(f, "\n  {}", PartitionCopy(*namespace))?;
             for change in changes {
                 write!(f, "\n    {change}")?;
             }
@@ -865,25 +856,21 @@ impl fmt::Display for PartitionsReport {
         for (namespace, reason) in &self.awaiting {
             write!(
                 f,
-                "\n  {} (namespace {}) needs history from a peer: {reason}",
-                PartitionCopy(*namespace),
-                namespace.inner()
+                "\n  {} needs history from a peer: ",
+                PartitionCopy(*namespace)
             )?;
-            let mut cause = reason.source();
-            while let Some(error) = cause {
-                write!(f, ": {error}")?;
-                cause = error.source();
-            }
+            reason.write_chain(f)?;
+            write!(f, ".")?;
+        }
+        write!(f, "\nChain rebuild unverified: {}.", self.unverified.len())?;
+        for (namespace, reason) in &self.unverified {
+            write!(f, "\n  {}: ", PartitionCopy(*namespace))?;
+            reason.write_chain(f)?;
             write!(f, ".")?;
         }
         write!(f, "\nDeferred by boot: {}.", self.deferred.len())?;
         for (namespace, reason) in &self.deferred {
-            write!(
-                f,
-                "\n  {} (namespace {}): {reason}.",
-                PartitionCopy(*namespace),
-                namespace.inner()
-            )?;
+            write!(f, "\n  {}: {reason}.", PartitionCopy(*namespace))?;
         }
         write!(
             f,
@@ -891,12 +878,7 @@ impl fmt::Display for PartitionsReport {
             self.fenced.len()
         )?;
         for namespace in &self.fenced {
-            write!(
-                f,
-                "\n  {} (namespace {}).",
-                PartitionCopy(*namespace),
-                namespace.inner()
-            )?;
+            write!(f, "\n  {}.", PartitionCopy(*namespace))?;
         }
         write!(
             f,
@@ -904,12 +886,7 @@ impl fmt::Display for PartitionsReport {
             self.unmaterialized.len()
         )?;
         for namespace in &self.unmaterialized {
-            write!(
-                f,
-                "\n  {} (namespace {}).",
-                PartitionCopy(*namespace),
-                namespace.inner()
-            )?;
+            write!(f, "\n  {}.", PartitionCopy(*namespace))?;
         }
         let totals = &self.totals;
         write!(
@@ -967,6 +944,11 @@ fn classify_history(
     replicated: bool,
 ) -> Result<Verdict, RefusalReason> {
     let reason = match result {
+        Err(
+            reason @ (RefusalReason::StoreUnverified
+            | RefusalReason::StoreRead(_)
+            | RefusalReason::SegmentUnread { .. }),
+        ) => return Ok(Verdict::ChainUnverified(reason)),
         Err(reason) if replicated => reason,
         other => return other,
     };
@@ -978,6 +960,8 @@ fn classify_history(
         matches!(
             &reason,
             RefusalReason::MissingCopy
+                | RefusalReason::MissingChain
+                | RefusalReason::ChainLost(_)
                 | RefusalReason::MissingFrontier
                 | RefusalReason::DeletedIncarnation { .. }
                 | RefusalReason::UncertifiedHistory { .. }
@@ -1034,7 +1018,7 @@ mod tests {
     use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
-    use iggy_common::{IggyTimestamp, TopicRuntimeOptions};
+    use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
@@ -1060,11 +1044,10 @@ mod tests {
             .expect("empty disk");
         dates.revision = Some(8);
         dates.birth = Some(5);
-        let preflight = Preflight {
+        let mut preflight = Preflight {
             config: &config,
             topology: &topology,
             dates,
-            root: directory.path().to_path_buf(),
             store: None,
         };
         let namespace = IggyNamespace::new(1, 1, 0);
@@ -1082,6 +1065,12 @@ mod tests {
             preflight.inspect_copy(&copy, &mut machines).await,
             Ok(Verdict::Unmaterialized)
         ));
+        preflight.dates.revision = Some(9);
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(RefusalReason::MissingCopy))
+        ));
+        preflight.dates.revision = Some(8);
         copy.metadata.configuration_epoch = 1;
         copy.metadata.members = Some(ReplicaSet::all(2));
         copy.metadata.incarnations = vec![
@@ -1151,7 +1140,6 @@ mod tests {
             config: &config,
             topology: &topology,
             dates,
-            root: root.path().to_path_buf(),
             store: None,
         };
         let path = preflight.partition_directory(namespace);
@@ -1192,7 +1180,6 @@ mod tests {
             config: &config,
             topology: &topology,
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
-            root: root.path().to_path_buf(),
             store: None,
         };
         let path = preflight.partition_directory(namespace);
@@ -1276,7 +1263,6 @@ mod tests {
             config: &config,
             topology: &topology,
             dates,
-            root: root.path().to_path_buf(),
             store: None,
         };
         let path = preflight.partition_directory(namespace);
@@ -1334,9 +1320,105 @@ mod tests {
             ))
         ));
     }
+
     #[compio::test]
-    async fn given_a_linked_streams_root_when_a_tiered_copy_lacks_both_chain_and_log_should_refuse_before_wal_open()
-     {
+    async fn given_a_singleton_with_commits_above_the_wal_when_both_policies_persist_should_refuse()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.path = root.path().display().to_string();
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.members = Some(ReplicaSet::all(1));
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates: StorageDates::default(),
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        let state = VsrState {
+            cluster: topology.cluster_id,
+            replica_id: 0,
+            replica_count: 1,
+            view: 1,
+            log_view: 1,
+            commit_max: 2,
+            checkpoint_op: 0,
+            checkpoint_checksum: 0,
+            offset_frontier: 0,
+            offset_reserved: 0,
+            adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
+        };
+        PingPongSuperblock::open(&path)
+            .await
+            .unwrap()
+            .write(&state.to_bytes())
+            .await
+            .unwrap();
+        PartitionPrepareJournal::open(&path.join("prepares-4"), namespace.inner(), 4)
+            .await
+            .unwrap()
+            .certify_log_view(1, 0, 0)
+            .await
+            .unwrap();
+        let mut copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions {
+                durability: Durability::Persisted,
+                consumer_offset_durability: Durability::Persisted,
+                ..TopicRuntimeOptions::default()
+            }
+            .into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Err(RefusalReason::MissingCommits {
+                commit_max: 2,
+                head: 0
+            })
+        ));
+        copy.runtime.topic.consumer_offset_durability = Durability::Replicated;
+        assert!(preflight.inspect_copy(&copy, &mut machines).await.is_ok());
+    }
+
+    #[test]
+    fn given_a_store_read_failure_when_classifying_a_rebuild_should_keep_the_copy_unverified() {
+        for replicated in [true, false] {
+            for reason in [
+                RefusalReason::StoreUnverified,
+                RefusalReason::SegmentUnread {
+                    start: 5,
+                    error: "timeout".into(),
+                },
+            ] {
+                assert!(matches!(
+                    classify_history(Err(reason), replicated),
+                    Ok(Verdict::ChainUnverified(_))
+                ));
+            }
+        }
+        let report = PartitionsReport {
+            unverified: vec![(IggyNamespace::new(1, 1, 0), RefusalReason::StoreUnverified)],
+            ..Default::default()
+        }
+        .to_string();
+        assert!(report.contains("assigned: 1. Intact: 0."));
+        assert!(report.contains("Chain rebuild unverified: 1."));
+    }
+
+    #[compio::test]
+    async fn given_a_linked_topic_when_a_tiered_copy_lacks_chain_and_log_should_need_a_peer() {
         let root = tempfile::tempdir().unwrap();
         let other_volume = tempfile::tempdir().unwrap();
         let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
@@ -1345,7 +1427,10 @@ mod tests {
         let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
         let system = config.get_system_path();
         fs::create_dir_all(&system).unwrap();
-        symlink(other_volume.path(), config.get_streams_path()).unwrap();
+        let streams = tempfile::tempdir().unwrap();
+        symlink(streams.path(), config.get_streams_path()).unwrap();
+        fs::create_dir_all(config.get_topics_path(1)).unwrap();
+        symlink(other_volume.path(), config.get_topic_path(1, 1)).unwrap();
         let namespace = IggyNamespace::new(1, 1, 0);
         let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
         let initialized = partition_initialization_path(&system, namespace);
@@ -1361,7 +1446,6 @@ mod tests {
             config: &config,
             topology: &topology,
             dates: StorageDates::read(&system).await.unwrap(),
-            root: config.get_streams_path().into(),
             store: None,
         };
         let path = preflight.partition_directory(namespace);
@@ -1381,6 +1465,10 @@ mod tests {
         let mut machines = builtin_state_machines().unwrap();
         assert!(matches!(
             preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(RefusalReason::MissingChain))
+        ));
+        assert!(matches!(
+            classify_history(Err(RefusalReason::MissingChain), false),
             Err(RefusalReason::MissingChain)
         ));
         assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
@@ -1456,7 +1544,6 @@ mod tests {
             config: &config,
             topology: &topology,
             dates,
-            root: root.path().to_path_buf(),
             store: None,
         };
         let path = preflight.partition_directory(namespace);

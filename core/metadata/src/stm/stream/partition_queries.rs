@@ -169,6 +169,12 @@ impl Streams {
         self.with_committed_partition(namespace, |partition| partition.created_view)
     }
 
+    /// Local primaries already own their counters. Only refresh their directory entries.
+    pub fn record_local_partition_statuses(&self, statuses: &[PartitionStatusEntry], now: Instant) {
+        self.inner
+            .read(|inner| inner.stats_registry.directory().record_local(statuses, now));
+    }
+
     /// Take in partition reports from their primaries, received at `now`.
     /// Counters of a partition `self_node` does not store follow its report;
     /// a stored one keeps its own.

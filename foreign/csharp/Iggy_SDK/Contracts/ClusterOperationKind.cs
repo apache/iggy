@@ -116,7 +116,7 @@ public enum ClusterOperationBlocker : byte
     NoEligibleDestination = 8,
     /// <summary>The step would leave the named group below its failure margin.</summary>
     FailureBudget = 9,
-    /// <summary>Another operation or a pending delete holds the named group.</summary>
+    /// <summary>Another operation holds the group, or the stop scan needs time or a fresh report and names no node.</summary>
     GroupBusy = 10,
     /// <summary>The metadata voters have not reached the set the operation needs.</summary>
     AwaitingMetadataMembership = 11,
@@ -128,7 +128,7 @@ public enum ClusterOperationBlocker : byte
     HistoryFull = 14,
     /// <summary>The named node still leads partitions.</summary>
     PrimaryDuties = 15,
-    /// <summary>The named voter is unavailable.</summary>
+    /// <summary>The named voter is unavailable or its partition copy has not been confirmed in sync.</summary>
     UnavailableVoter = 16,
     /// <summary>Stopping the node breaks the single rack tolerance of the named group.</summary>
     RackLoss = 17,

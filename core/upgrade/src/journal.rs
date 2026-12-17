@@ -410,6 +410,8 @@ pub enum RecoveryCause {
     MaintenanceRefused,
     /// The executable on disk no longer has the planned digest or identity.
     ExecutableChanged,
+    /// A slot's launch configuration differs from the accepted plan.
+    ConfigurationChanged,
     /// No metadata primary answered within the budget, so the outcome of a request is unknown.
     ClusterUnreachable,
     /// The coordinated backup could not be taken or verified.
@@ -577,8 +579,13 @@ pub enum JournalError {
         source: io::Error,
     },
     /// Another executor holds the journal.
-    #[error("another executor holds the journal at {0}")]
-    Locked(PathBuf),
+    #[error("another executor holds the journal at {directory}{}", .process.map_or_else(String::new, |pid| format!(" (PID {pid})")))]
+    Locked {
+        /// Directory already held by a writer.
+        directory: PathBuf,
+        /// Writer process identified by the kernel, if visible.
+        process: Option<u32>,
+    },
     /// A record or checkpoint could not be encoded or decoded.
     #[error("cannot encode or decode a journal record: {0}")]
     Codec(#[from] serde_json::Error),
@@ -599,6 +606,9 @@ pub enum JournalError {
     /// The initialized journal names a records file that does not exist.
     #[error("the records file {0} is missing")]
     MissingRecords(PathBuf),
+    /// A later generation has records outside the current checkpoint.
+    #[error("nonempty records file {0} is newer than the journal checkpoint")]
+    NewerRecords(PathBuf),
     /// The journal was written by another layout version.
     #[error("the journal format is {found}, this build reads {expected}")]
     Format {
@@ -734,6 +744,7 @@ pub enum Conflict {
 pub struct ControlJournal<P: PlanPayload> {
     directory: PathBuf,
     lock: File,
+    directory_lock: File,
     records_index: u64,
     records: Option<File>,
     state: JournalState<P>,
@@ -742,8 +753,10 @@ pub struct ControlJournal<P: PlanPayload> {
 impl<P: PlanPayload> Drop for ControlJournal<P> {
     fn drop(&mut self) {
         // A concurrent fork can retain the same open file description until exec.
-        if let Err(error) = self.lock.unlock() {
-            tracing::warn!(directory = %self.directory.display(), %error, "Could not release the journal lock");
+        for lock in [&self.lock, &self.directory_lock] {
+            if let Err(error) = lock.unlock() {
+                tracing::warn!(directory = %self.directory.display(), %error, "Could not release the journal lock");
+            }
         }
     }
 }
@@ -763,6 +776,9 @@ impl<P: PlanPayload> ControlJournal<P> {
         for parent in absolute.ancestors().skip(1) {
             sync_directory(parent)?;
         }
+        // The directory remains locked even if an operator removes journal.lock.
+        let directory_lock = File::open(directory).map_err(io_at(directory))?;
+        lock_writer(&directory_lock, directory, directory)?;
         let lock_path = directory.join(LOCK_FILE);
         let lock = OpenOptions::new()
             .create(true)
@@ -771,13 +787,7 @@ impl<P: PlanPayload> ControlJournal<P> {
             .write(true)
             .open(&lock_path)
             .map_err(io_at(&lock_path))?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => JournalError::Locked(directory.to_path_buf()),
-            std::fs::TryLockError::Error(source) => JournalError::Io {
-                path: lock_path.clone(),
-                source,
-            },
-        })?;
+        lock_writer(&lock, directory, &lock_path)?;
         let loaded = load(directory)?;
         remove_stale_files(directory, loaded.records_index)?;
         let records_path = records_path(directory, loaded.records_index);
@@ -811,6 +821,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         let mut journal = Self {
             directory: directory.to_path_buf(),
             lock,
+            directory_lock,
             records_index: loaded.records_index,
             records: Some(records),
             state: loaded.state,
@@ -854,7 +865,9 @@ impl<P: PlanPayload> ControlJournal<P> {
         for _ in 0..2 {
             if !matches!(
                 result,
-                Err(JournalError::MissingRecords(_) | JournalError::Io { .. })
+                Err(JournalError::MissingRecords(_)
+                    | JournalError::NewerRecords(_)
+                    | JournalError::Io { .. })
             ) {
                 break;
             }
@@ -1587,6 +1600,46 @@ struct Loaded<P: PlanPayload> {
     torn_bytes: u64,
 }
 
+fn lock_writer(file: &File, directory: &Path, path: &Path) -> Result<(), JournalError> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => JournalError::Locked {
+            directory: directory.to_path_buf(),
+            process: lock_process(file),
+        },
+        std::fs::TryLockError::Error(source) => io_at(path)(source),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn lock_process(_file: &File) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn lock_process(file: &File) -> Option<u32> {
+    let identity = file.metadata().ok()?;
+    let key = format!(
+        "{:02x}:{:02x}:{}",
+        rustix::fs::major(identity.dev()),
+        rustix::fs::minor(identity.dev()),
+        identity.ino()
+    );
+    fs::read_to_string("/proc/locks")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            if fields.next()? != "FLOCK"
+                || fields.next()? != "ADVISORY"
+                || fields.next()? != "WRITE"
+            {
+                return None;
+            }
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            (pid != 0 && fields.next()? == key).then_some(pid)
+        })
+}
+
 /// The checkpoint, then every record of its records file applied in order.
 fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
     let checkpoint_path = directory.join(CHECKPOINT_FILE);
@@ -1615,7 +1668,7 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
             if records_index_of(&entry).is_some_and(|index| index > records_index)
                 && entry.metadata().map_err(io_at(&entry.path()))?.len() > 0
             {
-                return Err(JournalError::MissingRecords(checkpoint_path));
+                return Err(JournalError::NewerRecords(entry.path()));
             }
         }
     }

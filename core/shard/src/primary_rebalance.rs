@@ -130,6 +130,8 @@ pub struct PartitionStatusOutbox {
 struct OutboxEntry {
     status: PartitionStatusEntry,
     confirmed_at: Instant,
+    /// A probe sent a zero mask. Send fresh evidence before the cycle returns.
+    expired: Cell<bool>,
     /// Waits in `changes`.
     changed: bool,
 }
@@ -166,25 +168,32 @@ impl PartitionStatusOutbox {
             let entry = entries
                 .entry(status.namespace)
                 .and_modify(|held| {
-                    moved = (
-                        held.status.created_revision,
-                        held.status.configuration_epoch,
-                        held.status.view,
-                        held.status.in_sync_nodes,
-                    ) != (
-                        status.created_revision,
-                        status.configuration_epoch,
-                        status.view,
-                        status.in_sync_nodes,
-                    );
+                    held.confirmed_at = confirmed_at;
+                    let expired = held.expired.replace(false);
+                    if held.status == *status {
+                        moved = expired;
+                        return;
+                    }
+                    moved = expired
+                        || (
+                            held.status.created_revision,
+                            held.status.configuration_epoch,
+                            held.status.view,
+                            held.status.in_sync_nodes,
+                        ) != (
+                            status.created_revision,
+                            status.configuration_epoch,
+                            status.view,
+                            status.in_sync_nodes,
+                        );
+                    held.status = *status;
                 })
-                .or_insert(OutboxEntry {
+                .or_insert_with(|| OutboxEntry {
                     status: *status,
                     confirmed_at,
+                    expired: Cell::new(false),
                     changed: false,
                 });
-            entry.status = *status;
-            entry.confirmed_at = confirmed_at;
             if moved && !entry.changed {
                 entry.changed = true;
                 changes.push_back(status.namespace);
@@ -216,6 +225,7 @@ impl PartitionStatusOutbox {
                     .get()
                     .is_some_and(|(_, _, since)| entry.confirmed_at <= since)
             {
+                entry.expired.set(true);
                 status.in_sync_nodes = 0;
             }
             status
@@ -274,6 +284,7 @@ impl PartitionStatusOutbox {
                 .or_insert_with(|| OutboxEntry {
                     status: *status,
                     confirmed_at: Instant::now(),
+                    expired: Cell::new(false),
                     changed: false,
                 });
             if !entry.changed {
@@ -1041,7 +1052,7 @@ where
                 node,
                 entry.view,
                 entry.timestamp_monotonic,
-                !entry.storage_recovering() && !entry.leaving(),
+                !entry.storage_recovering() && !entry.leaving() && !entry.copy_unavailable(),
             );
         }
     }
@@ -1898,16 +1909,8 @@ where
         self.partition_directory_retain_cursor.set(next);
     }
 
-    /// Take in partition reports, this node's own or a peer's.
+    /// Take in partition reports from peers.
     pub(crate) fn record_partition_statuses(&self, statuses: &[PartitionStatusEntry]) {
-        self.record_partition_statuses_at(statuses, self.bus.monotonic_now());
-    }
-
-    pub(crate) fn record_partition_statuses_at(
-        &self,
-        statuses: &[PartitionStatusEntry],
-        confirmed_at: Instant,
-    ) {
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
@@ -1922,7 +1925,7 @@ where
                 statuses,
                 consensus.node_id(),
                 consensus.replica_count(),
-                confirmed_at,
+                self.bus.monotonic_now(),
             );
     }
 
@@ -2780,21 +2783,6 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
         && consensus.commit_min() == consensus.commit_max()
         && partition_kept_up(partition, probation)
         && !partition.history_is_busy()
-}
-
-/// Whether this backup may take the primary of `partition` when its primary
-/// gives it up. It must hold every op that it knows is committed. Under
-/// traffic, the heartbeat that asks also brings commits that the I/O lane has
-/// yet to apply, so those do not count against it.
-fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
-    partition: &IggyPartition<B, SB>,
-    probation: bool,
-) -> bool {
-    // `holds_known_commits` can walk the journal, so it runs last.
-    partition_log_ready(partition)
-        && partition.repair().is_none()
-        && partition_kept_up(partition, probation)
-        && partition.holds_known_commits()
 }
 
 /// Whether this replica of `partition` kept up with its commit point for

@@ -896,6 +896,9 @@ fn restart_inputs() -> AssessmentInputs {
             },
         },
         observation: DeploymentObservation {
+            activation_level: ActivationLevel(1),
+            pending_activation: None,
+            replica_auth: false,
             lifetime: ClusterLifetime(CLUSTER),
             slots: voters
                 .iter()
@@ -916,10 +919,12 @@ fn restart_inputs() -> AssessmentInputs {
                 namespace: crate::rolling::METADATA_NAMESPACE,
                 voters: voters.clone(),
                 eligible: voters.clone(),
+                unobserved: BTreeSet::new(),
                 busy: None,
             }],
             pending_operations: Vec::new(),
             volumes: vec![VolumeCapacity {
+                filesystem: 1,
                 slots: voters,
                 volume: "/fake".to_owned(),
                 available: 100,
