@@ -1007,10 +1007,10 @@ where
         let Some(job) = job else {
             return Ok(None);
         };
-        // A planned job may still be waiting for capacity.
-        let sidecars = plan.continuation == crate::PartitionIoContinuation::RetentionSidecars;
-        if self.maintenance.sidecars_yielding != sidecars {
-            self.maintenance.sidecars_yielding = sidecars;
+        // Only a captured job outside retention spends the turn owed by sidecars.
+        if self.maintenance.sidecars_yielding && !matches!(job, crate::PartitionIoJob::Retention(_))
+        {
+            self.maintenance.sidecars_yielding = false;
         }
         let identity = crate::PartitionIoIdentity {
             namespace: self.namespace(),

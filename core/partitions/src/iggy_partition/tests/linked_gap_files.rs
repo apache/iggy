@@ -1616,31 +1616,8 @@ async fn given_a_cancelled_wal_install_when_retried_should_reuse_the_rollback_ba
 #[compio::test]
 async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_keep_the_wal() {
     let donor_root = tempfile::tempdir().unwrap();
-    let (donor_config, mut donor) = Box::pin(linked_primary_on_disk(donor_root.path())).await;
-    Box::pin(commit_linked(
-        &mut donor,
-        &donor_config,
-        &[origin_batch(0, 2)],
-    ))
-    .await;
-    let send_prepare = retained_prepare(&donor, 1);
-    let older = Box::pin(serve_offer(&mut donor)).await;
-    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 1, AckLevel::Quorum);
-    Box::pin(donor.on_request(request, None)).await;
-    let offset_prepare = retained_prepare(&donor, 2);
-    donor.consensus.advance_commit_max(2);
-    Box::pin(settle_partition_io(&mut donor, &donor_config)).await;
-    let latest = Box::pin(serve_offer(&mut donor)).await;
-    assert_eq!(older.commit_op, 1);
-    assert_eq!(latest.commit_op, 2);
-    assert_eq!(
-        ConsumerOffsetsWire::decode(&older.offsets.1)
-            .unwrap()
-            .next_offset,
-        ConsumerOffsetsWire::decode(&latest.offsets.1)
-            .unwrap()
-            .next_offset,
-    );
+    let ([send_prepare, offset_prepare], [older, latest]) =
+        Box::pin(offset_rewind_offers(donor_root.path())).await;
 
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) = Box::pin(linked_backup(root.path())).await;
@@ -1729,30 +1706,8 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
 async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_the_acknowledged_offset()
  {
     let donor_root = tempfile::tempdir().unwrap();
-    let (donor_config, mut donor) = Box::pin(linked_primary_on_disk(donor_root.path())).await;
-    Box::pin(commit_linked(
-        &mut donor,
-        &donor_config,
-        &[origin_batch(0, 2)],
-    ))
-    .await;
-    let send_prepare = retained_prepare(&donor, 1);
-    let older = Box::pin(serve_offer(&mut donor)).await;
-    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 1, AckLevel::Quorum);
-    Box::pin(donor.on_request(request, None)).await;
-    let offset_prepare = retained_prepare(&donor, 2);
-    donor.consensus.advance_commit_max(2);
-    Box::pin(settle_partition_io(&mut donor, &donor_config)).await;
-    let latest = Box::pin(serve_offer(&mut donor)).await;
-    assert_eq!((older.commit_op, latest.commit_op), (1, 2));
-    assert_eq!(
-        ConsumerOffsetsWire::decode(&older.offsets.1)
-            .unwrap()
-            .next_offset,
-        ConsumerOffsetsWire::decode(&latest.offsets.1)
-            .unwrap()
-            .next_offset
-    );
+    let ([send_prepare, offset_prepare], [older, latest]) =
+        Box::pin(offset_rewind_offers(donor_root.path())).await;
 
     let root = tempfile::tempdir().unwrap();
     let mut config = repair_config();
@@ -1832,6 +1787,35 @@ async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_t
         std::fs::read(offset).unwrap(),
         crate::offset_storage::encode_offset_record(1)
     );
+}
+
+#[cfg(unix)]
+async fn offset_rewind_offers(
+    root: &Path,
+) -> (
+    [Message<PrepareHeader>; 2],
+    [Rc<crate::state_transfer::PartitionStateTransferOffer>; 2],
+) {
+    let (config, mut donor) = Box::pin(linked_primary_on_disk(root)).await;
+    Box::pin(commit_linked(&mut donor, &config, &[origin_batch(0, 2)])).await;
+    let send = retained_prepare(&donor, 1);
+    let older = Box::pin(serve_offer(&mut donor)).await;
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 1, AckLevel::Quorum);
+    Box::pin(donor.on_request(request, None)).await;
+    let offset = retained_prepare(&donor, 2);
+    donor.consensus.advance_commit_max(2);
+    Box::pin(settle_partition_io(&mut donor, &config)).await;
+    let latest = Box::pin(serve_offer(&mut donor)).await;
+    assert_eq!((older.commit_op, latest.commit_op), (1, 2));
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&older.offsets.1)
+            .unwrap()
+            .next_offset,
+        ConsumerOffsetsWire::decode(&latest.offsets.1)
+            .unwrap()
+            .next_offset
+    );
+    ([send, offset], [older, latest])
 }
 
 #[cfg(unix)]

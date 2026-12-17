@@ -971,6 +971,9 @@ where
         };
         if job.is_some() {
             self.maintenance.sidecars_next = !sidecars;
+            if sidecars {
+                self.maintenance.sidecars_yielding = true;
+            }
         }
         job.map(|job| PartitionIoJob::Retention(Box::new(job)))
     }

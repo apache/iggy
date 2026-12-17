@@ -22,9 +22,11 @@ use super::linked_gap_files::{commit_linked, linked_primary_on_disk};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 #[cfg(unix)]
-use crate::PartitionIoContinuation::{Eviction, RetentionSidecars, Tiering};
+use crate::PartitionIoContinuation::{Eviction, RetentionCleanup, RetentionSidecars, Tiering};
 #[cfg(unix)]
 use crate::PartitionIoStep;
+#[cfg(unix)]
+use crate::io::RetentionIoResult;
 use crate::segment_chain::{
     ChainError, ChainRecord, ObjectPrefix, RECORD_SIZE, append_record, chain_path, read_chain,
 };
@@ -149,6 +151,59 @@ async fn given_a_full_queue_of_slow_sidecar_retries_when_tiering_is_ready_should
 }
 
 #[cfg(unix)]
+#[compio::test]
+async fn given_slow_log_and_sidecar_retries_when_tiering_is_ready_should_yield() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [0, 40, 80].map(|start| origin_batch(start, 2));
+    Box::pin(commit_linked(&mut partition, &config, &batches)).await;
+    for path in [
+        config.get_index_path(1, 1, 0, 0),
+        config.get_messages_path(1, 1, 0, 40),
+    ] {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    Box::pin(partition.remove_sealed_segments_up_to(41)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let clock = partition.consensus.tick_clock();
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let backoff = deadline - clock.now();
+    assert!(backoff > 0);
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    partition.enable_tiering(PREFIX);
+
+    let mut turns = Vec::new();
+    for _ in 0..6 {
+        let PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+            panic!("expected ready work after {turns:?}");
+        };
+        turns.push(plan.continuation);
+        if plan.continuation == Tiering {
+            Box::pin(execute_partition_io_plan(&mut partition, &config, plan)).await;
+            break;
+        }
+        Box::pin(execute_slow_retention_retry(
+            &mut partition,
+            &config,
+            plan,
+            backoff,
+        ))
+        .await;
+    }
+    assert!(
+        turns.starts_with(&[RetentionSidecars, RetentionCleanup]),
+        "{turns:?}"
+    );
+    assert!(
+        partition.is_tiered(),
+        "tiering never opened the chain: {turns:?}"
+    );
+}
+
+#[cfg(unix)]
 async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
     let root = tempfile::tempdir().unwrap();
     let (config, mut partition, retained_start, ticks_per_unlink) =
@@ -171,18 +226,22 @@ async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
     }
 
     let mut retries = 0;
-    let mut consecutive = 0;
-    let mut longest_retry_run = 0;
+    let mut previous = None;
     for _ in 0..2 * RETENTION_SIDECAR_RETRIES_MAX {
         let PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
             panic!("the full queue and maintenance should keep the lane ready");
         };
+        assert_ne!(
+            previous.replace(plan.continuation),
+            Some(plan.continuation),
+            "due sidecars and ready {work:?} must take turns"
+        );
         if plan.continuation == RetentionSidecars {
             let PartitionIoStep::Ready(replanned) = partition.resume_io(&config).await else {
                 panic!("sidecar work must stay ready until captured");
             };
             assert_eq!(replanned.continuation, RetentionSidecars);
-            Box::pin(execute_slow_sidecar_retry(
+            Box::pin(execute_slow_retention_retry(
                 &mut partition,
                 &config,
                 replanned,
@@ -190,11 +249,6 @@ async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
             ))
             .await;
             retries += 1;
-            consecutive += 1;
-            longest_retry_run = longest_retry_run.max(consecutive);
-            if retries > RETENTION_SIDECAR_RETRIES_MAX {
-                break;
-            }
         } else {
             assert_eq!(plan.continuation, work);
             // The first plan may not be captured if the shard has no slot.
@@ -208,7 +262,6 @@ async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
                 replanned,
             ))
             .await;
-            consecutive = 0;
             if work == Eviction || partition.sealed_segment_record(retained_start).is_some() {
                 break;
             }
@@ -225,6 +278,10 @@ async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
         );
     } else {
         assert!(
+            retries > 1,
+            "tiering must span multiple turns with due sidecars"
+        );
+        assert!(
             partition.sealed_segment_record(retained_start).is_some(),
             "tiering did not finish after {retries} failed sidecar retries"
         );
@@ -234,10 +291,6 @@ async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
         RETENTION_SIDECAR_RETRIES_MAX
     );
     assert!(retries > 0, "maintenance must not bypass all sidecar work");
-    assert_eq!(
-        longest_retry_run, 1,
-        "ready maintenance must get a turn between retries"
-    );
     Box::pin(assert_sidecars_continue(
         &mut partition,
         &config,
@@ -259,7 +312,7 @@ async fn assert_sidecars_continue(
             panic!("due sidecars must still run without other ready work");
         };
         assert_eq!(plan.continuation, RetentionSidecars);
-        Box::pin(execute_slow_sidecar_retry(
+        Box::pin(execute_slow_retention_retry(
             partition,
             config,
             plan,
@@ -311,16 +364,18 @@ async fn fill_sidecar_retry_queue(
 }
 
 #[cfg(unix)]
-async fn execute_slow_sidecar_retry(
+async fn execute_slow_retention_retry(
     partition: &mut IggyPartition<IggyMessageBus>,
     config: &PartitionsConfig,
     plan: crate::PartitionIoPlan,
     ticks_per_unlink: u64,
 ) {
-    let cleanup = partition.maintenance.removing_sidecars.front().unwrap();
-    let index = cleanup.paths[1].clone().unwrap();
-    let (started, release, finished) = crate::io::test_file_op::hold(index, 0);
     let captured = partition.capture_io(plan, config).unwrap().unwrap();
+    let crate::PartitionIoJob::Retention(cleanup) = &captured.job else {
+        panic!("expected a retention job, got {:?}", plan.continuation);
+    };
+    let path = cleanup.paths.iter().flatten().next().unwrap();
+    let (started, release, finished) = crate::io::test_file_op::hold(path.clone(), 0);
     let mut job = Box::pin(captured.job.execute());
     assert!(matches!(
         futures::future::select(started, job.as_mut()).await,
@@ -334,8 +389,14 @@ async fn execute_slow_sidecar_retry(
     finished.await.unwrap();
     let result = job.await;
     assert!(matches!(
-        result,
-        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::SidecarsPending)
+        (plan.continuation, &result),
+        (
+            RetentionSidecars,
+            crate::PartitionIoResult::Retention(RetentionIoResult::SidecarsPending)
+        ) | (
+            RetentionCleanup,
+            crate::PartitionIoResult::Retention(RetentionIoResult::LogPending)
+        )
     ));
     partition.accept_io(captured.identity, result).unwrap();
     if let Some(gate) = captured.gate {
