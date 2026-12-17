@@ -431,13 +431,14 @@ async fn finish(client: &TcpClient, operation_id: u64) -> ClusterOperation {
 
 async fn interrupt_metadata_primary(harness: &mut TestHarness, operation_id: u64) {
     let primary = led_by(harness, operation_id, None, |placement| {
-        placement.moves_started > 0
+        placement.moves_in_flight > 0
     })
     .await;
     harness
         .stop_node(primary)
         .expect("stop the metadata primary");
-    led_by(harness, operation_id, Some(primary), |_| true).await;
+    let successor = led_by(harness, operation_id, Some(primary), |_| true).await;
+    assert_ne!(successor, primary, "the metadata primary must change");
     harness
         .start_node(primary)
         .expect("boot the old metadata primary");
@@ -465,7 +466,7 @@ async fn led_by(
             if operation.observation.observer_role == ClusterObserverRole::Primary
                 && operation.placement.as_ref().is_some_and(&done)
             {
-                return node;
+                return usize::from(operation.observation.observer.get());
             }
         }
         assert!(
