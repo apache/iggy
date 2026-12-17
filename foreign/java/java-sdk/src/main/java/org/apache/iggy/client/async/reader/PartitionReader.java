@@ -400,11 +400,13 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /**
-     * A {@link #commit}, an automatic store or the close updates the value, and a delete clears it. Under
-     * {@code OnRead} a seek also moves it, and each read stores its end, so the value can be ahead of the batches the
-     * application received. When the reader cannot tell whether a store happened, as after a read that the close
-     * cancelled, a read whose reply was lost or write with an unknown outcome, the value stays unchanged until a later
-     * write or read of this reader succeeds. The close sends no lookup to settle it.
+     * The offset that this reader last stored for {@code partitionId}, or empty before its first store and after a
+     * delete. A {@link #commit}, an automatic store or the close updates it. Under {@code OnRead} a seek also moves it,
+     * and each read stores its end, so the value can be ahead of the batches the application received. A partition
+     * whose start finds no stored offset, as one that comes back to a group member, is empty until its first read.
+     * When the reader cannot tell whether a store happened, as after a read that the close cancelled, a read whose
+     * reply was lost or a write with an unknown outcome, the value stays unchanged until a later write or read of
+     * this reader succeeds. The close sends no lookup to settle it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transport.getStoredOffset(partitionId);
@@ -1064,6 +1066,9 @@ public final class PartitionReader implements AutoCloseable {
                                 return false;
                             }
                             takeLookup(partition, stored);
+                            if (stored.isEmpty()) {
+                                transport.forget(partition.id);
+                            }
                             return stored.isPresent();
                         },
                         loop)

@@ -42,7 +42,8 @@ import java.util.concurrent.ConcurrentMap;
  * succeeds, before the future of the request completes. A committing read records its end the same way, before the
  * reader takes in the reply. Any thread reads the offsets, so each is set before the future that reveals it completes.
  * A cancelled or lost committing read and a write with an unknown outcome record nothing, as in the Rust SDK: the
- * offset of their partitions stays as it was until a later write or read that succeeds. A lookup of the stored offset records nothing either.
+ * offset of their partitions stays as it was until a later write or read that succeeds. A lookup of the stored offset
+ * records nothing either, apart from {@link #forget} after a lookup of a start.
  */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
@@ -78,21 +79,13 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         }
     }
 
-    private void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
-        for (FetchedMessages section : sections) {
-            long partition = section.partitionId();
-            if (section.recoveryOperationId().isEmpty()
-                    && section.status() == FetchedMessages.STATUS_OK
-                    && section.count() > 0) {
-                BigInteger end = section.nextOffset().subtract(BigInteger.ONE);
-                PollingStrategy target = targets.get(partition);
-                if (target != null && target.kind() == PollingKind.Next) {
-                    storedOffsets.put(partition, end);
-                } else {
-                    storedOffsets.merge(partition, end, BigInteger::max);
-                }
-            }
-        }
+    /**
+     * Forgets the offset of {@code partitionId} after the lookup of its start found that the server holds none. A read
+     * from an explicit offset keeps a higher recorded offset, and that offset can be of an earlier assignment, so the
+     * first read from the start records its own end.
+     */
+    void forget(long partitionId) {
+        storedOffsets.remove(partitionId);
     }
 
     @Override
@@ -211,5 +204,22 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     @Override
     public Optional<TopicDirectory> directory() {
         return transport.directory();
+    }
+
+    private void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
+        for (FetchedMessages section : sections) {
+            long partition = section.partitionId();
+            if (section.recoveryOperationId().isEmpty()
+                    && section.status() == FetchedMessages.STATUS_OK
+                    && section.count() > 0) {
+                BigInteger end = section.nextOffset().subtract(BigInteger.ONE);
+                PollingStrategy target = targets.get(partition);
+                if (target != null && target.kind() == PollingKind.Next) {
+                    storedOffsets.put(partition, end);
+                } else {
+                    storedOffsets.merge(partition, end, BigInteger::max);
+                }
+            }
+        }
     }
 }

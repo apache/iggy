@@ -162,7 +162,6 @@ final class ReaderSupport {
         }
     }
 
-    /** The position of each of {@code ready}, in its order. */
     static Map<Long, PollingStrategy> targetsOf(List<Partition> ready) {
         Map<Long, PollingStrategy> targets = new LinkedHashMap<>();
         ready.forEach(partition -> targets.put(partition.id, partition.position));

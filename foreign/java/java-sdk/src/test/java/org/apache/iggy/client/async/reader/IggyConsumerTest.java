@@ -131,14 +131,17 @@ class IggyConsumerTest {
     void shouldReportTheStoreOfTheWholeBatchAndThenTheStoreOfTheShutdownUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
         IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
-        CompletableFuture<ReceivedMessage> first = consumer.next();
-        transport.nextRead().answer(section(1, 0, 1, 2, 3));
-        offset(first);
+        try {
+            CompletableFuture<ReceivedMessage> first = consumer.next();
+            transport.nextRead().answer(section(1, 0, 1, 2, 3));
+            offset(first);
 
-        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
+            assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
 
-        offset(consumer.next());
-        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            offset(consumer.next());
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
 
         assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
     }
