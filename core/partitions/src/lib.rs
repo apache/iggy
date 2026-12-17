@@ -146,7 +146,7 @@ mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, memory_body, upload_segment,
+    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{
@@ -207,7 +207,7 @@ pub use iggy_partition::{
     BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
     CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
     PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
-    copy_has_prior_life,
+    UploadDemand, copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;

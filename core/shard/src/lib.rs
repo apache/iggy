@@ -2846,9 +2846,10 @@ where
     /// upload pass takes them from here.
     undelivered_segment_uploads: Rc<RefCell<Vec<FinishedSegmentUpload>>>,
 
-    /// What holds an upload back on this shard: the byte budget every upload
-    /// draws from, and the wait of each partition whose upload failed.
-    upload_pacing: RefCell<upload_pacing::UploadPacing>,
+    /// What holds an upload back on this shard: the slots and the read budget
+    /// that its uploads share, and the wait of each partition whose upload
+    /// failed. Boxed, so the futures that hold a shard by value stay small.
+    upload_pacing: Box<RefCell<upload_pacing::UploadPacing>>,
 
     /// Late-bound deleter of the objects of removed segments. `None` on a
     /// shard without an object store, where every delete pass is a no-op. No

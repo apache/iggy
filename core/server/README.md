@@ -1046,7 +1046,14 @@ Each shard exports two gauges for its node:
   node that passed keeps passing through an outage.
 
 Uploads that fail on a store that answers the check show in
-`partition_segment_upload_lag_seconds`, not in these gauges.
+`partition_segment_upload_lag_seconds`, not in these gauges. It is the age of
+the oldest sealed segment that a partition still has to upload, taken once per
+pass of the segment cleaner (`data_maintenance.messages.interval`). A shard
+spreads the uploads of its partitions over most of the time in which they fill
+their next segments, so under a steady load the gauge rises to an estimated
+80 % of that time and falls back. It stays far below that on a shard that takes
+few writes, because uploads read at least 16 MiB/s. A value that keeps rising
+means that uploads are behind.
 
 The object holds two lines of text, and each line ends with a newline:
 

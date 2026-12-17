@@ -18,13 +18,18 @@
 //! The upload of one sealed segment to the object store.
 //!
 //! The job reads the segment through its own descriptors, off the partition's
-//! I/O lane. Before it sends a byte it reads the `.log` once, checks every
+//! I/O lane. It reads the `.log` once, as the put sends it, and checks every
 //! batch against its checksum and the whole file against the hashes the chain
-//! records, so a media fault on the primary fails the upload instead of
-//! reaching the store. The store then checks the bytes it receives against
-//! the recorded CRC32C, which covers the second read.
+//! records. The last piece goes out only after those checks, so a media fault
+//! on the primary fails the upload and leaves no object. The store checks the
+//! bytes it receives against the recorded CRC32C as well.
+//!
+//! Sends wait for the same disk, so each read of the `.log` first asks the
+//! shard's [`UploadPace`].
 
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use futures::future::LocalBoxFuture;
@@ -88,7 +93,8 @@ pub enum UploadError {
     /// A read of the local segment files failed.
     #[error("cannot read the segment: {0}")]
     Io(#[from] io::Error),
-    /// The primary's own copy is not what was committed, so nothing was sent.
+    /// The primary's own copy is not what was committed, so the put was cut
+    /// short and no object was made.
     #[error("the segment at offset {start_offset} does not match its record: {reason}")]
     MediaFault {
         /// The offset of the segment's first message.
@@ -135,11 +141,18 @@ pub trait SegmentUploader {
     ) -> LocalBoxFuture<'static, UploadOutcome>;
 }
 
+/// Says when an upload may read more of its segment from the disk.
+pub trait UploadPace {
+    /// Resolves once the upload may read the next `bytes` bytes.
+    fn admit(&self, bytes: u64) -> LocalBoxFuture<'static, ()>;
+}
+
 /// Uploads through a tier executor, in its upload class, so its caps bound
 /// how many segments and bytes are in flight to the store.
 pub struct ExecutorUploader<E> {
     executor: E,
     layout: KeyLayout,
+    pace: Option<Rc<dyn UploadPace>>,
 }
 
 impl<E> ExecutorUploader<E> {
@@ -147,7 +160,19 @@ impl<E> ExecutorUploader<E> {
     /// of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
-        Self { executor, layout }
+        Self {
+            executor,
+            layout,
+            pace: None,
+        }
+    }
+
+    /// This uploader with its reads of segments held to `pace`. Without one
+    /// it reads them as fast as the disk and the store allow.
+    #[must_use]
+    pub fn with_pace(mut self, pace: Rc<dyn UploadPace>) -> Self {
+        self.pace = Some(pace);
+        self
     }
 
     /// The executor the uploads go through.
@@ -164,11 +189,12 @@ impl<E: TierExecutor> SegmentUploader for ExecutorUploader<E> {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, UploadOutcome> {
         let layout = self.layout.clone();
+        let pace = self.pace.clone();
         let request =
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(upload.record.size);
         self.executor
             .submit(request, move |store| async move {
-                upload_segment(&*store, &layout, &upload).await
+                upload_segment_at(&*store, &layout, &upload, pace).await
             })
             .boxed_local()
     }
@@ -185,6 +211,15 @@ pub async fn upload_segment<S: ObjectStore>(
     layout: &KeyLayout,
     upload: &SegmentUpload,
 ) -> Result<(), UploadError> {
+    upload_segment_at(store, layout, upload, None).await
+}
+
+async fn upload_segment_at<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    upload: &SegmentUpload,
+    pace: Option<Rc<dyn UploadPace>>,
+) -> Result<(), UploadError> {
     let key = |object| {
         layout.segment_key(&SegmentKey {
             prefix: upload.prefix,
@@ -197,12 +232,13 @@ pub async fn upload_segment<S: ObjectStore>(
         upload,
         key(SegmentObject::Log),
         &key(SegmentObject::Index),
+        pace,
     )
     .await
 }
 
-/// Store the `.log` of `upload` under `log_key` and then its `.index` under
-/// `index_key`.
+/// Store the `.log` of `upload` under `log_key`, read at `pace`, and then its
+/// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
 /// a `.log` of the recorded size and checksum, and an `.index` that holds
@@ -218,27 +254,9 @@ pub async fn upload_segment_under<S: ObjectStore>(
     upload: &SegmentUpload,
     log_key: String,
     index_key: &str,
+    pace: Option<Rc<dyn UploadPace>>,
 ) -> Result<(), UploadError> {
     let record = &upload.record;
-    let fault = |reason| UploadError::MediaFault {
-        start_offset: record.start_offset,
-        reason,
-    };
-    let mut check = LogCheck::new(record.size);
-    hash_segment_range(
-        &upload.log_path,
-        0,
-        record.size,
-        &mut check,
-        None,
-        upload.disk_io,
-    )
-    .await?;
-    check.finish().map_err(fault)?;
-    let hashes = check.hasher.finalize();
-    if (hashes.blake3, hashes.crc32c) != (record.hash, record.crc32c) {
-        return Err(fault("its bytes hash to something else"));
-    }
     let index_len = compio::fs::metadata(&upload.index_path).await?.len();
     let mut index = IndexFileCheck::new(record);
     hash_segment_range(
@@ -251,14 +269,18 @@ pub async fn upload_segment_under<S: ObjectStore>(
     )
     .await?;
     if index_len == 0 || !index.is_whole() {
-        return Err(fault("its index does not describe it"));
+        return Err(UploadError::MediaFault {
+            start_offset: record.start_offset,
+            reason: "its index does not describe it",
+        });
     }
-    store_segment(
+    let failure = BodyFailure::default();
+    let stored = store_segment(
         store,
         record,
         LogPut {
             key: log_key,
-            body: file_body(&upload.log_path, record.size, upload.disk_io),
+            body: checked_log_body(upload, pace, Rc::clone(&failure)),
             // A body streamed from a file cannot be sent again, so it never
             // goes up in parts.
             parts: PutParts::Whole,
@@ -267,7 +289,13 @@ pub async fn upload_segment_under<S: ObjectStore>(
         file_body(&upload.index_path, index_len, DiskIo::Buffered),
         index.crc32c,
     )
-    .await
+    .await;
+    // What a provider reports for a put whose body failed is its own choice.
+    let failed = failure.borrow_mut().take();
+    match (stored, failed) {
+        (Err(_), Some(failed)) => Err(failed),
+        (stored, _) => stored,
+    }
 }
 
 /// The `.log` of a segment for [`store_segment`]: its key, its body, asked
@@ -326,7 +354,7 @@ pub async fn store_segment<S: ObjectStore>(
                 return Err(UploadError::Diverged { key: log_key });
             }
         }
-        // The bytes changed between the check and the send.
+        // The bytes changed after they were checked.
         Err(ObjectStoreError::ChecksumMismatch { .. }) => {
             return Err(fault("its bytes changed while they were sent"));
         }
@@ -388,6 +416,61 @@ async fn put_if_absent<S: ObjectStore>(
     store.put(key, body.await?, options).await.map(drop)
 }
 
+/// Why the body of a `.log` ended early, kept for the upload that sent it.
+type BodyFailure = Rc<RefCell<Option<UploadError>>>;
+
+/// The `.log` of `upload` as a put body that reads at `pace` and checks the
+/// bytes it hands over. It ends in an error, after leaving the reason in
+/// `failure`, unless they are the ones its record describes.
+async fn checked_log_body(
+    upload: &SegmentUpload,
+    pace: Option<Rc<dyn UploadPace>>,
+    failure: BodyFailure,
+) -> Result<PutBody, ObjectStoreError> {
+    let file = DataFile::open(&upload.log_path, upload.disk_io)
+        .await
+        .map_err(|error| {
+            let kind = error.kind();
+            *failure.borrow_mut() = Some(UploadError::Io(error));
+            ObjectStoreError::Body(kind.into())
+        })?;
+    let record = upload.record;
+    let check = LogCheck::new(record.size);
+    let pieces =
+        futures::stream::try_unfold((file, 0_u64, check), move |(file, position, mut check)| {
+            let pace = pace.clone();
+            let failure = Rc::clone(&failure);
+            async move {
+                let next = async {
+                    if position >= record.size {
+                        check.matches(&record)?;
+                        return Ok(None);
+                    }
+                    let want = piece_len(record.size - position);
+                    if let Some(pace) = pace {
+                        pace.admit(want as u64).await;
+                    }
+                    let piece = read_piece(&file, position, want).await?;
+                    check.update(&piece);
+                    check.so_far(&record)?;
+                    Ok(Some(piece))
+                }
+                .await;
+                match next {
+                    Ok(piece) => Ok(piece.map(|piece| {
+                        let position = position + piece.len() as u64;
+                        (piece, (file, position, check))
+                    })),
+                    Err(error) => {
+                        *failure.borrow_mut() = Some(error);
+                        Err(io::Error::other("the segment cannot be sent"))
+                    }
+                }
+            }
+        });
+    Ok(PutBody::from_stream(record.size, pieces))
+}
+
 /// The first `len` bytes of the file at `path` as a put body.
 async fn file_body(path: &str, len: u64, disk_io: DiskIo) -> Result<PutBody, ObjectStoreError> {
     let file = DataFile::open(path, disk_io)
@@ -409,18 +492,19 @@ fn pieces(file: DataFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + '
         if position >= len {
             return Ok(None);
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before \
-                      the `min`; the server builds for 64-bit targets only"
-        )]
-        let want = UPLOAD_PIECE_LEN.min((len - position) as usize);
-        let piece = file.read_range(position, want).await?;
-        Ok(Some((
-            Bytes::from_owner(piece),
-            (file, position + want as u64),
-        )))
+        let piece = read_piece(&file, position, piece_len(len - position)).await?;
+        let position = position + piece.len() as u64;
+        Ok(Some((piece, (file, position))))
     })
+}
+
+/// The length of the next piece of a file with `left` bytes to go.
+fn piece_len(left: u64) -> usize {
+    usize::try_from(left).map_or(UPLOAD_PIECE_LEN, |left| left.min(UPLOAD_PIECE_LEN))
+}
+
+async fn read_piece(file: &DataFile, position: u64, len: usize) -> io::Result<Bytes> {
+    Ok(Bytes::from_owner(file.read_range(position, len).await?))
 }
 
 /// Takes a `.log` in order: its hashes, and every batch against its own
@@ -445,14 +529,32 @@ impl LogCheck {
         }
     }
 
-    /// Fails when a batch is not a whole, checksummed batch of the segment,
-    /// or the file ends inside one.
-    const fn finish(&self) -> Result<(), &'static str> {
-        match self.fault {
-            Some(fault) => Err(fault),
-            None if self.partial.is_empty() => Ok(()),
-            None => Err("it ends inside a batch"),
-        }
+    /// Fails when a batch taken so far is not a whole, checksummed batch of
+    /// the segment of `record`.
+    fn so_far(&self, record: &SegmentRecord) -> Result<(), UploadError> {
+        self.fault.map_or(Ok(()), |reason| {
+            Err(UploadError::MediaFault {
+                start_offset: record.start_offset,
+                reason,
+            })
+        })
+    }
+
+    /// Fails unless the bytes taken are the whole segment of `record`.
+    fn matches(&self, record: &SegmentRecord) -> Result<(), UploadError> {
+        self.so_far(record)?;
+        let hashes = self.hasher.finalize();
+        let reason = if !self.partial.is_empty() {
+            "it ends inside a batch"
+        } else if (hashes.blake3, hashes.crc32c) != (record.hash, record.crc32c) {
+            "its bytes hash to something else"
+        } else {
+            return Ok(());
+        };
+        Err(UploadError::MediaFault {
+            start_offset: record.start_offset,
+            reason,
+        })
     }
 
     fn fail(&mut self, fault: &'static str) {
