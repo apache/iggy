@@ -24,7 +24,6 @@ import (
 	"net"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1066,33 +1065,121 @@ func TestSessionErr_FollowsTheSignInOfTheCall(t *testing.T) {
 	require.NoError(t, client.SessionErr(later))
 }
 
-// CheckSendSize refuses a batch with the error that sending it returns.
+// A call of one client with the context of another keeps its own sign-in.
+func TestSessionErr_KeepsTheSignInsOfNestedClientsApart(t *testing.T) {
+	endSignIn := func(client *IggyTcpClient) {
+		client.mtx.Lock()
+		defer client.mtx.Unlock()
+		client.endSignInEpochLocked(nil)
+	}
+	for name, start := range map[string]func(*IggyTcpClient, context.Context) (context.Context, context.CancelFunc){
+		"operation": (*IggyTcpClient).OperationContext,
+		"deferred": func(client *IggyTcpClient, ctx context.Context) (context.Context, context.CancelFunc) {
+			return client.DeferredContext(ctx, time.Minute)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			outer, _ := newPipeClient(t)
+			inner, serverConn := newPipeClient(t)
+			server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+				return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+			})
+			outerCtx, cancelOuter := start(outer, context.Background())
+			defer cancelOuter()
+			innerCtx, cancelInner := start(inner, outerCtx)
+			defer cancelInner()
+
+			endSignIn(outer)
+			require.ErrorIs(t, outer.SessionErr(innerCtx), ierror.ErrUnauthenticated)
+			require.NoError(t, inner.SessionErr(innerCtx))
+			send := func(ctx context.Context) error {
+				_, err := inner.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+					iggcon.PartitionId(1), []iggcon.IggyMessage{{Payload: []byte("payload")}})
+				return err
+			}
+			require.NoError(t, send(outerCtx))
+			require.NoError(t, send(innerCtx))
+
+			endSignIn(inner)
+			require.ErrorIs(t, inner.SessionErr(innerCtx), ierror.ErrUnauthenticated)
+			written := len(server.recorded())
+			require.ErrorIs(t, send(innerCtx), ierror.ErrUnauthenticated)
+			assert.Len(t, server.recorded(), written, "the send was written")
+		})
+	}
+}
+
+// CheckSendSize accepts the longest request that can be sent and refuses one
+// more byte with the error that sending it returns.
 func TestCheckSendSize_FailsAsTheSendDoes(t *testing.T) {
-	const prologue = vsr.HeaderSize + batch.HeaderSize
-	messages := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 1<<20)}}, 64)
-	size := uint64(len(messages) * (batch.MessageHeaderSize + 1<<20))
+	// The request header, 26 bytes of metadata with numeric ids and a partition
+	// id, the batch header and the headers of two messages.
+	const fixed = vsr.HeaderSize + 26 + batch.HeaderSize + 2*batch.MessageHeaderSize
+	const userHeaders = 1000
+	streamId, topicId, partitioning := numericIdentifier(t, 3), numericIdentifier(t, 2), iggcon.PartitionId(1)
 	for _, test := range []struct {
+		name            string
 		maxPendingBytes int
+		extra           int
 		want            error
 	}{
-		{DefaultMaxPendingOperationBytes, ierror.ErrInvalidSizeBytes},
-		{2 * vsr.MaxFrameSize, ierror.ErrInvalidConfiguration},
+		{"longest", DefaultMaxPendingOperationBytes, 0, nil},
+		{"above the pending limit", DefaultMaxPendingOperationBytes, 1, ierror.ErrInvalidSizeBytes},
+		{"longest frame", 2 * vsr.MaxFrameSize, 0, nil},
+		{"above the frame limit", 2 * vsr.MaxFrameSize, 1, ierror.ErrInvalidConfiguration},
 	} {
-		client, serverConn := newPipeClient(t)
-		servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
-			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+		t.Run(test.name, func(t *testing.T) {
+			client, serverConn := newPipeClient(t)
+			servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+				return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+			})
+			client.config.maxPendingBytes = test.maxPendingBytes
+			client.operations = newOperationRegistry(DefaultMaxPendingOperations, test.maxPendingBytes)
+			payloads := vsr.MaxFrameSize - fixed - userHeaders + test.extra
+			payload := make([]byte, payloads-payloads/2)
+			messages := []iggcon.IggyMessage{
+				{Payload: payload, UserHeaders: make([]byte, userHeaders)},
+				{Payload: payload[:payloads/2]},
+			}
+
+			_, err := client.SendMessages(context.Background(), streamId, topicId, partitioning, messages)
+			require.ErrorIs(t, err, test.want)
+			require.ErrorIs(t, client.CheckSendSize(streamId, topicId, partitioning, len(messages),
+				uint64(payloads), userHeaders), test.want)
 		})
-		client.config.maxPendingBytes = test.maxPendingBytes
-		client.operations = newOperationRegistry(DefaultMaxPendingOperations, test.maxPendingBytes)
+	}
+}
 
-		_, err := client.SendMessages(context.Background(), numericIdentifier(t, 3), numericIdentifier(t, 2),
-			iggcon.PartitionId(1), messages)
-		require.ErrorIs(t, err, test.want)
-		require.ErrorIs(t, client.CheckSendSize(size), test.want)
-		require.ErrorIs(t, client.CheckSendSize(vsr.MaxFrameSize-prologue+1), test.want)
-		require.NoError(t, client.CheckSendSize(vsr.MaxFrameSize-prologue))
+// Each kind of partitioning is sent as a partition id, so its own value does
+// not count.
+func TestCheckSendSize_CountsThePartitionIdOfEachKind(t *testing.T) {
+	client, _ := newPipeClient(t)
+	const longest = vsr.MaxFrameSize - vsr.HeaderSize - 26 - batch.HeaderSize - batch.MessageHeaderSize
+	key, err := iggcon.EntityIdString("a key longer than a partition id")
+	require.NoError(t, err)
+	for _, partitioning := range []iggcon.Partitioning{iggcon.PartitionId(1), iggcon.None(), key} {
+		check := func(payloads uint64) error {
+			return client.CheckSendSize(numericIdentifier(t, 3), numericIdentifier(t, 2), partitioning, 1, payloads, 0)
+		}
+		require.NoError(t, check(longest))
+		require.ErrorIs(t, check(longest+1), ierror.ErrInvalidSizeBytes)
+	}
+}
 
-		client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
-		require.NoError(t, client.CheckSendSize(size))
+// S2 compresses only payloads, so everything else still counts.
+func TestCheckSendSize_WithCompressionCountsAllButThePayloads(t *testing.T) {
+	const longest = vsr.MaxFrameSize - vsr.HeaderSize - 26 - batch.HeaderSize - batch.MessageHeaderSize
+	for _, compression := range []iggcon.IggyMessageCompression{
+		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
+	} {
+		client, _ := newPipeClient(t)
+		client.MessageCompression = compression
+		check := func(messagesCount int, userHeaders uint64) error {
+			return client.CheckSendSize(numericIdentifier(t, 3), numericIdentifier(t, 2), iggcon.PartitionId(1),
+				messagesCount, 2*vsr.MaxFrameSize, userHeaders)
+		}
+		require.NoError(t, check(1, longest))
+		require.ErrorIs(t, check(1, longest+1), ierror.ErrInvalidSizeBytes)
+		require.ErrorIs(t, check(vsr.MaxFrameSize/batch.MessageHeaderSize, 0), ierror.ErrInvalidSizeBytes)
 	}
 }

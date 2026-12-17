@@ -23,11 +23,14 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/client/reader"
+	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 )
@@ -98,7 +101,7 @@ func poll(client *IggyClient, options iggcon.PollOptions) (*iggcon.PolledMessage
 func TestEncryptorEncryptsSentCopiesAndKeepsTheMessages(t *testing.T) {
 	transport := &messageTransport{}
 	encryptor := testEncryptor(t, 1)
-	client := &IggyClient{Client: transport, encryptor: encryptor}
+	client := newIggyClient(transport, encryptor)
 	messages := []iggcon.IggyMessage{testMessage(t, "with headers", true), testMessage(t, "without headers", false)}
 	originals := []iggcon.IggyMessage{testMessage(t, "with headers", true), testMessage(t, "without headers", false)}
 
@@ -139,7 +142,7 @@ func TestEncryptorEncryptsSentCopiesAndKeepsTheMessages(t *testing.T) {
 
 func TestEncryptorDecryptsPolledMessages(t *testing.T) {
 	transport := &messageTransport{}
-	sender := &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	sender := newIggyClient(transport, testEncryptor(t, 1))
 	originals := []iggcon.IggyMessage{testMessage(t, "with headers", true), testMessage(t, "without headers", false)}
 	send(t, sender, []iggcon.IggyMessage{testMessage(t, "with headers", true), testMessage(t, "without headers", false)})
 	transport.polled = transport.sent
@@ -166,7 +169,7 @@ func TestEncryptorDecryptsPolledMessages(t *testing.T) {
 
 func TestEncryptorFailsOnPolledMessagesItCannotDecrypt(t *testing.T) {
 	transport := &messageTransport{}
-	send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+	send(t, newIggyClient(transport, testEncryptor(t, 1)),
 		[]iggcon.IggyMessage{testMessage(t, "with headers", true)})
 	encrypted := transport.sent[0]
 	plaintext := testMessage(t, "never encrypted", false)
@@ -184,7 +187,7 @@ func TestEncryptorFailsOnPolledMessagesItCannotDecrypt(t *testing.T) {
 	}
 	for _, test := range tests {
 		transport.polled = []iggcon.IggyMessage{test.message}
-		client := &IggyClient{Client: transport, encryptor: testEncryptor(t, test.key)}
+		client := newIggyClient(transport, testEncryptor(t, test.key))
 		if _, err := poll(client, iggcon.DefaultPollOptions()); !errors.Is(err, ierror.ErrCannotDecryptData) {
 			t.Fatalf("%s: %v, want ErrCannotDecryptData", test.name, err)
 		}
@@ -193,7 +196,7 @@ func TestEncryptorFailsOnPolledMessagesItCannotDecrypt(t *testing.T) {
 
 func TestEncryptorRefusesCommitOnReadBeforePolling(t *testing.T) {
 	transport := &messageTransport{}
-	client := &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	client := newIggyClient(transport, testEncryptor(t, 1))
 	options := iggcon.DefaultPollOptions()
 	options.Commit = iggcon.OnReadCommit()
 
@@ -293,7 +296,9 @@ func (s *sessionTransport) SessionErr(ctx context.Context) error {
 	return nil
 }
 
-func (s *sessionTransport) CheckSendSize(uint64) error { return nil }
+func (s *sessionTransport) CheckSendSize(_, _ iggcon.Identifier, _ iggcon.Partitioning, _ int, _, _ uint64) error {
+	return nil
+}
 
 func (s *sessionTransport) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithValue(ctx, epochKey{}, s.epoch), func() {}
@@ -335,7 +340,7 @@ func (h *hookEncryptor) Decrypt(data []byte) ([]byte, error) {
 func TestEncryptorSendStartsBeforeEncryption(t *testing.T) {
 	transport := &sessionTransport{}
 	encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { transport.epoch++ }}
-	client := IggyClient{Client: transport, encryptor: encryptor}
+	client := newIggyClient(transport, encryptor)
 
 	_, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
 		iggcon.PartitionId(0), []iggcon.IggyMessage{testMessage(t, "payload", false)})
@@ -375,7 +380,7 @@ func TestEncryptorSendStopsWhenTheContextEnds(t *testing.T) {
 			if test.cancelAt == 0 {
 				cancel()
 			}
-			client := IggyClient{Client: transport, encryptor: encryptor}
+			client := newIggyClient(transport, encryptor)
 
 			_, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), test.messages)
 			if !errors.Is(err, ierror.ErrTransientNotAccepted) {
@@ -394,7 +399,7 @@ func TestEncryptorSendStopsWhenTheContextEnds(t *testing.T) {
 func TestEncryptorSendWithAnEndedContextAllocatesNoBatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	client := IggyClient{Client: &messageTransport{}, encryptor: testEncryptor(t, 1)}
+	client := newIggyClient(&messageTransport{}, testEncryptor(t, 1))
 	messages := make([]iggcon.IggyMessage, 1024)
 	partitioning := iggcon.PartitionId(0)
 
@@ -411,7 +416,7 @@ func TestEncryptorSendWithAnEndedContextAllocatesNoBatch(t *testing.T) {
 
 func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
 	transport := &messageTransport{}
-	send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+	send(t, newIggyClient(transport, testEncryptor(t, 1)),
 		[]iggcon.IggyMessage{testMessage(t, "first", true), testMessage(t, "second", true)})
 	sent := transport.sent
 	withoutHeaders := slices.Clone(sent[:1])
@@ -438,7 +443,7 @@ func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
 				}
 			}
 			transport := &messageTransport{polled: slices.Clone(test.messages)}
-			client := IggyClient{Client: transport, encryptor: encryptor}
+			client := newIggyClient(transport, encryptor)
 
 			polled, err := client.PollMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, 0,
 				iggcon.DefaultConsumer(), iggcon.OffsetPollingStrategy(0), iggcon.DefaultPollOptions())
@@ -455,13 +460,13 @@ func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
 func TestEncryptorPollTimeoutCoversDecryption(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport := &messageTransport{}
-		send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+		send(t, newIggyClient(transport, testEncryptor(t, 1)),
 			[]iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)})
 		transport.polled = transport.sent
 		options := iggcon.WaitPollOptions(time.Second)
 		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { time.Sleep(options.RequestTimeout() + time.Second) }}
 
-		_, err := poll(&IggyClient{Client: transport, encryptor: encryptor}, options)
+		_, err := poll(newIggyClient(transport, encryptor), options)
 		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
 			t.Fatalf("PollMessages: %v, want ErrTransientNotAccepted", err)
 		}
@@ -473,7 +478,7 @@ func TestEncryptorPollTimeoutCoversDecryption(t *testing.T) {
 
 func TestEncryptorRefusesANilContext(t *testing.T) {
 	transport := &messageTransport{}
-	client := IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	client := newIggyClient(transport, testEncryptor(t, 1))
 	var ctx context.Context
 
 	if _, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0),
@@ -509,7 +514,7 @@ func (failingTransport) SendMessages(context.Context, iggcon.Identifier, iggcon.
 }
 
 func TestEncryptorThatWritesInPlaceKeepsTheMessages(t *testing.T) {
-	client := IggyClient{Client: failingTransport{}, encryptor: inPlaceEncryptor{}}
+	client := newIggyClient(failingTransport{}, inPlaceEncryptor{})
 	messages := []iggcon.IggyMessage{testMessage(t, "payload", true)}
 	original := testMessage(t, "payload", true)
 
@@ -531,9 +536,9 @@ func TestBuiltInEncryptorGetsThePayloadWithoutACopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	client := IggyClient{Client: &messageTransport{}, encryptor: encryptor}
+	client := newIggyClient(&messageTransport{}, encryptor)
 	through := testing.AllocsPerRun(100, func() {
-		if _, err := client.encrypt(payload); err != nil {
+		if _, err := client.encrypt(t.Context(), payload); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -557,7 +562,7 @@ func TestEncryptorRefusesMessagesAboveTheLimitsOnceEncrypted(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &messageTransport{}
-			client := IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+			client := newIggyClient(transport, testEncryptor(t, 1))
 			message := iggcon.IggyMessage{Payload: make([]byte, test.payload), UserHeaders: make([]byte, test.userHeaders)}
 
 			_, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
@@ -587,7 +592,7 @@ func TestEncryptorThatAppendsToItsInputKeepsTheNextField(t *testing.T) {
 		{Payload: buffer[14:]},
 	}}
 
-	polled, err := poll(&IggyClient{Client: transport, encryptor: appendingEncryptor{}}, iggcon.DefaultPollOptions())
+	polled, err := poll(newIggyClient(transport, appendingEncryptor{}), iggcon.DefaultPollOptions())
 	if err != nil {
 		t.Fatalf("PollMessages: %v", err)
 	}
@@ -612,7 +617,7 @@ func TestEncryptorPollEndsWithItsSignIn(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &sessionTransport{}
-			send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+			send(t, newIggyClient(transport, testEncryptor(t, 1)),
 				[]iggcon.IggyMessage{testMessage(t, "payload", test.headers)})
 			transport.polled = transport.sent
 			encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
@@ -622,7 +627,7 @@ func TestEncryptorPollEndsWithItsSignIn(t *testing.T) {
 				}
 			}
 
-			polled, err := poll(&IggyClient{Client: transport, encryptor: encryptor}, iggcon.DefaultPollOptions())
+			polled, err := poll(newIggyClient(transport, encryptor), iggcon.DefaultPollOptions())
 			if polled != nil || !errors.Is(err, ierror.ErrUnauthenticated) {
 				t.Fatalf("PollMessages: %v, %v, want ErrUnauthenticated", polled, err)
 			}
@@ -645,7 +650,7 @@ func (r *reusingEncryptor) Decrypt(data []byte) ([]byte, error) { return r.Encry
 
 func TestEncryptorThatReusesItsOutputKeepsEachMessage(t *testing.T) {
 	transport := &messageTransport{}
-	client := &IggyClient{Client: transport, encryptor: &reusingEncryptor{buffer: make([]byte, 0, 1024)}}
+	client := newIggyClient(transport, &reusingEncryptor{buffer: make([]byte, 0, 1024)})
 	messages := []iggcon.IggyMessage{testMessage(t, "first", true), testMessage(t, "other", true)}
 	check := func(step string, got []iggcon.IggyMessage) {
 		t.Helper()
@@ -670,7 +675,7 @@ func TestEncryptorThatReusesItsOutputKeepsEachMessage(t *testing.T) {
 
 func TestEncryptorKeepsTheMessageIdsOfABatchSentTwice(t *testing.T) {
 	transport := &messageTransport{}
-	client := &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	client := newIggyClient(transport, testEncryptor(t, 1))
 	messages := []iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)}
 	chosen := iggcon.MessageID{7}
 	messages[1].Header.Id = chosen
@@ -689,21 +694,130 @@ func TestEncryptorKeepsTheMessageIdsOfABatchSentTwice(t *testing.T) {
 	}
 }
 
-// The messages share one payload, so only their ciphertext would take 2 GiB.
-func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryption(t *testing.T) {
-	client, err := NewIggyClient(WithEncryptor(testEncryptor(t, 1)))
+// Copies of one client share the lock, so no call overwrites the result of another.
+func TestEncryptorThatReusesItsOutputServesConcurrentCalls(t *testing.T) {
+	encryptor := &reusingEncryptor{buffer: make([]byte, 0, 1024)}
+	shared := newIggyClient(&messageTransport{}, encryptor)
+	var calls sync.WaitGroup
+	for i := range 8 {
+		transport := &messageTransport{}
+		client := *shared
+		client.Client = transport
+		want := testMessage(t, strings.Repeat(string(rune('a'+i)), 512), true)
+		check := func(step string, got iggcon.IggyMessage) {
+			if !bytes.Equal(got.Payload, want.Payload) || !bytes.Equal(got.UserHeaders, want.UserHeaders) {
+				t.Errorf("client %d %s %.8q with headers %x, want %.8q with headers %x", i, step,
+					got.Payload, got.UserHeaders, want.Payload, want.UserHeaders)
+			}
+		}
+		calls.Go(func() {
+			for range 200 {
+				if _, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
+					iggcon.PartitionId(0), []iggcon.IggyMessage{want}); err != nil {
+					t.Errorf("SendMessages: %v", err)
+					return
+				}
+				check("sent", transport.sent[0])
+				transport.polled = []iggcon.IggyMessage{want}
+				polled, err := poll(&client, iggcon.DefaultPollOptions())
+				if err != nil {
+					t.Errorf("PollMessages: %v", err)
+					return
+				}
+				check("polled", polled.Messages[0])
+			}
+		})
+	}
+	calls.Wait()
+}
+
+func TestEncryptorTurnEndsWithTheContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { <-release }}
+		client := newIggyClient(&messageTransport{}, encryptor)
+		var first sync.WaitGroup
+		first.Go(func() {
+			if _, err := client.encrypt(t.Context(), []byte("first")); err != nil {
+				t.Errorf("first call: %v", err)
+			}
+		})
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0),
+			[]iggcon.IggyMessage{testMessage(t, "second", false)})
+		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
+			t.Fatalf("SendMessages: %v, want ErrTransientNotAccepted", err)
+		}
+		if encryptor.calls != 1 {
+			t.Fatalf("Encrypt ran %d times, want 1", encryptor.calls)
+		}
+		close(release)
+		first.Wait()
+		if _, err := client.encrypt(t.Context(), []byte("third")); err != nil {
+			t.Fatalf("a call after the turn ended: %v", err)
+		}
+	})
+}
+
+// The messages share their bytes, so only their ciphertext would take gigabytes.
+func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryptingIt(t *testing.T) {
+	const mib = 1 << 20
+	identifier, err := iggcon.NewIdentifier(uint32(1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	messages := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 1<<20)}}, 2048)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err = client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), messages)
-	runtime.ReadMemStats(&after)
-	if !errors.Is(err, ierror.ErrInvalidSizeBytes) {
-		t.Fatalf("SendMessages: %v, want ErrInvalidSizeBytes", err)
-	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
-		t.Fatalf("the refused send allocated %d bytes", allocated)
+	sharedPayload := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, mib)}}, 2048)
+	sharedHeaders := slices.Repeat([]iggcon.IggyMessage{{Payload: []byte{1}, UserHeaders: make([]byte, 64<<10)}}, 1024)
+	// Each field fits, but 26 bytes of request metadata make the frame too long.
+	metadata := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 33_554_100)}}, 2)
+
+	for _, test := range []struct {
+		name        string
+		messages    []iggcon.IggyMessage
+		compression iggcon.IggyMessageCompression
+		custom      bool
+		// calls is how often a custom encryptor runs before the size shows.
+		calls        int
+		maxAllocated uint64
+	}{
+		{"payloads", sharedPayload, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
+		{"user headers", sharedHeaders, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
+		{"user headers with S2", sharedHeaders, iggcon.MESSAGE_COMPRESSION_S2, false, 0, mib},
+		{"request metadata", metadata, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
+		{"payloads through a wrapper", sharedPayload, iggcon.MESSAGE_COMPRESSION_NONE, true, 64, 256 * mib},
+		{"user headers with S2 through a wrapper", sharedHeaders, iggcon.MESSAGE_COMPRESSION_S2, true, 2 * 1023, 256 * mib},
+		{"request metadata through a wrapper", metadata, iggcon.MESSAGE_COMPRESSION_NONE, true, 2, 256 * mib},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builtIn := testEncryptor(t, 1)
+			wrapper := &hookEncryptor{Encryptor: builtIn}
+			var encryptor iggcon.Encryptor = builtIn
+			if test.custom {
+				encryptor = wrapper
+			}
+			built, err := NewIggyClient(WithEncryptor(encryptor))
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := built.(*IggyClient)
+			client.Client.(*tcp.IggyTcpClient).MessageCompression = test.compression
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err = client.SendMessages(t.Context(), identifier, identifier, iggcon.PartitionId(0), test.messages)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, ierror.ErrInvalidSizeBytes) {
+				t.Fatalf("SendMessages: %v, want ErrInvalidSizeBytes", err)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > test.maxAllocated {
+				t.Fatalf("the refused send allocated %d bytes", allocated)
+			}
+			if wrapper.calls != test.calls {
+				t.Fatalf("Encrypt ran %d times, want %d", wrapper.calls, test.calls)
+			}
+		})
 	}
 }

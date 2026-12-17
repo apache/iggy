@@ -36,9 +36,10 @@ const (
 	Aes256GcmOverhead = aesGcmNonceSize + aesGcmTagSize
 )
 
-// Encryptor is a symmetric cipher for message payloads and user headers. The
-// client copies each result of a custom one, so it can reuse its output buffer
-// in the next call.
+// Encryptor is a symmetric cipher for message payloads and user headers. A
+// client calls a custom one from one goroutine at a time and copies each
+// result, so it can reuse its output buffer in the next call. One that several
+// clients share must be safe for concurrent use and must not reuse its buffer.
 type Encryptor interface {
 	// Encrypt encrypts data under a new random nonce. The output starts with
 	// the nonce and holds the authentication tag. It fails with

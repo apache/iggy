@@ -29,7 +29,6 @@ import (
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
-	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/apache/iggy/foreign/go/internal/command"
 )
 
@@ -90,6 +89,12 @@ func WithEncryptor(encryptor iggcon.Encryptor) Option {
 type IggyClient struct {
 	iggcon.Client
 	encryptor iggcon.Encryptor
+	// encryptorTurn is the lock of a custom encryptor, shared by copies of the client.
+	encryptorTurn chan struct{}
+}
+
+func newIggyClient(transport iggcon.Client, encryptor iggcon.Encryptor) *IggyClient {
+	return &IggyClient{Client: transport, encryptor: encryptor, encryptorTurn: make(chan struct{}, 1)}
 }
 
 var (
@@ -103,7 +108,8 @@ type callTransport interface {
 	OperationContext(ctx context.Context) (context.Context, context.CancelFunc)
 	DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc)
 	SessionErr(ctx context.Context) error
-	CheckSendSize(size uint64) error
+	CheckSendSize(streamId, topicId iggcon.Identifier, partitioning iggcon.Partitioning,
+		messagesCount int, payloads, userHeaders uint64) error
 }
 
 var _ callTransport = (*tcp.IggyTcpClient)(nil)
@@ -141,7 +147,7 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
 	}
-	return &IggyClient{Client: cli, encryptor: opts.encryptor}, nil
+	return newIggyClient(cli, opts.encryptor), nil
 }
 
 // SendMessages sends messages as the client of the protocol does. With an
@@ -177,16 +183,24 @@ func (c IggyClient) SendMessages(
 	if ctx.Err() != nil {
 		return nil, ierror.ErrTransientNotAccepted
 	}
-	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn && transport != nil {
-		if err := checkAesSize(transport, messages); err != nil {
+	// Messages can share one payload, so a small batch can need gigabytes of ciphertext.
+	checkSize := func(payloads, userHeaders uint64) error {
+		if transport == nil {
+			return nil
+		}
+		return transport.CheckSendSize(streamId, topicId, partitioning, len(messages), payloads, userHeaders)
+	}
+	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
+		if err := checkAesSize(messages, checkSize); err != nil {
 			return nil, err
 		}
 	}
+	var payloads, userHeaders uint64
 	encrypted := make([]iggcon.IggyMessage, 0, len(messages))
 	for i := range messages {
 		command.AssignMessageID(&messages[i].Header.Id)
 		message := messages[i]
-		payload, err := c.encrypt(message.Payload)
+		payload, err := c.encrypt(ctx, message.Payload)
 		if err != nil {
 			return nil, err
 		}
@@ -198,19 +212,27 @@ func (c IggyClient) SendMessages(
 		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
+		payloads += uint64(len(payload))
+		if err := checkSize(payloads, userHeaders); err != nil {
+			return nil, err
+		}
 		if len(message.UserHeaders) > 0 {
-			userHeaders, err := c.encrypt(message.UserHeaders)
+			headers, err := c.encrypt(ctx, message.UserHeaders)
 			if err != nil {
 				return nil, err
 			}
 			if ctx.Err() != nil {
 				return nil, ierror.ErrTransientNotAccepted
 			}
-			if len(userHeaders) > iggcon.MaxUserHeadersSize {
+			if len(headers) > iggcon.MaxUserHeadersSize {
 				return nil, ierror.ErrTooBigUserHeaders
 			}
-			message.UserHeaders = userHeaders
-			message.Header.UserHeaderLength = uint32(len(userHeaders))
+			message.UserHeaders = headers
+			message.Header.UserHeaderLength = uint32(len(headers))
+			userHeaders += uint64(len(headers))
+			if err := checkSize(payloads, userHeaders); err != nil {
+				return nil, err
+			}
 		}
 		encrypted = append(encrypted, message)
 	}
@@ -218,47 +240,57 @@ func (c IggyClient) SendMessages(
 }
 
 // checkAesSize refuses a batch that is too long once encrypted before any of
-// it is encrypted. Messages can share one payload, so a batch that takes
-// little memory can need gigabytes of ciphertext.
-func checkAesSize(transport callTransport, messages []iggcon.IggyMessage) error {
-	var size uint64
+// it is encrypted, since the output of the built-in encryptor has a known length.
+func checkAesSize(messages []iggcon.IggyMessage, checkSize func(payloads, userHeaders uint64) error) error {
+	var payloads, userHeaders uint64
 	for i := range messages {
 		payload := len(messages[i].Payload) + iggcon.Aes256GcmOverhead
 		if payload > iggcon.MaxPayloadSize {
 			return ierror.ErrTooBigMessagePayload
 		}
-		size += batch.MessageHeaderSize + uint64(payload)
+		payloads += uint64(payload)
 		if len(messages[i].UserHeaders) > 0 {
-			userHeaders := len(messages[i].UserHeaders) + iggcon.Aes256GcmOverhead
-			if userHeaders > iggcon.MaxUserHeadersSize {
+			headers := len(messages[i].UserHeaders) + iggcon.Aes256GcmOverhead
+			if headers > iggcon.MaxUserHeadersSize {
 				return ierror.ErrTooBigUserHeaders
 			}
-			size += uint64(userHeaders)
+			userHeaders += uint64(headers)
 		}
 	}
-	return transport.CheckSendSize(size)
+	return checkSize(payloads, userHeaders)
 }
 
 // encrypt gives a custom encryptor a copy of data, so it cannot change the
 // caller's messages, and copies its result, so it can reuse its output buffer.
 // The built-in one never writes to its input and returns a new slice.
-func (c IggyClient) encrypt(data []byte) ([]byte, error) {
+func (c IggyClient) encrypt(ctx context.Context, data []byte) ([]byte, error) {
 	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
 		return c.encryptor.Encrypt(data)
 	}
-	encrypted, err := c.encryptor.Encrypt(bytes.Clone(data))
-	return bytes.Clone(encrypted), err
+	return c.callCustom(ctx, c.encryptor.Encrypt, bytes.Clone(data))
 }
 
 // decrypt copies the result of a custom encryptor, as encrypt does. The fields
 // of a batch lie in one buffer, and Clip keeps an encryptor that appends to its
 // input from writing over the next field.
-func (c IggyClient) decrypt(data []byte) ([]byte, error) {
-	decrypted, err := c.encryptor.Decrypt(slices.Clip(data))
+func (c IggyClient) decrypt(ctx context.Context, data []byte) ([]byte, error) {
 	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
-		return decrypted, err
+		return c.encryptor.Decrypt(data)
 	}
-	return bytes.Clone(decrypted), err
+	return c.callCustom(ctx, c.encryptor.Decrypt, slices.Clip(data))
+}
+
+// callCustom runs call, a method of a custom encryptor, and copies its result
+// before another call can overwrite it.
+func (c IggyClient) callCustom(ctx context.Context, call func([]byte) ([]byte, error), data []byte) ([]byte, error) {
+	select {
+	case c.encryptorTurn <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ierror.ErrTransientNotAccepted
+	}
+	defer func() { <-c.encryptorTurn }()
+	result, err := call(data)
+	return bytes.Clone(result), err
 }
 
 // PollMessages polls messages as the client of the protocol does. With an
@@ -318,7 +350,7 @@ func (c IggyClient) PollMessages(
 			return nil, err
 		}
 		message := &polled.Messages[i]
-		payload, err := c.decrypt(message.Payload)
+		payload, err := c.decrypt(ctx, message.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("payload of the message at offset %d: %w", message.Header.Offset, err)
 		}
@@ -328,7 +360,7 @@ func (c IggyClient) PollMessages(
 			if err := ended(); err != nil {
 				return nil, err
 			}
-			userHeaders, err := c.decrypt(message.UserHeaders)
+			userHeaders, err := c.decrypt(ctx, message.UserHeaders)
 			if err != nil {
 				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)
 			}

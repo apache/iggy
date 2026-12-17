@@ -176,6 +176,24 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 	return b, nil
 }
 
+// SendMessagesFixedSize is the number of bytes that a SendMessages request
+// takes besides the payloads and the user headers of its messages: the
+// metadata, the batch header and the header of each message.
+func SendMessagesFixedSize(streamId, topicId iggcon.Identifier, partitioningLength, messagesCount int) uint64 {
+	const (
+		metadataLengthSize = 4 // u32 length of the metadata that follows it
+		kindAndLengthSize  = 2 // u8 kind and u8 length ahead of an identifier or partitioning value
+		messagesCountSize  = 4 // u32 message count that ends the metadata
+	)
+	return metadataLengthSize +
+		kindAndLengthSize + uint64(streamId.Length()) +
+		kindAndLengthSize + uint64(topicId.Length()) +
+		kindAndLengthSize + uint64(partitioningLength) +
+		messagesCountSize +
+		batch.HeaderSize +
+		batch.MessageHeaderSize*uint64(messagesCount)
+}
+
 // measure is the sizing pass, which runs before any byte is reserved. It
 // returns the number of bytes AppendBinary appends behind the prologue bytes
 // that the buffer already holds, and the earliest origin timestamp of the
@@ -184,20 +202,10 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 // longer than a slice can be. It runs after compression has settled every
 // payload length.
 func (s *SendMessages) measure(prologue int) (int, uint64, error) {
-	const (
-		metadataLengthSize = 4 // u32 length of the metadata that follows it
-		kindAndLengthSize  = 2 // u8 kind and u8 length ahead of an identifier or partitioning value
-		messagesCountSize  = 4 // u32 message count that ends the metadata
-	)
 	// The sum runs in uint64. Payloads can share their bytes, so on a 32-bit
 	// platform the lengths of a batch that fits in memory add up past an int.
-	end := uint64(prologue) + metadataLengthSize +
-		kindAndLengthSize + uint64(s.StreamId.Length()) +
-		kindAndLengthSize + uint64(s.TopicId.Length()) +
-		kindAndLengthSize + uint64(len(s.Partitioning.Value)) +
-		messagesCountSize +
-		batch.HeaderSize +
-		batch.MessageHeaderSize*uint64(len(s.Messages))
+	end := uint64(prologue) +
+		SendMessagesFixedSize(s.StreamId, s.TopicId, len(s.Partitioning.Value), len(s.Messages))
 	earliest, latest := s.Messages[0].Header.OriginTimestamp, s.Messages[0].Header.OriginTimestamp
 	for i := range s.Messages {
 		message := &s.Messages[i]
