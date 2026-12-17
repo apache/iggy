@@ -1816,7 +1816,13 @@ where
             self.observe_partition_views(reports);
             self.partition_status_outbox
                 .record_at(statuses, confirmed_at);
-            self.record_partition_statuses_at(statuses, confirmed_at);
+            let metadata = self.plane.metadata();
+            if metadata.consensus.is_some() && !statuses.is_empty() {
+                metadata
+                    .mux_stm
+                    .streams()
+                    .record_local_partition_statuses(statuses, confirmed_at);
+            }
         } else {
             self.metrics.record_frame_drop(
                 frame_drop_variant::PARTITION_PLACEMENT_VIEWS,

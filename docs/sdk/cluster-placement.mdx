@@ -114,9 +114,9 @@ Only the metadata primary holds fresh evidence of its peers, so read with `consi
 
 ## Stop a node
 
-For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. Check its node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
+For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. For `removed`, read `placement.stop.decided_op`. Check the receipt’s node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
 
-For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) for that node with `placement.stop.safe` set to true. For `assessed`, `placement.stop.revision` identifies the membership revision. For `removed`, read `placement.stop.decided_op`. It does not change with every heartbeat or partition report. A previous safe verdict can expire while that revision stays the same.
+For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) for that node with `placement.stop.safe` set to true. For `assessed`, `placement.stop.revision` identifies the membership revision. The revision does not change with every heartbeat or partition report. A previous safe verdict can expire while that revision stays the same.
 
 If the verdict is missing, stale or unsafe, leave the node running. For `group_busy` without a node, wait for the coordinator to finish its scan or receive a fresh report. A new metadata primary needs reports from its own view. An `unavailable_voter` can name a running node whose copy is out of sync. Inspect the reported partition before trying to replace the node.
 

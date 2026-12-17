@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use iggy_binary_protocol::namespace::{
+    METADATA_GROUP, PARTITION_MASK, PARTITION_SHIFT, STREAM_MASK, STREAM_SHIFT, TOPIC_MASK,
+    TOPIC_SHIFT,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -45,19 +49,6 @@ pub struct MetadataPosition(pub u64);
 /// The packed stream, topic and partition key of one partition group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GroupNamespace(pub u64);
-
-/// An operation number of one partition group's own log.
-///
-/// It orders nothing outside that group and never stands for a message offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct GroupPosition {
-    /// The group whose log the position belongs to.
-    pub namespace: GroupNamespace,
-    /// The metadata creation revision of that group incarnation.
-    pub created_revision: u64,
-    /// The operation number in the group's log.
-    pub op: u64,
-}
 
 /// A message offset of one partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -104,21 +95,6 @@ impl fmt::Display for Digest {
     }
 }
 
-/// A durable receipt that one participant returned for a position it made durable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DurableReceipt {
-    /// The slot that made the position durable.
-    pub slot: NodeSlot,
-    /// The disk the receipt binds.
-    pub disk: DiskIncarnation,
-    /// The boot that produced the receipt.
-    pub boot: BootIdentity,
-    /// The group position the receipt covers.
-    pub position: GroupPosition,
-    /// The digest of the durable content up to `position`.
-    pub digest: Digest,
-}
-
 impl fmt::Display for NodeSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "node {}", self.0)
@@ -127,7 +103,16 @@ impl fmt::Display for NodeSlot {
 
 impl fmt::Display for GroupNamespace {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "group {}", self.0)
+        if self.0 == METADATA_GROUP {
+            return formatter.write_str("metadata group");
+        }
+        let stream = (self.0 >> STREAM_SHIFT) & STREAM_MASK;
+        let topic = (self.0 >> TOPIC_SHIFT) & TOPIC_MASK;
+        let partition = (self.0 >> PARTITION_SHIFT) & PARTITION_MASK;
+        write!(
+            formatter,
+            "stream {stream} topic {topic} partition {partition}"
+        )
     }
 }
 

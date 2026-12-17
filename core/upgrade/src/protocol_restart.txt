@@ -1,0 +1,1 @@
+cluster::partition_move_storage::given_wire_18_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks

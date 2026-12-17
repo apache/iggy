@@ -1005,8 +1005,8 @@ async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires the wire 17 edge.10 and edge.11 server builds"]
-async fn given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks()
+#[ignore = "requires the wire 18 edge.10 and edge.11 server builds"]
+async fn given_wire_18_voters_on_edge_10_when_restarting_on_edge_11_should_reopen_all_three_disks()
 {
     for (side, expected, maximum) in [
         ("OLD", "0.10.1-edge.10", 0x3005),
@@ -1020,7 +1020,9 @@ async fn given_wire_17_voters_on_edge_10_when_restarting_on_edge_11_should_reope
         assert!(version.status.success());
         let identity: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
         assert_eq!(identity["server"], expected);
-        assert_eq!(identity["replica_wire_revision"], 17);
+        assert_eq!(identity["replica_wire_revision"], 18);
+        assert_eq!(identity["checkpoint_written"], 9);
+        assert!(identity.get("snapshot_migration").is_none());
         assert_eq!(identity["protocol_maximum"], maximum);
     }
     restart_three_voter_cluster(true).await;
@@ -1165,7 +1167,7 @@ pub(super) fn assert_storage_preflight(
     build: &ServerBuild,
     node: &integration::harness::ServerHandle,
     slot: usize,
-) {
+) -> String {
     let refused = build.storage_preflight(node, slot, &extra_static_voter());
     let diagnostic = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -1180,10 +1182,9 @@ pub(super) fn assert_storage_preflight(
         "replica {slot}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains(&format!("Replica {slot}, storage marker"))
-    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
 }
 
 #[cfg(target_os = "linux")]

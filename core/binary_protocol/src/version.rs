@@ -245,7 +245,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 17 records the initial segment count in `CreateTopicWithAssignments`
 /// so journal replay reproduces the original reply. Older entries omit the count
 /// and replay with zero. Older builds reject the new section as an empty member list.
-pub const REPLICA_WIRE_REVISION: u32 = 17;
+///
+/// Revision 18 separates partition copy health from handoff eligibility.
+/// Earlier replicas reject bit 3 of the `CommitReply` entry flags.
+pub const REPLICA_WIRE_REVISION: u32 = 18;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

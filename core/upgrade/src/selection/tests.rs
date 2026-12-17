@@ -522,17 +522,24 @@ fn given_a_changed_launch_when_authorizing_a_start_should_refuse_configuration_d
 mod completed_roll {
     use super::*;
     use crate::catalog::candidate_identity;
-    use crate::cluster_control::RequestKey;
+    use crate::cluster_control::{ReleaseState, RequestKey};
     use crate::ids::BootIdentity;
     use crate::journal::{
         ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, StepIntent, StepNumber,
         StepOutcome, StepTarget,
     };
+    use crate::release::ActivationLevel;
     use crate::restart::CoordinatedPlan;
     use crate::rolling::RollingPlan;
     use crate::supervisor::{
         KernelBoot, ProcessId, ProcessIdentity, SelectedExecutable, SlotLaunch, StartTicks,
         Supervisor,
+    };
+
+    const INITIAL: ReleaseState = ReleaseState {
+        activation_level: ActivationLevel(1),
+        pending_activation: None,
+        replica_auth: false,
     };
 
     #[test]
@@ -561,6 +568,7 @@ mod completed_roll {
         };
         let supervisor = Supervisor::new(slots().into_iter().map(launch)).unwrap();
         let roll = RollingPlan {
+            release_state: INITIAL,
             lifetime: Some(crate::ids::ClusterLifetime(1)),
             selection_epoch: Some(selection.epoch),
             id: None,

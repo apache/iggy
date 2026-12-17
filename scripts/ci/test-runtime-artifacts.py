@@ -489,7 +489,11 @@ class RuntimeSelection(unittest.TestCase):
             "core/sdk/src/session_owner.rs",
             "core/object_store/src/lib.rs",
             "core/upgrade/src/catalog.rs",
-            "core/upgrade/tests/build_identity.rs",
+            "core/upgrade/src/stopped_chain.txt",
+            "core/upgrade/src/stopped_revision_10.txt",
+            "core/upgrade/src/coordinated_restore.txt",
+            "core/upgrade/src/protocol_restart.txt",
+            "core/upgrade/src/stopped_voters.txt",
             "core/integration/tests/cluster/release_chain.rs",
             "core/integration/tests/cluster/release_chain/ledger.rs",
         ):
@@ -498,6 +502,8 @@ class RuntimeSelection(unittest.TestCase):
                 self.assert_scaling_partitions(plan)
 
     def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
+        identity_plan = json.loads(self.select(["core/upgrade/tests/build_identity.rs"])["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in identity_plan["checks"]])
         outputs = self.select(["core/upgrade/src/lib.rs"])
         self.assertEqual(outputs["runtime"], "true")
         runtime_plan = json.loads(outputs["rust_runtime_plan"])

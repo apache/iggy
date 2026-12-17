@@ -155,6 +155,8 @@ Rust, Python, C++ and PHP expose the methods over TCP, QUIC, WebSocket and HTTP.
 
 Keep revisions and operation IDs at their full unsigned 64-bit width. Java uses `BigInteger`, Node.js uses `bigint` and PHP returns decimal strings. The HTTP API uses JSON integers for those fields and 32 hexadecimal digits for request, cluster and disk IDs.
 
+`GET /cluster/members` includes the committed activation level in `iggy-activation-level` and the target of an unfinished activation in `iggy-pending-activation` (0 when none is pending). The `iggy-replica-auth` header reports whether the responding server authenticates replica links (`true` or `false`).
+
 The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters`, `POST /cluster/metadata/voters/remove` and `POST /cluster/activations`.
 
 Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The SDK HTTP clients add it to both reads.

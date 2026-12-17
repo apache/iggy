@@ -17,13 +17,14 @@
 
 use super::{
     ClusterLifetime, DeploymentObservation, LocalRestartExecutor, NodeSlot, PinnedBuild,
-    PlannedSlot, RestartError, read_root_identity, unavailable,
+    PlannedSlot, RestartError, launch_config, read_root_identity, resolve_environment, unavailable,
 };
 use crate::assessment::{GroupEvidence, GroupRevision};
 use crate::cluster_control::{
-    ClusterControl, ControlError, MemberRole, MembersView, SdkClusterControl,
+    ClusterControl, ControlError, MemberRole, MembersView, ReleaseState, SdkClusterControl,
 };
 use crate::ids::GroupNamespace;
+use crate::release::ActivationLevel;
 use crate::rolling::{Survey, deployment_observation};
 use iggy::binary::BinaryTransport;
 use iggy::prelude::{
@@ -79,7 +80,13 @@ impl LocalRestartExecutor {
                 "the cluster membership or disk cluster identity changed",
             ));
         }
+        let release_state = if unbound {
+            self.unbound_release_state()?
+        } else {
+            control.release_state(&members).await?
+        };
         let mut survey = Survey {
+            release_state: Some(release_state),
             lifetime,
             members,
             processes: BTreeMap::new(),
@@ -136,6 +143,38 @@ impl LocalRestartExecutor {
             .groups
             .extend(reports.into_iter().map(|entry| entry.group));
         Ok(observation)
+    }
+
+    fn unbound_release_state(&self) -> Result<ReleaseState, RestartError> {
+        // These builds cannot activate until the static voters bind their disks.
+        let mut auth = None;
+        for mut launch in self.settings.launches.clone() {
+            resolve_environment(&mut launch)?;
+            let config = launch_config(&launch)?;
+            let enabled = match launch.environment.get("IGGY_CLUSTER_AUTH_ENABLED") {
+                Some(value) => value.parse::<bool>().map_err(|_| {
+                    RestartError::InvalidPlan("invalid replica authentication setting")
+                })?,
+                None => config
+                    .get("cluster")
+                    .and_then(|cluster| cluster.get("auth"))
+                    .and_then(|section| section.get("enabled"))
+                    .and_then(toml::Value::as_bool)
+                    .ok_or(RestartError::InvalidPlan(
+                        "unknown replica authentication setting",
+                    ))?,
+            };
+            if auth.replace(enabled).is_some_and(|other| other != enabled) {
+                return Err(RestartError::InvalidPlan(
+                    "replica authentication differs across slots",
+                ));
+            }
+        }
+        Ok(ReleaseState {
+            activation_level: ActivationLevel(1),
+            pending_activation: None,
+            replica_auth: auth.ok_or(RestartError::InvalidPlan("no configured slots"))?,
+        })
     }
 }
 
@@ -360,6 +399,7 @@ async fn report(
             },
             voters,
             eligible,
+            unobserved: BTreeSet::new(),
             busy: None,
         },
     })
