@@ -25,15 +25,7 @@ async fn arm_missing_voter(
 ) -> PrepareHeader {
     let partitions = owner.plane.partitions();
     let mut backup = repairing_backup(bus, namespace, 0, 0);
-    let path = directory.join(namespace.inner().to_string());
-    std::fs::create_dir(&path).unwrap();
-    let path = path.to_str().unwrap();
-    backup.set_partition_dir(path.to_owned());
-    partitions::state_transfer::mark_materialization_missing(path, 0)
-        .await
-        .unwrap();
-    Box::pin(backup.open_persistence()).await.unwrap();
-    backup.consensus().begin_storage_recovery();
+    mark_missing(&mut backup, directory).await;
     partitions.insert(namespace, backup);
     let head = *primary_prepares(bus, namespace, 1).await[0].header();
     owner
@@ -45,8 +37,23 @@ async fn arm_missing_voter(
     head
 }
 
+async fn mark_missing(
+    backup: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
+    directory: &Path,
+) {
+    let path = directory.join(backup.consensus().group().to_string());
+    std::fs::create_dir(&path).unwrap();
+    let path = path.to_str().unwrap();
+    backup.set_partition_dir(path.to_owned());
+    partitions::state_transfer::mark_materialization_missing(path, 0)
+        .await
+        .unwrap();
+    Box::pin(backup.open_persistence()).await.unwrap();
+    backup.consensus().begin_storage_recovery();
+}
+
 #[compio::test]
-async fn given_a_remote_refusal_when_capacity_returns_should_yield_only_during_backoff() {
+async fn given_repeated_refusals_when_capacity_returns_should_yield_after_a_reservation_window() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     owner.set_repair_retry_ticks(1);
@@ -56,7 +63,12 @@ async fn given_a_remote_refusal_when_capacity_returns_should_yield_only_during_b
     for namespace in [reserved, waiting] {
         arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
     }
-    for expected in [reserved, reserved, reserved, waiting] {
+    for refusal in 1..=crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+        let expected = if refusal == crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+            waiting
+        } else {
+            reserved
+        };
         let nonce = partitions
             .peek_by_ns(&reserved)
             .unwrap()
@@ -73,10 +85,8 @@ async fn given_a_remote_refusal_when_capacity_returns_should_yield_only_during_b
         let slots: Vec<_> = (0..cap)
             .map(|_| partitions.try_transfer_slot(cap).unwrap())
             .collect();
-        if expected == reserved {
-            for _ in 0..2 {
-                assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
-            }
+        for _ in 0..2 {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
         }
         drop(slots);
         assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
@@ -94,34 +104,60 @@ async fn given_a_remote_refusal_when_capacity_returns_should_yield_only_during_b
 
 #[compio::test]
 async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
+    let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
+    Box::pin(claim_free_slot(groups, 1, false)).await;
+}
+
+#[compio::test]
+async fn given_a_group_with_nothing_committed_when_others_have_data_should_yield_the_reservation() {
+    let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
+    Box::pin(claim_free_slot(groups, 1, true)).await;
+}
+
+#[compio::test]
+async fn given_a_faster_donor_when_two_groups_retry_should_break_alternating_reservations() {
+    const DONOR_TICKS: usize = 6;
+    Box::pin(claim_free_slot(2, DONOR_TICKS, false)).await;
+}
+
+async fn claim_free_slot(groups: usize, donor_ticks: usize, first_empty: bool) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     let (source, _source_sender) = one_transfer_slot_owner(&bus);
     owner.set_repair_retry_ticks(1);
     source.set_repair_retry_ticks(1);
     let directory = tempfile::tempdir().unwrap();
-    let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
     let voters: Vec<_> = (1..=groups)
+        .rev()
         .map(|id| IggyNamespace::new(0, 0, id))
         .collect();
     for &namespace in &voters {
         arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
     }
     let release = groups * 5;
-    for tick in 0..release + groups * 2 {
-        if tick < release {
+    let window = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize;
+    let mut refused_empty = false;
+    for tick in 0..release + 2 * window + groups * 2 {
+        if tick < release && !(first_empty && tick == 0) {
             serve_partition_offer(&source, IggyNamespace::new(0, 0, 0).inner(), false);
         } else {
             source.state_transfer_offers.borrow_mut().clear();
         }
-        source.expire_idle_state_transfer_offers();
+        for _ in 0..donor_ticks {
+            source.expire_idle_state_transfer_offers();
+        }
         if let Some((namespace, nonce)) = voters.iter().find_map(|&ns| {
             let partition = owner.plane.partitions().peek_by_ns(&ns)?;
             Some((ns, partition.transfer()?.nonce))
         }) {
             if source.admit_partition_transfer(namespace.inner()) {
-                assert!(tick >= release);
-                return;
+                if first_empty && namespace == voters[0] {
+                    refused_empty = true;
+                } else {
+                    assert!(tick >= release);
+                    assert_eq!(refused_empty, first_empty);
+                    return;
+                }
             }
             owner
                 .on_message(transient_transfer_refusal(
@@ -132,7 +168,47 @@ async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_
         }
         assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
     }
-    panic!("no waiter claimed the free transfer slot");
+    panic!("no group with data claimed the free transfer slot");
+}
+
+#[compio::test]
+async fn given_one_receive_slot_when_two_sources_keep_refusing_should_try_the_third_source() {
+    const MEMBERS: u8 = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let partitions = owner.plane.partitions();
+    let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+    let _occupied: Vec<_> = (1..cap)
+        .map(|_| partitions.try_transfer_slot(cap).unwrap())
+        .collect();
+    let directory = tempfile::tempdir().unwrap();
+    let sources = [REPAIR_PRIMARY, REPAIR_NEXT_PEER, MEMBERS - 1];
+    let voters = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
+    for (namespace, peer) in voters.into_iter().zip(sources) {
+        let mut backup = repairing_replica(&bus, namespace, (REPAIR_BACKUP, MEMBERS), peer, 0, 0);
+        mark_missing(&mut backup, directory.path()).await;
+        backup.schedule_transfer_rearm(peer, 0);
+        partitions.insert(namespace, backup);
+    }
+    for _ in 0..voters.len() * 2 {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let (namespace, peer, nonce) = voters
+            .iter()
+            .find_map(|&ns| {
+                let session = partitions.peek_by_ns(&ns)?.transfer()?;
+                Some((ns, session.peer, session.nonce))
+            })
+            .expect("one free receiver");
+        if namespace == voters[2] {
+            assert_eq!(peer, sources[2]);
+            return;
+        }
+        owner
+            .on_message(transient_transfer_refusal(namespace, (peer, nonce)))
+            .await;
+    }
+    panic!("the third source never received a request");
 }
 
 #[compio::test]

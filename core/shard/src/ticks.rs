@@ -286,23 +286,9 @@ where
             }
         }
         let gap_debounce_ticks = self.repair_gap_debounce_ticks.get();
-        // Fan out over every group that is awake or whose timeout came, so the
-        // keyed single-namespace lookup the control-frame handlers use does not
-        // apply here. A quiet group sleeps, see `settle_ticked_partitions`. The
-        // namespaces are snapshotted into the pump's owned scratch (as
-        // `process_loopback` does) so no partitions-plane borrow is held
-        // across the tick `.await`. The table walks in slot order, but the
-        // sweep cursor resumes by namespace order, so the snapshot is sorted.
-        // Ahead of the snapshot, so a requested partition starts this tick.
-        let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
-        partitions.wake_transfer_waiters(crate::PARTITION_TRANSFERS_INFLIGHT_MAX);
-        partitions.due_namespaces(self.ticks(), self.bus.monotonic_micros(), namespace_scratch);
-        namespace_scratch.sort_unstable();
+        self.collect_due_partitions(namespace_scratch);
         self.metrics
             .record_partition_tick_visits(namespace_scratch.len());
-        // Resume where the last sweep ran out of walk budget, so the cap below
-        // spreads over every group instead of replaying the same prefix.
-        rotate_sweep_to_cursor(namespace_scratch, self.partition_walk_cursor.get());
 
         let view_writes_pending = self.persist_visited_partitions(namespace_scratch).await;
         let (view_changes_inflight, view_changes, votes) = self
@@ -377,6 +363,23 @@ where
         self.publish_partition_views(namespace_scratch);
 
         sweep.fatal
+    }
+
+    /// Snapshot before awaiting any group. Give the oldest transfer first
+    /// chance at a slot, then resume where the last sweep ran out of walks.
+    fn collect_due_partitions(&self, namespaces: &mut Vec<IggyNamespace>) {
+        let partitions = self.plane.partitions();
+        let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
+        let oldest = partitions.wake_transfer_waiters(crate::PARTITION_TRANSFERS_INFLIGHT_MAX);
+        partitions.due_namespaces(self.ticks(), self.bus.monotonic_micros(), namespaces);
+        namespaces.sort_unstable();
+        let rest = if let Some(index) = oldest.and_then(|ns| namespaces.binary_search(&ns).ok()) {
+            namespaces[..=index].rotate_right(1);
+            &mut namespaces[1..]
+        } else {
+            &mut namespaces[..]
+        };
+        rotate_sweep_to_cursor(rest, self.partition_walk_cursor.get());
     }
 
     /// Queue each visited partition whose report to shard 0 changed, then send

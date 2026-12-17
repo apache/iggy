@@ -246,19 +246,19 @@ struct TransferSource {
     active: Weak<TransferLease>,
     waiting: BTreeSet<(u64, IggyNamespace)>,
     reserved: Option<(u64, IggyNamespace)>,
+    exclusive: bool,
 }
 
 impl TransferSource {
-    fn next(&self, now: u64) -> Option<IggyNamespace> {
+    fn next(&self, now: u64) -> Option<(u64, IggyNamespace)> {
         self.reserved
-            .filter(|&(retry_at, _)| retry_at <= now)
+            .filter(|&(retry_at, _)| self.exclusive || retry_at <= now)
             .or_else(|| {
                 self.waiting
                     .first()
                     .copied()
                     .filter(|&(retry_at, _)| retry_at <= now)
             })
-            .map(|(_, namespace)| namespace)
     }
 }
 
@@ -578,10 +578,11 @@ where
     ) -> Option<TransferSlot> {
         let mut sources = self.transfer_sources.borrow_mut();
         let source = sources.entry(node).or_default();
+        let now = self.tick_clock.now();
         if source.active.strong_count() != 0
             || source
-                .next(self.tick_clock.now())
-                .is_some_and(|next| next != namespace)
+                .next(now)
+                .is_some_and(|(retry_at, next)| retry_at > now || next != namespace)
         {
             return None;
         }
@@ -590,22 +591,45 @@ where
         Some(slot)
     }
 
-    /// Wake only the head of each idle source. The normal tick rechecks
-    /// the live partition, view and node-wide permits before it starts I/O.
-    pub fn wake_transfer_waiters(&self, cap: usize) {
+    /// Wake the head of each idle source and give the oldest one the first
+    /// chance at a shared receive slot, regardless of namespace order.
+    pub fn wake_transfer_waiters(&self, cap: usize) -> Option<IggyNamespace> {
         if self.transfer_slots_full(cap) {
-            return;
+            return None;
         }
+        let now = self.tick_clock.now();
+        let mut oldest = None;
         for source in self.transfer_sources.borrow().values() {
             if source.active.strong_count() == 0
-                && let Some(namespace) = source.next(self.tick_clock.now())
+                && let Some(key @ (retry_at, namespace)) = source.next(now)
+                && retry_at <= now
             {
                 self.wake_namespace(namespace);
+                if oldest.is_none_or(|first| key < first) {
+                    oldest = Some(key);
+                }
             }
+        }
+        oldest.map(|(_, namespace)| namespace)
+    }
+
+    /// Register a repeated refusal before the next sweep. Alternating groups
+    /// during backoff can keep each other's donor reservations alive forever.
+    pub fn reserve_recovery_retry(&self, partition: &IggyPartition<B, SB>) {
+        let namespace = partition.namespace();
+        if let Some(slot) = self.slot(namespace)
+            && let Some(waiter) = self.transfer_waiter(partition)
+        {
+            self.update_transfer_waiter(slot, Some(waiter), true);
         }
     }
 
-    fn update_transfer_waiter(&self, slot: &Slot<B, SB>, next: Option<TransferWaiter>) {
+    fn update_transfer_waiter(
+        &self,
+        slot: &Slot<B, SB>,
+        next: Option<TransferWaiter>,
+        exclusive: bool,
+    ) {
         let previous = slot.queued_transfer.replace(next);
         if previous == next {
             return;
@@ -617,16 +641,17 @@ where
             let _: bool = source.waiting.remove(&key);
             if source.reserved == Some(key) {
                 source.reserved = None;
+                source.exclusive = false;
             }
         }
         if let Some(waiter) = next {
             let source = sources.entry(waiter.node).or_default();
             let key = (waiter.retry_at, slot.namespace);
             let _: bool = source.waiting.insert(key);
-            // Keep one group retrying before the donor's reservation expires.
-            // Other groups can use this source during its backoff.
-            if waiter.priority && source.reserved.is_none() {
+            // The first refusal still lets others use the source during backoff.
+            if exclusive || (waiter.priority && source.reserved.is_none()) {
                 source.reserved = Some(key);
+                source.exclusive = exclusive;
             }
         }
     }
@@ -1910,7 +1935,7 @@ where
             .and_then(Option::take)
             .expect("IggyPartitions invariant: a namespace maps to no live slot");
         self.wake_at.borrow()[*local_idx].set(WAKE_NEVER);
-        self.update_transfer_waiter(&slot, None);
+        self.update_transfer_waiter(&slot, None, false);
         self.gauge_sums.set(
             self.gauge_sums
                 .get()
@@ -2014,12 +2039,22 @@ where
             return;
         };
         let partition = slot.partition();
-        let ready = partition
+        self.update_transfer_waiter(slot, self.transfer_waiter(partition), false);
+        let share = partition.gauge_share();
+        let old = slot.gauge_share.replace(share);
+        self.gauge_sums
+            .set(self.gauge_sums.get().replaced(old, share));
+        self.track_reload_stamp(slot);
+        self.wake_at.borrow()[*local_idx].set(quiet_until.unwrap_or(WAKE_NOW));
+    }
+
+    fn transfer_waiter(&self, partition: &IggyPartition<B, SB>) -> Option<TransferWaiter> {
+        partition
             .transfer_rearm
             .filter(|_| {
                 partition.requires_state_transfer()
                     && partition.fatal().is_none()
-                    && !self.is_tombstoned(namespace)
+                    && !self.is_tombstoned(&partition.namespace())
                     && partition.transfer().is_none()
             })
             .and_then(|pending| {
@@ -2028,14 +2063,7 @@ where
                     priority: pending.priority,
                     retry_at: pending.retry_at,
                 })
-            });
-        self.update_transfer_waiter(slot, ready);
-        let share = partition.gauge_share();
-        let old = slot.gauge_share.replace(share);
-        self.gauge_sums
-            .set(self.gauge_sums.get().replaced(old, share));
-        self.track_reload_stamp(slot);
-        self.wake_at.borrow()[*local_idx].set(quiet_until.unwrap_or(WAKE_NOW));
+            })
     }
 
     /// Slots so far, vacant ones too.

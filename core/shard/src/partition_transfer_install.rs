@@ -17,10 +17,11 @@
 
 use super::{
     IggyShard, PARTITION_REPAIRS_INFLIGHT_MAX, PARTITION_TRANSFERS_INFLIGHT_MAX,
-    TRANSFER_REFUSALS_BEFORE_ESCALATION, next_transfer_peer, next_view_repair_peer,
-    partition_applied_divergence, partition_missing_suffix_through, partition_repair_fetch_to_op,
-    partition_view_divergence_from, pending_commit_max, reconcile_partition_view_divergence,
-    transfer_offer_is_behind, transfer_rearm_backoff, view_repair_sources,
+    STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE, TRANSFER_REFUSALS_BEFORE_ESCALATION, next_transfer_peer,
+    next_view_repair_peer, partition_applied_divergence, partition_missing_suffix_through,
+    partition_repair_fetch_to_op, partition_view_divergence_from, pending_commit_max,
+    reconcile_partition_view_divergence, transfer_offer_is_behind, transfer_rearm_backoff,
+    view_repair_sources,
 };
 
 use crate::metadata_transfer::StateChunkRequest;
@@ -1405,8 +1406,16 @@ where
         }
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
-        if !rotate && let Some(rearm) = &mut partition.transfer_rearm {
+        // A transient refusal can also mean the donor has nothing committed.
+        // Yield to the oldest waiter after a full window without an offer.
+        if !rotate
+            && !refusals.is_multiple_of(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
+            && let Some(rearm) = &mut partition.transfer_rearm
+        {
             rearm.priority = true;
+            if refusals > 1 {
+                self.plane.partitions().reserve_recovery_retry(partition);
+            }
         }
     }
 
