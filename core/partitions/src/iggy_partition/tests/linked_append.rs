@@ -24,6 +24,7 @@ use crate::{LinkedAppendError, LinkedGap, linked_request};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_common::PollingStrategy;
+use server_common::disk_io::{ByteBudget, DiskIo};
 
 /// The other cluster stamped its batches long before this one proposes them.
 const ORIGIN_TIMESTAMP: u64 = 1_700_000_000_000_000;
@@ -313,6 +314,43 @@ async fn given_a_linked_partition_when_a_client_sends_should_refuse_the_send() {
         .on_replicate(stamped_segment_prepare(1, 0, 0, b"client", 1_000))
         .await;
     assert_eq!(backup.consensus.sequencer().current_sequence(), 0);
+}
+
+#[compio::test]
+async fn direct_linked_polls_charge_replacement_headers_and_continue_from_a_short_last_reply() {
+    let mut partition = linked_partition();
+    partition.set_disk_io(DiskIo::Direct);
+    let batches = [origin_batch(0, 1), origin_batch(1, 1), origin_batch(2, 1)];
+    append_committed(&mut partition, &batches).await;
+    let consumer = PollingConsumer::Consumer(1, 0);
+    let bytes = MESSAGE_ALIGN * 4;
+    let budget = ByteBudget::new(bytes as u64);
+    for (offset, batch) in batches.iter().enumerate() {
+        let strategy = if offset == 0 {
+            PollingStrategy::last()
+        } else {
+            PollingStrategy::offset(offset as u64)
+        };
+        let args = PollingArgs::new(strategy, 3, false);
+        let result = partition
+            .build_poll_plan_within(consumer, &args, true, bytes)
+            .execute_resident();
+        assert_eq!(result.message_count(), 1);
+        assert_eq!(result.last_matching_offset(), Some(offset as u64));
+        assert_eq!(result.truncated(), offset + 1 < batches.len());
+        assert!(result.retained_bytes() <= bytes);
+        let reply = result
+            .reserve_reply(budget.try_acquire(0).unwrap())
+            .unwrap()
+            .finish()
+            .await;
+        let bytes: Vec<_> = reply
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.as_slice().iter().copied())
+            .collect();
+        assert_eq!(&bytes, batch);
+    }
 }
 
 #[compio::test]

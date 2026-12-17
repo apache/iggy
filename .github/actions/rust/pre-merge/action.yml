@@ -140,7 +140,7 @@ runs:
       id: rail
       if: inputs.task == 'test-build' && inputs.test-scope == 'affected'
       continue-on-error: true
-      uses: loadingalias/cargo-rail-action@409962f05d90a78aae995ef6b1c8466010c0a460 # v10.1.1
+      uses: loadingalias/cargo-rail-action@fd41439dfa862939e6928cb98d7e76de580f673c # v12.0.0
       with:
         since: ${{ inputs.stack-base }}
 

@@ -370,7 +370,8 @@ mod tests {
                 other @ (StoreCall::GetRange { .. }
                 | StoreCall::Head { .. }
                 | StoreCall::List { .. }
-                | StoreCall::Copy { .. }) => panic!("the check sent {other:?}"),
+                | StoreCall::Copy { .. }
+                | StoreCall::Compose { .. }) => panic!("the check sent {other:?}"),
             };
             assert!(!keys.contains(&identity_key), "{call:?}");
         }

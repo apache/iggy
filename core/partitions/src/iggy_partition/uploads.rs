@@ -29,6 +29,23 @@ use server_common::SegmentStorage;
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
+const MICROS_PER_SEC: u64 = 1_000_000;
+
+/// The shortest time that [`IggyPartition::upload_demand`] takes a rate over.
+const SHORTEST_FILL_MICROS: u64 = MICROS_PER_SEC;
+
+/// What the uploads of a partition have to read, see
+/// [`IggyPartition::upload_demand`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadDemand {
+    /// The rate at which the partition fills segments, twice that while more
+    /// than one of them waits.
+    pub bytes_per_sec: u64,
+    /// The bytes of one segment, `0` while the next one is late to seal and
+    /// none waits.
+    pub segment_bytes: u64,
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -48,6 +65,7 @@ where
         let record = self.undisputed_segment_record(segment.start_offset)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
+            disk_io: self.disk_io(),
             prefix: self.object_prefix()?,
             record,
             log_path: log_path?,
@@ -67,7 +85,7 @@ where
 
     /// [`Self::begin_segment_upload`], unless `admit` refuses the segment's
     /// size in bytes. `admit` is asked last, and only about an upload that
-    /// would start, so what it charges is charged to a started upload. A
+    /// would start, so a slot it gives away goes to a started upload. A
     /// refusal leaves the segment for a later call.
     pub fn begin_segment_upload_if(
         &mut self,
@@ -83,7 +101,7 @@ where
         }
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
-        // would spend the budget on bytes no replica may evict.
+        // would spend disk reads on bytes no replica may evict.
         let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
         if !admit(upload.record.size) {
             return None;
@@ -198,11 +216,7 @@ where
             .max(self.slot_after_uploaded());
         self.log.segments()[from..]
             .iter()
-            .position(|segment| {
-                segment.sealed
-                    && segment.location == SegmentLocation::Local
-                    && segment.size.as_bytes_u64() > 0
-            })
+            .position(waits_for_upload)
             .map(|slot| from + slot)
     }
 
@@ -237,6 +251,59 @@ where
                 && segments[last].end_offset.checked_add(1) == Some(cursor)
         });
         if stands { slot } else { 0 }
+    }
+
+    /// What the uploads of this primary have to read at `now` to keep up with
+    /// its sends: the rate at which its newest sealed segment filled, doubled
+    /// while more than one segment waits.
+    ///
+    /// A fill shorter than `SHORTEST_FILL_MICROS` says too little, so the
+    /// segments sealed before it count until they cover that time. Once no
+    /// segment waits and the next one takes longer to seal than that fill, its
+    /// longer time counts, so the rate falls for as long as nothing seals.
+    ///
+    /// Nothing on a replica that uploads nothing, and before the first seal.
+    #[must_use]
+    pub fn upload_demand(&self, now: IggyTimestamp) -> UploadDemand {
+        if !self.is_tiered() || !self.consensus.is_primary() {
+            return UploadDemand::default();
+        }
+        let segments = self.log.segments();
+        let Some(newest) = segments.iter().rposition(|segment| segment.sealed) else {
+            return UploadDemand::default();
+        };
+        let sealed_at = segments[newest].end_timestamp;
+        let mut bytes = 0;
+        let (mut rate, mut filled_in) = (0, SHORTEST_FILL_MICROS);
+        for segment in segments[..=newest].iter().rev() {
+            bytes += u128::from(segment.size.as_bytes_u64());
+            let span = sealed_at.saturating_sub(segment.start_timestamp);
+            let counted = span.max(SHORTEST_FILL_MICROS);
+            let over_span = bytes * u128::from(MICROS_PER_SEC) / u128::from(counted);
+            if over_span > rate {
+                (rate, filled_in) = (over_span, counted);
+            }
+            // No start means that the span is not known.
+            if span >= SHORTEST_FILL_MICROS || segment.start_timestamp == 0 {
+                break;
+            }
+        }
+        let mut segment_bytes = segments[newest].size.as_bytes_u64();
+        match self.oldest_unuploaded_segment() {
+            Some(oldest) if segments[oldest + 1..].iter().any(waits_for_upload) => rate *= 2,
+            Some(_) => {}
+            None => {
+                let unsealed_for = now.as_micros().saturating_sub(sealed_at);
+                if unsealed_for > filled_in {
+                    rate = rate * u128::from(filled_in) / u128::from(unsealed_for);
+                    segment_bytes = 0;
+                }
+            }
+        }
+        UploadDemand {
+            bytes_per_sec: u64::try_from(rate).unwrap_or(u64::MAX),
+            segment_bytes,
+        }
     }
 
     /// How far this primary's uploads are behind at `now`: the age of the
@@ -821,6 +888,7 @@ where
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
             .ok()?;
         Some(crate::segment_chain::TieringJob::Hash {
+            disk_io: self.disk_io(),
             log_path: self.log.storages()[index].segment_and_index_paths().0?,
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
@@ -1062,7 +1130,7 @@ where
             segment_size: self.effective_segment_size(),
             persisted: self.durability().is_persisted(),
             preallocate: self.effective_preallocate_segments(config),
-            segment_bodies: self.persistence.is_some(),
+            segment_bodies: self.uses_segment_bodies(),
             old_index: None,
             chain_append: None,
             retired: None,
@@ -1078,4 +1146,9 @@ where
             installed.index_writer,
         );
     }
+}
+
+/// Whether `segment` is sealed and nothing has stored it yet.
+fn waits_for_upload(segment: &Segment) -> bool {
+    segment.sealed && segment.location == SegmentLocation::Local && segment.size.as_bytes_u64() > 0
 }

@@ -1507,11 +1507,13 @@ fn given_replicas_that_disagree_on_a_deleted_fixture_log_when_the_delete_is_reac
     // Only the evicted ring takes an entry from outside, and resident entries
     // take precedence over it.
     journal.clear_all();
-    journal.restore_checkpoint_prepare(
-        op,
-        server_common::iobuf::Owned::copy_from_slice(&entry).into(),
-        None,
-    );
+    journal
+        .restore_checkpoint_prepare(
+            op,
+            server_common::iobuf::Owned::copy_from_slice(&entry).into(),
+            None,
+        )
+        .unwrap();
 
     workload.compare_deleted_fixture_logs(&sim);
 }

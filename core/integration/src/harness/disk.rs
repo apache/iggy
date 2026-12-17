@@ -36,9 +36,10 @@ use iggy::prelude::{ClusterClient, ClusterNodeRole, ConsumerKind};
 use journal::PartitionPrepareJournal;
 use journal::partition_journal::FRONTIER_FILE_NAME;
 use journal::superblock::{SLOT_FILE_NAMES, SuperblockContents, decode_slots};
+use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use tokio::time::sleep;
 
-use super::TestHarness;
+use super::{ServerHandle, TestHarness};
 
 /// The server log line that tells partition 0 of topic 0 in stream 0 is out of
 /// storage recovery.
@@ -244,6 +245,91 @@ pub fn volume_used_bytes(path: &Path) -> u64 {
     stats.total_space().saturating_sub(stats.free_space())
 }
 
+/// Live segment reads must use the node's disk mode. The harness itself runs
+/// on Tokio, so a direct scan shares one compio runtime across its files.
+pub struct SegmentReader(Option<compio::runtime::Runtime>);
+
+impl SegmentReader {
+    /// # Errors
+    /// Returns an error if the node config cannot be read or the runtime cannot start.
+    pub fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self(match ServerHandle::disk_io(root)? {
+            DiskIo::Buffered => None,
+            DiskIo::Direct => Some(compio::runtime::Runtime::new()?),
+        }))
+    }
+
+    /// Read all bytes, excluding a verified direct I/O pad on the published tail.
+    ///
+    /// # Errors
+    /// Returns an error if the segment cannot be read.
+    pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let Some(runtime) = &self.0 else {
+            return fs::read(path);
+        };
+        let mut bytes = runtime.block_on(async {
+            let file = DataFile::open(path, DiskIo::Direct).await?;
+            let size = usize::try_from(file.length().await?).map_err(io::Error::other)?;
+            file.read_vec(0, size).await
+        })?;
+        trim_tail_padding(path, &mut bytes);
+        Ok(bytes)
+    }
+}
+
+/// Logical size of a live segment for transfer progress checks. Byte comparisons
+/// also verify the padding contents in [`SegmentReader::read`].
+///
+/// # Errors
+/// Returns an error if the file or the node's configuration cannot be read.
+pub fn segment_length(path: &Path) -> io::Result<u64> {
+    let physical = fs::metadata(path)?.len();
+    if let Some(logical) = padded_tail(path, physical)
+        && ServerHandle::segment_disk_io(path)? == DiskIo::Direct
+    {
+        return Ok(logical);
+    }
+    Ok(physical)
+}
+
+fn trim_tail_padding(path: &Path, bytes: &mut Vec<u8>) {
+    if let Some(length) = padded_tail(path, bytes.len() as u64)
+        && let Ok(length) = usize::try_from(length)
+        && bytes[length..].iter().all(|byte| *byte == 0)
+    {
+        bytes.truncate(length);
+    }
+}
+
+/// A pad belongs only to the published tail of this partition. Even a sealed
+/// file that happens to end in zero bytes must compare in full.
+fn padded_tail(path: &Path, physical: u64) -> Option<u64> {
+    if !physical.is_multiple_of(BLOCK_SIZE as u64) {
+        return None;
+    }
+    let offset = path.file_stem()?.to_str()?.parse::<u64>().ok()?;
+    let wal = fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let revision = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(PREPARES_DIR_PREFIX)?
+                .parse::<u64>()
+                .ok()?;
+            Some((revision, entry.path()))
+        })
+        .max_by_key(|(revision, _)| *revision)?
+        .1;
+    let frontier = fs::read(wal.join(FRONTIER_FILE_NAME)).ok()?;
+    let tail = PartitionPrepareJournal::published_segment_tail(&frontier)?;
+    (tail.start_offset == offset
+        && tail.length < physical
+        && physical - tail.length < BLOCK_SIZE as u64)
+        .then_some(tail.length)
+}
+
 /// `Ok(())` when every payload in `expected` appears in node-local segment
 /// bytes at a non-decreasing position, otherwise the first discrepancy.
 ///
@@ -263,10 +349,11 @@ pub fn installed_payloads_complete(data_path: &Path, expected: &[String]) -> Res
     // Segment files are named for their zero-padded base offset, so lexical
     // order is offset order.
     paths.sort();
+    let reader = SegmentReader::new(data_path).map_err(|error| error.to_string())?;
     for path in paths {
-        let Ok(bytes) = fs::read(&path) else {
-            return Err(format!("{} could not be read", path.display()));
-        };
+        let bytes = reader
+            .read(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         chain.extend_from_slice(&bytes);
     }
     let mut searched_from = 0;
@@ -330,6 +417,8 @@ fn is_comparable(rel: &str, include_wal: bool) -> bool {
 /// When a comparable file cannot be read.
 #[must_use]
 pub fn collect_comparable_files(root: &Path, include_wal: bool) -> BTreeMap<String, Vec<u8>> {
+    let reader = SegmentReader::new(root)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", root.display()));
     let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -348,8 +437,12 @@ pub fn collect_comparable_files(root: &Path, include_wal: bool) -> BTreeMap<Stri
             {
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if is_comparable(&rel, include_wal) {
-                    let bytes = fs::read(&path)
-                        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                    let bytes = if is_segment_log(&path) {
+                        reader.read(&path)
+                    } else {
+                        fs::read(&path)
+                    }
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
                     files.insert(rel, bytes);
                 }
             }
@@ -549,7 +642,7 @@ fn total_log_bytes(root: &Path) -> u64 {
             {
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if is_comparable(&rel, false) {
-                    total += fs::metadata(&path).map_or(0, |meta| meta.len());
+                    total += segment_length(&path).unwrap_or(0);
                 }
             }
         }
@@ -924,11 +1017,14 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use journal::PartitionPrepareJournal;
+    use journal::partition_journal::SegmentPosition;
+    use server_common::disk_io::BLOCK_SIZE;
     use tempfile::tempdir;
 
     use super::{
         allocated_bytes, assert_replica_data_identical, compare_replica_data,
-        compare_replica_offsets,
+        compare_replica_offsets, padded_tail, segment_length, trim_tail_padding,
     };
 
     const SEGMENT_PATH: &str = "streams/1/topics/1/partitions/0/00000000000000000000.log";
@@ -938,6 +1034,56 @@ mod tests {
     const CONSUMER_OFFSET_PATH: &str = "streams/1/topics/1/partitions/0/offsets/consumers/10";
     const GROUP_OFFSET_PATH: &str = "streams/1/topics/1/partitions/1/offsets/groups/1";
     const BYTES: usize = 64 * 1024;
+
+    #[compio::test]
+    async fn only_the_published_tail_can_end_in_one_partial_block() {
+        let directory = tempdir().unwrap();
+        let segment = directory.path().join(NEXT_SEGMENT_PATH);
+        let partition = segment.parent().unwrap();
+        let payload = vec![1; BLOCK_SIZE + 1];
+        write_file(directory.path(), NEXT_SEGMENT_PATH, &payload);
+        let mut wal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
+            .await
+            .unwrap();
+        let tail = SegmentPosition {
+            start_offset: 10,
+            next_offset: 11,
+            length: payload.len() as u64,
+            first_timestamp: 0,
+        };
+        wal.enable_segment_storage(tail, BYTES as u64, None)
+            .await
+            .unwrap();
+        let aligned = (2 * BLOCK_SIZE) as u64;
+        assert_eq!(padded_tail(&segment, aligned), Some(tail.length));
+        fs::File::options()
+            .write(true)
+            .open(&segment)
+            .unwrap()
+            .set_len(aligned)
+            .unwrap();
+        assert_eq!(segment_length(&segment).unwrap(), aligned);
+        write_file(
+            directory.path(),
+            "runtime/current_config.toml",
+            b"[partition]\ndisk_io = 'direct'",
+        );
+        assert_eq!(segment_length(&segment).unwrap(), tail.length);
+        assert_eq!(padded_tail(&segment, aligned - 1), None);
+        assert_eq!(padded_tail(&segment, aligned + BLOCK_SIZE as u64), None);
+        assert_eq!(
+            padded_tail(&directory.path().join(SEGMENT_PATH), aligned),
+            None
+        );
+        let mut bytes = payload.clone();
+        bytes.resize(2 * BLOCK_SIZE, 0);
+        bytes[payload.len()] = 1;
+        trim_tail_padding(&segment, &mut bytes);
+        assert_eq!(bytes.len(), 2 * BLOCK_SIZE, "nonzero suffix must survive");
+        bytes[payload.len()] = 0;
+        trim_tail_padding(&segment, &mut bytes);
+        assert_eq!(bytes, payload);
+    }
 
     #[test]
     fn given_identical_segments_when_comparing_should_inventory_only_replicated_files() {

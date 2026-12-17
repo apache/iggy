@@ -313,7 +313,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 Change::Delete | Change::RevokePermissions | Change::Rotation
             ) || (matches!(change, Change::Logout) && !unbound)
                 || (matches!(change, Change::Leave) && group.is_some());
-            completion.complete(result);
+            completion.complete(result).await;
             assert!(futures::poll!(pump.as_mut()).is_pending());
             let reply = replies
                 .try_recv()

@@ -546,6 +546,7 @@ const fn ready(partition_id: u32, available: u64) -> ReadyTarget {
 fn served(context: PartitionContext, fragments: PollFragments) -> PartitionReadReply {
     PartitionReadReply::Poll {
         context,
+        empty_permit: None,
         fragments,
         current_offset: CURRENT_OFFSET,
         encryptor: None,

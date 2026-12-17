@@ -21,8 +21,6 @@ ui:
   enabled: false
 
 server:
-  image:
-    tag: edge
   users:
     root:
       createSecret: false
