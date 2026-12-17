@@ -876,6 +876,18 @@ where
         if self.view_fenced() && self.recovered_commit < from_op {
             return Vec::new();
         }
+        // `select_commit` would turn the whole run down, so a follower does not
+        // collect it again for each prepare that arrives during the flush.
+        if self.materialization.is_some()
+            && let Some(first) = self.log.journal().inner.header_by_op(from_op)
+            && self.running_flush_blocks_commit(
+                from_op,
+                first.operation == Operation::SendMessages,
+                config,
+            )
+        {
+            return Vec::new();
+        }
         // Stop below the pipeline head. The drain above holds rather than pops
         // when the head is not the op owed next; walking that op out of the
         // journal instead advances `commit_min` past a still-resident entry, and

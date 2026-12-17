@@ -645,26 +645,9 @@ where
         let has_sends = headers
             .iter()
             .any(|header| header.operation == Operation::SendMessages);
-        let control_ops_due = self.control_ops_due(config);
-        let flush_due = if has_sends {
-            self.should_persist_messages(config)
-                || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
-        } else {
-            control_ops_due && !during_checkpoint
-        };
-        // Replicated sends defer message materialization to maintenance. A
-        // commit run containing offset writes still needs the partition's slot
-        // before it can publish its replies.
-        let materialize =
-            flush_due && (self.durability().is_persisted() || !self.has_io_dispatcher());
-        // The commit would take the end of the running flush for its own, and
-        // publish ops whose index that flush never wrote. The I/O lane selects
-        // the commit again once the flush ends.
-        if materialize
-            && let Some(running) = &self.materialization
-            && headers
-                .last()
-                .is_some_and(|last| last.op > running.through_op)
+        if headers
+            .last()
+            .is_some_and(|last| self.running_flush_blocks_commit(last.op, has_sends, config))
         {
             return false;
         }
@@ -678,7 +661,9 @@ where
         let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
             return false;
         };
-        if !has_sends && control_ops_due && during_checkpoint {
+        let flush_due = self.commit_flush_due(has_sends, config);
+        let materialize = flush_due && self.commit_materializes();
+        if !has_sends && during_checkpoint && self.control_ops_due(config) {
             // The flush would write the files that the checkpoint syncs.
             self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
         }
@@ -718,6 +703,40 @@ where
             touched.set(None);
         }
         true
+    }
+
+    /// Whether a commit through `last_op` has to wait for the running flush.
+    /// It would take the end of that flush for its own, and publish ops whose
+    /// index the flush never wrote. The I/O lane selects the commit again once
+    /// the flush ends.
+    pub(super) fn running_flush_blocks_commit(
+        &self,
+        last_op: u64,
+        has_sends: bool,
+        config: &PartitionsConfig,
+    ) -> bool {
+        self.materialization
+            .as_ref()
+            .is_some_and(|running| last_op > running.through_op)
+            && self.commit_materializes()
+            && self.commit_flush_due(has_sends, config)
+    }
+
+    /// Whether a commit flushes its own messages when a flush is due.
+    /// Replicated sends defer message materialization to maintenance. A commit
+    /// run containing offset writes still needs the partition's slot before it
+    /// can publish its replies.
+    fn commit_materializes(&self) -> bool {
+        self.durability().is_persisted() || !self.has_io_dispatcher()
+    }
+
+    fn commit_flush_due(&self, has_sends: bool, config: &PartitionsConfig) -> bool {
+        if has_sends {
+            self.should_persist_messages(config)
+                || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
+        } else {
+            self.control_ops_due(config) && !self.messages_wait_for_checkpoint()
+        }
     }
 
     fn pending_commit_is_current(&self) -> bool {

@@ -987,6 +987,15 @@ async fn given_a_running_flush_when_a_later_send_commits_should_flush_the_send_b
     assert!(partition.begin_materialization(through, u64::MAX).unwrap());
 
     commit_a_send_after_the_store(&mut partition, &config).await;
+    partition
+        .consensus
+        .with_pipeline_mut(consensus::LocalPipeline::clear);
+    assert!(
+        partition
+            .collect_committable_from_journal(usize::MAX, &config)
+            .is_empty(),
+        "the walk of a follower must not collect what the flush blocks"
+    );
 
     assert!(partition.materialization.is_some());
     assert!(!partition.has_pending_commit());
