@@ -334,7 +334,8 @@ impl PeerLink {
     ///
     /// Replies to reads do not raise what the link asks of later reads, so a
     /// read that must not fall behind an earlier one names the op that the
-    /// earlier reply carried. Every attempt carries it, to whichever node.
+    /// earlier reply carried. Every attempt carries it, and each retry asks
+    /// the next node, since one that lags refuses the read.
     ///
     /// # Errors
     /// As [`Self::call`].
@@ -664,7 +665,15 @@ impl PeerLink {
         let mut attempt = 0_usize;
         let mut refused = None;
         loop {
-            let node = self.cluster_node(attempt, refused)?;
+            let node = if minimum_metadata_op > 0 {
+                let nodes = self.nodes_leader_first();
+                nodes
+                    .get(attempt % nodes.len().max(1))
+                    .cloned()
+                    .ok_or(LinkError::Unreachable)?
+            } else {
+                self.cluster_node(attempt, refused)?
+            };
             let context = if replicated {
                 PartitionContext::default()
             } else {
@@ -694,6 +703,8 @@ impl PeerLink {
                 LinkError::NotPrimary | LinkError::Unreachable | LinkError::ConnectionLost
             ) {
                 refused = Some(node.address);
+                attempt += 1;
+            } else if minimum_metadata_op > 0 && matches!(error, LinkError::Transient(_)) {
                 attempt += 1;
             }
             if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {

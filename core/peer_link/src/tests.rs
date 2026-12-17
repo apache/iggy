@@ -554,49 +554,28 @@ async fn given_a_lost_connection_when_reading_should_reconnect_and_bind_the_same
 }
 
 #[compio::test]
-async fn given_a_minimum_op_when_a_read_moves_to_a_stale_node_should_name_it_on_every_attempt() {
-    let addresses = Rc::new(RefCell::new(Vec::new()));
-    let roster_addresses = Rc::clone(&addresses);
-    let first = FakePeer::start(move |request| match request.code {
-        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&roster_addresses.borrow(), 0))),
-        GET_STREAMS_CODE => Some(Answer::Close),
-        _ => None,
+async fn given_a_minimum_op_when_nodes_fail_or_lag_should_name_it_to_each_until_one_meets_it() {
+    let lost =
+        FakePeer::start(|request| (request.code == GET_STREAMS_CODE).then_some(Answer::Close))
+            .await;
+    let lagging = FakePeer::start(|request| {
+        (request.code == GET_STREAMS_CODE).then(|| Answer::Status(IggyError::TransientNotAccepted))
     })
     .await;
-    let refused = Cell::new(false);
-    // The second node applied op 12 only after it refused the read once.
-    let second = FakePeer::start(move |request| {
-        if request.code != GET_STREAMS_CODE {
-            return None;
-        }
-        if request.header.minimum_metadata_op < 12 {
-            return Some(Answer::Payload(b"stale".to_vec()));
-        }
-        if !refused.replace(true) {
-            return Some(Answer::Status(IggyError::TransientNotAccepted));
-        }
-        Some(Answer::Payload(b"fresh".to_vec()))
-    })
-    .await;
-    addresses
-        .borrow_mut()
-        .extend([first.address, second.address]);
-    let link = PeerLink::new(settings(vec![first.address, second.address])).unwrap();
+    let current = FakePeer::start(echo_streams).await;
+    let nodes = [&lost, &lagging, &current];
+    let link = PeerLink::new(settings(nodes.map(|node| node.address).to_vec())).unwrap();
 
     let reply: Text = link
         .call_at(GET_STREAMS_CODE, &text("ask"), 12)
         .await
         .unwrap();
 
-    assert_eq!(reply, text("fresh"));
-    for node in [&first, &second] {
+    assert_eq!(reply, text("streams"));
+    for node in nodes {
         let reads = node.with_code(GET_STREAMS_CODE);
-        assert!(!reads.is_empty());
-        assert!(
-            reads
-                .iter()
-                .all(|read| read.header.minimum_metadata_op == 12)
-        );
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].header.minimum_metadata_op, 12);
     }
 }
 

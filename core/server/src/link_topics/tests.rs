@@ -49,6 +49,10 @@ struct FakePeer {
     replaced: BTreeMap<(u32, u32), (TopicResponse, u64)>,
     /// The op of the metadata that served each first partition read.
     partition_ops: BTreeMap<(u32, u32), u64>,
+    /// The minimum op of each `GetStreams`.
+    page_minimums: RefCell<Vec<u64>>,
+    /// The minimum op of each read of a first partition.
+    partition_minimums: RefCell<Vec<u64>>,
     /// The minimum op of each `GetStream`.
     stream_minimums: RefCell<Vec<u64>>,
     /// The op that a lagging node applied. It answers every `GetStream` that
@@ -64,8 +68,10 @@ impl PeerCatalog for FakePeer {
     fn streams(
         &self,
         cursor: Option<WirePageCursor>,
+        minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>> {
         self.pages.borrow_mut().push(cursor);
+        self.page_minimums.borrow_mut().push(minimum_metadata_op);
         // One stream per page, so a listing has to follow the cursor.
         let listed: Vec<&GetStreamResponse> = self
             .streams
@@ -117,8 +123,12 @@ impl PeerCatalog for FakePeer {
         &self,
         stream_id: u32,
         topic_id: u32,
+        minimum_metadata_op: u64,
     ) -> LocalBoxFuture<'_, Result<Option<PartitionResponse>, LinkError>> {
         self.partition_reads.set(self.partition_reads.get() + 1);
+        self.partition_minimums
+            .borrow_mut()
+            .push(minimum_metadata_op);
         let answer = if self.fail_partitions.get() {
             Err(LinkError::Unreachable)
         } else if self.forbidden.contains(&(stream_id, topic_id)) {
@@ -302,7 +312,7 @@ fn given_a_topic_created_again_between_the_reads_when_listed_should_not_take_the
     let listing = run(&peer, &[], &mut incarnations).unwrap();
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
-    assert!(incarnations.0.is_empty());
+    assert!(incarnations.known.is_empty());
 
     // A geo_link topic of the same name created again is another topic too.
     peer.replaced.insert((1, 1), (linked_again, 78));
@@ -310,7 +320,7 @@ fn given_a_topic_created_again_between_the_reads_when_listed_should_not_take_the
     let listing = run(&peer, &[], &mut incarnations).unwrap();
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
-    assert!(incarnations.0.is_empty());
+    assert!(incarnations.known.is_empty());
 }
 
 #[test]
@@ -477,6 +487,7 @@ fn given_a_topic_created_empty_when_it_grows_should_be_listed_from_then_on() {
 
     let listing = run(&peer, &[], &mut incarnations).unwrap();
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
+    assert_eq!(peer.partition_reads.get(), 0);
 
     peer.streams[0].topics[0].partitions_count = 2;
     peer.partition_created_at.insert((1, 1), 900);
@@ -506,7 +517,7 @@ fn given_a_lagging_node_when_a_topic_was_created_again_should_not_confirm_the_ol
     let listing = run(&peer, &[], &mut incarnations).unwrap();
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
-    assert!(incarnations.0.is_empty());
+    assert!(incarnations.known.is_empty());
     assert_eq!(*peer.stream_minimums.borrow(), vec![0, 30]);
 }
 
@@ -537,8 +548,9 @@ fn given_several_topics_that_grew_from_empty_when_listed_should_confirm_them_wit
     assert_eq!(*peer.stream_minimums.borrow(), vec![0, 31]);
 }
 
+/// A node that lags answers for the topic that the listed one replaced.
 #[test]
-fn given_a_partition_older_than_its_topic_when_listed_should_not_take_its_incarnation() {
+fn given_a_partition_of_the_topic_before_when_listed_should_keep_the_known_one_unlisted() {
     let mut peer = FakePeer::default().with_stream(
         1,
         "orders",
@@ -547,8 +559,53 @@ fn given_a_partition_older_than_its_topic_when_listed_should_not_take_its_incarn
     peer.partition_created_at.insert((1, 1), 1);
     let mut incarnations = Incarnations::default();
 
-    let listing = run(&peer, &[], &mut incarnations).unwrap();
+    let listing = run(&peer, &[key(1, 1, 77)], &mut incarnations).unwrap();
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
-    assert!(incarnations.0.is_empty());
+    assert_eq!(listing.gone, Vec::<TopicKey>::new());
+    assert_eq!(listing.unlisted, vec![key(1, 1, 77)]);
+    assert!(incarnations.known.is_empty());
+}
+
+#[test]
+fn given_an_op_that_one_listing_observed_when_listing_again_should_ask_every_read_for_it() {
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
+    );
+    peer.partition_ops.insert((1, 1), 30);
+    let mut incarnations = Incarnations::default();
+    run(&peer, &[], &mut incarnations).unwrap();
+    for minimums in [
+        &peer.page_minimums,
+        &peer.stream_minimums,
+        &peer.partition_minimums,
+    ] {
+        assert_eq!(minimums.take(), vec![0]);
+    }
+
+    // The peer deleted topic 2, so the listing looks for it once more.
+    run(&peer, &[key(1, 2, 42)], &mut incarnations).unwrap();
+
+    for minimums in [
+        &peer.page_minimums,
+        &peer.stream_minimums,
+        &peer.partition_minimums,
+    ] {
+        assert_eq!(minimums.take(), vec![30]);
+    }
+
+    // Another cluster counts its own ops.
+    block_on(list(
+        &peer,
+        ORIGIN,
+        CLUSTER + 1,
+        &BTreeSet::new(),
+        &mut incarnations,
+        NOW,
+    ))
+    .unwrap();
+    assert_eq!(peer.page_minimums.take(), vec![0]);
+    assert_eq!(peer.partition_minimums.take(), vec![0]);
 }
