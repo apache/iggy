@@ -354,6 +354,34 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         storage: S,
         options: WalOpenOptions,
     ) -> io::Result<Self> {
+        Self::open_with_segment_guard(
+            directory,
+            group,
+            incarnation,
+            storage,
+            options,
+            0,
+            &|_, _| false,
+        )
+        .await
+    }
+
+    /// Open the WAL with the caller's durable committed offset and seal
+    /// predicate. When the WAL trails an install, even its own public tail
+    /// name can point at a newer segment that must not be replaced.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], or if protected public segment files
+    /// cannot be inspected or would lose bytes.
+    pub async fn open_with_segment_guard(
+        directory: &Path,
+        group: u64,
+        incarnation: u64,
+        storage: S,
+        options: WalOpenOptions,
+        committed_frontier: u64,
+        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+    ) -> io::Result<Self> {
         options.validate()?;
         let parent = Self::materialized_parent(&storage, directory).await?;
         let state_path = directory.join(FRONTIER_FILE_NAME);
@@ -396,7 +424,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // moment its rename lands, and one naming a generation that does not
         // exist is unrecoverable history rather than a fresh journal.
         let (frontier, frontier_sequence) = match published {
-            Some(frontier) if slots == FRONTIER_SLOTS => (frontier, sequence),
+            Some(frontier) if slots != 0 => (frontier, sequence),
             _ => {
                 let sequence =
                     Self::install_frontier(&storage, directory, &state_path, state, sequence)
@@ -432,35 +460,75 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             retained_bytes: 0,
             sparse: options.sparse,
         };
+        journal
+            .recover_opened_frontier(
+                state,
+                slots,
+                verified,
+                file_length,
+                committed_frontier,
+                protect_seal,
+            )
+            .await?;
+        Ok(journal)
+    }
+
+    async fn recover_opened_frontier(
+        &mut self,
+        published_state: JournalState,
+        slots: usize,
+        verified: usize,
+        file_length: u64,
+        committed_frontier: u64,
+        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+    ) -> io::Result<()> {
         // A slot that did not verify may have been the newest, so the frontier
         // this open read can name less than a publication already covered.
         let lost_publication = verified < slots;
-        journal
-            .recover_entries(lost_publication, file_length)
+        self.recover_entries(lost_publication, file_length).await?;
+        let sweep = self
+            .preflight_segment_sweep(committed_frontier, protect_seal)
             .await?;
-        let recovered = journal.state;
+        if slots == 1 {
+            // Keep the old publication intact until the segment guard passes.
+            let state_path = self.directory.join(FRONTIER_FILE_NAME);
+            self.frontier_sequence = Self::install_frontier(
+                &self.storage,
+                &self.directory,
+                &state_path,
+                published_state,
+                self.frontier_sequence,
+            )
+            .await?;
+            self.frontier = self.storage.open(&state_path, OpenMode::ReadWrite).await?;
+        }
+        let recovered = self.state;
         // The barriers of a lost publication covered every record it adopted.
         // No barrier covered a record kept past a frontier every slot agrees
         // on, so it stays unpublished until `sync_kept_tail`.
-        let kept_tail = !lost_publication && recovered != state;
-        journal.durable_head = if kept_tail { state } else { recovered }.head;
-        let intact = existing.is_some() && slots == FRONTIER_SLOTS && verified == slots;
-        journal.truncate_to_recovered(intact, file_length).await?;
+        let kept_tail = !lost_publication && recovered != published_state;
+        self.durable_head = if kept_tail {
+            published_state
+        } else {
+            recovered
+        }
+        .head;
+        let intact = self.recovered_frontier && slots == FRONTIER_SLOTS && verified == slots;
+        self.truncate_to_recovered(intact, file_length).await?;
         // Also when recovery changed nothing: leaving the slot damaged keeps
         // every later open on the refusing walk, where a tail the crash cut
         // short reads as damage and refuses the open. Publication targets the
         // slot that is not the newest, which is the damaged one.
         if lost_publication {
-            journal.publish(recovered).await?;
+            self.publish(recovered).await?;
         }
-        journal.remove_obsolete_history().await?;
-        journal.recover_segment_files().await?;
+        self.remove_obsolete_history().await?;
+        self.recover_segment_files(sweep).await?;
         if kept_tail {
-            journal.unlink_name_kept_tail_passed(state).await?;
-            journal.sync_kept_tail(state.length).await?;
+            self.unlink_name_kept_tail_passed(published_state).await?;
+            self.sync_kept_tail(published_state.length).await?;
         }
-        journal.migrate_segment_prepares().await?;
-        Ok(journal)
+        self.migrate_segment_prepares().await
     }
 
     /// The parent directory of `directory`, which must already exist.

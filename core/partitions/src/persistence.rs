@@ -18,6 +18,7 @@
 use crate::FILE_SYNC_CONCURRENCY;
 use crate::FreeSpaceReserve;
 use crate::offset_storage::{OffsetFilePermit, RetainedOffsetFile, RetainedOffsetFiles};
+use crate::segment_recovery::WalRecoveryEvidence;
 use futures::future::Either;
 use futures::{FutureExt, TryStreamExt};
 use iggy_binary_protocol::{Operation, PrepareHeader};
@@ -146,10 +147,11 @@ impl<S: DurableStorage + Clone> Logs<S> {
         storage: S,
         capacity: u64,
         preallocate_segments: bool,
+        evidence: Option<&WalRecoveryEvidence>,
     ) -> io::Result<(Self, Option<S>)> {
         let command_directory = directory.join(STATE_MACHINE_LOG_DIRECTORY);
         let sparse = storage.exists(&command_directory).await?;
-        let data = PartitionPrepareJournal::open_with_options(
+        let data = Box::pin(PartitionPrepareJournal::open_with_segment_guard(
             directory,
             group,
             incarnation,
@@ -160,7 +162,11 @@ impl<S: DurableStorage + Clone> Logs<S> {
                 sparse,
                 new_log_view: 0,
             },
-        )
+            evidence.map_or(0, WalRecoveryEvidence::committed_frontier),
+            &|checkpoint, full| {
+                evidence.is_some_and(|evidence| evidence.protect_seal(checkpoint, full))
+            },
+        ))
         .await?;
         if !sparse {
             return Ok((
@@ -757,6 +763,33 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         capacity: u64,
         preallocate_segments: bool,
     ) -> io::Result<(Rc<Self>, Vec<Message<PrepareHeader>>)> {
+        Self::open_with_recovery_chain(
+            directory,
+            group,
+            incarnation,
+            storage,
+            capacity,
+            preallocate_segments,
+            None,
+        )
+        .await
+    }
+
+    /// Open the partition WAL with the verified chain, if boot already read
+    /// it. The chain protects a nonempty successor of a sealed checkpoint
+    /// from being treated as unowned scratch before segment recovery runs.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_capacity`], or if the protected successor conflicts.
+    pub async fn open_with_recovery_chain(
+        directory: &Path,
+        group: u64,
+        incarnation: u64,
+        storage: S,
+        capacity: u64,
+        preallocate_segments: bool,
+        evidence: Option<&WalRecoveryEvidence>,
+    ) -> io::Result<(Rc<Self>, Vec<Message<PrepareHeader>>)> {
         let partition_directory = directory.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -775,9 +808,9 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             storage,
             capacity,
             preallocate_segments,
+            evidence,
         )
         .await?;
-        let holds_commands = logs.commands.is_some();
         let prepares = merge_recovered_logs(&mut logs).await?;
         let mut accepted = AcceptedPrepares {
             base: logs.data.checkpoint_op(),
@@ -795,7 +828,6 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         let checkpoint = journal.checkpoint_op();
         let checkpoint_checksum = journal.checkpoint_checksum();
         let certified_log_view = logs.certified_log_view();
-        let disk_bytes = logs.size_bytes();
         let retained_bytes = logs.retained_bytes();
         let reload_bytes = logs.reload_bytes();
         let segment_references = journal.written_segment_references(0).collect();
@@ -823,12 +855,12 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             // Recovery may have completed a rename or unlink without its final barrier.
             dirty_offset_directories: std::array::from_fn(|_| Cell::new(true)),
             capacity,
-            disk_bytes: Cell::new(disk_bytes),
+            disk_bytes: Cell::new(logs.size_bytes()),
             retained_bytes: Cell::new(retained_bytes),
             reload_bytes: Cell::new(reload_bytes),
             segment_checkpoint: Cell::new(journal.segment_checkpoint()),
             segment_references: RefCell::new(segment_references),
-            holds_commands: Cell::new(holds_commands),
+            holds_commands: Cell::new(logs.commands.is_some()),
             command_storage: RefCell::new(command_storage),
             journal: RefCell::new(Some(logs)),
             queue: RefCell::new(VecDeque::new()),
@@ -961,6 +993,55 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     /// own segment storage.
     pub const fn segment_checkpoint(&self) -> Option<SegmentPosition> {
         self.segment_checkpoint.get()
+    }
+
+    /// The append cursor of a WAL opened for recovery, before its writer starts.
+    pub(crate) fn recovered_segment_tail(&self) -> Option<SegmentPosition> {
+        self.journal.borrow().as_ref()?.data.segment_tail()
+    }
+
+    pub(crate) fn recovered_checkpoint_is_full(&self) -> bool {
+        self.journal
+            .borrow()
+            .as_ref()
+            .is_some_and(|logs| logs.data.segment_checkpoint_is_full())
+    }
+
+    /// The commit point proved by the verified, merged prepare chain.
+    pub(crate) fn recovered_commit(&self, prepares: &[Message<PrepareHeader>]) -> u64 {
+        let checkpoint = self.checkpoint_op();
+        let head = self.head();
+        prepares
+            .iter()
+            .filter(|message| message.header().op != checkpoint)
+            .fold(checkpoint, |commit, message| {
+                commit.max(message.header().commit.min(head))
+            })
+    }
+
+    pub(crate) fn has_committed_segment_successor(&self, through_op: u64) -> bool {
+        self.journal
+            .borrow()
+            .as_ref()
+            .is_some_and(|logs| logs.data.has_committed_segment_successor(through_op))
+    }
+
+    pub(crate) async fn roll_sealed_checkpoint(
+        &mut self,
+        checkpoint: SegmentPosition,
+        retained_commit: Option<u64>,
+    ) -> io::Result<SegmentPosition> {
+        let logs = self
+            .journal
+            .get_mut()
+            .as_mut()
+            .ok_or_else(|| io::Error::other("recovery does not own the partition WAL"))?;
+        let position = match retained_commit {
+            Some(through_op) => logs.data.pin_committed_successor(through_op).await?,
+            None => logs.data.roll_sealed_checkpoint(checkpoint).await?,
+        };
+        self.segment_checkpoint.set(Some(position));
+        Ok(position)
     }
 
     /// Whether the checkpoint loaded at open was planted at a reserved offset.

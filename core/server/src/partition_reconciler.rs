@@ -1994,7 +1994,7 @@ async fn build_target(
         .map(|partition| partition.map(Box::new))
     } else {
         ctx.stop_waiting_for_chain(ns);
-        build_partition_fresh(
+        Box::pin(build_partition_fresh(
             ctx.config.as_ref(),
             dates,
             partitions.config(),
@@ -2011,7 +2011,7 @@ async fn build_target(
             checked.placement,
             created_view,
             Rc::clone(&ctx.shard.bus),
-        )
+        ))
         .await
         .map(|partition| Some(Box::new(partition)))
     };

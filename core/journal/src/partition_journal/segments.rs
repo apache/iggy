@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ use super::{
     JournalState, PartitionPrepareJournal, SegmentReference, StoredPrepare, encode_record_into,
     invalid, segment_path,
 };
-use crate::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use crate::durable_storage::{DurableFile, DurableStorage, OpenMode, StorageEntry};
 use crate::write_back::WriteBackCursor;
 
 pub(super) const SEGMENT_STATE_FLAG: usize = 99;
@@ -138,6 +139,30 @@ impl<F> SegmentFile<F> {
             reserved_end,
             write_back: WriteBackCursor::default(),
         }
+    }
+}
+
+pub(super) struct PublicSegmentSweep {
+    entries: Vec<StorageEntry>,
+    from: u64,
+    owned: BTreeSet<u64>,
+}
+
+impl PublicSegmentSweep {
+    fn unowned(&self) -> impl Iterator<Item = (u64, &OsStr)> {
+        self.entries.iter().filter_map(|entry| {
+            if entry.directory {
+                return None;
+            }
+            let name = entry.name.to_str()?;
+            let offset = name
+                .strip_suffix(".log")
+                .or_else(|| name.strip_suffix(".index"))?
+                .parse::<u64>()
+                .ok()?;
+            (offset >= self.from && !self.owned.contains(&offset))
+                .then_some((offset, entry.name.as_os_str()))
+        })
     }
 }
 
@@ -375,6 +400,24 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
+    /// The physical append cursor, which can be ahead of the checkpoint.
+    #[must_use]
+    pub const fn segment_tail(&self) -> Option<SegmentPosition> {
+        match self.state.segment_storage {
+            Some(segments) => Some(segments.tail.position),
+            None => None,
+        }
+    }
+
+    /// A full checkpoint cannot receive another body even after tail rewind.
+    #[must_use]
+    pub const fn segment_checkpoint_is_full(&self) -> bool {
+        matches!(
+            self.state.segment_storage,
+            Some(segments) if segments.checkpoint.position.length >= segments.max_size
+        )
+    }
+
     /// Whether the checkpoint is still an empty append point at a reservation.
     #[must_use]
     pub const fn segment_checkpoint_is_reserved(&self) -> bool {
@@ -391,7 +434,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Returns an error for an uncheckpointed tail, a regressing offset, or a failed barrier.
     pub async fn reanchor_segment_storage(&mut self, next_offset: u64) -> io::Result<()> {
         self.ensure_healthy()?;
-        let mut segments = self
+        let segments = self
             .state
             .segment_storage
             .ok_or_else(|| invalid("segment storage is not enabled"))?;
@@ -406,6 +449,227 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if next_offset == segments.tail.position.next_offset {
             return Ok(());
         }
+        self.publish_empty_segment_checkpoint(segments, next_offset, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Repair the WAL of a fully checkpointed copy whose verified segment is
+    /// already sealed on disk. Keep the same operation and message frontier,
+    /// but put subsequent bodies in a new segment.
+    ///
+    /// # Errors
+    /// Returns an error if the caller's verified boundary is not the durable
+    /// tail, if the successor contains bytes, or if a barrier fails.
+    pub async fn roll_sealed_checkpoint(
+        &mut self,
+        checkpoint: SegmentPosition,
+    ) -> io::Result<SegmentPosition> {
+        self.ensure_healthy()?;
+        let segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        if checkpoint.length == 0
+            || segments.checkpoint.position != checkpoint
+            || segments.tail != segments.checkpoint
+            || self.state.checkpoint != self.state.head
+            || self.durable_head != self.state.head
+        {
+            return Err(invalid(
+                "cannot roll a segment before its tail is checkpointed",
+            ));
+        }
+        let next_offset = checkpoint.next_offset;
+        self.check_empty_segment_successor(next_offset).await?;
+        let retained = segment_path(&self.directory, segments.next_generation, next_offset);
+        if self.storage.exists(&retained).await? {
+            return Err(io::Error::other(
+                "could not reclaim the unowned segment generation",
+            ));
+        }
+        self.publish_empty_segment_checkpoint(segments, next_offset, false)
+            .await
+    }
+
+    /// Whether the first retained segment change covered by the caller's
+    /// recovered commit point starts the checkpoint's immediate successor.
+    #[must_use]
+    pub fn has_committed_segment_successor(&self, through_op: u64) -> bool {
+        self.committed_successor_cursor(through_op).is_some()
+    }
+
+    fn committed_successor_cursor(&self, through_op: u64) -> Option<SegmentCursor> {
+        let checkpoint = self.state.segment_storage?.checkpoint;
+        if checkpoint.position.length == 0 || through_op <= self.state.checkpoint {
+            return None;
+        }
+        let (&op, entry) = self
+            .entries
+            .range((
+                Bound::Excluded(self.state.checkpoint),
+                Bound::Included(through_op),
+            ))
+            .find(|(_, entry)| entry.reference.is_some() || entry.next_offset.is_some())?;
+        let next_offset = checkpoint.position.next_offset;
+        if let Some(reference) = entry.reference {
+            // A verified Send can rotate by age or shape. Pin just its
+            // starting point so the body is still represented by the suffix.
+            return (reference.start_offset == next_offset
+                && reference.position == 0
+                && reference.generation != checkpoint.generation)
+                .then_some(SegmentCursor {
+                    generation: reference.generation,
+                    position: SegmentPosition {
+                        start_offset: next_offset,
+                        next_offset,
+                        ..Default::default()
+                    },
+                    placed: entry.placed,
+                });
+        }
+        if entry.next_offset != Some(next_offset) {
+            return None;
+        }
+        // Only a RollSegment records a next offset without a body reference.
+        self.segment_boundary(op).filter(|cursor| {
+            cursor.position.start_offset == next_offset && cursor.position.length == 0
+        })
+    }
+
+    /// Pin the segment cursor at the start of the committed successor,
+    /// without advancing the applied op or removing prepares from replay.
+    ///
+    /// # Errors
+    /// Returns an error if the boundary is not durable or cannot be published.
+    pub async fn pin_committed_successor(
+        &mut self,
+        through_op: u64,
+    ) -> io::Result<SegmentPosition> {
+        self.ensure_healthy()?;
+        let mut segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        let successor = self
+            .committed_successor_cursor(through_op)
+            .filter(|_| self.durable_head == self.state.head)
+            .ok_or_else(|| invalid("no durable committed successor at the checkpoint boundary"))?;
+        // Recovery already restored the physical tail and verified any later
+        // bodies. Both names of the successor must exist before we can point
+        // a new checkpoint at it; never create an empty replacement here.
+        let parent = self.segment_directory()?;
+        let public = parent.join(format!("{:020}.log", successor.position.start_offset));
+        if !self
+            .storage
+            .exists(&successor.path(&self.directory))
+            .await?
+            || !self.storage.exists(&public).await?
+        {
+            return Err(invalid("committed segment successor is missing"));
+        }
+        // A later cut can lose the commit witness but cannot reopen the seal.
+        segments.checkpoint = successor;
+        segments.reserved_generation = None;
+        let state = JournalState {
+            segment_storage: Some(segments),
+            ..self.state
+        };
+        self.poisoned = true;
+        self.publish(state).await?;
+        self.state = state;
+        self.poisoned = false;
+        Ok(successor.position)
+    }
+
+    pub(super) async fn preflight_segment_sweep(
+        &self,
+        committed_frontier: u64,
+        protect_seal: &(dyn Fn(SegmentPosition, bool) -> bool + Sync),
+    ) -> io::Result<Option<PublicSegmentSweep>> {
+        let Some(segments) = self.state.segment_storage else {
+            return Ok(None);
+        };
+        let tail = segments.tail.position;
+        let wal_is_behind = committed_frontier > tail.next_offset;
+        if wal_is_behind {
+            if tail.length == 0 {
+                self.check_empty_segment_successor(tail.start_offset)
+                    .await?;
+            } else {
+                self.check_recovered_public_tail(segments.tail).await?;
+            }
+        }
+        let checkpoint = segments.checkpoint.position;
+        if !wal_is_behind
+            && (checkpoint.length == 0
+                || tail.start_offset != checkpoint.start_offset
+                || !protect_seal(checkpoint, self.segment_checkpoint_is_full()))
+        {
+            return Ok(None);
+        }
+        // A later successor can begin above a gap. Inspect every unowned
+        // file the boot sweep would remove before unlinking any of them.
+        let parent = self.segment_directory()?;
+        let sweep = self.plan_segment_sweep(parent, segments).await?;
+        for (_, name) in sweep.unowned() {
+            self.check_empty_public_segment(&parent.join(name)).await?;
+        }
+        Ok(Some(sweep))
+    }
+
+    async fn check_recovered_public_tail(&self, cursor: SegmentCursor) -> io::Result<()> {
+        let public = self
+            .segment_directory()?
+            .join(format!("{:020}.log", cursor.position.start_offset));
+        let length = match self.storage.open(&public, OpenMode::Read).await {
+            Ok(file) => file.length().await?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // A stale WAL must not truncate bytes beyond its recovered cursor or
+        // replace a nonempty public inode installed over its older hard link.
+        if length != 0
+            && (length > cursor.position.length
+                || !self
+                    .storage
+                    .same_file(&public, &cursor.path(&self.directory))
+                    .await?)
+        {
+            return Err(would_replace_segment(&public));
+        }
+        Ok(())
+    }
+
+    async fn check_empty_segment_successor(&self, next_offset: u64) -> io::Result<()> {
+        let directory = self.segment_directory()?;
+        for extension in ["log", "index"] {
+            self.check_empty_public_segment(
+                &directory.join(format!("{next_offset:020}.{extension}")),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_empty_public_segment(&self, path: &Path) -> io::Result<()> {
+        match self.storage.open(path, OpenMode::Read).await {
+            Ok(file) if file.length().await? > 0 => {
+                return Err(would_replace_segment(path));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn publish_empty_segment_checkpoint(
+        &mut self,
+        mut segments: SegmentState,
+        next_offset: u64,
+        reserved: bool,
+    ) -> io::Result<SegmentPosition> {
         segments.reset_position(
             SegmentPosition {
                 start_offset: next_offset,
@@ -415,13 +679,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             },
             segments.tail.placed,
         )?;
-        segments.reserved_generation = Some(segments.checkpoint.generation);
+        segments.reserved_generation = reserved.then_some(segments.checkpoint.generation);
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
         };
         self.poisoned = true;
-        self.unlink_passed_tail_name(next_offset, false).await?;
+        if reserved {
+            self.unlink_passed_tail_name(next_offset, false).await?;
+        }
+        // The empty file and its links must survive before a frontier can
+        // name them. An older slot still names the old segment and treats
+        // these names as unowned on restart.
         self.open_segment_file(
             segments.tail.generation,
             next_offset,
@@ -433,7 +702,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state = state;
         self.retain_active_segment_file();
         self.poisoned = false;
-        Ok(())
+        Ok(segments.checkpoint.position)
     }
 
     /// Where the body of the prepare `header` names lives, when the WAL holds
@@ -973,7 +1242,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .or(Some(segments.checkpoint))
     }
 
-    pub(super) async fn recover_segment_files(&mut self) -> io::Result<()> {
+    pub(super) async fn recover_segment_files(
+        &mut self,
+        preflight: Option<PublicSegmentSweep>,
+    ) -> io::Result<()> {
         let Some(segments) = self.state.segment_storage else {
             return Ok(());
         };
@@ -1049,7 +1321,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         self.restore_empty_checkpoint_before_gap(&parent, segments)
             .await?;
-        self.remove_unowned_segment_files(&parent, segments).await?;
+        let sweep = match preflight {
+            Some(sweep) => sweep,
+            None => self.plan_segment_sweep(&parent, segments).await?,
+        };
+        self.remove_unowned_segment_files(&parent, cursor, &sweep)
+            .await?;
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
@@ -1116,39 +1393,34 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
-    async fn remove_unowned_segment_files(
+    async fn plan_segment_sweep(
         &self,
         parent: &Path,
         segments: SegmentState,
-    ) -> io::Result<()> {
+    ) -> io::Result<PublicSegmentSweep> {
         let checkpoint = segments.checkpoint.position;
-        let cursor = segments.tail;
-        let mut owned_segments: BTreeSet<u64> = self
+        let mut owned: BTreeSet<u64> = self
             .entries
             .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
             .filter_map(|(_, entry)| entry.reference.map(|reference| reference.start_offset))
             .collect();
-        let _: bool = owned_segments.insert(checkpoint.start_offset);
-        let _: bool = owned_segments.insert(cursor.position.start_offset);
+        let _: bool = owned.insert(checkpoint.start_offset);
+        let _: bool = owned.insert(segments.tail.position.start_offset);
+        Ok(PublicSegmentSweep {
+            entries: self.storage.entries(parent).await?,
+            from: checkpoint.next_offset,
+            owned,
+        })
+    }
 
-        for entry in self.storage.entries(parent).await? {
-            if entry.directory {
-                continue;
-            }
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let Some(offset) = name
-                .strip_suffix(".log")
-                .or_else(|| name.strip_suffix(".index"))
-                .and_then(|offset| offset.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if offset < checkpoint.next_offset || owned_segments.contains(&offset) {
-                continue;
-            }
-            let path = parent.join(&entry.name);
+    async fn remove_unowned_segment_files(
+        &self,
+        parent: &Path,
+        cursor: SegmentCursor,
+        sweep: &PublicSegmentSweep,
+    ) -> io::Result<()> {
+        for (offset, name) in sweep.unowned() {
+            let path = parent.join(name);
             if offset < cursor.position.next_offset {
                 let file_length = async {
                     self.storage
@@ -1833,6 +2105,16 @@ impl SegmentState {
 /// refuses a bound that would roll every batch into a segment of its own.
 const fn valid_segment_age(max_age: Option<u64>) -> bool {
     !matches!(max_age, Some(0))
+}
+
+fn would_replace_segment(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "segment recovery would replace a nonempty file: {}",
+            path.display()
+        ),
+    )
 }
 
 fn valid_segment_size(max_size: u64) -> bool {

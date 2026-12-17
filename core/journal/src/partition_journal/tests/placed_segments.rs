@@ -302,6 +302,67 @@ async fn given_segments_of_either_shape_when_the_shape_changes_should_start_the_
 }
 
 #[compio::test]
+async fn given_a_committed_shape_roll_when_pinned_should_keep_the_prepare_and_rewind_boundary() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = either_journal(partition.path()).await;
+    let first = whole_prepare(1, 0, 0);
+    let placed = placed_prepare(2, first.header().checksum, 1, 1);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    journal.append(placed.clone().into_frozen()).await.unwrap();
+    let reference = journal.segment_reference(placed.header()).unwrap();
+    assert_eq!((reference.start_offset, reference.position), (1, 0));
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert!(!journal.has_committed_segment_successor(1));
+    assert_eq!(
+        journal.pin_committed_successor(2).await.unwrap(),
+        SegmentPosition {
+            start_offset: 1,
+            next_offset: 1,
+            ..Default::default()
+        }
+    );
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.head(), 2);
+    assert_eq!(journal.segment_reference(placed.header()), Some(reference));
+    assert_eq!(
+        journal.prepares().await.unwrap()[1].as_slice(),
+        placed.as_slice()
+    );
+    journal.truncate_from(2).await.unwrap();
+    assert_eq!(journal.segment_tail(), journal.segment_checkpoint());
+    assert_eq!(journal.segment_tail().unwrap().start_offset, 1);
+    assert!(
+        partition
+            .path()
+            .join("00000000000000000000.log")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(
+        partition
+            .path()
+            .join("00000000000000000001.log")
+            .metadata()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[compio::test]
 async fn given_segments_of_either_shape_when_reopened_should_keep_the_tail_shape() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");

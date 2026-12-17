@@ -61,12 +61,11 @@ use partitions::segment_chain::{Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, w
 use partitions::{
     ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
-    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
-    RevisionRecord, StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets,
+    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RevisionRecord,
+    StoreView, StoreViewRequest, WalRecoveryEvidence, chain_loss, clamp_consumer_offsets,
     copy_has_prior_life, create_partition_file_hierarchy, ensure_initial_segment,
-    holds_neither_chain_nor_log, hydrate_partition_log, load_long_term_segments,
-    load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
-    read_gap_start, rebuild_front, recover_consumer_offsets,
+    holds_neither_chain_nor_log, hydrate_partition_log, load_wal_segments, read_gap_start,
+    rebuild_front, recover_consumer_offsets,
 };
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
@@ -1502,7 +1501,7 @@ async fn load_partition(
         first_initialization,
     )
     .await?;
-    let (consensus, superblock, recovered_state, recovered_persistence) = load_consensus(
+    let (consensus, superblock, recovered_state, recovered) = load_consensus(
         &load,
         &placement,
         &partition_dir,
@@ -1522,15 +1521,15 @@ async fn load_partition(
     // regress persisted `base_timestamp`.
 
     let history_published = !first_initialization
-        && recovered_persistence.0.recovered_frontier()
-        && (!unbuilt_learner || recovered_persistence.0.head() != 0);
+        && recovered.persistence.0.recovered_frontier()
+        && (!unbuilt_learner || recovered.persistence.0.head() != 0);
     // A retry of a failed first build finds that build's frontier and waits for
     // every other member like a restart, so one absent member stalls the group.
     // Accepted: the case is rare, and no in-process record says who wrote it.
     let prior_life = copy_has_prior_life(
         first_initialization,
         recovered_state.is_some(),
-        recovered_persistence.0.recovered_frontier(),
+        recovered.persistence.0.recovered_frontier(),
     );
     let mut partition = new_loaded_partition(
         &load,
@@ -1543,22 +1542,22 @@ async fn load_partition(
         &mut partition,
         &placement,
         load.self_replica_id,
-        recovered_persistence.0.checkpoint_op(),
+        recovered.persistence.0.checkpoint_op(),
     )
     .await
     .map_err(|source| prepare_wal_error(&partition_dir, namespace, &wal_directory, source))?;
-    let lost_chain = recover_loaded_log(
+    let (lost_chain, persistence) = recover_loaded_log(
         &mut partition,
         &load,
         partitions_config,
         &partition_dir,
         recovered_state.as_ref(),
-        &recovered_persistence.0,
+        recovered,
         history_published,
     )
     .await?;
 
-    open_partition_persistence(&mut partition, config, Some(recovered_persistence)).await?;
+    open_partition_persistence(&mut partition, config, Some(persistence)).await?;
     if unbuilt_learner {
         partition.consensus().set_recovery_election_allowed(false);
     }
@@ -1673,6 +1672,11 @@ type RecoveredPersistence = (
     Vec<server_common::Message<iggy_binary_protocol::PrepareHeader>>,
 );
 
+struct RecoveredPartitionWal {
+    persistence: RecoveredPersistence,
+    evidence: WalRecoveryEvidence,
+}
+
 /// Open the superblock of a copy that loads from its directory, judge the
 /// group record in it, and build the consensus of the copy from both.
 async fn load_consensus(
@@ -1688,7 +1692,7 @@ async fn load_consensus(
         VsrConsensus<Rc<IggyMessageBus>>,
         Rc<PingPongSuperblock>,
         Option<VsrState>,
-        RecoveredPersistence,
+        RecoveredPartitionWal,
     ),
     ServerError,
 > {
@@ -1725,9 +1729,10 @@ async fn load_consensus(
         first_initialization,
         partition_dir,
         wal_directory,
+        recovered_state.as_ref(),
     )
     .await?;
-    let resolved = placement.recover_group(resolved, &recovered.0);
+    let resolved = placement.recover_group(resolved, &recovered.persistence.0);
     let staging_learner = resolved.learners.is_some();
     let view_floor = resolved.view_floor;
 
@@ -1786,7 +1791,8 @@ async fn recover_prepare_wal(
     first_initialization: bool,
     partition_dir: &str,
     wal_directory: &Path,
-) -> Result<RecoveredPersistence, ServerError> {
+    recovered_state: Option<&VsrState>,
+) -> Result<RecoveredPartitionWal, ServerError> {
     let PartitionLoad {
         config,
         namespace,
@@ -1797,6 +1803,13 @@ async fn recover_prepare_wal(
     let wal_error =
         |source: std::io::Error| prepare_wal_error(partition_dir, namespace, wal_directory, source);
     let directory = wal_directory.to_path_buf();
+    let evidence = WalRecoveryEvidence::read(
+        partition_dir,
+        namespace,
+        partition_metadata.created_revision,
+        recovered_state.map_or(0, |state| state.offset_frontier),
+    )
+    .await?;
     if placement.requires_singleton_frontier(load.self_replica_id, first_initialization)
         && !journal::PartitionPrepareJournal::has_published_frontier(&directory)
             .await
@@ -1815,7 +1828,7 @@ async fn recover_prepare_wal(
         .await
         .map_err(wal_error)?;
     }
-    let (persistence, prepares) = PartitionPersistence::open_with_capacity(
+    let (persistence, prepares) = PartitionPersistence::open_with_recovery_chain(
         &directory,
         namespace.inner(),
         partition_metadata.created_revision,
@@ -1824,6 +1837,7 @@ async fn recover_prepare_wal(
         runtime_options
             .preallocate_segments
             .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+        Some(&evidence),
     )
     .await
     .map_err(wal_error)?;
@@ -1837,7 +1851,10 @@ async fn recover_prepare_wal(
             created_view: partition_metadata.created_view,
         });
     }
-    Ok((persistence, prepares))
+    Ok(RecoveredPartitionWal {
+        persistence: (persistence, prepares),
+        evidence,
+    })
 }
 
 /// The error of the prepare WAL in `wal_directory` that failed with
@@ -1923,25 +1940,38 @@ async fn recover_loaded_log(
     partitions_config: &PartitionsConfig,
     partition_dir: &str,
     recovered_state: Option<&VsrState>,
-    persistence: &PartitionPersistence,
+    RecoveredPartitionWal {
+        mut persistence,
+        evidence,
+    }: RecoveredPartitionWal,
     history_published: bool,
-) -> Result<Option<LostChain>, ServerError> {
+) -> Result<(Option<LostChain>, RecoveredPersistence), ServerError> {
     let PartitionLoad {
         namespace,
         partition_metadata,
         topic_runtime: runtime_options,
         ..
     } = *load;
-    let segment_checkpoint = persistence.segment_checkpoint();
-    let recovered = recover_partition_segments(
+    let recovered = load_wal_segments(
         partitions_config,
         namespace,
-        partition_metadata.created_revision,
         runtime_options,
         &load.partition_stats,
-        segment_checkpoint,
+        Rc::get_mut(&mut persistence.0).ok_or(IggyError::CannotReadFile)?,
+        evidence,
+        (partition.consensus().replica_count() > 1).then_some(persistence.1.as_slice()),
     )
-    .await?;
+    .await
+    .inspect_err(|source| {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            error = %source,
+            "failed to load partition log during server bootstrap"
+        );
+    })?;
+    let segment_checkpoint = persistence.0.segment_checkpoint();
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
     let lost_chain = (keeps_chain(runtime_options)
@@ -1971,11 +2001,10 @@ async fn recover_loaded_log(
     partition.created_at = partition_metadata.created_at;
     // A reserved checkpoint still tells the disk loader where to start the
     // WAL, but it cannot establish a committed message offset.
-    let committed_checkpoint = if persistence.recovered_checkpoint_is_reserved() {
-        None
-    } else {
-        segment_checkpoint
-    };
+    let committed_checkpoint = segment_checkpoint.filter(|checkpoint| {
+        !persistence.0.recovered_checkpoint_is_reserved()
+            && !is_legacy_reservation(persistence.0.checkpoint_op(), *checkpoint, recovered_state)
+    });
     restore_partition_offsets(partition, recovered_state, committed_checkpoint);
 
     recover_consumer_offsets(partition, partitions_config, namespace).await?;
@@ -1989,7 +2018,24 @@ async fn recover_loaded_log(
         )
         .await?;
     }
-    Ok(lost_chain)
+    Ok((lost_chain, persistence))
+}
+
+fn is_legacy_reservation(
+    checkpoint_op: u64,
+    cursor: SegmentPosition,
+    recovered_state: Option<&VsrState>,
+) -> bool {
+    // A real roll has a nonzero operation. At genesis, a cursor within the
+    // durable reservation but beyond the committed frontier proves only
+    // where appends resume. Recovered messages and the superblock can
+    // still establish their own committed frontier.
+    checkpoint_op == 0
+        && cursor.length == 0
+        && recovered_state.is_some_and(|state| {
+            state.offset_frontier < cursor.next_offset
+                && cursor.next_offset <= state.offset_reserved
+        })
 }
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
@@ -2294,72 +2340,6 @@ fn restore_partition_offsets(
     // gone (an all-GC'd origin's install, a crash inside the swap window), and
     // taking the max means real recovered data always wins.
     partition.restore_offset_frontier(recovered_state);
-}
-
-/// Recover this partition's persisted segment chain, stamping each segment
-/// with the topic's effective segment size (the per-topic value when the
-/// topic was created with one, else the shared segment-size default).
-///
-/// The topic's effective `persisted` goes in for the same reason: it is
-/// what tells recovery whether a durable index entry the log cannot back is a
-/// benign torn index or previously durable data the log lost.
-async fn recover_partition_segments(
-    partitions_config: &PartitionsConfig,
-    namespace: IggyNamespace,
-    created_revision: u64,
-    runtime_options: TopicRuntimeOptions,
-    stats: &PartitionStats,
-    checkpoint: Option<SegmentPosition>,
-) -> Result<RecoveredLog, PartitionRecoveryError> {
-    let stream_id = namespace.stream_id();
-    let topic_id = namespace.topic_id();
-    let partition_id = namespace.partition_id();
-    let segment_size = runtime_options.effective_segment_size();
-    let persisted = runtime_options.durability.is_persisted();
-    let recovered = if runtime_options.keeps_long_term_log() {
-        load_long_term_segments(
-            partitions_config,
-            namespace,
-            segment_size,
-            persisted,
-            stats,
-            checkpoint,
-        )
-        .await
-    } else if keeps_chain(runtime_options) {
-        load_tiered_segments(
-            partitions_config,
-            namespace,
-            created_revision,
-            segment_size,
-            persisted,
-            stats,
-            checkpoint,
-        )
-        .await
-    } else if checkpoint.is_some() {
-        load_persisted_segments_with_checkpoint(
-            partitions_config,
-            namespace,
-            segment_size,
-            persisted,
-            stats,
-            checkpoint,
-        )
-        .await
-    } else {
-        load_persisted_segments(partitions_config, namespace, segment_size, persisted, stats).await
-    };
-    recovered.map_err(|source| {
-        error!(
-            stream_id,
-            topic_id,
-            partition_id,
-            error = %source,
-            "failed to load partition log during server bootstrap"
-        );
-        source
-    })
 }
 
 /// The partition that a fresh build creates: its namespace and stats, the

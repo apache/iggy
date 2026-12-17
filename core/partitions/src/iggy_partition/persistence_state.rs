@@ -366,12 +366,7 @@ where
         self.workerless_offset_files.clear();
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
-        let commit = prepares
-            .iter()
-            .filter(|message| message.header().op != checkpoint)
-            .fold(checkpoint, |commit, message| {
-                commit.max(message.header().commit.min(head))
-            });
+        let commit = persistence.recovered_commit(&prepares);
         if self.materialization_missing {
             self.unreplayed_commit = commit;
             self.persistence = Some(persistence);
