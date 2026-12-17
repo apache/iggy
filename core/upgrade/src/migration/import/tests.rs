@@ -16,7 +16,8 @@
 // under the License.
 
 use super::*;
-use crate::migration::records::HeaderBytes;
+use crate::migration::records::{HeaderBytes, OffsetInterval, RetainedRange};
+use crate::migration::roots::extend_root;
 use iggy_binary_protocol::WireUserHeaderEntry;
 
 #[test]
@@ -226,22 +227,44 @@ fn given_an_emptied_partition_when_catching_up_should_preserve_the_trim_floor() 
             topic: TopicId(2),
             partition: PartitionId(3),
         },
+        deleted_up_to_offset: 9,
         retained: RetainedRange::Emptied {
             next_offset: MessageOffset(10),
         },
     };
-    assert!(matches!(
-        live_range(descriptor, 9),
-        Err(TransferError::Record(RecordError::FinalMismatch { .. }))
-    ));
-    assert_eq!(live_range(descriptor, 10).unwrap(), descriptor);
-    assert_eq!(
-        live_range(descriptor, 14).unwrap().retained,
-        RetainedRange::Messages(OffsetInterval {
+    let current = PartitionDescriptor {
+        retained: RetainedRange::Messages(OffsetInterval {
             first: MessageOffset(10),
-            last: MessageOffset(13)
-        })
-    );
+            last: MessageOffset(13),
+        }),
+        ..descriptor
+    };
+    assert_eq!(live_range(descriptor, descriptor).unwrap(), descriptor);
+    assert_eq!(live_range(descriptor, current).unwrap(), current);
+    for changed in [
+        PartitionDescriptor {
+            deleted_up_to_offset: 0,
+            ..current
+        },
+        PartitionDescriptor {
+            retained: RetainedRange::Emptied {
+                next_offset: MessageOffset(9),
+            },
+            ..descriptor
+        },
+        PartitionDescriptor {
+            retained: RetainedRange::Messages(OffsetInterval {
+                first: MessageOffset(11),
+                last: MessageOffset(13),
+            }),
+            ..current
+        },
+    ] {
+        assert!(matches!(
+            live_range(descriptor, changed),
+            Err(TransferError::Record(RecordError::FinalMismatch { .. }))
+        ));
+    }
 }
 
 #[test]
@@ -257,15 +280,20 @@ fn given_a_checkpoint_batch_when_restarting_should_recover_the_source_root_and_t
     let start = || ChunkChain::resume(manifest, key, MessageOffset(20), vec![]);
     let mut entry = ProgressEntry::start(manifest, &start());
     for ordinal in 0..CHECKPOINT_CHUNKS {
-        let chunk = MessageChunk::new(
+        let messages = vec![message(20 + ordinal, 3)];
+        let reference =
+            MessageChunk::new(manifest, key, ordinal, entry.chunk, messages.clone()).unwrap();
+        let (chunk, root) = MessageChunk::new_with_root(
             manifest,
             key,
             ordinal,
             entry.chunk,
-            vec![message(20 + ordinal, 3)],
+            messages,
+            entry.message_root,
         )
         .unwrap();
-        entry.extend(&chunk).unwrap();
+        assert_eq!(chunk, reference);
+        entry.extend(&chunk, root).unwrap();
     }
     assert!(write_progress(&path, &[entry]).unwrap().is_empty());
     let mut chains = BTreeMap::from([(key, start())]);
@@ -326,8 +354,7 @@ fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_pre
         )
         .expect("chunk");
         let mut entry = ProgressEntry::start(manifest, chain);
-        entry.message_root = None;
-        entry.extend(&chunk).expect("advance");
+        entry.extend(&chunk, None).expect("advance");
         written.extend(write_progress(&path, &[entry]).expect("persist"));
         entry.apply(manifest, &mut state, &path).expect("update");
         chunks.push(chunk);

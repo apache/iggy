@@ -30,6 +30,7 @@ fn given_a_selected_source_when_granting_should_refuse() {
             generation: PlanGeneration(1),
             step: StepNumber(7),
             request: RequestKey(1),
+            expected_revision: None,
             effect: MigrationEffect::SelectSource,
         },
         outcome: Some(MigrationOutcome::Source),

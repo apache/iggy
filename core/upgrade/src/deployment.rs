@@ -21,6 +21,8 @@ use crate::matrix::{ClientProtocol, DeploymentProfile, StepMode};
 use crate::release::ActivationLevel;
 use crate::rolling::RollingPolicy;
 use crate::supervisor::SlotLaunch;
+#[cfg(target_os = "linux")]
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -555,6 +557,29 @@ fn default_metrics_path() -> String {
 
 const fn default_call_timeout_ms() -> u64 {
     10_000
+}
+
+pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(true);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mount = |directory: &Path| -> io::Result<u64> {
+            let info = statx(CWD, directory, AtFlags::empty(), StatxFlags::MNT_ID)?;
+            if info.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+                return Err(io::Error::other(
+                    "the filesystem did not report its mount ID",
+                ));
+            }
+            Ok(info.stx_mnt_id)
+        };
+        Ok(mount(path)? != mount(parent)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(fs::metadata(path)?.dev() != fs::metadata(parent)?.dev())
+    }
 }
 
 /// Whether one path lies inside the other once links and dot segments are

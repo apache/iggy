@@ -44,7 +44,7 @@ use std::borrow::Cow;
 ///   Move:   [namespace:8][partition_incarnation:8][from:1][to:1][primary:1]
 ///   MetadataVoters: [primary:1]
 /// MigrationSealed:   [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
-///                    [node:1][disk:16][seal_op:8][seal_checksum:16][end_offset:8]
+///                    [node:1][disk:16][seal_op:8][seal_checksum:16][start_offset:8][end_offset:8]
 /// MigrationProducerState: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
 ///                         [node:1][disk:16]
 /// MigrationUnsealed: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
@@ -239,6 +239,8 @@ pub enum ReportClusterTransitionRequest {
         seal_op: u64,
         /// Checksum of the seal prepare.
         seal_checksum: u128,
+        /// First retained offset at the seal.
+        start_offset: u64,
         /// Next offset the partition would have assigned at the seal.
         end_offset: u64,
     },
@@ -361,7 +363,7 @@ const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
 const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
 const FINISH_ACTIVATION_SIZE: usize = 8;
 const MIGRATION_PRODUCER_STATE_SIZE: usize = 8 * 4 + 1 + 16;
-const MIGRATION_SEALED_SIZE: usize = 8 * 6 + 1 + 16 * 2;
+const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 
 impl ReportClusterTransitionRequest {
@@ -708,6 +710,7 @@ impl WireEncode for ReportClusterTransitionRequest {
                 disk,
                 seal_op,
                 seal_checksum,
+                start_offset,
                 end_offset,
             } => {
                 buf.put_u64_le(operation_id);
@@ -718,6 +721,7 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u128_le(disk);
                 buf.put_u64_le(seal_op);
                 buf.put_u128_le(seal_checksum);
+                buf.put_u64_le(start_offset);
                 buf.put_u64_le(end_offset);
             }
             Self::MigrationUnsealed {
@@ -913,7 +917,8 @@ impl WireDecode for ReportClusterTransitionRequest {
                 disk: read_u128_le(buf, at + 33)?,
                 seal_op: read_u64_le(buf, at + 49)?,
                 seal_checksum: read_u128_le(buf, at + 57)?,
-                end_offset: read_u64_le(buf, at + 73)?,
+                start_offset: read_u64_le(buf, at + 73)?,
+                end_offset: read_u64_le(buf, at + 81)?,
             },
             WireClusterTransitionKind::MigrationUnsealed => Self::MigrationUnsealed {
                 operation_id: read_u64_le(buf, at)?,
@@ -924,6 +929,17 @@ impl WireDecode for ReportClusterTransitionRequest {
                 unseal_op: read_u64_le(buf, at + 33)?,
             },
         };
+        if let Self::MigrationSealed {
+            start_offset,
+            end_offset,
+            ..
+        } = report
+            && start_offset > end_offset
+        {
+            return Err(WireError::Validation(
+                "inverted migration seal range".into(),
+            ));
+        }
         let end = KIND_SIZE + report.step_size();
         if buf.len() != end {
             return Err(WireError::Validation(Cow::Owned(format!(
@@ -1074,6 +1090,7 @@ mod tests {
                 disk: u128::MAX - 1,
                 seal_op: 8,
                 seal_checksum: u128::MAX - 2,
+                start_offset: 3,
                 end_offset: 9,
             },
             ReportClusterTransitionRequest::MigrationUnsealed {
@@ -1100,7 +1117,7 @@ mod tests {
         blocked[33] = 32;
         assert!(ReportClusterTransitionRequest::decode_from(&blocked).is_err());
         let mut seal = sealed.to_bytes().to_vec();
-        assert_eq!(seal.len(), 82);
+        assert_eq!(seal.len(), 90);
         assert_eq!(seal[0], 30);
         assert_eq!(&seal[1..9], &[2, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&seal[9..17], &[4, 3, 0, 0, 0, 0, 0, 0]);
@@ -1110,7 +1127,11 @@ mod tests {
         assert_eq!(&seal[34..50], &(u128::MAX - 1).to_le_bytes());
         assert_eq!(&seal[50..58], &8u64.to_le_bytes());
         assert_eq!(&seal[58..74], &(u128::MAX - 2).to_le_bytes());
-        assert_eq!(&seal[74..82], &9u64.to_le_bytes());
+        assert_eq!(&seal[74..82], &3u64.to_le_bytes());
+        assert_eq!(&seal[82..90], &9u64.to_le_bytes());
+        let mut inverted = seal.clone();
+        inverted[74..82].copy_from_slice(&10u64.to_le_bytes());
+        assert!(ReportClusterTransitionRequest::decode_from(&inverted).is_err());
         assert!(ReportClusterTransitionRequest::is_encoded_size(seal.len()));
         seal[33] = 32;
         assert!(ReportClusterTransitionRequest::decode_from(&seal).is_err());

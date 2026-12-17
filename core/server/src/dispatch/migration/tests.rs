@@ -19,14 +19,24 @@ use super::*;
 
 #[test]
 fn given_a_key_file_when_parsing_should_require_64_hex_characters() {
-    assert_eq!(parse_key(&"07".repeat(32)), Some([7; ATTESTATION_KEY_LEN]));
-    assert_eq!(parse_key(&"07".repeat(31)), None);
-    assert_eq!(parse_key(&"zz".repeat(32)), None);
-    assert_eq!(parse_key(&"00".repeat(32)), None);
-    assert_eq!(parse_key(&"+1".repeat(32)), None);
-    assert_eq!(parse_key(&"01".repeat(33)), None);
-    assert_eq!(parse_key(&"é".repeat(32)), None);
-    assert_eq!(parse_key(&" 1".repeat(32)), None);
+    assert_eq!(
+        parse_key(&"07".repeat(32)).unwrap(),
+        [7; ATTESTATION_KEY_LEN]
+    );
+    assert!(matches!(
+        parse_key(&"00".repeat(32)),
+        Err(AttestationKeyError::Zero)
+    ));
+    for bad in [
+        "07".repeat(31),
+        "zz".repeat(32),
+        "+1".repeat(32),
+        "01".repeat(33),
+        "é".repeat(32),
+        " 1".repeat(32),
+    ] {
+        assert!(matches!(parse_key(&bad), Err(AttestationKeyError::Format)));
+    }
 }
 
 #[test]

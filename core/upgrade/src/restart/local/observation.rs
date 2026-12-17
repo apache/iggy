@@ -26,6 +26,7 @@ use crate::cluster_control::{
 use crate::ids::GroupNamespace;
 use crate::release::ActivationLevel;
 use crate::rolling::{Survey, deployment_observation};
+use futures_util::{StreamExt, stream};
 use iggy::binary::BinaryTransport;
 use iggy::prelude::{
     Identifier, PageQuery, Partition, PartitionClient, StreamClient, SystemClient, TcpClient,
@@ -42,6 +43,10 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const ROUTE_READS: usize = 4;
+type RouteSessions = BTreeMap<NodeSlot, Arc<TcpClient>>;
 
 impl LocalRestartExecutor {
     pub(super) async fn observe_cluster(
@@ -96,9 +101,11 @@ impl LocalRestartExecutor {
         };
         let floor = control.applied_position(survey.members.observer).await?;
         for (slot, planned) in slots {
-            let process = planned.process.ok_or(RestartError::InvalidPlan(
-                "a restart needs a running process on every slot",
-            ))?;
+            let process = planned.process.ok_or_else(|| RestartError::Slot {
+                slot: *slot,
+                path: planned.data_directory.clone(),
+                reason: "a restart needs a running process on every slot",
+            })?;
             if process.slot != *slot
                 || process.configuration != planned.source_configuration
                 || process.executable != source.digest
@@ -126,13 +133,14 @@ impl LocalRestartExecutor {
             }
         }
         let epoch_routes = source.identity.protocol.maximum >= PLACEMENT_STATUS_PROTOCOL;
-        let inventory = partition_reports(&control, &session, epoch_routes).await?;
+        let routes = self.route_sessions(&control, slots).await?;
+        let inventory = partition_reports(&control, &session, &routes, epoch_routes).await?;
         for entry in &inventory {
             let _previous = observation
                 .committed_groups
                 .insert(entry.group.namespace, entry.group.revision);
         }
-        let reports = partition_reports(&control, &session, epoch_routes).await?;
+        let reports = partition_reports(&control, &session, &routes, epoch_routes).await?;
         let confirmed = control.members().await?;
         if reports != inventory || confirmed != survey.members {
             return Err(RestartError::InvalidPlan(
@@ -143,6 +151,20 @@ impl LocalRestartExecutor {
             .groups
             .extend(reports.into_iter().map(|entry| entry.group));
         Ok(observation)
+    }
+
+    async fn route_sessions(
+        &self,
+        control: &SdkClusterControl,
+        slots: &BTreeMap<NodeSlot, PlannedSlot>,
+    ) -> Result<RouteSessions, RestartError> {
+        let mut routes = RouteSessions::new();
+        for endpoint in &self.settings.endpoints {
+            if slots.contains_key(&endpoint.slot) {
+                let _previous = routes.insert(endpoint.slot, control.session(endpoint).await?);
+            }
+        }
+        Ok(routes)
     }
 
     fn unbound_release_state(&self) -> Result<ReleaseState, RestartError> {
@@ -244,6 +266,7 @@ struct Report {
 async fn partition_reports(
     control: &SdkClusterControl,
     session: &TcpClient,
+    routes: &RouteSessions,
     epoch_routes: bool,
 ) -> Result<Vec<Report>, RestartError> {
     let stats = control.bounded(session.get_stats()).await?;
@@ -282,7 +305,7 @@ async fn partition_reports(
             for partition in partitions {
                 let entry = report(
                     control,
-                    session,
+                    routes,
                     stream.id,
                     topic.id,
                     topic.partitions_count,
@@ -314,7 +337,7 @@ async fn partition_reports(
 
 async fn report(
     control: &SdkClusterControl,
-    session: &TcpClient,
+    routes: &RouteSessions,
     stream: u32,
     topic: u32,
     count: u32,
@@ -353,16 +376,28 @@ async fn report(
         partition_id: partition.id,
     }
     .to_bytes();
+    let code = if epoch_routes {
+        GET_PARTITION_EPOCH_ROUTE_CODE
+    } else {
+        GET_PARTITION_ROUTE_CODE
+    };
+    let mut replies = stream::iter(voters.iter().copied())
+        .map(|slot| {
+            let request = request.clone();
+            async move {
+                let session = routes.get(&slot).ok_or(RestartError::InvalidPlan(
+                    "missing endpoint for a partition voter",
+                ))?;
+                control
+                    .bounded(session.send_raw_to_replica(code, request, slot.0))
+                    .await
+                    .map_err(RestartError::from)
+            }
+        })
+        .buffered(ROUTE_READS);
     let mut agreed = None;
-    for slot in &voters {
-        let code = if epoch_routes {
-            GET_PARTITION_EPOCH_ROUTE_CODE
-        } else {
-            GET_PARTITION_ROUTE_CODE
-        };
-        let bytes = control
-            .bounded(session.send_raw_to_replica(code, request.clone(), slot.0))
-            .await?;
+    while let Some(reply) = replies.next().await {
+        let bytes = reply?;
         let route = if epoch_routes {
             PartitionEpochRouteResponse::decode_from(&bytes)
         } else {
@@ -385,6 +420,7 @@ async fn report(
             .into());
         }
     }
+    drop(replies);
     let (configuration_epoch, view, primary) = agreed.ok_or(RestartError::InvalidPlan(
         "a partition has no assigned replicas",
     ))?;

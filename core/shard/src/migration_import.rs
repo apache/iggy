@@ -22,16 +22,16 @@ use crate::{
 };
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::FutureExt;
+use iggy_binary_protocol::requests::cluster::WireImportedBatches;
 use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
 use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::migration_import::{
-    ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, import_batches,
-    place_import,
+    ImportFenceTarget, ImportPlacement, StoredOffsets, import_batches, place_import,
 };
-use partitions::{IggyPartition, LinkedAppendError, LinkedGap, linked_request_in};
+use partitions::{LinkedAppendError, LinkedGap};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::Duration;
@@ -44,7 +44,12 @@ pub const MIGRATION_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub enum MigrationImportStep {
     /// Append messages at their source offsets, ascending and contiguous.
-    Messages(Vec<ImportedMessage>),
+    Messages {
+        /// The complete validated request.
+        batches: WireImportedBatches,
+        /// Committed messages already verified against the destination on retry.
+        skip: u32,
+    },
     /// Store the offsets of consumers and groups, consumers first.
     Offsets(StoredOffsets),
     /// Read every stored offset.
@@ -55,6 +60,8 @@ pub enum MigrationImportStep {
     Fence {
         /// The prepared import operation.
         operation_id: u64,
+        /// First source offset retained at the seal.
+        start_offset: u64,
         /// The first client offset after handover.
         next_offset: u64,
     },
@@ -75,7 +82,7 @@ pub enum MigrationImportReply {
     /// caller compares them with what the log holds before it goes on.
     Resent {
         /// The original step, returned for duplicate verification.
-        messages: Vec<ImportedMessage>,
+        batches: WireImportedBatches,
         /// The offset after the last message of the log.
         next_offset: u64,
     },
@@ -88,6 +95,8 @@ pub enum MigrationImportReply {
     Offsets(StoredOffsets),
     /// The committed end.
     End {
+        /// First offset still held on the local copy.
+        start_offset: u64,
         /// The offset of the next message.
         next_offset: u64,
     },
@@ -215,12 +224,14 @@ where
                     MigrationImportReply::Offsets(partition.stored_offsets())
                 } else {
                     MigrationImportReply::End {
+                        start_offset: partition.migration_start_offset(),
                         next_offset: partition.migration_end_offset(),
                     }
                 });
             }
             if let MigrationImportStep::Fence {
                 operation_id,
+                start_offset,
                 next_offset,
             } = step
             {
@@ -229,6 +240,7 @@ where
                     namespace: namespace.inner(),
                     incarnation: partition.created_revision(),
                     configuration_epoch: partition.consensus().configuration_epoch(),
+                    start_offset,
                     next_offset,
                 };
                 if partition
@@ -256,8 +268,8 @@ where
             partition.created_revision()
         };
         match step {
-            MigrationImportStep::Messages(messages) => {
-                self.propose_messages(namespace, created_revision, messages)
+            MigrationImportStep::Messages { batches, skip } => {
+                self.propose_messages(namespace, created_revision, batches, skip)
                     .await
             }
             MigrationImportStep::Offsets(offsets) => {
@@ -275,9 +287,11 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        messages: Vec<ImportedMessage>,
+        batches: WireImportedBatches,
+        skip: u32,
     ) -> Started {
-        let Some(first) = messages.first() else {
+        let mut pending = import_batches(&batches, skip).peekable();
+        let Some(first) = pending.peek() else {
             return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
         };
         let Some(next_offset) = self.settled_import_offset(namespace) else {
@@ -285,76 +299,61 @@ where
                 IggyError::TransientNotAccepted,
             ));
         };
-        let gap = match place_import(first.offset, next_offset) {
+        if skip != 0 && first.base_offset() != next_offset {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::TransientNotAccepted,
+            ));
+        }
+        let gap = match place_import(first.base_offset(), next_offset) {
             Ok(ImportPlacement::Append(gap)) => gap,
             Ok(ImportPlacement::Resent) => {
+                drop(pending);
                 return Started::Done(MigrationImportReply::Resent {
                     next_offset,
-                    messages,
+                    batches,
                 });
             }
             Err(_) => {
                 return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidOffset(
-                    first.offset,
+                    first.base_offset(),
                 )));
             }
         };
-        let Ok(mut batches) = import_batches(namespace, &messages) else {
-            return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
-        };
         let metadata_op = self.plane.metadata().applied_frontier().get();
         let mut proposed = Vec::new();
-        let mut start = 0usize;
-        loop {
-            let takes = self
-                .plane
-                .partitions()
-                .get_by_ns(&namespace)
-                .is_some_and(IggyPartition::takes_imported_batches);
-            if !takes {
+        let partitions = self.plane.partitions();
+        while let Some(batch) = pending.next() {
+            if partitions.is_tombstoned(&namespace) {
                 break;
             }
-            let Some(batch) = batches.next() else {
+            let Some(partition) = partitions.get_mut_with_remote(&namespace) else {
                 break;
             };
-            let Ok(batch) = batch else {
-                if proposed.is_empty() {
-                    return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::InvalidCommand,
-                    ));
-                }
+            if partition.created_revision() != created_revision
+                || !partition.takes_imported_batches()
+            {
                 break;
-            };
-            let count = batch.count;
-            let Ok(request) =
-                linked_request_in(namespace, created_revision, metadata_op, batch.buffer)
-            else {
-                if proposed.is_empty() {
-                    return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::InvalidCommand,
-                    ));
-                }
-                break;
-            };
+            }
+            let count = batch.count();
+            let progress = batch.base_offset() + u64::from(count);
             let (sender, reply) = consensus::oneshot_channel();
-            let batch_gap = if start == 0 { gap } else { LinkedGap::Refuse };
-            if let Err(error) = self
-                .plane
-                .partitions()
-                .on_linked_request_with_reply(request, batch_gap, Some(sender))
+            let batch_gap = if proposed.is_empty() {
+                gap
+            } else {
+                LinkedGap::Refuse
+            };
+            if let Err(error) = partition
+                .on_import_batch(batch, metadata_op, batch_gap, sender)
                 .await
             {
                 if proposed.is_empty() {
-                    drop(batches);
-                    return Started::Done(linked_refusal(error, messages));
+                    drop(pending);
+                    return Started::Done(linked_refusal(error, batches));
                 }
                 break;
             }
-            start += count as usize;
             proposed.push(Proposed {
-                progress: messages
-                    .get(start - 1)
-                    .map_or(next_offset, |last| last.offset + 1),
+                progress,
                 count,
                 reply: Some(reply),
             });
@@ -467,10 +466,7 @@ where
     }
 }
 
-fn linked_refusal(
-    error: LinkedAppendError,
-    messages: Vec<ImportedMessage>,
-) -> MigrationImportReply {
+fn linked_refusal(error: LinkedAppendError, batches: WireImportedBatches) -> MigrationImportReply {
     match error {
         LinkedAppendError::NotLinked => {
             MigrationImportReply::Rejected(IggyError::ClusterRequestMismatch)
@@ -480,7 +476,7 @@ fn linked_refusal(
         }
         LinkedAppendError::RepeatsOffsets { next_offset, .. } => MigrationImportReply::Resent {
             next_offset,
-            messages,
+            batches,
         },
         LinkedAppendError::SkipsOffsets { .. } => {
             MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
@@ -523,9 +519,23 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use iggy_binary_protocol::requests::cluster::WireImportedMessage;
 
     #[test]
     fn given_a_linked_admission_refusal_when_importing_should_preserve_the_recovery_action() {
+        let batches = WireImportedBatches::new(
+            0,
+            &[WireImportedMessage {
+                offset: 2,
+                id: 1,
+                timestamp: 0,
+                origin_timestamp: 0,
+                user_headers: Bytes::new(),
+                payload: Bytes::new(),
+            }],
+        )
+        .unwrap();
         for (error, expected) in [
             (
                 LinkedAppendError::NotLinked,
@@ -541,7 +551,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                linked_refusal(error, Vec::new()),
+                linked_refusal(error, batches.clone()),
                 MigrationImportReply::Rejected(expected)
             );
         }
@@ -551,7 +561,7 @@ mod tests {
                     base_offset: 2,
                     next_offset: 4
                 },
-                Vec::new()
+                batches
             ),
             MigrationImportReply::Resent { next_offset: 4, .. }
         ));

@@ -26,11 +26,10 @@ use crate::migration::export::{
 };
 use crate::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals,
-    GroupOffset, Manifest, MessageChunk, OffsetInterval, OffsetsRecord, OptionEntry,
-    PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange, StreamId, TopicId,
-    UserEntry,
+    GroupOffset, Manifest, MessageChunk, OffsetsRecord, OptionEntry, PartitionDescriptor,
+    PartitionId, PartitionKey, RecordError, StreamId, TopicId, UserEntry,
 };
-use crate::migration::roots::{RootBuilder, extend_root};
+use crate::migration::roots::RootBuilder;
 use futures_util::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::MANAGE_CLUSTER_CODE;
 use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_USERS;
@@ -38,8 +37,8 @@ use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_REQUES
 use iggy_binary_protocol::requests::cluster::{
     ImportPartitionResponse, ManageClusterRequest, WireClusterAction, WireImportCatalog,
     WireImportConsumerGroup, WireImportConsumerGroups, WireImportPartitionStep, WireImportStep,
-    WireImportStream, WireImportTopic, WireImportUser, WireImportUsers, WireImportedMessage,
-    WireStoredOffset, WireStoredOffsets,
+    WireImportStream, WireImportTopic, WireImportUser, WireImportUsers, WireImportedBatches,
+    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
@@ -113,14 +112,12 @@ impl ProgressEntry {
         }
     }
 
-    fn extend(&mut self, chunk: &MessageChunk) -> Result<(), TransferError> {
+    fn extend(&mut self, chunk: &MessageChunk, root: Option<Digest>) -> Result<(), TransferError> {
         self.chunks += 1;
         self.next_offset = chunk.interval.next()?.0;
         self.chunk = chunk.digest();
         self.payload_bytes = self.payload_bytes.saturating_add(chunk.payload_bytes());
-        if let Some(prefix) = self.message_root {
-            self.message_root = Some(chunk.messages.iter().fold(prefix, extend_root));
-        }
+        self.message_root = root;
         Ok(())
     }
 
@@ -281,6 +278,17 @@ impl<'l, 'c> Importer<'l, 'c> {
                         options: wire_options(&topic.options, true)?,
                     },
                     derived_options: wire_options(&topic.options, false)?,
+                    deleted_up_to_offsets: (0..topic.partitions_count)
+                        .map(|id| {
+                            self.manifest
+                                .descriptor(PartitionKey {
+                                    stream: stream.id,
+                                    topic: topic.id,
+                                    partition: PartitionId(id),
+                                })
+                                .map(|descriptor| descriptor.deleted_up_to_offset)
+                        })
+                        .collect::<Result<_, _>>()?,
                     partitions: Vec::new(),
                 }))
                 .await?;
@@ -343,8 +351,7 @@ impl<'l, 'c> Importer<'l, 'c> {
             Err(error) => return Err(error.into()),
         }
         let mut entry = ProgressEntry::start(self.manifest.digest, chain);
-        entry.message_root = None;
-        entry.extend(chunk)?;
+        entry.extend(chunk, None)?;
         Self::append_chunk(self.link, chunk).await?;
         self.persist(vec![entry]).await?;
         Ok(ChunkVerdict::Appended)
@@ -380,8 +387,8 @@ impl<'l, 'c> Importer<'l, 'c> {
         loop {
             let ranges = stream::iter(&self.manifest.partitions)
                 .map(|descriptor| async move {
-                    let end = source.read_end(descriptor.key).await?;
-                    live_range(*descriptor, end)
+                    let current = source.read_descriptor(descriptor.key).await?;
+                    live_range(*descriptor, current)
                 })
                 .buffered(PARALLEL_PARTITIONS)
                 .try_collect::<Vec<_>>()
@@ -462,14 +469,17 @@ impl<'l, 'c> Importer<'l, 'c> {
         mut export: PartitionExport<'_, '_>,
         mut entry: ProgressEntry,
     ) -> Result<ProgressEntry, TransferError> {
-        let mut next = export.next_chunk().await?;
-        while let Some(chunk) = next {
-            entry.extend(&chunk)?;
+        let mut next = export.next_with_root(entry.message_root).await?;
+        while let Some((chunk, root)) = next {
+            entry.extend(&chunk, root)?;
             if entry.chunks == CHECKPOINT_CHUNKS {
                 Self::append_chunk(target, &chunk).await?;
                 break;
             }
-            ((), next) = tokio::try_join!(Self::append_chunk(target, &chunk), export.next_chunk())?;
+            ((), next) = tokio::try_join!(
+                Self::append_chunk(target, &chunk),
+                export.next_with_root(entry.message_root)
+            )?;
         }
         Ok(entry)
     }
@@ -593,8 +603,13 @@ impl<'l, 'c> Importer<'l, 'c> {
         mapping: &UserMapping,
     ) -> Result<FinalManifest, TransferError> {
         let sealed = export_manifest(source, self.manifest.identity, mapping).await?;
-        if sealed.catalog != self.manifest.catalog {
+        if sealed.catalog != self.manifest.catalog
+            || sealed.partitions.len() != self.manifest.partitions.len()
+        {
             return Err(TransferError::ManifestMismatch);
+        }
+        for (&initial, &current) in self.manifest.partitions.iter().zip(&sealed.partitions) {
+            let _range = live_range(initial, current)?;
         }
         self.copy_partitions(source, &sealed.partitions).await?;
         self.compact().await?;
@@ -730,10 +745,18 @@ impl<'l, 'c> Importer<'l, 'c> {
         let mut limit = messages.len();
         while let Some(first) = messages.get(start) {
             let end = (start + limit).min(messages.len());
-            let request = messages[start..end]
+            let page: Vec<_> = messages[start..end]
                 .iter()
                 .map(WireImportedMessage::from)
                 .collect();
+            let request = tokio::task::spawn_blocking(move || {
+                WireImportedBatches::new(key.partition.0, &page)
+            })
+            .await
+            .map_err(|source| TransferError::Worker { key, source })?
+            .map_err(|_| TransferError::Encoding {
+                field: "imported messages",
+            })?;
             let next_offset = match target
                 .partition_request(key, WireImportPartitionStep::Messages(request))
                 .await?
@@ -797,29 +820,27 @@ impl ClusterLink<'_> {
         record: &FinalManifest,
     ) -> Result<(), TransferError> {
         record.validate(manifest)?;
-        let mut started = stream::iter(&record.partitions)
-            .map(|entry| async move {
-                let next_offset = entry.retained.next_offset()?.0;
-                let complete = self.start_fence(entry.key, next_offset).await?;
-                Ok::<_, TransferError>((entry.key, next_offset, complete))
+        let mut started = stream::iter(record.partitions.iter().zip(&manifest.partitions))
+            .map(|(entry, source)| async move {
+                let expected = PartitionDescriptor {
+                    key: entry.key,
+                    retained: entry.retained,
+                    deleted_up_to_offset: source.deleted_up_to_offset,
+                };
+                let complete = self.start_fence(expected, false).await?;
+                Ok::<_, TransferError>((expected, complete))
             })
             .buffer_unordered(PARALLEL_PARTITIONS);
         let mut pending = Vec::new();
-        while let Some((key, next_offset, complete)) = started.try_next().await? {
+        while let Some((expected, complete)) = started.try_next().await? {
             if !complete {
-                pending.push((key, next_offset));
+                pending.push(expected);
             }
         }
         stream::iter(pending)
             .map(Ok::<_, TransferError>)
-            .try_for_each_concurrent(PARALLEL_PARTITIONS, |(key, next_offset)| async move {
-                let response = self
-                    .partition_request(key, WireImportPartitionStep::Fence { next_offset })
-                    .await?;
-                if response != (ImportPartitionResponse::End { next_offset }) {
-                    return Err(RecordError::FinalMismatch { key }.into());
-                }
-                Ok(())
+            .try_for_each_concurrent(PARALLEL_PARTITIONS, |expected| async move {
+                self.start_fence(expected, true).await.map(drop)
             })
             .await
     }
@@ -935,25 +956,17 @@ fn request_end(messages: &[ChunkMessage], start: usize) -> usize {
 }
 
 fn live_range(
-    descriptor: PartitionDescriptor,
-    end: u64,
+    initial: PartitionDescriptor,
+    current: PartitionDescriptor,
 ) -> Result<PartitionDescriptor, TransferError> {
-    let key = descriptor.key;
-    let retained = descriptor.retained;
-    let initial_end = retained.next_offset()?.0;
-    if end < initial_end {
-        return Err(RecordError::FinalMismatch { key }.into());
+    if current.key != initial.key
+        || current.deleted_up_to_offset != initial.deleted_up_to_offset
+        || current.retained.chain_start()? != initial.retained.chain_start()?
+        || current.retained.next_offset()? < initial.retained.next_offset()?
+    {
+        return Err(RecordError::FinalMismatch { key: initial.key }.into());
     }
-    if end == initial_end {
-        return Ok(descriptor);
-    }
-    Ok(PartitionDescriptor {
-        key,
-        retained: RetainedRange::Messages(OffsetInterval::new(
-            retained.chain_start()?,
-            MessageOffset(end - 1),
-        )?),
-    })
+    Ok(current)
 }
 
 fn verify_saved_chunk(

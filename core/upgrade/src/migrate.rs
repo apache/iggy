@@ -43,6 +43,9 @@ pub struct MigrationIntent {
     pub step: StepNumber,
     /// Stable identity for reconciling lost replies.
     pub request: RequestKey,
+    /// Membership revision used to begin capture. Resume must send the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     /// The intended action.
     pub effect: MigrationEffect,
 }
@@ -104,6 +107,8 @@ pub enum MigrationOutcome {
     NotStarted,
     /// The source froze its catalog under this operation.
     Capturing(u64),
+    /// The source already decided to abort this capture.
+    CaptureAborting(u64),
     /// The manifest was stored under this digest.
     Manifest(Digest),
     /// The destination opened a closed import under this operation.
@@ -203,7 +208,7 @@ impl MigrationEffect {
             | MigrationOutcome::Verified(_)
             | MigrationOutcome::Source
             | MigrationOutcome::Retired => None,
-            MigrationOutcome::Withheld => Some(Self::Abort),
+            MigrationOutcome::Withheld | MigrationOutcome::CaptureAborting(_) => Some(Self::Abort),
             _ if abort => Some(Self::Abort),
             MigrationOutcome::Capturing(_) => Some(Self::Export),
             MigrationOutcome::Manifest(_) => Some(Self::Close),
@@ -244,14 +249,15 @@ impl MigrationOutcome {
         let operation = steps
             .iter()
             .find_map(|step| {
-                let Self::Capturing(id) = step.outcome.as_ref()? else {
+                let (Self::Capturing(id) | Self::CaptureAborting(id)) = step.outcome.as_ref()?
+                else {
                     return None;
                 };
                 Some(*id)
             })
             .ok_or(MigrationRefusal)?;
         if first.node_id == second.node_id
-            || first.disk == second.disk
+            || first.storage_incarnation == second.storage_incarnation
             || first.challenge != second.challenge
             || first.challenge.is_zero()
             || first.configuration_epoch != second.configuration_epoch
@@ -274,7 +280,10 @@ impl MigrationOutcome {
             (self, effect),
             (Self::Reserved, Effect::Reserve)
                 | (Self::NotStarted, Effect::Reserve | Effect::Capture)
-                | (Self::Capturing(_), Effect::Capture)
+                | (
+                    Self::Capturing(_) | Self::CaptureAborting(_),
+                    Effect::Capture
+                )
                 | (Self::Manifest(_), Effect::Export)
                 | (Self::Closed(_), Effect::Close)
                 | (Self::Copied, Effect::Copy)

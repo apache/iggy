@@ -64,11 +64,7 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
     let (source_link, manifest) =
         export_source(&source_client, &target_client, migration_id, &mapping).await;
     let trimmed = trimmed_partition(&manifest);
-    assert!(
-        matches!(trimmed.retained, RetainedRange::Messages(interval) if interval.first.0 > 0),
-        "the trimmed partition keeps only its newer segments: {:?}",
-        trimmed.retained
-    );
+    assert_trimmed_range(trimmed);
     let source_uid = cluster_uid(&source_client).await;
     let import_operation = submit(&target_client, async |request_id, expected_revision| {
         target_client
@@ -251,7 +247,9 @@ async fn prepare_and_open(
         manifest: manifest.digest.0.into(),
         operation_id: import_operation,
         target_root: root.0.into(),
-        fence_root: final_manifest.fence_root().expect("signed ends"),
+        fence_root: final_manifest
+            .fence_root()
+            .expect("signed partition ranges"),
         evidence: final_manifest.digest.0.into(),
     };
     submit(target_client, async |request_id, expected_revision| {
@@ -1011,6 +1009,14 @@ fn altered_chunk(manifest: &Manifest, chunk: &MessageChunk) -> MessageChunk {
         messages,
     )
     .expect("an altered chunk")
+}
+
+fn assert_trimmed_range(trimmed: &PartitionDescriptor) {
+    let RetainedRange::Messages(interval) = trimmed.retained else {
+        panic!("the trimmed partition keeps its newer segments");
+    };
+    assert!(trimmed.deleted_up_to_offset > 0);
+    assert_eq!(interval.first.0, trimmed.deleted_up_to_offset + 1);
 }
 
 fn trimmed_partition(manifest: &Manifest) -> &PartitionDescriptor {

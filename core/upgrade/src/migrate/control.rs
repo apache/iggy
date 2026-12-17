@@ -37,6 +37,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::OnceCell;
 use zeroize::Zeroizing;
 
 const POINTER: &str = "migration.guard";
@@ -77,8 +78,15 @@ pub enum MigrationError {
     #[error(transparent)]
     Client(#[from] IggyError),
     /// The source rejected the original begin request before capture.
-    #[error(transparent)]
+    #[error(
+        "the source refused capture: {0}. Both reservations are released. Correct the cause and start a new migration"
+    )]
     CaptureRejected(IggyError),
+    /// The grant may already be committed, so an abort could contradict it.
+    #[error(
+        "the grant was already requested. Run resume to reconcile it and continue the migration"
+    )]
+    GrantRequested,
     /// A local selector could not be verified.
     #[error(transparent)]
     Selection(#[from] SelectionError),
@@ -86,8 +94,17 @@ pub enum MigrationError {
     #[error(transparent)]
     Supervisor(#[from] SupervisorError),
     /// A local file operation failed.
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error("cannot use {path}: {source}")]
+    Io {
+        /// Affected file or directory.
+        path: PathBuf,
+        /// Operating system error.
+        #[source]
+        source: io::Error,
+    },
+    /// The host could not generate the migration signing key.
+    #[error("cannot generate the migration signing key: {0}")]
+    Random(getrandom::Error),
     /// The host clock could not supply a verification time.
     #[error(transparent)]
     Clock(#[from] std::time::SystemTimeError),
@@ -203,8 +220,13 @@ pub enum MigrationError {
     #[error("the destination is not empty")]
     Occupied,
     /// The source must remain available for the recovery window.
-    #[error("the source recovery window has not elapsed")]
-    Window,
+    #[error(
+        "the source recovery window has not elapsed. Retry retirement in {remaining_seconds} s"
+    )]
+    Window {
+        /// Remaining time rounded up to the next whole second.
+        remaining_seconds: u64,
+    },
     /// Source writes outpaced the copy before the seal.
     #[error(
         "the copy is still {remaining} messages behind the source, above the configured limit of {limit}. Reduce the producer rate and run resume"
@@ -218,6 +240,13 @@ pub enum MigrationError {
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
+}
+
+pub(super) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> MigrationError + '_ {
+    |source| MigrationError::Io {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 fn describe_failures(failures: &BTreeMap<u8, &'static str>) -> String {
@@ -239,11 +268,26 @@ pub(super) struct Settings {
 
 impl Settings {
     fn load(config: &Path) -> Result<(Self, Digest)> {
-        let text = fs::read_to_string(config)?;
-        let settings = toml::from_str(&text).map_err(|error| MigrationError::Configuration {
-            path: config.to_owned(),
-            source: Box::new(error),
-        })?;
+        let text = fs::read_to_string(config).map_err(io_at(config))?;
+        let settings: Self =
+            toml::from_str(&text).map_err(|error| MigrationError::Configuration {
+                path: config.to_owned(),
+                source: Box::new(error),
+            })?;
+        if !settings.destination.is_absolute() {
+            return Err(MigrationError::InvalidProfile(
+                "destination must be an absolute path",
+            ));
+        }
+        if settings
+            .users
+            .values()
+            .any(|user| !user.password_file.is_absolute())
+        {
+            return Err(MigrationError::InvalidProfile(
+                "each user password_file must be an absolute path",
+            ));
+        }
         Ok((settings, Digest::of(text.as_bytes())))
     }
 }
@@ -310,7 +354,7 @@ pub(super) fn history(path: &Path) -> Result<JournalState<Transfer>> {
 /// Returns the first journal read failure.
 pub fn status(deployment: &Deployment) -> Result<Option<impl Serialize>> {
     let path = deployment.journal.join(DIRECTORY);
-    if !path.try_exists()? {
+    if !path.try_exists().map_err(io_at(&path))? {
         return Ok(None::<Plan>);
     }
     Ok(Journal::inspect(&path)?.plans.pop())
@@ -322,7 +366,7 @@ pub fn status(deployment: &Deployment) -> Result<Option<impl Serialize>> {
 /// Returns the first journal read failure.
 pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     let path = deployment.journal.join(DIRECTORY);
-    if !path.try_exists()? {
+    if !path.try_exists().map_err(io_at(&path))? {
         return Ok(None);
     }
     Ok(Journal::inspect(&path)?.latest_plan().map(|plan| {
@@ -330,7 +374,9 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
             .migration
             .last()
             .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
-        let pending = if plan.outstanding_migration().is_some() {
+        let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
+            " Capture did not start. Both reservations are released."
+        } else if plan.outstanding_migration().is_some() {
             " Outcome pending. Run resume to reconcile it."
         } else {
             ""
@@ -378,7 +424,7 @@ pub fn ensure_available(deployment: &Deployment) -> Result<()> {
 /// Refuses a broken reservation or a voter outside the frozen inventory.
 pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()> {
     let pointer = deployment.journal.join(POINTER);
-    if pending(deployment)? && !pointer.try_exists()? {
+    if pending(deployment)? && !pointer.try_exists().map_err(io_at(&pointer))? {
         return Err(MigrationError::Reserved);
     }
     check_available(&deployment.journal, Some((deployment, slot)))
@@ -388,13 +434,13 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
     let path = directory.join(POINTER);
     let local = DeploymentJournal::inspect(directory)?;
     let expected = local.migration_guard;
-    if !path.try_exists()? {
+    if !path.try_exists().map_err(io_at(&path))? {
         if expected.is_some() {
             return Err(MigrationError::Reserved);
         }
         return Ok(());
     }
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(&path).map_err(io_at(&path))?;
     let matches = expected == Some(Digest::of(&bytes));
     let guard: Guard = serde_json::from_slice(&bytes)?;
     if matches && local.migration_release == expected {
@@ -486,14 +532,18 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     let source = Deployment::load(source_path)?;
     let source_lock = lock(&source)?;
     let (mut journal, _) = Journal::open(&source.journal.join(DIRECTORY))?;
-    let source_input = Digest::of(&fs::read(source_path)?);
+    let source_input = Digest::of(&fs::read(source_path).map_err(io_at(source_path))?);
+    let source_client = OnceCell::new();
+    let target_client = OnceCell::new();
     let mut world = live::Deployments {
         source_lock,
         source: &source,
         directory: journal.directory().to_owned(),
         destination: None,
-        source_client: None,
-        target_client: None,
+        source_client: &source_client,
+        target_client: &target_client,
+        source_link: None,
+        target_link: None,
     };
     if matches!(action, Action::Abort | Action::Resume) {
         if journal.state().open_plan().is_none() {
@@ -507,7 +557,8 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
             return Ok(Terminal::Completed);
         }
         let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
-        let abort = matches!(action, Action::Abort) || plan.cancel_requested || plan.not_started();
+        let abort =
+            matches!(action, Action::Abort) || plan.cancel_requested || plan.requires_abort();
         if abort || plan.needs_certificate() {
             if plan.plan.source_input != source_input {
                 return Err(MigrationError::InputChanged(source_path.to_owned()));
@@ -519,21 +570,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
         }
     }
     let previous = journal.state().latest_plan();
-    let config = match &action {
-        Action::Start(path) => {
-            if let Some(plan) = journal.state().open_plan() {
-                return Err(MigrationError::PlanOpen {
-                    kind: "migration",
-                    generation: plan.generation,
-                });
-            }
-            ensure_available(&source)?;
-            fs::canonicalize(path)?
-        }
-        Action::Abort | Action::Retire | Action::Resume => {
-            previous.ok_or(MigrationError::Missing)?.plan.config.clone()
-        }
-    };
+    let config = migration_config(&action, &source, &journal)?;
     let (settings, configuration) = Settings::load(&config)?;
     let destination = Deployment::load(&settings.destination)?;
     let resumed = previous.filter(|_| matches!(action, Action::Resume));
@@ -548,7 +585,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     let inputs = Digest::of(&serde_json::to_vec(&(
         configuration,
         source_input,
-        Digest::of(&fs::read(&settings.destination)?),
+        Digest::of(&fs::read(&settings.destination).map_err(io_at(&settings.destination))?),
     ))?);
     if matches!(action, Action::Start(_)) {
         begin(
@@ -579,6 +616,24 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     });
     Box::pin(drive(&mut journal, &mut world, false)).await?;
     terminal(&journal)
+}
+
+fn migration_config(action: &Action, source: &Deployment, journal: &Journal) -> Result<PathBuf> {
+    let Action::Start(path) = action else {
+        return journal
+            .state()
+            .latest_plan()
+            .map(|plan| plan.plan.config.clone())
+            .ok_or(MigrationError::Missing);
+    };
+    if let Some(plan) = journal.state().open_plan() {
+        return Err(MigrationError::PlanOpen {
+            kind: "migration",
+            generation: plan.generation,
+        });
+    }
+    ensure_available(source)?;
+    fs::canonicalize(path).map_err(io_at(path))
 }
 
 fn finish_released(journal: &mut Journal, source_input: Digest) -> Result<bool> {
@@ -616,11 +671,17 @@ fn start_retirement(journal: &mut Journal, current: Duration) -> Result<bool> {
         .verified()
         .filter(|_| plan.terminal.is_some())
         .ok_or(MigrationError::Missing)?;
-    if current
-        .checked_sub(verified)
-        .is_none_or(|elapsed| elapsed < Duration::from_secs(plan.plan.window))
-    {
-        return Err(MigrationError::Window);
+    let earliest = verified
+        .checked_add(Duration::from_secs(plan.plan.window))
+        .ok_or(MigrationError::InvalidProfile(
+            "recovery window exceeds the range of the clock",
+        ))?;
+    if let Some(remaining) = earliest.checked_sub(current).filter(|time| !time.is_zero()) {
+        return Err(MigrationError::Window {
+            remaining_seconds: remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() != 0)),
+        });
     }
     let mut retirement = plan.plan.clone();
     retirement.retire = Some(plan.generation);
@@ -680,10 +741,10 @@ async fn begin(
 fn next_generation(source: &Deployment, state: &JournalState<Transfer>) -> Result<PlanGeneration> {
     let pointer = source.journal.join(POINTER);
     let next = state.next_generation();
-    if !pointer.try_exists()? {
+    if !pointer.try_exists().map_err(io_at(&pointer))? {
         return Ok(next);
     }
-    let guard: Guard = serde_json::from_slice(&fs::read(pointer)?)?;
+    let guard: Guard = serde_json::from_slice(&fs::read(&pointer).map_err(io_at(&pointer))?)?;
     let successor = guard
         .generation
         .0
@@ -696,16 +757,19 @@ fn next_generation(source: &Deployment, state: &JournalState<Transfer>) -> Resul
 
 fn create_signing_key(directory: &Path, id: MigrationId) -> Result<MigrationDigest> {
     let mut seed = Zeroizing::new([0; 32]);
-    getrandom::fill(seed.as_mut()).map_err(io::Error::other)?;
+    getrandom::fill(seed.as_mut()).map_err(MigrationError::Random)?;
     let verification_key = MigrationOpening::verification_key(&seed)?;
+    let path = directory.join(format!("{id}.key"));
     let mut file = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(directory.join(format!("{id}.key")))?;
-    file.write_all(seed.as_ref())?;
-    file.sync_all()?;
-    File::open(directory)?.sync_all()?;
+        .open(&path)
+        .map_err(io_at(&path))?;
+    file.write_all(seed.as_ref())
+        .and_then(|()| file.sync_all())
+        .map_err(io_at(&path))?;
+    sync_directory(directory)?;
     Ok(verification_key)
 }
 
@@ -715,7 +779,7 @@ pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<Zeroi
         if error.kind() == io::ErrorKind::NotFound {
             MigrationError::InputChanged(path)
         } else {
-            MigrationError::Io(error)
+            io_at(&path)(error)
         }
     })?);
     let seed = Zeroizing::new(
@@ -741,7 +805,7 @@ fn lock(deployment: &Deployment) -> Result<ControlJournal<RollingPlan>> {
             generation: plan.generation,
         });
     }
-    if coordinated.try_exists()?
+    if coordinated.try_exists().map_err(io_at(&coordinated))?
         && let Some(plan) = ControlJournal::<CoordinatedPlan>::inspect(&coordinated)?.open_plan()
     {
         return Err(MigrationError::PlanOpen {
@@ -758,10 +822,7 @@ fn validate_paths(
     retiring: bool,
     resumed: Option<&Plan>,
 ) -> Result<()> {
-    let certified = resumed.is_some_and(|plan| {
-        plan.outcomes()
-            .any(|outcome| matches!(outcome, MigrationOutcome::Certified(_)))
-    });
+    let grant_requested = resumed.is_some_and(Plan::grant_requested);
     let mut trees = vec![&source.journal, &target.journal];
     for (side, deployment) in [(live::Side::Source, source), (live::Side::Target, target)] {
         trees.extend(deployment.slots.iter().map(|slot| &slot.data_directory));
@@ -788,7 +849,7 @@ fn validate_paths(
                 "activation level 2 is required",
             ));
         }
-        if retiring || (certified && matches!(side, live::Side::Source)) {
+        if retiring || (grant_requested && matches!(side, live::Side::Source)) {
             continue;
         }
         for slot in &deployment.slots {
@@ -811,7 +872,7 @@ fn validate_paths(
 
 fn check_configuration(slot: &deployment::SlotSettings, side: live::Side) -> Result<()> {
     let parse = |path: &Path| -> Result<toml::Table> {
-        let data = fs::read_to_string(path)?;
+        let data = fs::read_to_string(path).map_err(io_at(path))?;
         toml::from_str(&data).map_err(|error| MigrationError::Configuration {
             path: path.to_owned(),
             source: Box::new(error),
@@ -851,7 +912,11 @@ fn check_configuration(slot: &deployment::SlotSettings, side: live::Side) -> Res
         .data_directory
         .join(runtime)
         .join("current_config.toml");
-    let current = running.try_exists()?.then(|| parse(&running)).transpose()?;
+    let current = running
+        .try_exists()
+        .map_err(io_at(&running))?
+        .then(|| parse(&running))
+        .transpose()?;
     if configured || current.as_ref().is_some_and(encrypted) {
         return Err(MigrationError::Encrypted(slot.slot));
     }
@@ -887,8 +952,8 @@ pub(super) fn reserve(
         id: plan.plan.id,
     };
     let bytes = serde_json::to_vec(&guard)?;
-    if path.try_exists()? && fs::read(&path)? == bytes {
-        File::open(deployment.directory())?.sync_all()?;
+    if path.try_exists().map_err(io_at(&path))? && fs::read(&path).map_err(io_at(&path))? == bytes {
+        sync_directory(deployment.directory())?;
     } else if plan.cancel_requested {
         return Ok(());
     } else {
@@ -951,7 +1016,8 @@ pub(super) fn check_guard(
     deployment: &Path,
     uid: ClusterLifetime,
 ) -> Result<()> {
-    let bytes = fs::read(deployment.join(POINTER))?;
+    let path = deployment.join(POINTER);
+    let bytes = fs::read(&path).map_err(io_at(&path))?;
     let guard: Guard = serde_json::from_slice(&bytes)?;
     if DeploymentJournal::inspect(deployment)?.migration_guard != Some(Digest::of(&bytes))
         || guard.generation != plan.generation
@@ -969,12 +1035,18 @@ pub(super) fn archive(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| MigrationError::InputChanged(path.to_owned()))?;
     let temp = path.with_added_extension("next");
-    let mut file = File::create(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    let mut file = File::create(&temp).map_err(io_at(&temp))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(io_at(&temp))?;
+    fs::rename(&temp, path).map_err(io_at(path))?;
+    sync_directory(parent)
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(io_at(path))
 }
 
 pub(super) async fn drive(
@@ -985,16 +1057,13 @@ pub(super) async fn drive(
     loop {
         let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
         let generation = plan.generation;
-        if abort
-            && (plan.plan.retire.is_some()
-                || plan
-                    .migration
-                    .iter()
-                    .any(|step| step.intent.effect == MigrationEffect::Grant))
-        {
+        if abort && plan.grant_requested() {
+            return Err(MigrationError::GrantRequested);
+        }
+        if abort && plan.plan.retire.is_some() {
             return Err(MigrationRefusal.into());
         }
-        if (abort || plan.not_started()) && !plan.cancel_requested {
+        if (abort || plan.requires_abort()) && !plan.cancel_requested {
             let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
             continue;
         }
@@ -1024,7 +1093,13 @@ pub(super) async fn drive(
                 // A durable grant intent rules out abort even if the opening key is lost.
                 drop(signing_key(journal.directory(), &plan.plan)?);
             }
+            let expected_revision = if effect == MigrationEffect::Capture {
+                Some(world.capture_revision(plan).await?)
+            } else {
+                None
+            };
             let intent = MigrationIntent {
+                expected_revision,
                 generation,
                 step: plan.next_migration_step(),
                 request: RequestKey::generate()?,
@@ -1034,24 +1109,31 @@ pub(super) async fn drive(
             intent
         };
         let recorded = journal.state().open_plan().ok_or(MigrationError::Missing)?;
-        let outcome = if recorded.cancel_requested && intent.effect == MigrationEffect::Capture {
-            world.reconcile_capture(recorded, &intent).await?
-        } else if recorded.cancel_requested
+        let outcome = if recorded.cancel_requested
             && intent.effect.is_disruptive()
-            && intent.effect != MigrationEffect::Reserve
-        {
+            && !matches!(
+                intent.effect,
+                MigrationEffect::Reserve | MigrationEffect::Capture
+            ) {
             MigrationOutcome::Withheld
         } else {
             match world.perform(recorded, &intent).await {
                 Err(MigrationError::CaptureRejected(error))
                     if intent.effect == MigrationEffect::Capture =>
                 {
-                    let _sequence = journal.append(JournalEntry::MigrationFinished {
+                    let cancelling = recorded.cancel_requested;
+                    let _recorded = journal.append(JournalEntry::MigrationFinished {
                         generation,
                         step: intent.step,
                         outcome: MigrationOutcome::NotStarted,
                     })?;
-                    return Err(MigrationError::Client(error));
+                    if !cancelling {
+                        let _requested =
+                            journal.append(JournalEntry::CancelRequested { generation })?;
+                    }
+                    let _finished =
+                        journal.append(JournalEntry::CancellationApplied { generation })?;
+                    return Err(MigrationError::CaptureRejected(error));
                 }
                 other => other?,
             }
@@ -1069,6 +1151,7 @@ impl MigrationError {
         if matches!(
             error,
             IggyError::InvalidCommand
+                | IggyError::ClusterRevisionChanged
                 | IggyError::ClusterHistoryFull
                 | IggyError::InvalidReplicationFactor
                 | IggyError::ClusterMigrationProducerState
@@ -1083,6 +1166,19 @@ impl MigrationError {
 }
 
 impl Plan {
+    fn grant_requested(&self) -> bool {
+        self.migration
+            .iter()
+            .any(|step| step.intent.effect == MigrationEffect::Grant)
+    }
+
+    fn requires_abort(&self) -> bool {
+        self.not_started()
+            || self
+                .outcomes()
+                .any(|outcome| matches!(outcome, MigrationOutcome::CaptureAborting(_)))
+    }
+
     fn not_started(&self) -> bool {
         self.outcomes()
             .any(|outcome| matches!(outcome, MigrationOutcome::NotStarted))
@@ -1105,7 +1201,9 @@ impl Plan {
     pub(super) fn source_operation(&self) -> Result<u64> {
         self.outcomes()
             .find_map(|outcome| {
-                let MigrationOutcome::Capturing(id) = outcome else {
+                let (MigrationOutcome::Capturing(id) | MigrationOutcome::CaptureAborting(id)) =
+                    outcome
+                else {
                     return None;
                 };
                 Some(*id)
@@ -1140,7 +1238,8 @@ impl Plan {
 /// Returns the first journal, deployment or migration failure.
 pub fn pending(deployment: &Deployment) -> Result<bool> {
     let directory = deployment.journal.join(DIRECTORY);
-    Ok(directory.try_exists()? && Journal::inspect(&directory)?.open_plan().is_some())
+    Ok(directory.try_exists().map_err(io_at(&directory))?
+        && Journal::inspect(&directory)?.open_plan().is_some())
 }
 
 #[cfg(test)]

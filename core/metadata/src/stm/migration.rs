@@ -104,6 +104,8 @@ pub struct SealIdentity {
     pub op: u64,
     /// Checksum of the seal prepare.
     pub checksum: u128,
+    /// First offset retained by the sealed partition, including committed deletions.
+    pub start_offset: u64,
     /// Next offset the partition would have assigned at the seal.
     pub end_offset: u64,
 }
@@ -144,6 +146,7 @@ impl FrozenGroup {
             .ok_or(MigrationError::ReceiptMismatch)?;
         if receipt.seal.op == 0
             || receipt.seal.checksum == 0
+            || receipt.seal.start_offset > receipt.seal.end_offset
             || self.seal.is_some_and(|seal| seal != receipt.seal)
         {
             return Err(MigrationError::ReceiptMismatch);
@@ -173,7 +176,10 @@ impl FrozenGroup {
             && self.sealed_slots & !members == 0
             && self.producer_slots & (!members | self.sealed_slots) == 0
             && self.seal.map_or(self.sealed_slots == 0, |seal| {
-                seal.op != 0 && seal.checksum != 0 && self.sealed_slots != 0
+                seal.op != 0
+                    && seal.checksum != 0
+                    && seal.start_offset <= seal.end_offset
+                    && self.sealed_slots != 0
             })
             && self.unsealed_op.is_none_or(|op| op != 0)
     }
@@ -553,8 +559,22 @@ impl MigrationState {
         self.active = Some(operation_id);
     }
 
+    fn retained_export_groups(&self) -> usize {
+        self.operations
+            .values()
+            .filter_map(MigrationOperation::export)
+            .map(|export| export.groups.len())
+            .sum()
+    }
+
     fn insert(&mut self, operation: MigrationOperation) -> Result<u64, MigrationError> {
-        if self.operations.len() >= MIGRATION_HISTORY {
+        let added = operation.export().map_or(0, |export| export.groups.len());
+        let remaining = MAX_FROZEN_GROUPS
+            .checked_sub(added)
+            .ok_or(MigrationError::HistoryFull)?;
+        while self.operations.len() >= MIGRATION_HISTORY
+            || self.retained_export_groups() > remaining
+        {
             let finished = self
                 .operations
                 .iter()
@@ -841,6 +861,7 @@ impl MigrationState {
         let mut active = None;
         let mut floor = 0;
         let valid = self.operations.len() <= MIGRATION_HISTORY
+            && self.retained_export_groups() <= MAX_FROZEN_GROUPS
             && self.operations.iter().all(|(&operation_id, operation)| {
                 let consistent = operation_id == operation.operation_id
                     && operation.updated_op <= cluster_revision
@@ -935,6 +956,7 @@ impl MigrationOperation {
                 .update(&key.configuration_epoch.to_le_bytes())
                 .update(&seal.op.to_le_bytes())
                 .update(&seal.checksum.to_le_bytes())
+                .update(&seal.start_offset.to_le_bytes())
                 .update(&seal.end_offset.to_le_bytes())
                 .update(&(group.participants.len() as u64).to_le_bytes());
             for member in &group.participants {
@@ -1196,7 +1218,11 @@ impl MigrationOperation {
             operation_id: self.operation_id,
             target_root: target_root.into(),
             fence_root: MigrationOpening::fence_root(import.groups.iter().filter_map(
-                |(key, group)| group.seal.map(|seal| (key.namespace, seal.end_offset)),
+                |(key, group)| {
+                    group
+                        .seal
+                        .map(|seal| (key.namespace, seal.start_offset, seal.end_offset))
+                },
             )),
             evidence: evidence.into(),
         };
@@ -1463,6 +1489,7 @@ impl ClusterState {
                 disk,
                 seal_op,
                 seal_checksum,
+                start_offset,
                 end_offset,
             } => (
                 operation_id,
@@ -1475,6 +1502,7 @@ impl ClusterState {
                         seal: SealIdentity {
                             op: seal_op,
                             checksum: seal_checksum,
+                            start_offset,
                             end_offset,
                         },
                     },

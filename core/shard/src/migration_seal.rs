@@ -27,6 +27,7 @@ use metadata::stm::activation::ActivationGroupKey;
 use metadata::stm::migration::{
     ExportPhase, FrozenGroup, ImportPhase, MigrationOperation, MigrationRole,
 };
+use metadata::stm::stream::Partition;
 use partitions::IggyPartition;
 use partitions::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
 use partitions::state_machine::MachineCommand;
@@ -225,6 +226,7 @@ where
                 disk: disk.into(),
                 seal_op: record.op,
                 seal_checksum: record.checksum,
+                start_offset: record.target.start_offset,
                 end_offset: record.target.next_offset,
             },
         ));
@@ -250,6 +252,13 @@ where
                 .filter(|_| partition.migration_offsets_fit())
                 .filter(|receipt| receipt.record.target == target)
             {
+                let Some(floor) = self.plane.metadata().mux_stm.streams().read(|state| {
+                    state
+                        .committed_partition(namespace)
+                        .map(Partition::migration_start_offset)
+                }) else {
+                    return;
+                };
                 self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
                     ReportClusterTransitionRequest::MigrationSealed {
                         operation_id: target.operation_id,
@@ -260,6 +269,7 @@ where
                         disk: disk.into(),
                         seal_op: receipt.record.op,
                         seal_checksum: receipt.record.checksum,
+                        start_offset: receipt.start_offset.max(floor),
                         end_offset: receipt.end_offset,
                     },
                 ));

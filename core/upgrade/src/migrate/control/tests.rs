@@ -89,7 +89,7 @@ async fn given_a_lost_grant_reply_when_resuming_should_reuse_the_request_and_ope
     let (mut reopened, _) = Journal::open(directory.path()).expect("reopen");
     assert!(matches!(
         drive(&mut reopened, &mut world, true).await,
-        Err(MigrationError::Order(_))
+        Err(MigrationError::GrantRequested)
     ));
     let id = reopened.state().open_plan().unwrap().plan.id;
     let path = directory.path().join(format!("{id}.key"));
@@ -326,7 +326,11 @@ async fn given_an_archived_decision_when_both_signatures_name_one_disk_should_re
 
 #[tokio::test]
 async fn given_a_denied_capture_when_aborting_should_release_both_guards_without_a_new_capture() {
-    for refusal in [IggyError::InvalidCommand, IggyError::ClusterHistoryFull] {
+    for refusal in [
+        IggyError::InvalidCommand,
+        IggyError::ClusterHistoryFull,
+        IggyError::ClusterRevisionChanged,
+    ] {
         assert_capture_refusal_releases_guards(refusal).await;
     }
 }
@@ -358,12 +362,18 @@ async fn assert_capture_refusal_releases_guards(refusal: IggyError) {
     };
     assert!(matches!(
         drive(&mut journal, &mut world, false).await,
-        Err(MigrationError::Client(error)) if error.as_code() == code
+        Err(MigrationError::CaptureRejected(error)) if error.as_code() == code
     ));
     drop(journal);
-    let (mut reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
-    assert!(reopened.state().open_plan().unwrap().not_started());
-    drive(&mut reopened, &mut world, true).await.expect("abort");
+    let (reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
+    assert!(reopened.state().open_plan().is_none());
+    assert!(reopened.state().latest_plan().unwrap().not_started());
+    assert!(
+        summary(&source)
+            .unwrap()
+            .unwrap()
+            .contains("Both reservations are released")
+    );
     assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
     assert_eq!(world.captures, 1);
     ensure_available(&source).expect("source");
@@ -503,7 +513,9 @@ fn accepted(directory: &Path) -> Journal {
 struct Fake {
     reservations: usize,
     captures: usize,
-    visible_capture: Option<RequestKey>,
+    capture_attempts: Vec<(RequestKey, Option<u64>)>,
+    revision: u64,
+    already_aborting: bool,
     capture_failure: Option<IggyError>,
     fail_release: bool,
     fail: Option<Effect>,
@@ -514,17 +526,9 @@ struct Fake {
 }
 
 impl World for Fake {
-    async fn reconcile_capture(
-        &mut self,
-        _plan: &Plan,
-        intent: &MigrationIntent,
-    ) -> Result<Outcome> {
+    async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
-        if self.visible_capture == Some(intent.request) {
-            Ok(Outcome::Capturing(17))
-        } else {
-            Err(MigrationError::Pending)
-        }
+        Ok(self.revision)
     }
 
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
@@ -551,6 +555,11 @@ impl World for Fake {
             Effect::Reserve => Outcome::Reserved,
             Effect::Capture => {
                 self.captures += 1;
+                self.capture_attempts
+                    .push((intent.request, intent.expected_revision));
+                if self.already_aborting {
+                    return Ok(Outcome::CaptureAborting(17));
+                }
                 if let Some(error) = self.capture_failure.take() {
                     return Err(MigrationError::from_capture(error));
                 }
@@ -587,7 +596,7 @@ impl World for Fake {
                     let mut proof = MigrationAttestation {
                         operation_id: 17,
                         node_id: ClusterNodeId::try_from(slot).expect("node"),
-                        disk: StorageIncarnation::from(11 + u128::from(slot)),
+                        storage_incarnation: StorageIncarnation::from(11 + u128::from(slot)),
                         boot: 32,
                         decision_op: decision.op,
                         decision_checksum: decision.checksum,
@@ -628,6 +637,7 @@ fn given_a_new_transfer_when_replaying_a_retire_intent_should_refuse_it() {
         generation: plan.generation,
         step: plan.next_migration_step(),
         request: RequestKey(1),
+        expected_revision: None,
         effect: Effect::Retire,
     };
     assert!(
@@ -737,7 +747,8 @@ fn voter(slot: u8, path: &Path) -> SlotSettings {
 }
 
 #[tokio::test]
-async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_remaining_voters() {
+async fn given_one_lost_key_invalid_disk_or_stalled_voter_when_certifying_should_use_the_other_two()
+{
     let directory = tempdir().unwrap();
     let mut journal = accepted(directory.path());
     let mut world = Fake {
@@ -757,7 +768,7 @@ async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_r
             voter(id, &path)
         })
         .collect();
-    for restored in [false, true] {
+    for (restored, stalled) in [(false, false), (true, false), (true, true)] {
         if restored {
             fs::write(
                 directory.path().join("0.key"),
@@ -765,12 +776,15 @@ async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_r
             )
             .unwrap();
         }
-        let result = live::certify_voters(plan, &slots, decision, challenge, async |node| {
+        let certification = live::certify_voters(plan, &slots, decision, challenge, async |node| {
             let slot = u8::from(node);
+            if stalled && slot == 0 {
+                std::future::pending::<()>().await;
+            }
             let mut proof = MigrationAttestation {
                 operation_id: 17,
                 node_id: node,
-                disk: StorageIncarnation::from(if slot == 0 {
+                storage_incarnation: StorageIncarnation::from(if slot == 0 {
                     101
                 } else {
                     11 + u128::from(slot)
@@ -790,9 +804,11 @@ async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_r
             .as_bytes())
             .into();
             Ok(proof)
-        })
-        .await
-        .unwrap();
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), certification)
+            .await
+            .expect("two distinct proofs must complete without the stalled voter")
+            .unwrap();
         let Outcome::Certified(proof) = result else {
             panic!("missing certificate")
         };
@@ -1183,13 +1199,10 @@ async fn given_a_producer_history_block_when_resuming_should_cancel_without_retr
     };
     assert!(matches!(
         drive(&mut journal, &mut world, false).await,
-        Err(MigrationError::Client(
+        Err(MigrationError::CaptureRejected(
             IggyError::ClusterMigrationProducerState
         ))
     ));
-    drive(&mut journal, &mut world, false)
-        .await
-        .expect("finish cancellation");
     assert_eq!(world.captures, 1);
     assert_eq!(
         journal.state().latest_plan().expect("plan").terminal,
@@ -1278,7 +1291,9 @@ async fn given_a_fractional_verification_time_when_retiring_should_wait_for_the_
             &mut reopened,
             deadline.checked_sub(Duration::from_nanos(1)).unwrap()
         ),
-        Err(MigrationError::Window)
+        Err(MigrationError::Window {
+            remaining_seconds: 1
+        })
     ));
     assert!(start_retirement(&mut reopened, deadline).unwrap());
 }
@@ -1310,22 +1325,20 @@ async fn given_an_unsettled_capture_when_aborting_should_only_reconcile_the_orig
             .outstanding_migration()
             .unwrap()
             .request;
-        for _ in 0..2 {
-            assert!(matches!(
-                drive(&mut journal, &mut world, true).await,
-                Err(MigrationError::Pending)
-            ));
-            assert_eq!(world.captures, 1);
-            let plan = journal.state().open_plan().unwrap();
-            assert!(plan.cancel_requested);
-            assert_eq!(plan.outstanding_migration().unwrap().request, original);
-        }
-        world.visible_capture = Some(original);
-        drive(&mut journal, &mut world, true).await.unwrap();
-        assert_eq!(world.captures, 1);
+        world.revision = 42;
+        world.capture_failure = Some(IggyError::TransientNotCommitted);
+        assert!(matches!(
+            drive(&mut journal, &mut world, true).await,
+            Err(MigrationError::Client(IggyError::TransientNotCommitted))
+        ));
+        assert!(journal.state().open_plan().unwrap().cancel_requested);
+        drop(journal);
+        let (mut reopened, _) = Journal::open(directory.path()).unwrap();
+        drive(&mut reopened, &mut world, false).await.unwrap();
+        assert_eq!(world.capture_attempts, vec![(original, Some(0)); 3]);
         assert!(world.decision.is_some_and(|decision| !decision.grant));
         assert_eq!(
-            journal.state().latest_plan().unwrap().terminal,
+            reopened.state().latest_plan().unwrap().terminal,
             Some(Terminal::Cancelled)
         );
     }
@@ -1395,4 +1408,146 @@ fn given_conflicting_environment_files_when_checking_migration_should_compare_th
         check_configuration(&slot, live::Side::Source),
         Err(MigrationError::ChecksumValidation(1))
     ));
+}
+
+#[tokio::test]
+async fn given_a_crash_before_capture_dispatch_when_aborting_should_replay_the_recorded_revision() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        revision: 75,
+        fail: Some(Effect::Capture),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let intent = journal
+        .state()
+        .open_plan()
+        .unwrap()
+        .outstanding_migration()
+        .unwrap()
+        .clone();
+    assert_eq!(intent.expected_revision, Some(75));
+    assert_eq!(world.captures, 0);
+    drop(journal);
+    let (mut reopened, _) = Journal::open(directory.path()).unwrap();
+    world.revision = 89;
+    drive(&mut reopened, &mut world, true).await.unwrap();
+    assert_eq!(world.capture_attempts, vec![(intent.request, Some(75))]);
+    assert!(world.decision.is_some_and(|record| !record.grant));
+    assert!(world.proof.is_some());
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+}
+
+#[tokio::test]
+async fn given_a_capture_already_aborting_when_resuming_should_verify_the_decision_and_release() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        already_aborting: true,
+        ..Fake::default()
+    };
+    drive(&mut journal, &mut world, false).await.unwrap();
+    let plan = journal.state().latest_plan().unwrap();
+    assert_eq!(plan.source_operation().unwrap(), 17);
+    assert_eq!(plan.terminal, Some(Terminal::Cancelled));
+    assert!(
+        plan.outcomes()
+            .any(|outcome| matches!(outcome, Outcome::Source))
+    );
+    assert!(world.proof.is_some());
+    assert!(
+        world.grants.is_empty(),
+        "no authority transfer: {:?}",
+        world.grants
+    );
+    assert_eq!(world.opens, 0);
+}
+
+#[tokio::test]
+async fn given_a_lost_grant_reply_when_a_source_disk_is_missing_should_only_check_destination_files()
+ {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Grant),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let mut source = deployment(directory.path(), "source");
+    let mut target = deployment(directory.path(), "target");
+    for deployment in [&mut source, &mut target] {
+        deployment.cluster.replica_auth = true;
+        deployment.slots = (0..3)
+            .map(|id| {
+                let mut slot = voter(id, directory.path());
+                slot.data_directory = deployment.journal.with_extension(id.to_string());
+                let runtime = slot.data_directory.join("runtime");
+                fs::create_dir_all(&runtime).unwrap();
+                fs::write(
+                    runtime.join("current_config.toml"),
+                    "[partition]\nvalidate_checksum=true",
+                )
+                .unwrap();
+                slot
+            })
+            .collect();
+    }
+    fs::remove_dir_all(&source.slots[2].data_directory).unwrap();
+    assert!(validate_paths(&source, &target, false, None).is_err());
+    validate_paths(&source, &target, false, journal.state().open_plan()).unwrap();
+    let _prior = target.slots[0]
+        .environment
+        .insert("IGGY_ENCRYPTION_ENABLED".into(), "true".into());
+    assert!(matches!(
+        validate_paths(&source, &target, false, journal.state().open_plan()),
+        Err(MigrationError::Encrypted(0))
+    ));
+}
+
+#[test]
+fn given_relative_migration_files_when_loading_should_refuse_and_name_the_setting() {
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("migration.toml");
+    assert!(
+        matches!(Settings::load(&config),Err(MigrationError::Io{path,source}) if path==config && source.kind()==io::ErrorKind::NotFound)
+    );
+    for (destination, password, setting) in [
+        ("other.toml", "/etc/password", "destination"),
+        ("/etc/other.toml", "password", "password_file"),
+    ] {
+        fs::write(&config,format!("destination='{destination}'\nrecovery_window_seconds=5\n[users.reader]\nid=1\nusername='reader'\npassword_file='{password}'")).unwrap();
+        assert!(
+            matches!(Settings::load(&config), Err(MigrationError::InvalidProfile(reason)) if reason.contains(setting))
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_capture_refused_after_a_lost_reply_when_aborting_should_cancel_in_the_same_run() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Capture),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    world.capture_failure = Some(IggyError::ClusterRevisionChanged);
+    assert!(matches!(
+        drive(&mut journal, &mut world, true).await,
+        Err(MigrationError::CaptureRejected(
+            IggyError::ClusterRevisionChanged
+        ))
+    ));
+    assert_eq!(terminal(&journal).unwrap(), Terminal::Cancelled);
+    assert!(world.decision.is_none());
 }

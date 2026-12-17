@@ -32,6 +32,28 @@ use iggy_common::{Durability, StreamCreateOptions, TopicType};
 use std::collections::BTreeMap;
 
 #[test]
+fn given_owed_deletions_when_importing_should_preserve_each_watermark_and_check_retries() {
+    let mut state = importing_state();
+    install(&mut state, &stream_step(0, "source")).unwrap();
+    let mut step = topic_step(0, 0, "orders", 2);
+    let WireImportStep::Topic(topic) = &mut step else {
+        unreachable!()
+    };
+    topic.deleted_up_to_offsets = vec![0, 42];
+    install(&mut state, &step).unwrap();
+    let partitions = &state.items[0].topics[0].partitions;
+    assert_eq!(partitions[0].migration_start_offset(), 0);
+    assert_eq!(partitions[1].deleted_up_to_offset, 42);
+    assert_eq!(partitions[1].migration_start_offset(), 43);
+    assert!(matches!(install(&mut state, &step), Ok(Installed::Already)));
+    let changed = topic_step(0, 0, "orders", 2);
+    assert!(matches!(
+        install(&mut state, &changed),
+        Err(ImportRefusal::Occupied)
+    ));
+}
+
+#[test]
 fn given_sparse_ids_when_installing_should_keep_every_id_and_hole() {
     let mut state = importing_state();
 
@@ -519,6 +541,7 @@ fn topic_step(stream_id: u32, topic_id: u32, topic_name: &str, partitions: u32) 
             name: name(topic_name),
             options: WireOptions::empty(),
         },
+        deleted_up_to_offsets: vec![0; partitions as usize],
         derived_options: profile_options().to_wire().expect("options encode"),
         partitions: (0..partitions)
             .map(|partition_id| CreatedPartitionAssignment {

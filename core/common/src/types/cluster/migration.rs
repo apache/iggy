@@ -22,6 +22,7 @@ use crate::types::cluster::storage_incarnation::parse_hex_u128;
 use crate::types::cluster::{ClusterNodeId, ClusterUid, StorageIncarnation};
 use crate::utils::hex;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+pub use iggy_binary_protocol::primitives::cluster::MIGRATION_DIGEST_SIZE as MIGRATION_DIGEST_LEN;
 use iggy_binary_protocol::primitives::cluster::WireMigrationPhase;
 use iggy_binary_protocol::requests::cluster::{
     AttestMigrationRequest, ManageClusterRequest, WireClusterAction, WireMigrationDecision,
@@ -34,9 +35,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use strum::{Display as StrumDisplay, EnumString};
-
-/// Bytes of a migration digest.
-pub const MIGRATION_DIGEST_LEN: usize = 32;
 
 /// Digest of a migration manifest, root, evidence or challenge. Serialized
 /// as 64 hex characters.
@@ -280,22 +278,23 @@ pub struct MigrationOpening {
     pub operation_id: u64,
     /// Digest recomputed by the importer from native readback.
     pub target_root: MigrationDigest,
-    /// Digest of all final partition ends from the sealed source.
+    /// Digest of all retained partition ranges from the sealed source.
     pub fence_root: MigrationDigest,
     /// Digest of the committed grant verified by the supervisor.
     pub evidence: MigrationDigest,
 }
 
 impl MigrationOpening {
-    /// Bind each packed partition namespace to its exclusive end, in canonical order.
+    /// Bind each packed namespace to the first retained offset and exclusive end, in canonical order.
     #[must_use]
-    pub fn fence_root(ends: impl IntoIterator<Item = (u64, u64)>) -> MigrationDigest {
-        let mut ends: Vec<_> = ends.into_iter().collect();
-        ends.sort_unstable();
-        let mut digest = blake3::Hasher::new_derive_key("apache.iggy import fence ends v1");
-        for (namespace, end) in ends {
+    pub fn fence_root(ranges: impl IntoIterator<Item = (u64, u64, u64)>) -> MigrationDigest {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_unstable();
+        let mut digest = blake3::Hasher::new_derive_key("apache.iggy import fence ranges v1");
+        for (namespace, start, end) in ranges {
             let _: &mut blake3::Hasher = digest
                 .update(&namespace.to_le_bytes())
+                .update(&start.to_le_bytes())
                 .update(&end.to_le_bytes());
         }
         (*digest.finalize().as_bytes()).into()
@@ -317,7 +316,7 @@ impl MigrationOpening {
     /// Authorize opening after archiving the grant certificate.
     ///
     /// # Errors
-    /// Returns `InvalidConfiguration` for an unusable seed.
+    /// Returns `InvalidConfiguration` for an unusable seed, a zero cluster UID or identical source and target UIDs.
     pub fn sign(&self, seed: &[u8; 32]) -> Result<MigrationSignature, IggyError> {
         if !self.distinct_clusters() {
             return Err(IggyError::InvalidConfiguration);
@@ -434,7 +433,7 @@ pub struct MigrationAttestation {
     /// Slot of the answering node.
     pub node_id: ClusterNodeId,
     /// Disk of the answering node.
-    pub disk: StorageIncarnation,
+    pub storage_incarnation: StorageIncarnation,
     /// Boot identity of the answering process.
     #[serde(with = "u128_text")]
     pub boot: u128,
@@ -556,6 +555,9 @@ pub enum ClusterMigrationBlockerReason {
     Unseal,
     /// Producer history on this copy cannot cross the migration.
     ProducerState,
+    /// A reason added by a newer HTTP server. Binary decoding refuses unrecognized codes.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<&BeginMigration> for ManageClusterRequest {
@@ -670,13 +672,13 @@ impl MigrationAttestation {
     /// Check that the selected node answered this challenge for this operation.
     ///
     /// # Errors
-    /// Returns an error when the node, operation or challenge differs.
+    /// Returns an error for an unbound disk, a zero decision op or a mismatched node, operation or challenge.
     pub fn checked(
         self,
         node: ClusterNodeId,
         request: &AttestMigration,
     ) -> Result<Self, IggyError> {
-        if self.decision_op == 0 || !self.disk.is_bound() {
+        if self.decision_op == 0 || !self.storage_incarnation.is_bound() {
             return Err(IggyError::ClusterAttestationMismatch);
         }
         if self.node_id != node {
@@ -707,7 +709,7 @@ impl TryFrom<MigrationAttestationResponse> for MigrationAttestation {
         Ok(Self {
             operation_id: response.operation_id,
             node_id: ClusterNodeId::try_from(response.slot)?,
-            disk: StorageIncarnation::from(response.disk),
+            storage_incarnation: StorageIncarnation::from(response.disk),
             boot: response.boot,
             decision_op: response.decision_op,
             decision_checksum: response.decision_checksum,
@@ -724,7 +726,7 @@ impl From<MigrationAttestation> for MigrationAttestationResponse {
         Self {
             operation_id: attestation.operation_id,
             slot: attestation.node_id.into(),
-            disk: attestation.disk.into(),
+            disk: attestation.storage_incarnation.into(),
             boot: attestation.boot,
             decision_op: attestation.decision_op,
             decision_checksum: attestation.decision_checksum,
@@ -852,7 +854,7 @@ mod tests {
             manifest: [5; 32].into(),
             operation_id: 3,
             target_root: [4; 32].into(),
-            fence_root: MigrationOpening::fence_root([(0, 5)]),
+            fence_root: MigrationOpening::fence_root([(0, 1, 5)]),
             evidence: [2; 32].into(),
         };
         let request = OpenImport {
@@ -867,7 +869,7 @@ mod tests {
         assert_eq!(decoded, request);
         assert_eq!(
             hex::encode(statement.statement()),
-            "6170616368652e69676779206d6967726174696f6e206f70656e696e672076310900000000000000000000000000000001000000000000000700000000000000000000000000000008000000000000000000000000000000050505050505050505050505050505050505050505050505050505050505050503000000000000000404040404040404040404040404040404040404040404040404040404040404e5b7dd1ad11f7c2bc1be735b168e660e143fa5f894fa92032b1f6f7b019b84340202020202020202020202020202020202020202020202020202020202020202"
+            "6170616368652e69676779206d6967726174696f6e206f70656e696e6720763109000000000000000000000000000000010000000000000007000000000000000000000000000000080000000000000000000000000000000505050505050505050505050505050505050505050505050505050505050505030000000000000004040404040404040404040404040404040404040404040404040404040404049d1f6a0b3e18f05a2fa84366b7959698b02c3b16afeda41c2121f579ab5d41610202020202020202020202020202020202020202020202020202020202020202"
         );
         assert!(statement.verify(key, decoded.signature));
         assert!(!statement.verify(
@@ -901,7 +903,11 @@ mod tests {
                 ..statement
             },
             MigrationOpening {
-                fence_root: MigrationOpening::fence_root([(0, 4)]),
+                fence_root: MigrationOpening::fence_root([(0, 2, 5)]),
+                ..statement
+            },
+            MigrationOpening {
+                fence_root: MigrationOpening::fence_root([(0, 1, 4)]),
                 ..statement
             },
             MigrationOpening {

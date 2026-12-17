@@ -183,9 +183,10 @@ where
                             .and_then(MigrationOperation::import)
                             .and_then(|import| import.groups.get(&key))
                             .is_some_and(|group| {
-                                group
-                                    .seal
-                                    .is_none_or(|seal| seal.end_offset == target.next_offset)
+                                group.seal.is_none_or(|seal| {
+                                    (seal.start_offset, seal.end_offset)
+                                        == (target.start_offset, target.next_offset)
+                                })
                             })
                     })
             });

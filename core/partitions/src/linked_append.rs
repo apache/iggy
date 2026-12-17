@@ -195,11 +195,28 @@ pub fn linked_request_in(
     if batch.len() != header.total_size() {
         return Err(LinkedBatchError::Malformed);
     }
+    linked::mark_linked(&mut buffer.as_mut_slice()[header_size..], LinkedStart::Next)
+        .map_err(|_| LinkedBatchError::Malformed)?;
+    linked_envelope(
+        namespace,
+        incarnation,
+        metadata_op,
+        header.base_offset,
+        buffer,
+    )
+}
+
+pub fn linked_envelope(
+    namespace: IggyNamespace,
+    incarnation: u64,
+    metadata_op: u64,
+    base_offset: u64,
+    mut buffer: Owned<MESSAGE_ALIGN>,
+) -> Result<Message<RoutedRequestHeader>, LinkedBatchError> {
     let size = u32::try_from(buffer.as_slice().len()).map_err(|_| LinkedBatchError::TooLarge)?;
-    let (room, body) = buffer.as_mut_slice().split_at_mut(header_size);
-    // `whole_batch` checked the other cluster's checksums, so the one the
-    // mark takes covers the bytes it stored.
-    linked::mark_linked(body, LinkedStart::Next).map_err(|_| LinkedBatchError::Malformed)?;
+    let (room, _) = buffer
+        .as_mut_slice()
+        .split_at_mut(size_of::<RoutedRequestHeader>());
     room.fill(0);
     let request = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(room)
         .map_err(|_| LinkedBatchError::Malformed)?;
@@ -211,7 +228,7 @@ pub fn linked_request_in(
         session: 1,
         // A request number is above zero, and this one is the same for
         // every hand-over of the batch.
-        request: header.base_offset.saturating_add(1),
+        request: base_offset.saturating_add(1),
         group: namespace.inner(),
         partition_incarnation: incarnation,
         minimum_metadata_op: metadata_op,
@@ -379,7 +396,7 @@ where
 
     /// Where `batch` starts in this replica's log, or why it cannot be
     /// appended now.
-    fn linked_batch_start(
+    pub(crate) fn linked_batch_start(
         &self,
         batch: &BatchHeader,
         gap: LinkedGap,
