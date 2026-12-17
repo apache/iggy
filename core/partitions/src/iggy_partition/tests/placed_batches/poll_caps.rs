@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::placed_read::pack_of;
 use server_common::disk_io::{ByteBudget, DiskIo};
 use server_common::iobuf::Frozen;
 use server_common::poll::IMMEDIATE_REPLY_BYTES;
@@ -118,9 +119,15 @@ async fn maximum_capacity_snapshot_can_pack_a_whole_batch_when_alone() {
     );
 }
 
-/// Bytes of the buffer a poll holds one batch of [`whole_and_placed`] in.
-fn held_batch_bytes(whole: &[Vec<u8>]) -> usize {
-    Frozen::<MESSAGE_ALIGN>::allocation_size(size_of::<PrepareHeader>() + whole[0].len()).unwrap()
+/// Batches wider than a page, so that each one adds to the buffer of a poll.
+fn wide_batches() -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
+    let record = build_segment_record_with_payload(
+        IggyNamespace::new(1, 1, 0),
+        0,
+        bytes::Bytes::from(vec![7; 5000]),
+    );
+    let count = usize::try_from(RECEIVER_OPS).unwrap();
+    placed_in(FRESH_OBJECT, vec![record; count])
 }
 
 /// Poll from `offset` on with `max_bytes` of read buffers, and return the
@@ -149,22 +156,22 @@ async fn polled_within(
 }
 
 /// A placing partition that committed [`RECEIVER_OPS`] batches whose
-/// messages its store holds, with the size of the buffer of one batch and
-/// the bytes a partition of whole batches returns for a poll of all of them.
+/// messages its store holds, with the encoded length of one batch and the
+/// bytes a partition of whole batches returns for a poll of all of them.
 async fn placing_partition_to_poll() -> (
     tempfile::TempDir,
     IggyPartition<IggyMessageBus>,
     usize,
     Vec<u8>,
 ) {
-    let (whole, placed, object) = whole_and_placed(RECEIVER_OPS);
+    let (whole, placed, object) = wide_batches();
     let (last, expected) = Box::pin(polls_of_whole_batches(&whole))
         .await
         .swap_remove(0);
     assert_eq!(last, Some(RECEIVER_OPS - 1));
     let (directory, mut partition) = Box::pin(placing_partition_with(&placed)).await;
     super::remote_poll::attach(&mut partition, Box::pin(store_with(object)).await);
-    (directory, partition, held_batch_bytes(&whole), expected)
+    (directory, partition, whole[0].len(), expected)
 }
 
 /// A poll holds every batch it reads until it answers, so its read buffers
@@ -173,9 +180,9 @@ async fn placing_partition_to_poll() -> (
 #[compio::test]
 async fn given_a_cap_inside_the_run_when_polling_placed_batches_should_return_the_batches_that_fit_and_continue_from_them()
  {
-    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
-    // Two batches and half of the third.
-    let max_bytes = 2 * held + held / 2;
+    let (_directory, mut partition, encoded, expected) =
+        Box::pin(placing_partition_to_poll()).await;
+    let max_bytes = pack_of(3, encoded) - 1;
 
     let mut polled = Vec::new();
     let mut polls = Vec::new();
@@ -201,12 +208,17 @@ async fn given_a_cap_inside_the_run_when_polling_placed_batches_should_return_th
 /// cap, or the same poll would return nothing each time it is sent.
 #[compio::test]
 async fn given_a_cap_below_one_batch_when_polling_placed_batches_should_return_one_batch_a_poll() {
-    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
+    let (_directory, mut partition, encoded, expected) =
+        Box::pin(placing_partition_to_poll()).await;
 
     let mut polled = Vec::new();
     for offset in 0..RECEIVER_OPS {
-        let (last, bytes, truncated) =
-            Box::pin(polled_within(&mut partition, offset, held - 1)).await;
+        let (last, bytes, truncated) = Box::pin(polled_within(
+            &mut partition,
+            offset,
+            pack_of(1, encoded) - 1,
+        ))
+        .await;
         assert_eq!(last, Some(offset));
         assert_eq!(truncated, offset + 1 < RECEIVER_OPS, "the poll at {offset}");
         polled.extend(bytes);
@@ -218,8 +230,9 @@ async fn given_a_cap_below_one_batch_when_polling_placed_batches_should_return_o
 #[compio::test]
 async fn given_a_cap_that_covers_the_run_when_polling_placed_batches_should_return_them_all_untruncated()
  {
-    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
-    let max_bytes = usize::try_from(RECEIVER_OPS).unwrap() * held;
+    let (_directory, mut partition, encoded, expected) =
+        Box::pin(placing_partition_to_poll()).await;
+    let max_bytes = pack_of(usize::try_from(RECEIVER_OPS).unwrap(), encoded);
 
     let (last, bytes, truncated) = Box::pin(polled_within(&mut partition, 0, max_bytes)).await;
 
@@ -233,7 +246,7 @@ async fn given_a_cap_that_covers_the_run_when_polling_placed_batches_should_retu
 #[compio::test]
 async fn given_a_reply_that_is_full_when_polling_placed_batches_should_stop_and_report_truncation()
 {
-    let (_directory, mut partition, _held, expected) = Box::pin(placing_partition_to_poll()).await;
+    let (_directory, mut partition, _, expected) = Box::pin(placing_partition_to_poll()).await;
     let args = PollingArgs::new(iggy_common::PollingStrategy::offset(0), 10, false);
 
     let result = partition
@@ -356,4 +369,31 @@ async fn given_a_released_committed_placed_batch_when_retransmitted_should_ack_o
         acknowledged().is_empty(),
         "a placed batch that fails its checksum must not be acknowledged"
     );
+}
+
+#[compio::test]
+async fn given_a_limit_on_the_first_batch_when_polling_placed_batches_should_refuse_a_wider_one_and_learn_its_width()
+ {
+    let (_directory, mut partition, encoded, _) = Box::pin(placing_partition_to_poll()).await;
+    let held = pack_of(1, encoded);
+    // A restart forgets what the partition committed before it.
+    partition.read_policy = crate::remote_segments::ReadPolicy::default();
+    for (limit, last, over_limit, widest) in [
+        (held - 1, None, true, 0),
+        (held, Some(RECEIVER_OPS - 1), false, encoded as u64),
+    ] {
+        let args = PollingArgs::new(iggy_common::PollingStrategy::offset(0), 10, false);
+        let result = partition
+            .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+            .with_first_batch_limit(Some(limit))
+            .execute()
+            .await;
+        assert_eq!(result.first_batch_over_limit(), over_limit, "limit {limit}");
+        assert_eq!(result.last_matching_offset, last, "limit {limit}");
+        assert_eq!(
+            partition.read_policy.widest_batch(),
+            widest,
+            "limit {limit}"
+        );
+    }
 }

@@ -22,6 +22,7 @@ use super::{
     prepare_is_placed,
 };
 use crate::PartitionsConfig;
+use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
@@ -1606,23 +1607,32 @@ where
     /// batch headers, or `None` while the partition has committed nothing.
     ///
     /// Both counters are relaxed loads that retention also decrements, so this
-    /// is a hint and nothing reads it as a bound. Its one consumer sizes the
-    /// first read of a disk poll, where being wrong costs an extra read.
+    /// is a hint. It sizes the reads of a disk poll and what they reserve,
+    /// where being wrong costs an extra read or a shorter reply.
     pub(super) fn mean_encoded_message_size(&self) -> Option<u32> {
         let messages = self.stats.messages_count_inconsistent();
         let bytes = self.stats.size_bytes_inconsistent();
         (messages > 0).then(|| u32::try_from(bytes / messages).unwrap_or(u32::MAX))
     }
 
-    /// Widest observed committed batch, for the disk walk's chunk floor.
-    /// Recovered history starts unknown; each walk learns its own batch floor
-    /// when an incomplete batch requires an exact reread.
+    /// The bytes that a poll for `count` messages is expected to read, at
+    /// least what a read allocates for the widest batch the partition knows
+    /// of, as a read takes whole batches. `None` while the partition has
+    /// committed nothing.
     ///
-    /// A high-water, never lowered: retention cannot make an older batch
-    /// narrower, and the read path clamps it to the chunk ceiling anyway, so
-    /// the worst a stale value costs is the fixed-size read polls did before
-    /// they were sized at all.
-    pub(super) const fn widest_committed_batch(&self) -> u64 {
-        self.widest_batch_bytes.get()
+    /// An expectation, not a bound: a batch can be wider. A read that budgets
+    /// for it needs [`crate::PollPlan::with_first_batch_limit`].
+    #[must_use]
+    pub fn expected_poll_bytes(&self, count: u32) -> Option<u32> {
+        let selected =
+            u64::from(self.mean_encoded_message_size()?).saturating_mul(u64::from(count));
+        let bytes = match self.read_policy.widest_batch() {
+            0 => selected,
+            widest => {
+                let widest = usize::try_from(widest).unwrap_or(usize::MAX);
+                selected.max(prepare_allocation(widest) as u64)
+            }
+        };
+        Some(u32::try_from(bytes).unwrap_or(u32::MAX))
     }
 }

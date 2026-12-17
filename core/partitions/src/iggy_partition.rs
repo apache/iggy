@@ -280,9 +280,6 @@ where
     /// totals. [`crate::IggyPartitions::try_insert`] publishes the offset counter
     /// here.
     pub stats: Arc<PartitionStats>,
-    /// Widest batch committed here, the floor for a disk poll's first read.
-    /// See [`Self::widest_committed_batch`].
-    widest_batch_bytes: Cell<u64>,
     /// See [`PollVisibility::committed_bytes`].
     pub(crate) committed_bytes: u64,
     /// The creation time that the server sets when it builds the partition.

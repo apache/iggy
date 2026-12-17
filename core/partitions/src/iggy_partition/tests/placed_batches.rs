@@ -330,7 +330,11 @@ pub(super) fn whole_and_placed_in(
     object_id: u128,
     count: u64,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
-    let whole = segment_records(count);
+    placed_in(object_id, segment_records(count))
+}
+
+/// [`whole_and_placed_in`] for the batches `whole`.
+fn placed_in(object_id: u128, whole: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
     let mut object = iggy_object_store::FreshObject::new();
     let placed = whole
         .iter()

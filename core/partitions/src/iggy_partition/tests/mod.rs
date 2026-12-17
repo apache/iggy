@@ -547,6 +547,7 @@ fn poll_read_result<B: MessageBus>(
         message_count: u32::from(last_matching_offset.is_some()),
         truncated: false,
         read_error: None,
+        first_batch_over_limit: false,
     }
 }
 

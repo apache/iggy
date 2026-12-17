@@ -114,10 +114,12 @@ where
     /// Stop outstanding reads from repopulating the replaced partition's
     /// cache, even when the new files use the same paths and offsets.
     pub(crate) fn invalidate_segment_reads(&mut self) {
-        let settings = self.read_policy.current();
+        let settings = self.read_policy.current(None);
         self.forget_reads();
+        let widest_batch = self.read_policy.widest_batch();
         self.read_policy = crate::remote_segments::ReadPolicy::default();
         self.read_policy.set(&settings);
+        self.read_policy.note_batch(widest_batch);
         self.log.invalidate_sealed_read_state();
     }
 
@@ -436,12 +438,13 @@ where
             next_segment,
             cut,
             deadline: None,
+            request_deadline: None,
             start_position,
             start_index_offset,
             namespace_raw: self.namespace().inner(),
             validate_checksum,
             bytes_per_message: self.mean_encoded_message_size(),
-            widest_batch_bytes: self.widest_committed_batch(),
+            first_batch_limit: None,
             read_settings,
         };
         // Snapshot the resident journal tail now (on the pump, under the
@@ -613,6 +616,8 @@ where
             resident_limited,
             remote: self.remote_segments.clone(),
             deadline: None,
+            request_deadline: None,
+            first_batch_limit: None,
             prefix: crate::object_prefix(self.namespace(), self.created_revision()),
             long_term,
             long_term_floor: self.long_term_floor(),

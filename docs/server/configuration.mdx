@@ -390,8 +390,8 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 | `deferred_poll_max_wait` | `"30 s"` | Server cap on a requested wait, at most 600 seconds. |
 | `deferred_poll_max_pending` | `1024` | Maximum parked requests per shard. |
 | `deferred_poll_max_pending_per_session` | `64` | Maximum parked requests per session, or HTTP user without a binary session. |
-| `deferred_poll_max_read_bytes` | `"16 MiB"` | Read budget cap. A first message larger than the reply budget can return alone. |
-| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. |
+| `deferred_poll_max_read_bytes` | `"16 MiB"` | Cap on the reservation of one read. A first message larger than the reply budget can return alone. |
+| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. A read reserves three equal parts of at least 1 MiB each, and at most `deferred_poll_max_read_bytes` together. A part is the `max_bytes` of the poll. When `min_count` is at most 1 and the poll does not start at a timestamp, a part is its message count at the mean message size of the partition, if that is less, and the poll reads again with its `max_bytes` when the first batch needs more. Reads past it wait, and `deferred_poll_read_waits_total` counts them. Raise it when consumers of tiered or shadow topics fall behind while that counter grows. |
 | `partition_io_capacity` | `16` | Active partition file jobs and results awaiting acceptance per shard, from 1 through 256. |
 | `partition_io_bytes_max` | Derived | Admission ceiling for retained file-job allocations. Omission selects the largest legal job charge, slightly above 4 GiB per shard. |
 | `shutdown_drain_timeout` | `"10 s"` | Per-shard bus drain budget on shutdown. Slow-fsync hosts may need more. |
@@ -542,7 +542,7 @@ The keys below control each shard's reads from its own object store, its geo pee
 | `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. Direct mode requires a multiple of 4096 bytes even with the cache disabled. |
 | `read_ahead` | `"2 MiB"` | Bytes that a shard fetches past the last poll when polls read a segment in order. `"0"` turns readahead off. Otherwise at least 2 blocks, and at most an eighth of `read_cache_size`. |
 
-Local and remote readahead share `jobs.speculative_fetches` slots per shard (default `4`). Object-store readahead waits for queued demand fetches and limits each request to `jobs.speculative_fetch_bytes` (default `"32 MiB"`).
+Readahead takes `jobs.speculative_fetches` slots per shard (default `4`). Each store counts its own: the node's own store, with the copies of peers it keeps and local segments, and each geo peer's store. Object-store readahead waits for queued demand fetches and limits each request to `jobs.speculative_fetch_bytes` (default `"32 MiB"`). A poll that reaches bytes that a started readahead fetch is reading waits for it instead of fetching them again, until 1 s after it started, and for at most half of the time that the poll has left.
 
 Local readahead uses a separate queue. The same byte limit applies to all local readahead in flight on a shard. If one block exceeds the limit, it runs alone. Direct mode requires positive values for both limits and for `jobs.demand_fetch_bytes`, even without a backend. Only object-store requests use `jobs.demand_fetches`.
 

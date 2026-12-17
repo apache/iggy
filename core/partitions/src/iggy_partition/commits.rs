@@ -1232,8 +1232,7 @@ where
                 timestamp: batch_stats.timestamp,
             });
         }
-        self.widest_batch_bytes
-            .set(self.widest_batch_bytes.get().max(batch_stats.size_bytes));
+        self.read_policy.note_batch(batch_stats.size_bytes);
         let end_offset = batch_stats.end_offset();
         if let Some((placement, placed_checksum)) = batch_stats.placed {
             self.take_proof_row(&batch_stats, placement, placed_checksum);

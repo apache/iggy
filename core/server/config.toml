@@ -969,11 +969,17 @@ deferred_poll_max_pending = 1024
 deferred_poll_max_pending_per_session = 64
 # A deferred disk read reserves three times the max_bytes of its poll, and at
 # least three times 1 MiB, because one disk read can take a 1 MiB chunk
-# whatever its max_bytes. It reserves no more than the first value. The
-# deferred reads of one shard reserve no more than the second value together
-# (at most 1 GiB). A read that finds no room waits for one, behind the reads
-# that found no room before it. A reply carries no more than the first value,
-# unless its first message alone is wider.
+# whatever its max_bytes. A poll that one message completes and that does not
+# start at a timestamp counts the bytes that its count selects at the
+# partition's mean message size instead of max_bytes, when they are less, and
+# reads again with the bytes of max_bytes when its first batch is wider than
+# that covers. It reserves no more than the first value. The deferred reads of
+# one shard reserve no more than the second value together (at most 1 GiB). A
+# read that finds no room waits for one, behind the reads that found no room
+# before it, and deferred_poll_read_waits_total counts it.
+# Reads of an object store hold their reservation for its answer, so raise the
+# second value when that counter grows while consumers fall behind. A reply
+# carries no more than the first value, unless its first message alone is wider.
 deferred_poll_max_read_bytes = "16 MiB"
 deferred_poll_max_inflight_bytes = "64 MiB"
 
@@ -1802,8 +1808,13 @@ handshake_grace = "10 s"
 #read_cache_block_size = "256 KiB"
 # When polls read a segment in order, the shard fetches up to this many bytes
 # past the last poll before a poll asks for them, in whole blocks. These
-# fetches share 'jobs.speculative_fetches' slots. Store readahead waits for
-# queued demand fetches and limits each request to 'jobs.speculative_fetch_bytes'.
+# fetches take slots of 'jobs.speculative_fetches', which each store counts for
+# itself: the node's own, with the copies of peers it keeps and local segments,
+# and each geo peer's. Store readahead waits for queued demand fetches and
+# limits each request to 'jobs.speculative_fetch_bytes'. A poll that reaches
+# bytes a started one fetches waits for it instead of fetching them again,
+# until 1 s after it started, and for at most half of the time that the poll
+# has left.
 # Local readahead has its own queue with that byte limit across all reads
 # in flight. If a single block exceeds the limit, that block runs alone.
 # "0" turns readahead off. Otherwise at least 2 blocks, and at most an eighth of

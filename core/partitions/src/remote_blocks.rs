@@ -43,11 +43,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use futures::FutureExt;
 use futures::channel::oneshot;
-use futures::future::{Either, Shared};
+use futures::future::{Either, Shared, try_join_all};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
     AHEAD_SHARE, Admission, ByteCache, Lookup, ObjectPrefix, ObjectRange, SegmentKey, SegmentObject,
 };
@@ -68,6 +70,13 @@ pub use local::{LocalFile, LocalSegment, LocalSegmentId};
 /// sequential read after it doubles them, up to
 /// [`ReadCacheSettings::read_ahead`].
 pub const READ_AHEAD_START_BLOCKS: u64 = 2;
+
+/// How long after a GET of readahead started a read may still wait for it.
+///
+/// Past it, the read fetches the blocks itself. A read with a deadline stops
+/// at half the time left to it, if that is sooner, so that it has the time
+/// for that GET.
+pub const READ_AHEAD_WAIT_MAX: Duration = Duration::from_secs(1);
 
 /// Where the node's own store is among the stores a shard's cache keeps.
 pub const OWN_STORE: StoreSlot = StoreSlot(0);
@@ -104,10 +113,12 @@ pub struct ReadCacheSettings {
     /// Bytes that readahead fetches in front of a sequential reader at most,
     /// in whole blocks. 0 turns readahead off.
     pub read_ahead: u64,
-    /// Readahead fetches that the shard has in flight at most, the slots of
-    /// its speculative fetches. The tier service starts the fetches of a
-    /// class in the order they came, and one queued behind many others can
-    /// start after its reader went past its blocks.
+    /// Readahead fetches that the shard has in flight at most on each tier
+    /// service, the slots of its speculative fetches. The node's own store
+    /// and the copies of peers in it share one service, and local segments
+    /// take slots of it too. A service starts the fetches of a class in the
+    /// order they came, and one queued behind many others can start after its
+    /// reader went past its blocks.
     pub read_ahead_fetches: usize,
     /// Bytes of one readahead fetch at most, the byte cap of its speculative
     /// fetches, past which the tier service would start a fetch alone.
@@ -134,6 +145,9 @@ pub struct PartitionReadSettings {
     /// Whether the partition left the shard, `None` for reads that no
     /// partition makes. The polls and rewrites that outlive it carry it.
     pub(crate) left: Option<PartitionLeft>,
+    /// When the poll that reads stops waiting, `None` for reads without a
+    /// deadline.
+    pub(crate) deadline: Option<Instant>,
 }
 
 impl PartitionReadSettings {
@@ -142,6 +156,7 @@ impl PartitionReadSettings {
         limit: None,
         read_ahead: None,
         left: None,
+        deadline: None,
     };
 
     /// What a topic sets: `limit` and `read_ahead`, `None` to leave either
@@ -152,6 +167,7 @@ impl PartitionReadSettings {
             limit,
             read_ahead,
             left: None,
+            deadline: None,
         }
     }
 
@@ -272,9 +288,13 @@ pub struct ReadCache {
     keeps_fetched: bool,
     /// Pending demand reads, under each block or object they fetch.
     fetching: RefCell<BTreeMap<CacheKey, BlockFetch>>,
-    /// Polls can join a local read once it has its file and byte permit.
+    /// Polls can join a local read once it has its file and byte permit, and
+    /// a GET once it started: a queued one asks the store nothing when reads
+    /// fetched its blocks meanwhile.
     fetching_ahead: RefCell<BTreeMap<CacheKey, AheadFetch>>,
-    ahead_fetches: Cell<usize>,
+    /// Readahead fetches in flight on each tier service, under
+    /// [`BlockSource::ahead_service`].
+    ahead_fetches: RefCell<BTreeMap<StoreSlot, usize>>,
     /// See [`ReadCacheSettings::read_ahead_fetches`].
     ahead_fetches_max: usize,
     block_bytes: u64,
@@ -329,7 +349,7 @@ impl ReadCache {
             keeps_fetched,
             fetching: RefCell::default(),
             fetching_ahead: RefCell::default(),
-            ahead_fetches: Cell::new(0),
+            ahead_fetches: RefCell::default(),
             ahead_fetches_max: settings.read_ahead_fetches,
             block_bytes,
             ahead_blocks_max: settings.read_ahead / block_bytes,
@@ -346,6 +366,16 @@ impl ReadCache {
     #[must_use]
     pub const fn keeps_fetched(&self) -> bool {
         self.keeps_fetched
+    }
+
+    /// Readahead fetches in flight on the tier service of the store in
+    /// `service`.
+    fn ahead_fetches(&self, service: StoreSlot) -> usize {
+        self.ahead_fetches
+            .borrow()
+            .get(&service)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// What the cache did since the last take, and the bytes it holds.
@@ -421,6 +451,7 @@ impl ReadCache {
             owner,
             ahead_blocks,
             left: settings.left.clone(),
+            deadline: settings.deadline,
         })
     }
 
@@ -678,6 +709,33 @@ impl ReadCache {
         window.unwrap_or(0)
     }
 
+    /// Take the ones of the blocks `missing` of `object` that the cache holds
+    /// by now to their places in `found`. The read counted them as missed.
+    fn read_fetched(
+        &self,
+        object: ObjectId,
+        missing: &mut Vec<(usize, u64)>,
+        found: &mut [Option<Bytes>],
+    ) {
+        let mut counted = self.counted.get();
+        let mut cache = self.cache.borrow_mut();
+        missing.retain(|(slot, index)| {
+            let key = object.block(*index, self.block_bytes);
+            found[*slot] = match cache.read(&key) {
+                Lookup::Hit(bytes) => Some(bytes),
+                Lookup::AheadHit(bytes) => {
+                    if !self.first_carried_read(&key) {
+                        counted.read_ahead_hits += 1;
+                    }
+                    Some(bytes)
+                }
+                Lookup::Miss => None,
+            };
+            found[*slot].is_none()
+        });
+        self.counted.set(counted);
+    }
+
     /// The blocks that readahead keeps in front of a sequential reader whose
     /// last readahead kept `last_window` there, at most `most`.
     fn next_window(last_window: u64, most: u64) -> u64 {
@@ -695,6 +753,16 @@ impl ReadCache {
         let cache = self.cache.borrow();
         let fetching = self.fetching.borrow();
         keys.any(|key| !cache.holds(&key) && !fetching.contains_key(&key))
+    }
+
+    /// The GET of readahead for `keys` started, so reads may wait for it.
+    fn start_ahead(&self, keys: impl Iterator<Item = CacheKey>, started: StartedGet) {
+        let mut fetching_ahead = self.fetching_ahead.borrow_mut();
+        for key in keys {
+            if let Some(slot) = fetching_ahead.get_mut(&key) {
+                *slot = AheadFetch::Submitted(Some(started));
+            }
+        }
     }
 
     /// Whether `key` is a first read of what a rewrite handed over, which
@@ -716,8 +784,8 @@ impl ReadCache {
             let owner = reading.owner;
             let mut cache = self.cache.borrow_mut();
             let mut carried = self.carried.borrow_mut();
-            let mut local_ahead = (kind == FetchKind::Ahead && object.is_local())
-                .then(|| self.fetching_ahead.borrow_mut());
+            let mut fetching_ahead =
+                (kind == FetchKind::Ahead).then(|| self.fetching_ahead.borrow_mut());
             for (key, bytes) in fetched.keys(object, self.block_bytes).zip(blocks) {
                 if let CacheKey::Local { index, .. } = key
                     && object.active_tail(index, self.block_bytes)
@@ -735,12 +803,12 @@ impl ReadCache {
                     };
                     // A queued run can split around newer demand reads. Keep
                     // its keys registered until the last subrange completes.
-                    let admission = match local_ahead
+                    let admission = match fetching_ahead
                         .as_mut()
                         .and_then(|ahead| ahead.get_mut(&key))
                         .map(|slot| std::mem::replace(slot, AheadFetch::Queued))
                     {
-                        Some(AheadFetch::Joined(done, _)) => {
+                        Some(AheadFetch::Joined { done, .. }) => {
                             let _: Option<()> = done.send(Ok(bytes.clone())).ok();
                             Admission::Read
                         }
@@ -773,9 +841,13 @@ pub struct RemoteBlocks {
     store: StoreSlot,
     gate: Rc<dyn ReadGate>,
     demand: Rc<dyn RemoteObjects>,
-    /// Reads for readahead, which no read may wait for: their class starts
-    /// only while no demand fetch waits.
+    /// Reads for readahead. Their class starts only while no demand fetch
+    /// waits, so a read waits for one only once it started.
     ahead: Rc<dyn RemoteObjects>,
+    /// The store whose tier service runs the GETs, which bounds how many of
+    /// readahead are in flight. [`Self::store`], unless several stores are
+    /// read through one service.
+    ahead_service: StoreSlot,
     /// The identity that the gate admitted last, `None` before it admitted
     /// one or once it refused.
     admitted: Cell<Option<u128>>,
@@ -801,6 +873,7 @@ impl RemoteBlocks {
             gate,
             demand,
             ahead,
+            ahead_service: store,
             admitted: Cell::new(None),
             runtime,
         }
@@ -827,6 +900,14 @@ impl RemoteBlocks {
     #[must_use]
     pub(crate) fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    /// Count readahead with that of the node's own store, whose tier service
+    /// runs the GETs.
+    #[must_use]
+    pub(crate) const fn on_own_service(mut self) -> Self {
+        self.ahead_service = OWN_STORE;
         self
     }
 
@@ -1262,6 +1343,17 @@ enum BlockSource<'a> {
     NextLocal(&'a str, u64),
 }
 
+impl BlockSource<'_> {
+    /// The store whose slots readahead of this source takes. Local readahead
+    /// takes those of the node's own store.
+    const fn ahead_service(self) -> StoreSlot {
+        match self {
+            Self::Remote(blocks, _) => blocks.ahead_service,
+            Self::Local(_) | Self::NextLocal(..) => OWN_STORE,
+        }
+    }
+}
+
 #[derive(Default)]
 struct HeldBlocks {
     first: u64,
@@ -1359,9 +1451,27 @@ impl ReadCache {
         let window = self.look_up(object, indices, range, poll_offset, &reading, |_, block| {
             found.push(block);
         });
-        let waits = self.fetch_missing(&reading, object, source, first, &found);
+        let missing = (first..)
+            .zip(&found)
+            .enumerate()
+            .filter(|(_, (_, bytes))| bytes.is_none())
+            .map(|(slot, (index, _))| (slot, index));
+        let mut waits = self.fetch_missing(&reading, object, source, missing, true);
         self.read_ahead(&reading, (object, source), last, window, next, poll_offset);
-        for (slot, fetch) in waits {
+        if let BlockSource::Remote(remote, _) = source {
+            let joined = std::mem::take(&mut waits.ahead);
+            let again = self
+                .wait_for_ahead(
+                    &reading,
+                    (object, source),
+                    &*remote.runtime,
+                    joined,
+                    &mut found,
+                )
+                .await?;
+            waits.demand.extend(again);
+        }
+        for (slot, fetch) in waits.demand {
             found[slot] = Some(fetch.await.map_err(|_| DiskFault::Retryable)??);
         }
         let blocks = found
@@ -1375,31 +1485,91 @@ impl ReadCache {
         }))
     }
 
-    /// Join concurrent misses, fetching the remaining adjacent blocks together.
+    /// Put what the GETs of readahead in `joined` bring into `found`, and
+    /// return the fetches of the blocks that one of them did not bring in
+    /// time.
+    ///
+    /// Every GET runs in a task of its own, so the order of the waits holds
+    /// none back. What one of them fails to bring is asked for while the
+    /// others still run.
+    async fn wait_for_ahead(
+        self: &Rc<Self>,
+        reading: &Reading,
+        (object, source): (ObjectId, BlockSource<'_>),
+        runtime: &dyn ReadRuntime,
+        joined: Vec<JoinedAhead>,
+        found: &mut [Option<Bytes>],
+    ) -> Result<Vec<(usize, BlockFetch)>, DiskFault> {
+        let mut again = Vec::new();
+        let mut ahead: FuturesUnordered<_> = joined
+            .into_iter()
+            .map(|joined| async move {
+                let left = joined.until.saturating_duration_since(runtime.now());
+                let fetched = try_join_all(joined.fetches);
+                // Readahead fails no read, which then fetches the blocks itself.
+                let fetched = runtime.timeout(left, fetched).await.and_then(Result::ok);
+                (joined.blocks, fetched)
+            })
+            .collect();
+        while let Some((mut blocks, fetched)) = ahead.next().await {
+            if let Some(fetched) = fetched.and_then(|fetched| {
+                fetched
+                    .into_iter()
+                    .collect::<Result<Vec<_>, DiskFault>>()
+                    .ok()
+            }) {
+                for ((slot, _), bytes) in blocks.into_iter().zip(fetched) {
+                    found[slot] = Some(bytes);
+                }
+                continue;
+            }
+            if reading.left_shard() {
+                return Err(DiskFault::Retryable);
+            }
+            // Another read may have fetched them during the waits.
+            self.read_fetched(object, &mut blocks, found);
+            let waits = self.fetch_missing(reading, object, source, blocks, false);
+            again.extend(waits.demand);
+        }
+        Ok(again)
+    }
+
+    /// Join the reads that fetch the `missing` blocks already, each with its
+    /// place in the read, and fetch the remaining adjacent ones together. With
+    /// `join_ahead` that includes readahead's, from when they start, see
+    /// [`READ_AHEAD_WAIT_MAX`].
     fn fetch_missing(
         self: &Rc<Self>,
         reading: &Reading,
         object: ObjectId,
         source: BlockSource<'_>,
-        first: u64,
-        found: &[Option<Bytes>],
-    ) -> Vec<(usize, BlockFetch)> {
-        let mut waits = Vec::new();
+        missing: impl IntoIterator<Item = (usize, u64)>,
+        join_ahead: bool,
+    ) -> Waits {
+        let mut waits = Waits::default();
         let mut unfetched: Vec<(usize, u64)> = Vec::new();
         {
+            let now = match source {
+                BlockSource::Remote(remote, _) => Some(remote.runtime.now()),
+                BlockSource::Local(_) | BlockSource::NextLocal(..) => None,
+            };
             let fetching = self.fetching.borrow();
-            let mut ahead = object.is_local().then(|| self.fetching_ahead.borrow_mut());
-            for (slot, (index, bytes)) in (first..).zip(found).enumerate() {
-                if bytes.is_some() {
+            let mut ahead = self.fetching_ahead.borrow_mut();
+            for (slot, index) in missing {
+                let key = object.block(index, self.block_bytes);
+                if let Some(fetch) = fetching.get(&key) {
+                    waits.demand.push((slot, fetch.clone()));
                     continue;
                 }
-                let key = object.block(index, self.block_bytes);
-                let fetch = fetching
-                    .get(&key)
-                    .cloned()
-                    .or_else(|| ahead.as_mut()?.get_mut(&key)?.join());
-                match fetch {
-                    Some(fetch) => waits.push((slot, fetch)),
+                let joined = ahead
+                    .get_mut(&key)
+                    .filter(|_| join_ahead)
+                    .and_then(|ahead| ahead.join(now, reading.deadline));
+                match joined {
+                    Some((fetch, None)) => waits.demand.push((slot, fetch)),
+                    Some((fetch, Some((run, until)))) => {
+                        waits.join_run(run, until, (slot, index), fetch);
+                    }
                     None => unfetched.push((slot, index)),
                 }
             }
@@ -1410,7 +1580,7 @@ impl ReadCache {
             };
             let fetched = Fetched::Blocks(*start..end + 1);
             let receivers = self.start_fetch(FetchKind::Demand, reading, object, source, fetched);
-            waits.extend(
+            waits.demand.extend(
                 run.iter()
                     .zip(receivers)
                     .map(|((slot, _), fetch)| (*slot, fetch)),
@@ -1502,7 +1672,9 @@ impl ReadCache {
         } else {
             self.ahead_run_blocks_max
         };
-        if blocks.is_empty() || self.ahead_fetches.get() >= self.ahead_fetches_max || limit == 0 {
+        let service = source.ahead_service();
+        if blocks.is_empty() || limit == 0 || self.ahead_fetches(service) >= self.ahead_fetches_max
+        {
             return;
         }
         let missing: Vec<u64> = {
@@ -1528,7 +1700,7 @@ impl ReadCache {
             let (Some(start), Some(end)) = (run.first(), run.last()) else {
                 continue;
             };
-            if self.ahead_fetches.get() >= self.ahead_fetches_max {
+            if self.ahead_fetches(service) >= self.ahead_fetches_max {
                 return;
             }
             let _: Vec<BlockFetch> = self.start_fetch(
@@ -1569,7 +1741,11 @@ impl ReadCache {
                 self.fetching_ahead
                     .borrow_mut()
                     .extend(keys.map(|key| (key, AheadFetch::Queued)));
-                self.ahead_fetches.set(self.ahead_fetches.get() + 1);
+                *self
+                    .ahead_fetches
+                    .borrow_mut()
+                    .entry(source.ahead_service())
+                    .or_default() += 1;
             }
         }
         let flight = Flight {
@@ -1578,6 +1754,7 @@ impl ReadCache {
             reading: reading.clone(),
             object,
             fetched,
+            ahead_service: source.ahead_service(),
         };
         let (runtime, source): (&dyn ReadRuntime, _) = match source {
             BlockSource::Remote(blocks, key_of) => {
@@ -1585,7 +1762,8 @@ impl ReadCache {
                     FetchKind::Demand => Rc::clone(&blocks.demand),
                     FetchKind::Ahead => Rc::clone(&blocks.ahead),
                 };
-                (&*blocks.runtime, Either::Left((objects, key_of())))
+                let timer = Rc::clone(&blocks.runtime);
+                (&*blocks.runtime, Either::Left((objects, key_of(), timer)))
             }
             BlockSource::Local(file) => (
                 &CompioRuntime,
@@ -1603,8 +1781,8 @@ impl ReadCache {
             async move {
                 let mut senders = senders.into_iter();
                 let result = match source {
-                    Either::Left((objects, key)) => flight
-                        .fetch(objects, key)
+                    Either::Left((objects, key, timer)) => flight
+                        .fetch(objects, key, timer)
                         .await
                         .map(|blocks| deliver(&mut senders, blocks)),
                     Either::Right(source) => flight.fetch_local(source, &mut senders).await,
@@ -1724,6 +1902,8 @@ pub struct Reading {
     ahead_blocks: u64,
     /// See [`PartitionReadSettings::left`].
     left: Option<PartitionLeft>,
+    /// See [`PartitionReadSettings::deadline`].
+    deadline: Option<Instant>,
 }
 
 impl Reading {
@@ -1883,7 +2063,11 @@ enum Fetched {
 impl Fetched {
     /// The key of every block or object this fetches of `object`, in the
     /// order of the bytes a GET of it returns.
-    fn keys(&self, object: ObjectId, block_bytes: u64) -> impl Iterator<Item = CacheKey> + use<> {
+    fn keys(
+        &self,
+        object: ObjectId,
+        block_bytes: u64,
+    ) -> impl Iterator<Item = CacheKey> + Clone + use<> {
         let (run, whole) = match self {
             Self::Blocks(run) => (run.clone(), None),
             Self::Whole { .. } => (0..0, Some(CacheKey::Whole(object))),
@@ -1905,24 +2089,102 @@ fn deliver(senders: &mut impl Iterator<Item = BlockSender>, blocks: Vec<Bytes>) 
 
 enum AheadFetch {
     Queued,
-    Submitted,
-    Joined(BlockSender, BlockFetch),
+    /// `None` for a local read, which a poll waits for without a bound of its
+    /// own.
+    Submitted(Option<StartedGet>),
+    Joined {
+        done: BlockSender,
+        fetch: BlockFetch,
+        started: Option<StartedGet>,
+    },
+}
+
+/// A GET of readahead whose job started.
+#[derive(Debug, Clone, Copy)]
+struct StartedGet {
+    at: Instant,
+    /// The first block it fetches.
+    run: u64,
+}
+
+impl StartedGet {
+    /// When a read that ends at `deadline` stops waiting for it. `None` once
+    /// it ran for [`READ_AHEAD_WAIT_MAX`].
+    fn wait_until(self, now: Instant, deadline: Option<Instant>) -> Option<Instant> {
+        let mut until = self.at + READ_AHEAD_WAIT_MAX;
+        if let Some(deadline) = deadline {
+            until = until.min(now + deadline.saturating_duration_since(now) / 2);
+        }
+        (until > now).then_some(until)
+    }
 }
 
 impl AheadFetch {
-    // Allocate a channel only if the reader catches up with the device.
-    fn join(&mut self) -> Option<BlockFetch> {
-        match self {
-            Self::Queued => None,
-            Self::Submitted => {
-                let (done, awaited) = oneshot::channel();
-                let fetch = awaited.shared();
-                *self = Self::Joined(done, fetch.clone());
-                Some(fetch)
+    /// Join it in a read that ends at `deadline`. `None` while it is queued
+    /// and once a GET ran for too long. The wait for a GET comes with the
+    /// first block that it fetches and with when to stop waiting.
+    fn join(
+        &mut self,
+        now: Option<Instant>,
+        deadline: Option<Instant>,
+    ) -> Option<(BlockFetch, Option<(u64, Instant)>)> {
+        let (Self::Submitted(started) | Self::Joined { started, .. }) = *self else {
+            return None;
+        };
+        let bound = match started.zip(now) {
+            Some((started, now)) => Some((started.run, started.wait_until(now, deadline)?)),
+            None => None,
+        };
+        if let Self::Joined { fetch, .. } = self {
+            return Some((fetch.clone(), bound));
+        }
+        // Allocate a channel only if the reader catches up with the fetch.
+        let (done, awaited) = oneshot::channel();
+        let fetch = awaited.shared();
+        *self = Self::Joined {
+            done,
+            fetch: fetch.clone(),
+            started,
+        };
+        Some((fetch, bound))
+    }
+}
+
+/// What the missing blocks of a read come with.
+#[derive(Default)]
+struct Waits {
+    /// Each block's place in the read and its fetch.
+    demand: Vec<(usize, BlockFetch)>,
+    ahead: Vec<JoinedAhead>,
+}
+
+impl Waits {
+    /// Wait for `block`, its place in the read and its index, until `until`
+    /// with the others that the GET of readahead from block `run` on fetches.
+    fn join_run(&mut self, run: u64, until: Instant, block: (usize, u64), fetch: BlockFetch) {
+        match self.ahead.last_mut() {
+            Some(joined) if joined.run == run => {
+                joined.blocks.push(block);
+                joined.fetches.push(fetch);
             }
-            Self::Joined(_, fetch) => Some(fetch.clone()),
+            _ => self.ahead.push(JoinedAhead {
+                run,
+                blocks: vec![block],
+                fetches: vec![fetch],
+                until,
+            }),
         }
     }
+}
+
+/// A GET of readahead that a read waits for.
+struct JoinedAhead {
+    run: u64,
+    /// The place in the read and the index of each block that it waits for.
+    blocks: Vec<(usize, u64)>,
+    fetches: Vec<BlockFetch>,
+    /// When the read stops waiting.
+    until: Instant,
 }
 
 /// Who a fetch is for.
@@ -1930,7 +2192,7 @@ impl AheadFetch {
 enum FetchKind {
     /// Reads that wait for it.
     Demand,
-    /// Speculative reads. Remote requests are never joined by a poll.
+    /// Speculative reads, which a poll joins only once they started.
     Ahead,
 }
 
@@ -1941,13 +2203,20 @@ struct Flight {
     reading: Reading,
     object: ObjectId,
     fetched: Fetched,
+    /// See [`BlockSource::ahead_service`].
+    ahead_service: StoreSlot,
 }
 
 impl Flight {
     /// GET what the flight fetches from the object `key` and keep it.
     /// Nothing of a failed or short GET is kept. Readahead that waited for
     /// its slot until reads fetched its blocks asks the store nothing.
-    async fn fetch(self, objects: Rc<dyn RemoteObjects>, key: String) -> RunOutcome {
+    async fn fetch(
+        self,
+        objects: Rc<dyn RemoteObjects>,
+        key: String,
+        runtime: Rc<dyn ReadRuntime>,
+    ) -> RunOutcome {
         let key = key.as_str();
         let block_bytes = self.cache.block_bytes;
         let range = match &self.fetched {
@@ -1961,8 +2230,16 @@ impl Flight {
             },
             FetchKind::Ahead => {
                 let cache = Rc::clone(&self.cache);
-                let keys = self.fetched.keys(self.object, self.cache.block_bytes);
-                let wanted = Box::new(move || cache.wants_ahead(keys));
+                let keys = self.fetched.keys(self.object, block_bytes);
+                let run = range.start / block_bytes;
+                let wanted = Box::new(move || {
+                    let wanted = cache.wants_ahead(keys.clone());
+                    if wanted {
+                        let at = runtime.now();
+                        cache.start_ahead(keys, StartedGet { at, run });
+                    }
+                    wanted
+                });
                 match objects.get_range_if(key, range.clone(), wanted).await {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) | Err(_) => return Err(DiskFault::Retryable),
@@ -2043,9 +2320,13 @@ impl Drop for Flight {
                 for key in keys {
                     let _: Option<AheadFetch> = fetching_ahead.remove(&key);
                 }
-                self.cache
-                    .ahead_fetches
-                    .set(self.cache.ahead_fetches.get().saturating_sub(1));
+                let mut ahead_fetches = self.cache.ahead_fetches.borrow_mut();
+                if let Some(in_flight) = ahead_fetches.get_mut(&self.ahead_service) {
+                    *in_flight = in_flight.saturating_sub(1);
+                    if *in_flight == 0 {
+                        let _: Option<usize> = ahead_fetches.remove(&self.ahead_service);
+                    }
+                }
             }
         }
     }

@@ -1542,6 +1542,35 @@ way, and its `origin` metadata column names the origin of each row, NULL for
 the topic in this cluster. See
 [Flink SQL and the Table API](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#flink-sql-and-the-table-api).
 
+#### How fast a shadow topic reads
+
+Without `keep_copy`, a poll of a shadow topic whose bytes are not in the read cache of the shard
+waits for the peer's bucket in another region. What bounds its consumers is then how many bytes
+wait for that bucket at once:
+
+- **Bytes per fetch.** The Rust SDK keeps one fetch in flight for each partition, so a partition
+  reads one fetch per answer of the server. A fetch ends at `count` messages or at `max_bytes`,
+  whichever comes first. The partitions of one fetch share both, and `max_bytes` also counts the
+  framing of the records. The SDK asks for 1000 messages and 1 MiB by default. With messages of
+  13.5 KB, a fetch of one partition then ends at 1 MiB. With a `count` of 100 and a `max_bytes` of
+  2 MiB, which fits all 100 records and their framing, it ends at 1.35 MB. Raise both for a
+  consumer that has to catch up on a few partitions.
+- **Reads at once on a shard.** Each read reserves three times the bytes that its poll can
+  return, and at least 3 MiB, out of `[sharding] deferred_poll_max_inflight_bytes` (64 MiB by
+  default), until the bucket answers. One read reserves at most `deferred_poll_max_read_bytes`
+  (16 MiB by default). All topics of the shard share these bytes, so slow reads of a shadow topic
+  also hold back the topic in this cluster. `deferred_poll_read_waits_total` counts the reads that
+  waited for room, and `deferred_poll_inflight_bytes` stays near the limit while they do. Raise
+  the limit when the counter grows and consumers fall behind. Each shard can then hold that much
+  more memory.
+- **Readahead.** A reader in order finds the next bytes fetched already, up to the topic's
+  `read_ahead`. The fetches of readahead take `[tiered_storage.jobs] speculative_fetches` slots
+  on each shard, counted for each bucket. Raise it when a shard reads many shadow partitions and
+  `remote_read_demand_bytes_total` grows faster than `remote_read_ahead_bytes_total`.
+
+With `keep_copy`, polls read this cluster's bucket instead, see [Keep a copy of a
+peer](#keep-a-copy-of-a-peer).
+
 ### Consumer groups and positions
 
 - The topic and each shadow topic are separate topics, so a consumer group keeps one position per
