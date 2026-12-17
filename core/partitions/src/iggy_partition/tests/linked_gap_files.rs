@@ -24,10 +24,14 @@ use super::peer_log::polled;
 use super::*;
 use crate::LinkedGap;
 #[cfg(unix)]
+use crate::PartitionIoStep;
+#[cfg(unix)]
 use crate::repair_memory::{RepairFloor, RepairRingBudget};
 #[cfg(unix)]
 use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use iggy_common::PollingStrategy;
+#[cfg(unix)]
+use journal::superblock::PingPongSuperblock;
 #[cfg(unix)]
 use server_common::disk_io::DiskIo;
 #[cfg(unix)]
@@ -1533,6 +1537,200 @@ async fn given_a_cancelled_live_unlink_when_retry_validation_fails_should_keep_t
 
 #[cfg(unix)]
 #[compio::test]
+async fn given_a_cancelled_wal_install_when_retried_should_reuse_the_rollback_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_backup(root.path())).await;
+    let old = Box::pin(origin_of(&[origin_batch(0, 2)])).await;
+    Box::pin(commit_replicated_through(&mut receiver, &old, &config, 1)).await;
+    Box::pin(checkpoint(&mut receiver, &config)).await;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let directory = config.get_partition_path(1, 1, 0);
+    let backup = Path::new(&directory).join(".install-backup");
+    let superblock = journal::superblock::PingPongSuperblock::open(Path::new(&directory))
+        .await
+        .unwrap();
+    receiver.set_superblock(Rc::new(superblock), None);
+
+    let (_donor, offer) = Box::pin(offer_of(&[origin_batch(0, 3), origin_batch(40, 2)])).await;
+    let expected = offered_segment_bytes(&offer);
+    assert_ne!(original, expected[0]);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &offer, &expected)).await;
+    let (started, release, finished) = crate::io::test_file_op::hold(log.clone(), 0);
+    let mut first = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        staged.clone(),
+        &offer.offsets.1,
+    ));
+    assert!(matches!(
+        futures::future::select(started, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+    assert_eq!(
+        std::fs::read(backup.join("00000000000000000000.log")).unwrap(),
+        original
+    );
+    release.send(()).unwrap();
+    finished.await.unwrap();
+
+    let mut stale = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let durable = stale.next_offset;
+    assert_eq!(receiver.durable_offset_frontier.get(), durable);
+    stale.next_offset -= 1;
+    let stale_bytes = stale.encode();
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        Vec::new(),
+        &stale_bytes,
+    ))
+    .await;
+    assert!(matches!(
+        result,
+        Err(PartitionInstallError::OfferRewindsDurableData {
+            offer_next_offset,
+            local_next_offset,
+        }) if offer_next_offset == stale.next_offset && local_next_offset == durable
+    ));
+    assert_eq!(
+        std::fs::read(backup.join("00000000000000000000.log")).unwrap(),
+        original
+    );
+
+    Box::pin(receiver.install_state_transfer(&config, offer.commit_op, staged, &offer.offsets.1))
+        .await
+        .unwrap();
+    assert!(!backup.exists());
+    assert!(receiver.fatal().is_none());
+    drop(receiver);
+    let mut recovered = Box::pin(reboot(&config)).await;
+    assert_eq!(
+        poll_from(&mut recovered, PollingStrategy::offset(0)).await,
+        (Some(41), 5)
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_keep_the_wal() {
+    let donor_root = tempfile::tempdir().unwrap();
+    let (donor_config, mut donor) = Box::pin(linked_primary_on_disk(donor_root.path())).await;
+    Box::pin(commit_linked(
+        &mut donor,
+        &donor_config,
+        &[origin_batch(0, 2)],
+    ))
+    .await;
+    let send_prepare = retained_prepare(&donor, 1);
+    let older = Box::pin(serve_offer(&mut donor)).await;
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 1, AckLevel::Quorum);
+    Box::pin(donor.on_request(request, None)).await;
+    let offset_prepare = retained_prepare(&donor, 2);
+    donor.consensus.advance_commit_max(2);
+    Box::pin(settle_partition_io(&mut donor, &donor_config)).await;
+    let latest = Box::pin(serve_offer(&mut donor)).await;
+    assert_eq!(older.commit_op, 1);
+    assert_eq!(latest.commit_op, 2);
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&older.offsets.1)
+            .unwrap()
+            .next_offset,
+        ConsumerOffsetsWire::decode(&latest.offsets.1)
+            .unwrap()
+            .next_offset,
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(receiver.on_replicate(send_prepare)).await;
+    Box::pin(commit_held_through(&mut receiver, &config, 1)).await;
+    Box::pin(receiver.on_replicate(offset_prepare)).await;
+    receiver.start_persistence();
+    let persistence = Rc::clone(receiver.persistence.as_ref().unwrap());
+    persistence.drain().await.unwrap();
+    assert_eq!(persistence.head(), 2);
+    assert!(receiver.log.journal().inner.holds_op_in(2..=2));
+    assert_eq!(receiver.consensus.commit_min(), 1);
+
+    let bytes = offered_segment_bytes(&latest);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
+    receiver
+        .queue_state_transfer_install(latest.commit_op, staged.clone(), &latest.offsets.1, 0)
+        .unwrap();
+    Box::pin(cancel_after_journal_clear(&mut receiver, &config)).await;
+    assert_eq!(persistence.head(), 2);
+    assert_eq!(receiver.consensus.commit_min(), 1);
+
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        older.commit_op,
+        Vec::new(),
+        &older.offsets.1,
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op: 1,
+                held_max: 2,
+            })
+        ),
+        "{result:?}"
+    );
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
+    Box::pin(receiver.install_state_transfer(&config, latest.commit_op, staged, &latest.offsets.1))
+        .await
+        .unwrap();
+    let offset_path = receiver
+        .persisted_offset_path(ConsumerKind::Consumer, 7)
+        .unwrap();
+    drop(persistence);
+    drop(receiver);
+    let recovered = Box::pin(reboot(&config)).await;
+    assert_eq!(recovered.consensus.commit_min(), 2);
+    assert_eq!(
+        std::fs::read(offset_path).unwrap(),
+        crate::offset_storage::encode_offset_record(1)
+    );
+}
+
+#[cfg(unix)]
+async fn cancel_after_journal_clear(
+    receiver: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    for _ in 0..64 {
+        match Box::pin(receiver.drive_install_io()).await {
+            PartitionIoStep::Ready(_) => {
+                let job = receiver
+                    .capture_install_io::<PingPongSuperblock>(config)
+                    .unwrap();
+                receiver.accept_install_io(Box::pin(job.execute()).await);
+            }
+            PartitionIoStep::Progress => {}
+            PartitionIoStep::Pending => compio::time::sleep(Duration::from_millis(1)).await,
+            PartitionIoStep::InstallFinished { outcome, .. } => {
+                panic!("install completed before journal clear: {outcome:?}");
+            }
+            PartitionIoStep::WireActions(_)
+            | PartitionIoStep::Transition(_)
+            | PartitionIoStep::PrimaryTransfer(_)
+            | PartitionIoStep::ViewApplied { .. }
+            | PartitionIoStep::QuarantineFinished(_)
+            | PartitionIoStep::TransferReady => panic!("unexpected step before journal clear"),
+        }
+        if !receiver.log.journal().inner.holds_op_in(2..=2) {
+            return;
+        }
+    }
+    panic!("install did not clear its old journal");
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn given_an_in_flight_convergence_unlink_when_install_is_cancelled_should_wait_before_restaging()
  {
     Box::pin(reinstall_after_held_unlink(
@@ -1563,8 +1761,8 @@ async fn given_a_cancelled_inline_trim_settlement_when_install_reuses_its_name_s
 }
 
 #[cfg(unix)]
-async fn stage_held_unlink_offer(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn stage_held_unlink_offer<B: MessageBus>(
+    receiver: &mut IggyPartition<B>,
     offer: &crate::state_transfer::PartitionStateTransferOffer,
     expected: &[Vec<u8>],
 ) -> Vec<crate::state_transfer::StagedSegmentMeta> {
