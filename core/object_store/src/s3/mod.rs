@@ -18,6 +18,7 @@
 //! The S3 provider, for AWS S3 and the stores with its API, such as Ceph RGW
 //! and R2.
 
+mod compose;
 mod copy;
 pub mod credentials;
 mod partition;
@@ -43,7 +44,7 @@ pub use credentials::SharedCredentials;
 pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -727,7 +728,8 @@ impl ObjectStore for S3Store {
     /// and a body that holds neither is [`ObjectStoreError::Unavailable`].
     /// Both can follow a completion that created the object. A
     /// `ConditionalRequestConflict` ends the upload for S3, which asks for a
-    /// new one, so it is [`ObjectStoreError::UploadConflict`].
+    /// new one, so it is [`ObjectStoreError::UploadConflict`]. A store that
+    /// does not implement the completion is [`ObjectStoreError::Unsupported`].
     async fn complete_parts(
         &self,
         upload: &PartsUpload,
@@ -759,26 +761,20 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::from(body)).await?;
         if !response.status().is_success() {
             let (status, date, error) = read_failure(response).await;
-            if error.code == CONDITIONAL_CONFLICT {
-                return Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                });
-            }
-            return Err(self.failure(status, date, &error, &Subject::Object(key)));
+            return Err(refused_completion(status, &error, key)
+                .unwrap_or_else(|| self.failure(status, date, &error, &Subject::Object(key))));
         }
         let answer = response.bytes().await.map_err(transport)?;
         match xml::parse_complete(&answer) {
             Ok(xml::Completion::Created) => Ok(()),
-            Ok(xml::Completion::Failed(error)) if error.code == CONDITIONAL_CONFLICT => {
-                Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                })
+            Ok(xml::Completion::Failed(error)) => {
+                Err(
+                    refused_completion(StatusCode::OK, &error, key).unwrap_or_else(|| {
+                        let status = embedded_status(&error.code);
+                        classify(status, &error, &Subject::Object(key), &self.bucket)
+                    }),
+                )
             }
-            Ok(xml::Completion::Failed(error)) => Err(embedded_failure(
-                &error,
-                &Subject::Object(key),
-                &self.bucket,
-            )),
             Err(unread) => Err(ObjectStoreError::Unavailable(format!(
                 "a 200 answer to the completion of {key:?} holds neither its result nor an \
                  error: {unread}"
@@ -871,6 +867,32 @@ impl ObjectStore for S3Store {
     ) -> Result<CopiedObject, ObjectStoreError> {
         self.copy(source, from, to, size).await
     }
+
+    /// One part for each source.
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::parts_allowed(sources)?;
+        Ok(sources.chunks(1).collect())
+    }
+
+    /// `UploadPartCopy` of the one source of the part.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let [source] = sources else {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "part {number} of {:?} copies {} objects, and S3 takes one",
+                upload.key,
+                sources.len()
+            )));
+        };
+        self.copy_into_part(upload, number, source).await
+    }
 }
 
 impl Subject<'_> {
@@ -958,30 +980,59 @@ fn classify(
 /// take multipart uploads, or not with a full object CRC32C, rather than that
 /// something about this call is wrong.
 fn refuses_multipart(status: StatusCode, error: &xml::ErrorBody) -> bool {
-    matches!(
-        (status.as_u16(), error.code.as_str()),
-        (501, _) | (_, "NotImplemented") | (400, "InvalidArgument" | "InvalidRequest")
-    )
+    not_implemented(status, error)
+        || matches!(
+            (status.as_u16(), error.code.as_str()),
+            (400, "InvalidArgument" | "InvalidRequest")
+        )
 }
 
-/// The error that the body of a 200 answer to `CompleteMultipartUpload`
-/// holds. The status was sent before the failure, so the code alone decides,
-/// as a server-side failure where it names nothing else.
-fn embedded_failure(
+/// Whether the store refused a call that it does not implement.
+fn not_implemented(status: StatusCode, error: &xml::ErrorBody) -> bool {
+    status == StatusCode::NOT_IMPLEMENTED || error.code == "NotImplemented"
+}
+
+/// The error of a completion of the upload of `key` that ends the upload,
+/// also in the body of a 200, `None` for any other failure.
+fn refused_completion(
+    status: StatusCode,
     error: &xml::ErrorBody,
-    subject: &Subject<'_>,
-    bucket: &str,
-) -> ObjectStoreError {
-    let status = match error.code.as_str() {
+    key: &str,
+) -> Option<ObjectStoreError> {
+    if error.code == CONDITIONAL_CONFLICT {
+        return Some(ObjectStoreError::UploadConflict {
+            key: key.to_owned(),
+        });
+    }
+    not_implemented(status, error).then(|| {
+        ObjectStoreError::Unsupported(format!(
+            "completions of multipart uploads: {}",
+            detail(status, error)
+        ))
+    })
+}
+
+/// The status that the code of an error in the body of a 200 answer stands
+/// for. The store sent its own status before the failure, so the code alone
+/// decides, as a server-side failure where it names nothing else.
+fn embedded_status(code: &str) -> StatusCode {
+    match code {
+        "AccessDenied" => StatusCode::FORBIDDEN,
+        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
         "PreconditionFailed" => StatusCode::PRECONDITION_FAILED,
         "NoSuchUpload" | "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
         "ConditionalRequestConflict" | "OperationAborted" => StatusCode::CONFLICT,
-        "BadDigest" | "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall" | "InvalidRequest" => {
-            StatusCode::BAD_REQUEST
-        }
+        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
+        "BadDigest"
+        | "XAmzContentChecksumMismatch"
+        | "InvalidPart"
+        | "InvalidPartOrder"
+        | "EntityTooSmall"
+        | "EntityTooLarge"
+        | "InvalidArgument"
+        | "InvalidRequest" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    classify(status, error, subject, bucket)
+    }
 }
 
 /// The CRC32C of the S3 headers and bodies: the big-endian value in base64.
@@ -1115,7 +1166,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorClass;
-    use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+    use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
     use crate::store::PUT_ID_METADATA;
 
     /// Whether an error is the one that a case expects.
@@ -1297,7 +1348,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = crate::contract::shard_runtime().block_on(store.head("a/b"));
+        let result = run(store.head("a/b"));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("no credentials")),
@@ -1383,11 +1434,7 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     #[test]
@@ -1399,9 +1446,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
-            .unwrap();
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "PUT");
@@ -1502,7 +1547,7 @@ mod tests {
     fn closes_when_dropped(silent: &crate::http::test_endpoints::Silent, body: PutBody) -> bool {
         let store = static_store(&silent.endpoint);
         let options = PutOptions::default();
-        crate::contract::shard_runtime().block_on(async {
+        run(async {
             let put = Box::pin(store.put("a/b", body, &options));
             let wait = std::pin::pin!(compio::time::sleep(Duration::from_millis(200)));
             let raced = futures::future::select(put, wait).await;
@@ -1510,8 +1555,8 @@ mod tests {
                 panic!("the store answered a put it never answers");
             };
             drop(put);
-            // The connection task runs on this runtime, so it must close the
-            // connection before the runtime goes.
+            // The connection task runs only while this block does, so it must
+            // close the connection here.
             compio::time::sleep(Duration::from_millis(200)).await;
             silent.client_closed(Duration::from_secs(2)).await
         })
@@ -1547,10 +1592,6 @@ mod tests {
             key: key.to_owned(),
             id: UPLOAD.to_owned(),
         }
-    }
-
-    fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-        crate::contract::shard_runtime().block_on(call)
     }
 
     fn error_answer(status: u16, code: &str) -> Answer {
@@ -1732,7 +1773,27 @@ mod tests {
 
     #[test]
     fn given_answers_to_a_completion_when_classifying_should_map_each_and_read_errors_in_a_200() {
-        let cases: [(Answers, Expected); 8] = [
+        let cases: [(Answers, Expected); 13] = [
+            (
+                |_| error_answer(200, "AccessDenied"),
+                |error| matches!(error, ObjectStoreError::Auth(_)),
+            ),
+            (
+                |_| error_answer(200, "InvalidArgument"),
+                |error| matches!(error, ObjectStoreError::InvalidRequest(_)),
+            ),
+            (
+                |_| error_answer(200, "XAmzContentChecksumMismatch"),
+                |error| matches!(error, ObjectStoreError::ChecksumMismatch { .. }),
+            ),
+            (
+                |_| error_answer(501, ""),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
+            (
+                |_| error_answer(200, "NotImplemented"),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
             (
                 |_| error_answer(412, "PreconditionFailed"),
                 |error| matches!(error, ObjectStoreError::PreconditionFailed { key } if key == "a/b"),

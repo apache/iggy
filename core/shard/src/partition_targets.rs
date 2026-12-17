@@ -432,6 +432,7 @@ where
         // the restore at all, a simulator replica rebuilt against a retained
         // store resumes minting at 0 while its group is at N.
         partition.restore_offset_frontier(recovered_state);
+        partition.set_disk_io(partitions.config().disk_io);
         partition.attach_simulated_persistence(persistence);
         partition.consensus().resume_adopted_view();
         // Match production's solo reservation handling. A replicated WAL may

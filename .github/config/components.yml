@@ -389,8 +389,6 @@ components:
     paths:
       - "foreign/swift/**"
       - "examples/swift/**"
-      - "Package.swift"
-      - ".spi.yml"
     tasks: ["lint", "test", "build", "build-macos", "golden", "e2e"]
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.

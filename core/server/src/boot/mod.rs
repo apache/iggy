@@ -260,6 +260,12 @@ pub async fn prepare_runtime_dirs(
     } else {
         validate_storage_format(&system_path)?
     };
+    config
+        .partition
+        .disk_io
+        .probe(Path::new(&config.get_streams_path()))
+        .await
+        .map_err(ServerError::DiskIoProbe)?;
     if fresh {
         wipe_system_path(config).await?;
     }
@@ -496,7 +502,7 @@ pub fn bootstrap(
         config.cluster.coordinator.skip_shard_zero_for_partitions,
     );
     check_partition_shards(partition_shards)?;
-    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards.owner_count())?;
+    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards)?;
     let shards_count = assignments.len();
 
     // Re-check the full valid range, not just the zero floor: a caller

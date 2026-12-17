@@ -17,7 +17,7 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    WebSocketClientConfig, validate_server_address,
+    WebSocketClientConfig, validate_server_addresses,
 };
 
 /// Builder for the WebSocket client configuration.
@@ -177,11 +177,11 @@ impl WebSocketClientConfigBuilder {
     ///
     /// # Errors
     ///
-    /// `IggyError::InvalidIpAddress` when the trimmed server address is not
-    /// `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
+    /// address is not `host:port` or `[ipv6]:port` with a valid port.
     pub fn build(mut self) -> Result<WebSocketClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
-        validate_server_address(&self.config.server_address)?;
+        validate_server_addresses(&self.config.server_address)?;
 
         Ok(self.config)
     }
@@ -209,6 +209,25 @@ mod tests {
             .expect("expected build() to trim before validation");
 
         assert_eq!(config.server_address, "localhost:8092");
+    }
+
+    #[test]
+    fn given_several_nodes_when_building_should_keep_every_node() {
+        let config = WebSocketClientConfigBuilder::default()
+            .with_server_address(" 10.0.0.1:8092, node-2:8092 ".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(config.server_address, "10.0.0.1:8092, node-2:8092");
+    }
+
+    #[test]
+    fn given_several_nodes_when_one_has_no_port_should_fail() {
+        let result = WebSocketClientConfigBuilder::default()
+            .with_server_address("10.0.0.1:8092,node-2".to_string())
+            .build();
+
+        assert!(result.is_err());
     }
 
     #[test]

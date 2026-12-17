@@ -26,6 +26,7 @@ use iggy_binary_protocol::{
     requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset};
+use server_common::disk_io::DiskIo;
 
 use crate::{IggyIndex, IggyIndexReader, IggyPartition, iggy_partition::CommitPhase};
 
@@ -431,6 +432,44 @@ async fn missing_materialization_does_not_restore_wal_checkpoint_as_applied() {
 
 #[cfg(target_os = "linux")]
 #[compio::test]
+async fn given_direct_io_when_creating_the_first_segment_should_reserve_space_without_a_buffered_writer()
+ {
+    const FILE_BLOCK_BYTES: u64 = 512;
+    let directory = tempfile::tempdir().unwrap();
+    if !server_common::disk_io::direct_test_supported(directory.path()).await {
+        return;
+    }
+    let mut config = offsets_config(&directory);
+    config.disk_io = DiskIo::Direct;
+    let (mut partition, _) = recording_partition_at(0, 1);
+    let namespace = partition.namespace();
+    let (stream, topic, id) = (
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    std::fs::create_dir_all(config.get_partition_path(stream, topic, id)).unwrap();
+    let path = config.get_messages_path(stream, topic, id, 0);
+    std::fs::write(&path, b"stale").unwrap();
+    partition.set_disk_io(config.disk_io);
+    partition.runtime_options.preallocate_segments = Some(true);
+    partition.runtime_options.segment_size = Some(config.segment_size);
+    partition.log.retire_front().unwrap();
+    crate::ensure_initial_segment(&mut partition, &config, namespace, false, None)
+        .await
+        .unwrap();
+
+    assert!(partition.log.messages_writers()[0].is_none());
+    let empty = std::fs::metadata(path).unwrap();
+    assert_eq!(empty.len(), 0);
+    let size = config.segment_size.as_bytes_u64();
+    if server_common::fs_utils::supports_preallocation(directory.path(), size).unwrap() {
+        assert!(empty.blocks() * FILE_BLOCK_BYTES >= size);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[compio::test]
 async fn given_persisted_preallocation_when_rotating_should_reserve_without_extending() {
     const SEGMENT_BYTES: u64 = 1024 * 1024;
     const BLOCK_BYTES: u64 = 512;
@@ -772,6 +811,22 @@ async fn given_failed_persist_when_retried_with_a_healthy_writer_should_overwrit
         (FIRST_PAYLOAD.len() as u64, IGGY_INDEX_SIZE as u64),
         "both cursors must advance once the retry succeeded"
     );
+}
+
+#[compio::test]
+async fn given_direct_io_without_a_wal_checkpoint_when_saving_should_refuse_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("segment.log");
+    let index_path = dir.path().join("segment.index");
+    let mut fixture =
+        PersistFixture::new(log_path.to_str().unwrap(), index_path.to_str().unwrap()).await;
+    fixture.partition.set_disk_io(DiskIo::Direct);
+    assert!(matches!(
+        fixture.persist(FIRST_PAYLOAD, 0).await,
+        Err(IggyError::CannotWriteToFile)
+    ));
+    assert_eq!(fixture.cursors(), (0, 0));
+    assert_eq!((file_len(&log_path), file_len(&index_path)), (0, 0));
 }
 
 #[cfg(target_os = "linux")]

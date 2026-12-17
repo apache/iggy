@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use server_common::disk_io::{DiskIo, direct_test_supported};
 
 #[compio::test]
 async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle() {
@@ -105,6 +106,30 @@ async fn retransmission_catches_up_sequencer_after_wal_admission_backpressure() 
     partition.on_replicate(prepare).await;
     assert_eq!(partition.consensus().sequencer().current_sequence(), 1);
     assert_eq!(partition.consensus().last_prepare_checksum(), checksum);
+}
+
+#[compio::test]
+async fn given_a_fenced_direct_partition_when_opening_should_enable_only_an_empty_initial_segment()
+{
+    let root = tempfile::tempdir().unwrap();
+    if !direct_test_supported(root.path()).await {
+        return;
+    }
+    for (offset, size, expected) in [(0, 0_u64, Some(0)), (1, 0, None), (0, 1, None)] {
+        let directory = tempfile::tempdir_in(root.path()).unwrap();
+        let mut partition = Box::new(partition_at_view(0, 0));
+        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+        partition.set_disk_io(DiskIo::Direct);
+        partition.log.active_segment_mut().start_offset = offset;
+        partition.log.active_segment_mut().size = IggyByteSize::from(size);
+        partition.consensus.set_recovery_election_allowed(false);
+        partition.open_persistence().await.unwrap();
+        assert!(partition.requires_state_transfer());
+        assert!(!partition.consensus.recovery_election_allowed());
+        let wal = partition.persistence.as_ref().unwrap();
+        assert_eq!(wal.head(), 0);
+        assert_eq!(wal.segment_checkpoint().map(|pos| pos.length), expected);
+    }
 }
 
 #[compio::test]
@@ -705,6 +730,54 @@ async fn given_rebuilt_replicated_prepare_above_a_wal_hole_when_acknowledging_sh
     assert_eq!(ack.command, Command::PrepareOk);
     assert_eq!(ack.op, 2);
     assert!(backup.pending_persisted_acks.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_full_backup_wal_when_a_gap_or_floor_needs_repair_should_allow_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.open_persistence().await.unwrap();
+    backup
+        .persistence
+        .as_ref()
+        .unwrap()
+        .exhaust_capacity_for_test();
+    let first = checksummed_segment_prepare(1, 0, 0, b"missing");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"adopted");
+    backup.consensus().sequencer().set_sequence(2);
+    backup.consensus().advance_commit_max(2);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(second.into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: 0,
+            received_op: 0,
+        })
+    );
+
+    backup
+        .log
+        .journal()
+        .inner
+        .append(first.into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(backup.replication_progress(), None);
+    backup.set_repair(Some(armed_session(2, 1)));
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: 2,
+            received_op: 0,
+        })
+    );
 }
 
 #[compio::test]

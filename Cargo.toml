@@ -228,6 +228,7 @@ keyring-core = "1.0.1"
 # `write.rs`, not a documented contract.
 left-right = "=0.11.8"
 libc = "0.2.191"
+linux-raw-sys = "0.12.1"
 lz4 = "1.28.1"
 lz4_flex = "0.14.0"
 md5 = "0.8.1"
@@ -236,7 +237,7 @@ metadata = { path = "core/metadata" }
 mimalloc = "0.1"
 mime_guess = "2.0"
 mockall = "0.15.0"
-nix = { version = "0.32.0", features = ["feature", "fs", "resource", "sched"] }
+nix = { version = "0.32.0", features = ["feature", "fs", "resource", "sched", "time"] }
 nonzero_lit = "0.1.2"
 notify = "9.0.0"
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }

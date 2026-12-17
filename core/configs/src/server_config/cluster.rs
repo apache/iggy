@@ -33,6 +33,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
+mod overload;
+
+pub use overload::ClusterOverloadConfig;
+
 /// Shard tick of the consensus timers, `CONSENSUS_TICK_INTERVAL` in
 /// `core/shard`. It is a copy, so that `core/configs` does not depend on
 /// `core/shard`. A static assert in `core/server` keeps the two equal.
@@ -440,6 +444,9 @@ pub struct ClusterConfig {
     /// Shard-0 coordinator placement tunables.
     #[serde(default)]
     pub coordinator: ClusterCoordinatorConfig,
+    /// When this node counts as too slow to lead partitions.
+    #[serde(default)]
+    pub overload: ClusterOverloadConfig,
     /// Admission of this node into a running cluster whose roster does not list it.
     #[serde(default)]
     pub join: ClusterJoinConfig,
@@ -1263,6 +1270,7 @@ impl Validatable<ConfigurationError> for ClusterConfig {
 impl ClusterConfig {
     pub(super) fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.validate_repair_and_superblock_limits()?;
+        self.overload.validate()?;
 
         if !self.enabled {
             return Ok(());
@@ -2021,6 +2029,7 @@ mod tests {
             },
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            overload: ClusterOverloadConfig::default(),
             join: ClusterJoinConfig::default(),
         };
         let serialized = serde_json::to_string(&config).expect("serialize cluster config");

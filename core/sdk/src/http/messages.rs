@@ -31,6 +31,8 @@ use iggy_common::PartitioningKind;
 use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
 use iggy_common::Sizeable;
+use iggy_common::binary_deadline_in_force;
+use tokio::time::timeout_at;
 
 #[async_trait]
 impl MessageClient for HttpClient {
@@ -186,7 +188,7 @@ impl HttpClient {
 
     /// The topic details are the only HTTP source of a send context. A client allowed to send
     /// but not to read them sends without one, and the server fences the send with the context
-    /// current when the send arrives.
+    /// current when the send arrives. The read ends with the deadline in force, if there is one.
     async fn send_context(
         &self,
         stream_id: &Identifier,
@@ -205,7 +207,15 @@ impl HttpClient {
         {
             return Ok(None);
         }
-        match self.topic_details(stream_id, topic_id).await {
+        let details = self.topic_details(stream_id, topic_id);
+        let details = match binary_deadline_in_force() {
+            // Nothing of the send left yet, so it must not end with an unknown outcome.
+            Some(deadline) => timeout_at(deadline, details)
+                .await
+                .unwrap_or(Err(IggyError::TransientNotAccepted)),
+            None => details.await,
+        };
+        match details {
             Ok(topic) => topic
                 .partitions
                 .iter()
