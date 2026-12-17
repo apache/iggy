@@ -199,8 +199,6 @@ async fn given_an_unbuilt_copy_when_ids_return_before_the_first_visit_should_dis
  {
     let tmp = TempDir::new().unwrap();
     let (ctx, dates, ns) = recovered_copy(&tmp).await;
-    let revision = committed_target(&ctx, ns).unwrap().created_revision;
-    ctx.mark_unbuilt([(ns, revision)]);
     let mux = &ctx.shard.plane.metadata().mux_stm;
     seed_delete_topic(mux, 3, 0, 0);
     seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);

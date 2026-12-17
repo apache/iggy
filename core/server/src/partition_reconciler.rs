@@ -1448,6 +1448,8 @@ fn read_committed_targets(
     targets: &mut Vec<IggyNamespace>,
 ) -> Option<TreePosition> {
     let streams = ctx.shard.plane.metadata().mux_stm.streams();
+    let partitions = ctx.shard.plane.partitions();
+    let mut unbuilt = ctx.unbuilt_owned.borrow_mut();
     streams.read(|inner| {
         let mut budget = VISITS_PER_YIELD;
         let mut position = from;
@@ -1491,7 +1493,15 @@ fn read_committed_targets(
                         .member(ctx.self_replica_id)
                         .is_some()
                     {
-                        targets.push(IggyNamespace::new(stream.id, topic_id, partition.id));
+                        let ns = IggyNamespace::new(stream.id, topic_id, partition.id);
+                        // IDs can be reused between this read and the first disk visit.
+                        if ctx.partition_shards.shard_for(&ns) == ctx.shard.id
+                            && !partitions.contains(&ns)
+                        {
+                            let _: &mut u64 =
+                                unbuilt.entry(ns).or_insert(partition.created_revision);
+                        }
+                        targets.push(ns);
                     }
                 }
             }
@@ -2524,6 +2534,10 @@ async fn reconcile_ghost(
     //   * Files without a partition or a tombstone: a namespace boot left
     //     unbuilt, or one a failed build left.
     let unbuilt = ctx.unbuilt_owned.borrow().contains_key(&ns);
+    if unbuilt && ctx.shard.has_staged_insert_owned(ns) {
+        // The pump must install the staged copy before teardown can drain its writers.
+        return Convergence::Pending;
+    }
     if partitions.contains(&ns)
         || partitions.is_tombstoned(&ns)
         || unbuilt
