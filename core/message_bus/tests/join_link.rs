@@ -19,6 +19,19 @@
 //! operation once: the first valid bind is answered `Pending`, a later one
 //! with the same incarnation gets the committed slot.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -39,7 +52,7 @@ use message_bus::replica::auth::{
 use message_bus::replica::handshake::{MAX_COMPATIBLE_RELEASES, ReplicaTlsCtx};
 use message_bus::replica::join::{
     DirectoryMember, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAcceptance, JoinAuthority, JoinDecision,
-    JoinHello, JoinRefusal, JoinRequest, encode_endpoint,
+    JoinHello, JoinRefusal, JoinRequest,
 };
 use message_bus::replica::join_handshake::{JoinRequestError, JoinerCtx, join_seed};
 use message_bus::replica::listener::{MessageHandler, bind, run};
@@ -294,7 +307,7 @@ async fn given_full_join_cap_when_one_more_joiner_dials_should_close_it_and_stil
     start_connector(
         &dialer,
         0,
-        vec![(SEED_ID, addr)],
+        vec![(SEED_ID, addr.try_into().unwrap())],
         install_dialed_replicas_locally(dialer.clone(), Rc::new(|_, _| {})),
         Duration::from_secs(30),
     )
@@ -553,7 +566,7 @@ struct FakeAuthority {
 }
 
 impl JoinAuthority for FakeAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = secret().verifier(CLUSTER);
         if request.operation_id != OPERATION {
@@ -574,8 +587,9 @@ impl JoinAuthority for FakeAuthority {
             }
             Some(incarnation) if incarnation == presented => {
                 JoinDecision::Accepted(JoinAcceptance {
+                    configuration: None,
                     slot: SLOT,
-                    endpoint: request.endpoint,
+                    endpoint: request.endpoint.clone(),
                     directory_revision: 9,
                     members: members(),
                 })
@@ -604,7 +618,9 @@ fn members() -> Vec<DirectoryMember> {
         .map(|slot| DirectoryMember {
             slot,
             storage_incarnation: StorageIncarnation::UNBOUND,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 18070 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 18070 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
         })
         .collect()
 }
@@ -624,16 +640,14 @@ fn joiner_ctx(cluster_secret: &[u8]) -> JoinerCtx {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn join(
     addr: SocketAddr,
     ctx: &JoinerCtx,
     request: &JoinRequest,
 ) -> Result<JoinDecision, JoinRequestError> {
-    join_seed(addr, ctx, request, JOIN_TIMEOUT).await
+    join_seed(&addr.try_into().unwrap(), ctx, request, JOIN_TIMEOUT).await
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -> Seed {
     let seed = Rc::new(IggyMessageBus::new(0));
     match tls {
@@ -648,7 +662,6 @@ async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -
     (seed, addr, authority, frames)
 }
 
-#[allow(clippy::future_not_send)]
 async fn spawn_listener(bus: &Rc<IggyMessageBus>, on_message: MessageHandler) -> SocketAddr {
     let (listener, addr) = bind(loopback()).await.expect("bind seed");
     let token = bus.token();
@@ -713,7 +726,7 @@ fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
     let request = request(INCARNATION);
     let mut body = request.secret.expose_bytes().to_vec();
     body.push(request.slot);
-    body.extend_from_slice(&encode_endpoint(request.endpoint));
+    server_common::replica_endpoint::encode_endpoint(&mut body, &request.endpoint);
     let mac = cluster_auth().join_frame_mac(transcript, JoinFrameSender::Joiner, &body);
     let mut frame = u32::try_from(body.len())
         .expect("body length")
@@ -725,7 +738,6 @@ fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
 }
 
 /// Connect to the replica port at `addr` and open a join link on it.
-#[allow(clippy::future_not_send)]
 async fn open_join_link(addr: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     compio::io::AsyncWriteExt::write_all(&mut stream, JOIN_PREAMBLE.to_vec())
@@ -737,7 +749,10 @@ async fn open_join_link(addr: SocketAddr) -> TcpStream {
 
 /// A join hello as a joiner sends it, with `nonce` when it opens the MAC
 /// exchange and `listed` identities of other releases after the join block.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a hello lists at most `MAX_COMPATIBLE_RELEASES` + 1 identities, 4,416 bytes"
+)]
 fn join_hello(nonce: Option<&[u8; auth::NONCE_LEN]>, listed: usize) -> Message<GenericHeader> {
     let size = HEADER_SIZE + JOIN_BLOCK_LEN + listed * auth::IDENTITY_LEN;
     let mut hello =
@@ -758,7 +773,6 @@ fn join_hello(nonce: Option<&[u8; auth::NONCE_LEN]>, listed: usize) -> Message<G
     hello
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {

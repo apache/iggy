@@ -153,10 +153,10 @@ async fn given_a_geo_topic_when_producing_should_store_the_sends_and_read_them_b
     assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
-/// A geo topic in the `geo` mode has no durability choice, for its messages
-/// or its consumer offsets: whatever a create names, or with neither key at
-/// all, every transport reports both `persisted` as derived. A normal topic
-/// keeps the durabilities it names.
+/// A geo topic has no durability choice in any mode, for its messages or its
+/// consumer offsets: whatever a create names, or with neither key at all,
+/// every transport reports both `persisted` as derived. A normal topic keeps
+/// the durabilities it names.
 #[tokio::test]
 async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_report_persisted() {
     let store = tempfile::tempdir().expect("a directory for the object store");
@@ -189,22 +189,19 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     )
     .await
     .expect("create a geo topic that names replicated over HTTP");
-    let create = CreateTopicRequest {
-        stream_id: identifier_to_wire(&stream).expect("wire stream identifier"),
-        partitions_count: 1,
-        name: WireName::new("no-key").expect("wire topic name"),
-        options: geo
-            .to_explicit_wire(|_| false)
-            .expect("a block without the durability keys"),
-    }
-    .to_bytes();
-    match &*tcp.client().read().await {
-        ClientWrapper::Tcp(client) => client
-            .send_raw_with_response(CREATE_TOPIC_CODE, create)
-            .await
-            .expect("create a geo topic without the key"),
-        _ => panic!("the harness root client speaks TCP"),
-    };
+    http.create_topic(
+        &stream,
+        "geo-tiered-replicated",
+        &TopicCreateOptions {
+            geo_mode: Some(GeoMode::GeoTiered),
+            durability: Durability::Replicated,
+            consumer_offset_durability: Durability::Replicated,
+            ..geo.clone()
+        },
+    )
+    .await
+    .expect("create a geo_tiered topic that names replicated over HTTP");
+    create_geo_topic_without_durability_keys(&tcp, &stream, &geo).await;
     tcp.create_topic(
         &stream,
         "normal",
@@ -219,6 +216,7 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
     for (name, expected, explicit) in [
         ("sdk-defaults", Durability::Persisted, false),
         ("http-replicated", Durability::Persisted, false),
+        ("geo-tiered-replicated", Durability::Persisted, false),
         ("no-key", Durability::Persisted, false),
         ("normal", Durability::Replicated, true),
     ] {
@@ -249,6 +247,32 @@ async fn given_a_geo_topic_when_created_naming_any_durability_or_none_should_rep
             }
         }
     }
+}
+
+async fn create_geo_topic_without_durability_keys(
+    tcp: &IggyClient,
+    stream: &Identifier,
+    geo: &TopicCreateOptions,
+) {
+    let create = CreateTopicRequest {
+        stream_id: identifier_to_wire(stream).expect("wire stream identifier"),
+        partitions_count: 1,
+        name: WireName::new("no-key").expect("wire topic name"),
+        options: geo
+            .to_explicit_wire(|_| false)
+            .expect("a block without the durability keys"),
+    }
+    .to_bytes();
+    match &*tcp.client().read().await {
+        ClientWrapper::Tcp(client) => client
+            .send_raw_with_response(CREATE_TOPIC_CODE, create)
+            .await
+            .expect("create a geo topic without the key"),
+        ClientWrapper::Iggy(_)
+        | ClientWrapper::Http(_)
+        | ClientWrapper::Quic(_)
+        | ClientWrapper::WebSocket(_) => panic!("the harness root client speaks TCP"),
+    };
 }
 
 /// A reader of the bucket alone, with no access to the cluster, finds every
@@ -404,11 +428,11 @@ async fn given_a_geo_topic_when_changing_it_should_take_new_partitions_and_keep_
         .expect("the topic keeps its name");
     assert_eq!(details.partitions_count, 2);
 
-    // The cluster can hold geo topics now, and still refuses the mode
-    // clients cannot pick yet.
+    // The cluster can hold geo topics now, in every mode it has no other
+    // condition for.
     assert_eq!(
         create_geo_topic(&client, &stream, "geo-tiered", Some(GeoMode::GeoTiered)).await,
-        Err(IggyError::FeatureUnavailable)
+        Ok(())
     );
 }
 
@@ -507,13 +531,22 @@ async fn given_a_geo_topic_with_its_own_durations_when_reading_and_changing_them
         assert_eq!(error.as_code(), expected.as_code(), "{refused:?}");
     }
 
+    assert_normal_topic_refuses_durations(&client, &stream, created).await;
+}
+
+/// A topic that is not a geo topic refuses geo durations on create and on update.
+async fn assert_normal_topic_refuses_durations(
+    client: &IggyClient,
+    stream: &Identifier,
+    created: GeoTopicDurations,
+) {
     let normal = TopicCreateOptions {
         partitions_count: Some(1),
         geo_durations: created,
         ..TopicCreateOptions::default()
     };
     let refused = client
-        .create_topic(&stream, "normal", &normal)
+        .create_topic(stream, "normal", &normal)
         .await
         .expect_err("a normal topic refuses a duration");
     assert_eq!(
@@ -522,7 +555,7 @@ async fn given_a_geo_topic_with_its_own_durations_when_reading_and_changing_them
     );
     client
         .create_topic(
-            &stream,
+            stream,
             "normal",
             &TopicCreateOptions {
                 partitions_count: Some(1),
@@ -533,9 +566,12 @@ async fn given_a_geo_topic_with_its_own_durations_when_reading_and_changing_them
         .expect("create a normal topic");
     let refused = client
         .update_topic(
-            &stream,
+            stream,
             &Identifier::named("normal").expect("topic identifier"),
-            &update(created),
+            &TopicUpdateOptions {
+                geo_durations: created,
+                ..TopicUpdateOptions::default()
+            },
         )
         .await
         .expect_err("a normal topic refuses a duration in an update");
@@ -1013,6 +1049,7 @@ fn proven_blob<'a>(
         producer: batch.producer.and_then(|producer| {
             BatchProducer::new(producer.producer_id, producer.epoch, producer.base_sequence)
         }),
+        linked: None,
     };
     let placement = Placement {
         object_id: proof.object_id.get(),

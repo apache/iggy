@@ -24,14 +24,13 @@ const FIGLET_FILL: &str = "                   ";
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
     let no_arg: Vec<String> = vec![];
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            no_arg,
-            format!(
-                r#" ___                     ____ _     ___{FIGLET_SP}
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        no_arg,
+        format!(
+            r" ___                     ____ _     ___{FIGLET_SP}
 |_ _|__ _  __ _ _   _   / ___| |   |_ _|
  | |/ _` |/ _` | | | | | |   | |    | |{FIGLET_SP}
  | | (_| | (_| | |_| | | |___| |___ | |{FIGLET_SP}
@@ -62,6 +61,7 @@ Commands:
   consumer-offset  consumer offset operations [alias: o]
   message          message operations [alias: m]
   context          context operations [alias: ctx]
+  connector        connectors runtime operations [alias: conn]
   login            login to Iggy server [alias: li]
   logout           logout from Iggy server [alias: lo]
   session          login session operations [alias: sess]
@@ -72,8 +72,7 @@ Run 'iggy --help' for full help message.
 Run 'iggy COMMAND --help' for more information on a command.
 
 For more help on what's Iggy and how to use it, head to https://iggy.apache.org
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

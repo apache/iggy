@@ -32,7 +32,11 @@
 //! `iggy-partition-route` header only after the owner refused it without
 //! admitting it and the partition's view names another primary. The hop target
 //! serves exactly that partition or refuses with `NotPrimary`, which proves
-//! nothing was admitted, and never relays. A write whose caller holds no
+//! nothing was admitted, and never relays. The route names the configuration
+//! epoch of the primary it was chosen by, and a hop target of a partition that
+//! moved refuses a route of another epoch than its own the same way, so a
+//! target that lags a move never serves for the voters that replaced it. A
+//! write whose caller holds no
 //! session on the contacted node looks the primary up first instead, because
 //! serving it there would first Register a session. A hop target's
 //! `NotPrimary` names the primary of its own view of the group, so a contacted
@@ -78,8 +82,9 @@
 //!   from the local consensus view or from a refusing hop target's newer view,
 //!   never from a response `Location`, and the client follows no redirects.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -104,6 +109,8 @@ use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::{IggyError, IggyTimestamp, erase_buffer};
 use message_bus::MessageBus;
 use message_bus::transports::tls::load_pem;
+
+use metadata::impls::metadata::StreamsFrontend;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -118,12 +125,14 @@ use crate::dispatch::reads::hold_for_frontier;
 use crate::http::admission::{RelayTargetRefusal, RelayTargets};
 use crate::http::error::{
     CustomError, PartitionWriteError, ReadError, coded_error_response, error_response,
-    forward_busy, gateway_timeout_response, primary_http_socket, relay_refused, with_retry_after,
+    forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
-use crate::http::extractor::{bearer_token, credential_key, resolve_credential};
+use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
+use crate::http::peer::{DispatchError, FORWARD_RETRY_INTERVAL, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
-    APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, VIEW_HEADER,
+    APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, HttpPeer,
+    VIEW_HEADER,
 };
 use crate::http::wire::DeferredPollQuery;
 use crate::http::{HttpState, close_connection};
@@ -139,7 +148,7 @@ const FORWARDED_HEADER: HeaderName = HeaderName::from_static("iggy-forwarded");
 const FORWARDED_VALUE: HeaderValue = HeaderValue::from_static("1");
 
 /// The relay inputs a contacted node chose for a partition request, as
-/// `<partition_id>,<incarnation>,<owner_generation>,<metadata_op>,<budget_ms>`.
+/// `<partition_id>,<incarnation>,<owner_generation>,<metadata_op>,<configuration_epoch>,<budget_ms>`.
 const PARTITION_ROUTE_HEADER: HeaderName = HeaderName::from_static("iggy-partition-route");
 
 /// The contacted node's proof of the route, the method, the path and query,
@@ -151,8 +160,9 @@ const RELAY_PROOF_HEADER: HeaderName = HeaderName::from_static("iggy-relay-proof
 /// it can tell a cluster misconfiguration from the caller's own 403.
 const RELAY_REFUSAL_HEADER: HeaderName = HeaderName::from_static("iggy-relay-refusal");
 
-/// The view and primary of a partition group as a hop target that refused a
-/// relay with `NotPrimary` sees them, as `<view>,<replica>`.
+/// The configuration epoch, view and primary of a partition group as a hop
+/// target that refused a relay with `NotPrimary` sees them, as
+/// `<configuration_epoch>,<view>,<replica>`.
 const PARTITION_PRIMARY_HEADER: HeaderName = HeaderName::from_static("iggy-partition-primary");
 
 /// Internal route on which the metadata primary answers its commit floor to
@@ -183,10 +193,6 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Cadence between retryable attempts, mirroring the binary SDKs' in-client
-/// replay loop and the local submit path's transient replay interval.
-const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat
 /// timeout, default 5s, plus election rounds) a few times over; on exhaustion
@@ -203,9 +209,10 @@ const MAX_IN_FLIGHT_FORWARDS: u32 = 128;
 
 /// Bound on a relayed response body, enforced twice: against a declared
 /// `content-length` before the read, and as a running cap on the streamed
-/// bytes so a length-less reply is bounded too. Successful poll responses
-/// stream separately because their automatic commit may already have advanced
-/// progress, so rejecting their total size would discard acknowledged data.
+/// bytes so a length-less reply is bounded too. Successful partition replies
+/// stream separately: the primary already acknowledged them, and a committing
+/// poll's automatic commit may already have advanced progress, so rejecting
+/// their total size would discard acknowledged data.
 const RESPONSE_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Pre-allocation hint cap for a relayed body: honest control-plane replies
@@ -238,6 +245,8 @@ const RELAYED_RESPONSE_HEADERS: [HeaderName; 5] = [
 pub(in crate::http) struct PartitionRoute {
     pub(in crate::http) partition_id: u32,
     pub(in crate::http) context: PartitionContext,
+    /// The epoch of the primary the contacted node relayed to.
+    configuration_epoch: u64,
     budget: Duration,
 }
 
@@ -245,11 +254,12 @@ impl fmt::Display for PartitionRoute {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{},{},{},{},{}",
+            "{},{},{},{},{},{}",
             self.partition_id,
             self.context.incarnation,
             self.context.owner_generation,
             self.context.metadata_op,
+            self.configuration_epoch,
             self.budget.as_millis()
         )
     }
@@ -259,20 +269,16 @@ impl FromStr for PartitionRoute {
     type Err = IggyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        fn number<T: FromStr>(field: Option<&str>) -> Result<T, IggyError> {
-            field
-                .and_then(parse_decimal)
-                .ok_or(IggyError::InvalidCommand)
-        }
         let mut fields = value.split(',');
         let route = Self {
-            partition_id: number(fields.next())?,
+            partition_id: decimal_field(fields.next())?,
             context: PartitionContext {
-                incarnation: number(fields.next())?,
-                owner_generation: number(fields.next())?,
-                metadata_op: number(fields.next())?,
+                incarnation: decimal_field(fields.next())?,
+                owner_generation: decimal_field(fields.next())?,
+                metadata_op: decimal_field(fields.next())?,
             },
-            budget: Duration::from_millis(number(fields.next())?),
+            configuration_epoch: decimal_field(fields.next())?,
+            budget: Duration::from_millis(decimal_field(fields.next())?),
         };
         if fields.next().is_some() {
             return Err(IggyError::InvalidCommand);
@@ -281,23 +287,31 @@ impl FromStr for PartitionRoute {
     }
 }
 
-/// The primary of one view of a partition group.
+/// The primary of one view of one voter set of a partition group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartitionPrimary {
+    configuration_epoch: u64,
     view: u32,
     replica: u8,
 }
 
 impl PartitionPrimary {
-    /// `hint` when it names a newer view than this one.
+    /// `hint` when it names a newer epoch, or a newer view of this epoch. A
+    /// sealed source can pass the views of the voters that replaced it.
     fn newer(self, hint: Option<Self>) -> Option<Self> {
-        hint.filter(|hint| hint.view > self.view)
+        hint.filter(|hint| {
+            (hint.configuration_epoch, hint.view) > (self.configuration_epoch, self.view)
+        })
     }
 }
 
 impl fmt::Display for PartitionPrimary {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{},{}", self.view, self.replica)
+        write!(
+            formatter,
+            "{},{},{}",
+            self.configuration_epoch, self.view, self.replica
+        )
     }
 }
 
@@ -305,11 +319,16 @@ impl FromStr for PartitionPrimary {
     type Err = IggyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (view, replica) = value.split_once(',').ok_or(IggyError::InvalidCommand)?;
-        Ok(Self {
-            view: parse_decimal(view).ok_or(IggyError::InvalidCommand)?,
-            replica: parse_decimal(replica).ok_or(IggyError::InvalidCommand)?,
-        })
+        let mut fields = value.split(',');
+        let primary = Self {
+            configuration_epoch: decimal_field(fields.next())?,
+            view: decimal_field(fields.next())?,
+            replica: decimal_field(fields.next())?,
+        };
+        if fields.next().is_some() {
+            return Err(IggyError::InvalidCommand);
+        }
+        Ok(primary)
     }
 }
 
@@ -399,7 +418,14 @@ impl Rejection for ReadError {
     fn rejection(&self) -> Option<&IggyError> {
         match self {
             Self::Rejected(error) => Some(error),
-            _ => None,
+            Self::CommittingGet
+            | Self::NotFound
+            | Self::NotPrimary
+            | Self::RedirectToPrimary(_)
+            | Self::RecoveryIncomplete
+            | Self::MetadataFrontierUnreached
+            | Self::RelayRefused
+            | Self::Timeout => None,
         }
     }
 }
@@ -408,7 +434,12 @@ impl Rejection for PartitionWriteError {
     fn rejection(&self) -> Option<&IggyError> {
         match self {
             Self::Rejected(error) => Some(error),
-            _ => None,
+            Self::Session(_)
+            | Self::NotFound
+            | Self::Unavailable
+            | Self::TooManyInFlight
+            | Self::ServerBusy
+            | Self::Timeout(_) => None,
         }
     }
 }
@@ -437,18 +468,20 @@ pub(in crate::http) fn build_forward_state(
     body_limit: usize,
     key_material: Option<&str>,
 ) -> Result<ForwardState, ServerError> {
-    let builder = cyper::Client::builder()
-        // The retry loop re-resolves the primary from the local roster; a
-        // followed `Location` would let the peer steer the bearer anywhere.
-        .redirect(cyper::redirect::Policy::none());
+    let peers = PeerResolver::default();
     // `bootstrap()` installs the process-level provider before any shard
-    // thread exists; both `ClientConfig` builders below panic without one, so
-    // fail the boot instead. A unit test building this state installs it
-    // itself, as http/tls.rs does.
+    // thread exists. The client config below is built on it, so fail the
+    // boot without one. A unit test building this state installs it itself,
+    // as http/tls.rs does.
     let provider = CryptoProvider::get_default().ok_or_else(|| ServerError::HttpForwardClient {
         reason: "no process-level rustls CryptoProvider installed".to_string(),
     })?;
-    let (builder, scheme) = if tls.enabled {
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ServerError::HttpForwardClient {
+            reason: format!("TLS protocol versions: {error}"),
+        })?;
+    let (tls, scheme) = if tls.enabled {
         let credentials =
             load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(|source| {
                 ServerError::ListenerCredentials {
@@ -464,30 +497,34 @@ pub(in crate::http) fn build_forward_state(
             }
         })?;
         let algorithms = provider.signature_verification_algorithms;
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { pinned, algorithms }))
             .with_no_client_auth();
-        (builder.use_rustls(Arc::new(config)), "https")
+        (Arc::new(config), "https")
     } else {
         // Explicit config even for plain http: cyper's implicit rustls
         // backend eagerly loads the system CA store at build() and fails
         // boot on CA-less hosts (minimal container images), although this
         // client never dials https. Empty roots skip that load and keep an
         // accidental https dial fail-closed.
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        (builder.use_rustls(Arc::new(config)), "http")
+        (Arc::new(config), "http")
     };
-    let client = builder
-        .build()
-        .map_err(|source| ServerError::HttpForwardClient {
-            reason: source.to_string(),
-        })?;
+    let client =
+        peers
+            .client(Arc::clone(&tls))
+            .map_err(|source| ServerError::HttpForwardClient {
+                reason: source.to_string(),
+            })?;
     Ok(ForwardState {
         relay_key: key_material.map(RelayKey::derive),
+        tls,
         client,
+        peers,
+        owners: RefCell::default(),
         scheme,
         body_limit,
         in_flight: Rc::new(Cell::new(0)),
@@ -561,6 +598,20 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
     if request.hop == PartitionHop::Unrouted {
         return serve_locally().await;
     }
+    if let PartitionHop::Target(route) = request.hop
+        && (route.configuration_epoch != 0
+            || state
+                .shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .requires_epoch_routes(namespace))
+        && let Some(primary) = partition_primary(state, namespace, request.deadline).await
+        && primary.configuration_epoch != route.configuration_epoch
+    {
+        return Ok(not_primary(Some(primary)));
+    }
     let target = matches!(request.hop, PartitionHop::Target(_));
     let mut local_first = target || first == FirstAttempt::Local;
     let out_of_time =
@@ -611,13 +662,7 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
             let mut primary = primary;
             loop {
                 let relayed = relay_to_primary(
-                    state,
-                    request,
-                    namespace,
-                    primary.replica,
-                    context,
-                    effect,
-                    &mut guard,
+                    state, request, namespace, primary, context, effect, &mut guard,
                 )
                 .await;
                 match relayed {
@@ -656,7 +701,7 @@ pub(in crate::http) async fn require_local_primary(
 }
 
 /// Relay a request the owner here refused to `primary`, the partition primary
-/// of this replica's view. [`AttemptOutcome::Retry`] when the roster has no
+/// of this replica's view, under its epoch. [`AttemptOutcome::Retry`] when the roster has no
 /// HTTP address for it, or when the target proved it admitted nothing: the
 /// caller then serves the request here again, or relays it to the primary of
 /// the newer view the target named.
@@ -664,16 +709,13 @@ async fn relay_to_primary(
     state: &HttpInner,
     request: &PartitionRequest,
     namespace: IggyNamespace,
-    primary: u8,
+    primary: PartitionPrimary,
     context: PartitionContext,
     effect: PartitionEffect,
     guard: &mut Option<ForwardGuard>,
 ) -> AttemptOutcome {
     let Some(relay_key) = &state.forward.relay_key else {
         return AttemptOutcome::Relay(not_admitted());
-    };
-    let Some(socket) = primary_http_socket(&state.roster, primary) else {
-        return AttemptOutcome::Retry(None);
     };
     let Ok(partition_id) = u32::try_from(namespace.partition_id()) else {
         return AttemptOutcome::Relay(CustomError::from(IggyError::InvalidCommand).into_response());
@@ -691,12 +733,15 @@ async fn relay_to_primary(
     {
         return AttemptOutcome::Relay(not_admitted());
     }
-    let remaining = request.deadline.saturating_duration_since(Instant::now());
     // A target without time would dispatch a write it cannot wait for and
     // answer an unknown outcome.
-    if remaining <= RELAY_MARGIN {
+    let Some(lookup_deadline) = request
+        .deadline
+        .checked_sub(RELAY_MARGIN)
+        .filter(|deadline| *deadline > Instant::now())
+    else {
         return AttemptOutcome::Relay(not_admitted());
-    }
+    };
     if guard.is_none() {
         let in_flight = if request.deferred {
             &state.forward.deferred_in_flight
@@ -708,32 +753,52 @@ async fn relay_to_primary(
             return AttemptOutcome::Relay(forward_busy());
         }
     }
-    let route = PartitionRoute {
-        partition_id,
-        context,
-        budget: remaining.saturating_sub(RELAY_MARGIN),
+    let Some(peer) = state.node_http_authority(primary.replica) else {
+        return AttemptOutcome::Retry(None);
     };
+    let socket = &peer.endpoint;
     let url = format!(
         "{}://{socket}{}",
         state.forward.scheme, request.path_and_query
     );
-    let Some(headers) = relay_headers(relay_key, request, route, &url) else {
-        return AttemptOutcome::Relay(not_admitted());
+    let kind = RelayKind::Partition(effect);
+    let send = async || {
+        let available = request.deadline.saturating_duration_since(Instant::now());
+        if available <= RELAY_MARGIN {
+            return Ok(AttemptOutcome::Relay(not_admitted()));
+        }
+        let route = PartitionRoute {
+            partition_id,
+            context,
+            configuration_epoch: primary.configuration_epoch,
+            budget: available.saturating_sub(RELAY_MARGIN),
+        };
+        let Some(headers) = relay_headers(relay_key, request, route, &url) else {
+            return Ok(AttemptOutcome::Relay(not_admitted()));
+        };
+        attempt(
+            &peer.client,
+            &request.method,
+            headers,
+            &request.body,
+            &url,
+            kind,
+            available,
+        )
+        .await
     };
-    state.metrics.partition_relays.inc();
-    let outcome = attempt(
-        state,
-        &request.method,
-        headers,
-        &request.body,
-        &url,
-        RelayKind::Partition(effect),
-        remaining,
-    )
-    .await;
+    let _: u64 = state.metrics.partition_relays.inc();
+    let outcome = match peer.peers.dispatch(socket, lookup_deadline, send).await {
+        Ok(outcome) => outcome,
+        Err(DispatchError::Selection(error)) => {
+            debug!(%socket, %error, "relay address selection failed");
+            return AttemptOutcome::Retry(None);
+        }
+        Err(DispatchError::Request(error)) => classify_transport_error(&error, kind),
+    };
     match outcome {
         AttemptOutcome::Relay(response) => AttemptOutcome::Relay(match guard.take() {
-            Some(guard) if request.method == Method::GET && response.status().is_success() => {
+            Some(guard) if response.status().is_success() => {
                 retain_forward_guard(response, guard, FORWARD_ATTEMPT_TIMEOUT)
             }
             _ => response,
@@ -763,11 +828,11 @@ pub(in crate::http) async fn metadata_floor(
         .ok_or(ReadError::NotPrimary)?;
     loop {
         let read = state.forward.floor_reads.read(|| async {
-            let Some(socket) = primary_socket(state) else {
+            let Some(peer) = primary_authority(state) else {
                 return ControlFlow::Continue(());
             };
-            state.metrics.metadata_floor_reads.inc();
-            read_metadata_floor(state, relay_key, socket).await
+            let _: u64 = state.metrics.metadata_floor_reads.inc();
+            read_metadata_floor(state, relay_key, &peer).await
         });
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(ControlFlow::Break(floor)) = compio::time::timeout(remaining, read).await {
@@ -786,28 +851,33 @@ pub(in crate::http) async fn metadata_floor(
 async fn read_metadata_floor(
     state: &HttpInner,
     relay_key: &RelayKey,
-    socket: SocketAddr,
+    peer: &HttpPeer,
 ) -> ControlFlow<Option<u64>> {
-    let Ok(proof) = relay_key.prove(
-        &Method::GET,
-        METADATA_FLOOR_PATH,
-        &NO_PARTITION_ROUTE,
-        IggyTimestamp::now(),
-    ) else {
-        return ControlFlow::Continue(());
-    };
+    let socket = &peer.endpoint;
     let url = format!("{}://{socket}{METADATA_FLOOR_PATH}", state.forward.scheme);
-    let sent = async {
-        state
-            .forward
-            .client
-            .get(url)?
+    let send = async || {
+        let Ok(proof) = relay_key.prove(
+            &Method::GET,
+            METADATA_FLOOR_PATH,
+            &NO_PARTITION_ROUTE,
+            IggyTimestamp::now(),
+        ) else {
+            return Ok(None);
+        };
+        peer.client
+            .get(url.as_str())?
             .header(RELAY_PROOF_HEADER, proof)?
             .send()
             .await
+            .map(Some)
     };
-    let response = match sent.await {
-        Ok(response) => response,
+    let response = match peer
+        .peers
+        .dispatch(socket, Instant::now() + FORWARD_ATTEMPT_TIMEOUT, send)
+        .await
+    {
+        Ok(Some(response)) => response,
+        Ok(None) => return ControlFlow::Continue(()),
         Err(error) => {
             debug!(%error, "metadata floor read failed; retrying");
             return ControlFlow::Continue(());
@@ -916,7 +986,7 @@ async fn forward_or_pass(state: HttpState, request: Request, next: Next) -> Resp
         Err(rejection) => return rejection.into_response(),
     };
     let deadline = Instant::now() + FORWARD_RETRY_DEADLINE;
-    let (parts, body) = request.into_parts();
+    let (parts, request_body) = request.into_parts();
     // Buffered before a slot is taken: the slots also carry this node's
     // partition relays, so a stalled upload must end with its request instead
     // of keeping a slot for as long as it stalls. The router-wide
@@ -924,7 +994,7 @@ async fn forward_or_pass(state: HttpState, request: Request, next: Next) -> Resp
     // here or the buffer would be unbounded.
     let read = compio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
-        to_bytes(body, state.forward.body_limit),
+        to_bytes(request_body, state.forward.body_limit),
     )
     .await;
     let Ok(read) = read else {
@@ -980,7 +1050,6 @@ fn record_relayed_floor(state: &HttpInner, user_id: u32, response: &Response) {
     state.metadata_watermarks.record(user_id, applied);
 }
 
-#[allow(clippy::too_many_lines)]
 async fn attach_partition_request(state: HttpState, request: Request, next: Next) -> Response {
     let received = Instant::now();
     let hop = match partition_hop(
@@ -999,18 +1068,9 @@ async fn attach_partition_request(state: HttpState, request: Request, next: Next
     };
     let deferred = (request.method() == Method::GET || request.method() == Method::POST)
         && request.uri().path().ends_with("/messages/deferred");
-    let request_budget = if deferred {
-        let query = match axum::extract::Query::<DeferredPollQuery>::try_from_uri(request.uri()) {
-            Ok(query) => query.0,
-            Err(_) => return CustomError::from(IggyError::InvalidCommand).into_response(),
-        };
-        let options = iggy_common::DeferredPollOptions::from(query);
-        if let Err(error) = options.validate(u32::MAX) {
-            return CustomError::from(error).into_response();
-        }
-        options.request_timeout.get_duration()
-    } else {
-        PARTITION_REQUEST_DEADLINE
+    let request_budget = match partition_request_budget(&request, deferred) {
+        Ok(request_budget) => request_budget,
+        Err(refusal) => return refusal,
     };
     let deadline = received
         + match hop {
@@ -1087,9 +1147,29 @@ async fn attach_partition_request(state: HttpState, request: Request, next: Next
         hop,
         deadline,
     };
-    parts.extensions.insert(Arc::new(partition_request));
-    parts.extensions.insert(verified);
+    let _: Option<Arc<PartitionRequest>> = parts.extensions.insert(Arc::new(partition_request));
+    let _: Option<VerifiedBearer> = parts.extensions.insert(verified);
     next.run(Request::from_parts(parts, Body::from(body))).await
+}
+
+/// The time a partition request may take: the `request_timeout` of a deferred
+/// poll, [`PARTITION_REQUEST_DEADLINE`] for any other request. A deferred poll
+/// whose query does not parse or validate gets its refusal instead.
+fn partition_request_budget(request: &Request, deferred: bool) -> Result<Duration, Response> {
+    let request_budget = if deferred {
+        let query = match axum::extract::Query::<DeferredPollQuery>::try_from_uri(request.uri()) {
+            Ok(query) => query.0,
+            Err(_) => return Err(CustomError::from(IggyError::InvalidCommand).into_response()),
+        };
+        let options = iggy_common::DeferredPollOptions::from(query);
+        if let Err(error) = options.validate(u32::MAX) {
+            return Err(CustomError::from(error).into_response());
+        }
+        options.request_timeout.get_duration()
+    } else {
+        PARTITION_REQUEST_DEADLINE
+    };
+    Ok(request_budget)
 }
 
 /// Drive forward attempts of a buffered request until one yields a relayable
@@ -1100,14 +1180,17 @@ async fn forward(state: &HttpInner, parts: &Parts, body: &Bytes, deadline: Insta
         .path_and_query()
         .map_or("/", |path_and_query| path_and_query.as_str());
     loop {
-        let outcome = match primary_socket(state) {
+        let outcome = match primary_authority(state) {
             // No resolvable primary (mid-election, or a roster hole): count it
             // as a retryable attempt so a completing election is picked up.
             None => AttemptOutcome::Retry(None),
-            Some(socket) => {
-                let url = format!("{}://{socket}{path_and_query}", state.forward.scheme);
+            Some(peer) => {
+                let url = format!(
+                    "{}://{}{path_and_query}",
+                    state.forward.scheme, peer.endpoint
+                );
                 attempt(
-                    state,
+                    &peer.client,
                     &parts.method,
                     forwarded_headers(&parts.headers),
                     body,
@@ -1116,6 +1199,7 @@ async fn forward(state: &HttpInner, parts: &Parts, body: &Bytes, deadline: Insta
                     FORWARD_ATTEMPT_TIMEOUT,
                 )
                 .await
+                .unwrap_or_else(|error| classify_transport_error(&error, RelayKind::Metadata))
             }
         };
         match outcome {
@@ -1165,31 +1249,28 @@ enum RelayKind {
 /// Bound connect, send and buffered replies by `timeout`. Successful partition
 /// polls return after their headers and have a separate body deadline.
 async fn attempt(
-    state: &HttpInner,
+    client: &cyper::Client,
     method: &Method,
     headers: HeaderMap,
     body: &Bytes,
     url: &str,
     kind: RelayKind,
     timeout: Duration,
-) -> AttemptOutcome {
-    let builder = match state.forward.client.request(method.clone(), url) {
+) -> Result<AttemptOutcome, cyper::Error> {
+    let builder = match client.request(method.clone(), url) {
         Ok(builder) => builder,
         Err(error) => {
             warn!(%error, "forward request build failed");
-            return AttemptOutcome::Relay(bad_gateway());
+            return Ok(AttemptOutcome::Relay(bad_gateway()));
         }
     };
     let request = builder.headers(headers).body(body.clone()).build();
     let attempt = async {
-        let response = match state.forward.client.execute(request).await {
-            Ok(response) => response,
-            Err(error) => return classify_transport_error(&error, kind),
-        };
-        classify_forwarded_reply(response, method, kind).await
+        let response = client.execute(request).await?;
+        Ok(classify_forwarded_reply(response, kind).await)
     };
     match compio::time::timeout(timeout, attempt).await {
-        Err(_elapsed) => AttemptOutcome::Relay(forward_timeout(kind)),
+        Err(_elapsed) => Ok(AttemptOutcome::Relay(forward_timeout(kind))),
         Ok(outcome) => outcome,
     }
 }
@@ -1208,11 +1289,7 @@ fn forward_timeout(kind: RelayKind) -> Response {
     )
 }
 
-async fn classify_forwarded_reply(
-    response: cyper::Response,
-    method: &Method,
-    kind: RelayKind,
-) -> AttemptOutcome {
+async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) -> AttemptOutcome {
     if proof_refused(
         response.status(),
         response.headers(),
@@ -1234,11 +1311,11 @@ async fn classify_forwarded_reply(
         .headers()
         .get(PARTITION_PRIMARY_HEADER)
         .and_then(|value| value.to_str().ok()?.parse().ok());
-    if method == Method::GET && matches!(kind, RelayKind::Partition(_)) && status.is_success() {
-        let mut response = Response::new(stream_poll_body(response.bytes_stream()));
+    if matches!(kind, RelayKind::Partition(_)) && status.is_success() {
+        let mut response = Response::new(stream_partition_body(response.bytes_stream()));
         *response.status_mut() = status;
         for (name, value) in relayed_headers {
-            response.headers_mut().insert(name, value);
+            let _: Option<HeaderValue> = response.headers_mut().insert(name, value);
         }
         return AttemptOutcome::Relay(response);
     }
@@ -1276,7 +1353,9 @@ async fn classify_forwarded_reply(
     classify_reply(status, relayed_headers, Bytes::from(body), kind, hint)
 }
 
-fn stream_poll_body(stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 'static) -> Body {
+fn stream_partition_body(
+    stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 'static,
+) -> Body {
     let stream = futures::stream::try_unfold(Box::pin(stream), |mut stream| async move {
         match compio::time::timeout(FORWARD_ATTEMPT_TIMEOUT, stream.next()).await {
             Ok(Some(Ok(bytes))) => Ok(Some((bytes, stream))),
@@ -1284,7 +1363,7 @@ fn stream_poll_body(stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 's
             Ok(Some(Err(error))) => Err(std::io::Error::other(error.to_string())),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "forwarded poll response stalled",
+                "relayed partition response stalled",
             )),
         }
     });
@@ -1320,10 +1399,14 @@ fn retain_forward_guard(
                     drop(guard);
                     // Discard a queued chunk so a stalled reader still receives
                     // an explicit body error instead of mistaking timeout for EOF.
-                    let _ = sender.force_send(Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "forwarded poll response stalled",
-                    )));
+                    // A closed channel means the reader dropped the body, so no
+                    // one is left to tell.
+                    let _: Option<Option<Result<Bytes, std::io::Error>>> = sender
+                        .force_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "relayed partition response stalled",
+                        )))
+                        .ok();
                     break;
                 }
             }
@@ -1364,8 +1447,8 @@ fn relay_headers(
         )
         .ok()?;
     let mut headers = request.headers.clone();
-    headers.insert(PARTITION_ROUTE_HEADER, route);
-    headers.insert(RELAY_PROOF_HEADER, proof);
+    let _: Option<HeaderValue> = headers.insert(PARTITION_ROUTE_HEADER, route);
+    let _: Option<HeaderValue> = headers.insert(RELAY_PROOF_HEADER, proof);
     Some(headers)
 }
 
@@ -1377,10 +1460,10 @@ fn forwarded_headers(request_headers: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in [AUTHORIZATION, CONTENT_TYPE] {
         if let Some(value) = request_headers.get(&name) {
-            headers.insert(name, value.clone());
+            let _: Option<HeaderValue> = headers.insert(name, value.clone());
         }
     }
-    headers.insert(FORWARDED_HEADER, FORWARDED_VALUE);
+    let _: Option<HeaderValue> = headers.insert(FORWARDED_HEADER, FORWARDED_VALUE);
     headers
 }
 
@@ -1444,7 +1527,7 @@ fn classify_reply(
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     for (name, value) in relayed_headers {
-        response.headers_mut().insert(name, value);
+        let _: Option<HeaderValue> = response.headers_mut().insert(name, value);
     }
     AttemptOutcome::Relay(response)
 }
@@ -1461,13 +1544,9 @@ fn error_code(body: &[u8]) -> Option<u32> {
         .map(|error| error.id)
 }
 
-/// HTTP socket of the current metadata primary, from the live consensus view
-/// and the static roster. `None` mid-election or when the roster has no HTTP
-/// address for the primary.
-fn primary_socket(state: &HttpInner) -> Option<SocketAddr> {
-    let consensus = state.shard.plane.metadata().consensus.as_ref()?;
-    let primary_index = consensus.primary_index(consensus.view());
-    primary_http_socket(&state.roster, primary_index)
+/// HTTP authority of the current metadata primary, if it serves HTTP.
+fn primary_authority(state: &HttpInner) -> Option<Rc<HttpPeer>> {
+    state.node_http_authority(state.metadata_primary_node()?)
 }
 
 /// Read the relay marker and the partition route of a request. Only a marked
@@ -1537,18 +1616,33 @@ async fn partition_primary(
     namespace: IggyNamespace,
     deadline: Instant,
 ) -> Option<PartitionPrimary> {
-    state.metrics.partition_primary_probes.inc();
+    let _: u64 = state.metrics.partition_primary_probes.inc();
     let lookup =
         crate::namespace::partition_primary(&state.shard, namespace, PrimaryLookup::AnswerNow);
     match compio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup)
         .await
         .ok()??
     {
-        PartitionReadReply::Primary { view, primary } => Some(PartitionPrimary {
+        PartitionReadReply::Primary {
+            configuration_epoch,
+            view,
+            primary,
+        } => Some(PartitionPrimary {
+            configuration_epoch,
             view,
             replica: primary,
         }),
-        _ => None,
+        PartitionReadReply::SessionsRetired(_)
+        | PartitionReadReply::RetirementDebt(_)
+        | PartitionReadReply::SessionRetirementFailed { .. }
+        | PartitionReadReply::Poll { .. }
+        | PartitionReadReply::ConsumerOffset { .. }
+        | PartitionReadReply::ConsumerOffsets(_)
+        | PartitionReadReply::Rejected(_)
+        | PartitionReadReply::GroupOffsetState { .. }
+        | PartitionReadReply::SegmentDeleteOffset { .. }
+        | PartitionReadReply::NotFound
+        | PartitionReadReply::Ready { .. } => None,
     }
 }
 
@@ -1559,7 +1653,7 @@ fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
         .metadata()
         .consensus
         .as_ref()
-        .is_none_or(|consensus| consensus.replica() == replica)
+        .is_none_or(|consensus| consensus.node_id() == replica)
 }
 
 /// The refusal that proves nothing was admitted, safe to re-issue anywhere.
@@ -1573,7 +1667,7 @@ fn not_primary(primary: Option<PartitionPrimary>) -> Response {
     let mut response = CustomError::from(IggyError::NotPrimary).into_response();
     if let Some(value) = primary.and_then(|primary| HeaderValue::try_from(primary.to_string()).ok())
     {
-        response
+        let _: Option<HeaderValue> = response
             .headers_mut()
             .insert(PARTITION_PRIMARY_HEADER, value);
     }
@@ -1609,7 +1703,7 @@ fn relay_target_refused(refusal: RelayTargetRefusal, deferred: bool) -> Response
 /// sets relay fields itself gets, named for the node that made the proof.
 fn unproven_relay(unproven: UnprovenRelay) -> Response {
     let mut response = CustomError::from(IggyError::Unauthorized).into_response();
-    response.headers_mut().insert(
+    let _: Option<HeaderValue> = response.headers_mut().insert(
         RELAY_REFUSAL_HEADER,
         HeaderValue::from_static(unproven.as_str()),
     );
@@ -1683,6 +1777,13 @@ impl Drop for ForwardGuard {
 struct PinnedCertVerifier {
     pinned: CertificateDer<'static>,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+/// One comma-separated field of a relay header, as [`parse_decimal`] reads it.
+fn decimal_field<T: FromStr>(field: Option<&str>) -> Result<T, IggyError> {
+    field
+        .and_then(parse_decimal)
+        .ok_or(IggyError::InvalidCommand)
 }
 
 impl ServerCertVerifier for PinnedCertVerifier {

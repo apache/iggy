@@ -131,6 +131,31 @@ class TopicOptionsTest {
     }
 
     @Test
+    void shouldSendTheGeoLinkModeAndTheTieredStorageItFixes() {
+        var options = TopicOptions.builder()
+                .topicType(TopicType.GEO)
+                .geoMode(GeoMode.GEO_LINK)
+                .tieredStorage(true)
+                .build()
+                .entries();
+
+        assertThat(options)
+                .containsOnlyKeys(
+                        "durability", "consumer_offset_durability", "topic_type", "geo_mode", "tiered_storage");
+        assertThat(options.get("geo_mode")).isEqualTo(HeaderValue.fromString("geo_link"));
+        assertThat(options.get("tiered_storage")).isEqualTo(HeaderValue.fromBool(true));
+    }
+
+    @Test
+    void shouldNameEveryGeoModeAsTheServerDoes() {
+        assertThat(GeoMode.values()).extracting(GeoMode::value).containsExactly("geo", "geo_tiered", "geo_link");
+        for (GeoMode mode : GeoMode.values()) {
+            assertThat(GeoMode.fromValue(mode.value())).contains(mode);
+        }
+        assertThat(GeoMode.fromValue("geo_unknown")).isEmpty();
+    }
+
+    @Test
     void shouldSendAZeroDurationOfAGeoTopicAndLeaveAnUnsetOneOut() {
         var options = TopicOptions.builder()
                 .topicType(TopicType.GEO)

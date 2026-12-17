@@ -1229,7 +1229,6 @@ fn given_rejected_or_older_user_deletion_when_applying_should_preserve_newer_ses
 /// The user of every session that [`join_group_member`] registers.
 pub(super) const GROUP_MEMBER_USER: u32 = 7;
 
-#[allow(clippy::future_not_send)]
 async fn metadata_with_group_member(
     client_id: u128,
 ) -> (
@@ -1261,6 +1260,7 @@ async fn metadata_with_group_member(
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         },
         &mut inner,
         timestamp,
@@ -1289,7 +1289,6 @@ async fn metadata_with_group_member(
 
 /// Registers `client_id` as a session of `GROUP_MEMBER_USER` and commits
 /// its join to the group of [`metadata_with_group_member`].
-#[allow(clippy::future_not_send)]
 async fn join_group_member(
     metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
     client_id: u128,

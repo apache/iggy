@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The endpoints of the OpenMessaging Benchmark (OMB) runs, and the embeds of their charts. They
+//! The endpoints of the `OpenMessaging` Benchmark (OMB) runs, and the embeds of their charts. They
 //! take OMB run ids only, so an iggy-bench run id gives 400 here.
 
 use super::{
@@ -85,7 +85,7 @@ pub async fn get_omb_run(
     let run = data.run(run_id(&id)?)?;
     let detail = web::block(move || read_detail(run))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok().json(detail))
 }
 
@@ -103,7 +103,7 @@ pub async fn download_omb_result(
     let file_name = files.result_file_name();
     let bytes = web::block(move || read_result(id, &files.result))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok()
         .content_type(ContentType::json())
         .insert_header(ContentDisposition::attachment(file_name))
@@ -128,7 +128,7 @@ pub async fn download_omb_setup(
     let path = files.setup.ok_or_else(|| no_setup(id))?;
     let bytes = web::block(move || read_setup(id, &path))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok()
         .content_type(TOML_CONTENT_TYPE)
         .insert_header(ContentDisposition::attachment(file_name))
@@ -222,7 +222,7 @@ pub async fn embed_omb_chart_png(
     let render_pool = Arc::clone(&app.render_pool);
     let build = async move {
         let chart = load_embed_chart(run, chart_type, variant.theme.dark).await?;
-        render_png(&render_pool, chart, variant).await
+        Box::pin(render_png(&render_pool, chart, variant)).await
     };
     let png = app.embed_cache.get_or_build(&name, build).await?;
     Ok(embed_response(mime::IMAGE_PNG, png, OMB_EMBED_MAX_AGE_SECS))
@@ -332,7 +332,7 @@ async fn load_embed_chart(run: OmbRun, chart_type: OmbChartType, dark: bool) -> 
         EmbedChart::of_omb_run(&detail, chart_type, dark).ok_or_else(|| no_chart(id, chart_type))
     })
     .await
-    .map_err(blocking_error)?
+    .map_err(|e| blocking_error(&e))?
 }
 
 fn read_detail(run: OmbRun) -> Result<OmbRunDetail> {
@@ -405,11 +405,15 @@ fn no_chart(id: OmbRunId, chart_type: OmbChartType) -> IggyBenchDashboardServerE
     ))
 }
 
-fn blocking_error(error: BlockingError) -> IggyBenchDashboardServerError {
+fn blocking_error(error: &BlockingError) -> IggyBenchDashboardServerError {
     IggyBenchDashboardServerError::InternalError(format!("OMB file read task failed: {error}"))
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::embed_cache::EMBED_CACHE_DIR;
@@ -433,6 +437,7 @@ mod tests {
     use bench_dashboard_shared::card::CARD_SIZE;
     use bench_dashboard_shared::embed::PngSize;
     use bench_dashboard_shared::head::PageHead;
+    use bench_dashboard_shared::omb::result::OmbQuantile;
     use bench_dashboard_shared::omb::setup::OMB_SETUP_FILE_NAME;
     use resvg::tiny_skia::Pixmap;
     use std::path::PathBuf;
@@ -687,7 +692,10 @@ mod tests {
                 .map(|latency| latency.p99),
             Some(2.0)
         );
-        assert!(!detail.quantiles.publish_latency_ms.is_empty());
+        assert_ne!(
+            detail.quantiles.publish_latency_ms,
+            Vec::<OmbQuantile>::new()
+        );
 
         let no_consumers: OmbRunDetail = test::call_and_read_body_json(
             &app,
@@ -1310,10 +1318,10 @@ mod tests {
             .load()
             .expect("the OMB results directory is readable");
 
-        let response =
+        let after_removal =
             test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(after_removal.status(), StatusCode::NOT_FOUND);
     }
 
     #[actix_web::test]

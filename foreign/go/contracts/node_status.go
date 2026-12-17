@@ -66,8 +66,8 @@ func (s *ClusterNodeStatus) UnmarshalBinary(b []byte) error {
 }
 
 // String implements fmt.Stringer with lowercase names (matches serde/strum settings).
-func (s *ClusterNodeStatus) String() string {
-	switch *s {
+func (s ClusterNodeStatus) String() string {
+	switch s {
 	case Healthy:
 		return "healthy"
 	case Starting:

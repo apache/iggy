@@ -58,6 +58,7 @@
 
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 /// Of the budget, one part in this many is the small queue's.
 const SMALL_SHARE: usize = 10;
@@ -99,10 +100,12 @@ pub enum Admission {
 /// What a read of the cache found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
+    /// The bytes under the key.
     Hit(Bytes),
     /// Like [`Self::Hit`], and the first read of bytes that readahead put
     /// there: the reader goes on where readahead expected it.
     AheadHit(Bytes),
+    /// The cache holds no bytes under the key, or only remembers it.
     Miss,
 }
 
@@ -124,6 +127,10 @@ pub struct ByteCache<K, O = ()> {
     /// Entries whose bytes left because their owner was over its limit,
     /// since the last [`ByteCache::take_limit_evictions`].
     limit_evictions: u64,
+    is_local: fn(&K) -> bool,
+    local_evictions: u64,
+    remote_evictions: u64,
+    unread_evictions: u64,
     /// Keys of held entries that the cache let go of by itself since the
     /// last [`ByteCache::take_let_go`]: released past their share, or
     /// evicted when nothing else was left.
@@ -138,6 +145,7 @@ struct Limited<K> {
 }
 
 impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
+    /// An empty cache whose buffers hold at most `budget` bytes together.
     #[must_use]
     pub const fn new(budget: usize) -> Self {
         Self {
@@ -154,8 +162,29 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             budget,
             entered: 0,
             limit_evictions: 0,
+            is_local: |_| false,
+            local_evictions: 0,
+            remote_evictions: 0,
+            unread_evictions: 0,
             let_go: Vec::new(),
         }
+    }
+
+    /// Separate evictions of local files from evictions of remote objects.
+    #[must_use]
+    pub const fn with_local_keys(mut self, is_local: fn(&K) -> bool) -> Self {
+        self.is_local = is_local;
+        self
+    }
+
+    /// Local and remote evictions and the number evicted from readahead
+    /// unread. An explicit invalidation or a promotion is not an eviction.
+    pub fn take_evictions(&mut self) -> (u64, u64, u64) {
+        (
+            std::mem::take(&mut self.local_evictions),
+            std::mem::take(&mut self.remote_evictions),
+            std::mem::take(&mut self.unread_evictions),
+        )
     }
 
     /// The bytes under `key`, counted as a read of them.
@@ -173,7 +202,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             match entry.place {
                 Place::Kept => return Lookup::Hit(bytes),
                 Place::Ahead => self.relink(key, Place::Small),
-                _ => {}
+                Place::Small | Place::Main | Place::Gone => {}
             }
             return Lookup::AheadHit(bytes);
         }
@@ -309,7 +338,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     /// take its limit away with `None`.
     pub fn set_limit(&mut self, owner: O, limit: Option<usize>) {
         let Some(limit) = limit else {
-            self.limited.remove(&owner);
+            let _: Option<Limited<K>> = self.limited.remove(&owner);
             return;
         };
         if let Some(limited) = self.limited.get_mut(&owner) {
@@ -326,7 +355,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             for (key, entry) in keys.filter_map(|key| Some((key, self.entries.get(key)?))) {
                 lines[entry.place as usize].put(entry.entered, key.clone(), entry.held);
             }
-            self.limited.insert(owner, Limited { limit, lines });
+            let _: Option<Limited<K>> = self.limited.insert(owner, Limited { limit, lines });
         }
         self.make_owner_room(owner, 0);
         self.forget_old_keys();
@@ -335,7 +364,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
 
     /// Drop every entry of `owner`, the keys it remembers too, and its limit.
     pub fn remove_owner(&mut self, owner: &O) {
-        self.limited.remove(owner);
+        let _: Option<Limited<K>> = self.limited.remove(owner);
         for key in self.owned.remove(owner).unwrap_or_default() {
             self.unlink(&key);
         }
@@ -384,6 +413,18 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         }
     }
 
+    /// Drop adjacent keys, including remembered entries, without scanning
+    /// unrelated segments on the shard.
+    pub fn remove_range(&mut self, keys: RangeInclusive<K>) {
+        let (start, end) = keys.into_inner();
+        if start > end {
+            return;
+        }
+        while let Some((key, _)) = self.entries.range(&start..=&end).next() {
+            self.unlink(&key.clone());
+        }
+    }
+
     /// Change the budget, evicting down to it.
     pub fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
@@ -392,6 +433,8 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         self.forget_old_keys();
     }
 
+    /// The most bytes that the buffers hold together, as
+    /// [`Self::new`] or [`Self::set_budget`] set it.
     #[must_use]
     pub const fn budget(&self) -> usize {
         self.budget
@@ -460,6 +503,16 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             }
             Place::Ahead | Place::Gone => self.unlink(key),
         }
+        if place != Place::Gone && !self.holds(key) {
+            if (self.is_local)(key) {
+                self.local_evictions += 1;
+            } else {
+                self.remote_evictions += 1;
+            }
+            if place == Place::Ahead {
+                self.unread_evictions += 1;
+            }
+        }
     }
 
     /// Make room for `incoming` bytes that readahead fetched: in its share,
@@ -499,9 +552,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             let passed = if limited.held_in(Place::Main) + incoming > limit {
                 return false;
             } else if waiting > 0 && waiting + incoming > limit / AHEAD_SHARE {
-                oldest(Place::Ahead).inspect(|key| self.unlink(key))
+                oldest(Place::Ahead).inspect(|key| self.evict(Place::Ahead, key))
             } else if held + incoming > limit {
-                oldest(Place::Small).inspect(|key| self.pass_small(key))
+                oldest(Place::Small).inspect(|key| self.evict(Place::Small, key))
             } else {
                 return true;
             };
@@ -511,7 +564,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             if self
                 .limited
                 .get(&owner)
-                .is_none_or(|limited| limited.held() < held)
+                .is_none_or(|remaining| remaining.held() < held)
             {
                 self.limit_evictions += 1;
             }
@@ -539,7 +592,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             if self
                 .limited
                 .get(&owner)
-                .is_none_or(|limited| limited.held() < held)
+                .is_none_or(|remaining| remaining.held() < held)
             {
                 self.limit_evictions += 1;
             }
@@ -586,7 +639,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     fn pass_oldest_small(&mut self) -> bool {
         self.lines[Place::Small as usize]
             .oldest()
-            .inspect(|key| self.pass_small(key))
+            .inspect(|key| self.evict(Place::Small, key))
             .is_some()
     }
 
@@ -703,9 +756,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             lines[entry.place as usize].put(entry.entered, key.clone(), entry.held);
         }
         if let Some(owner) = entry.owner {
-            self.owned.entry(owner).or_default().insert(key.clone());
+            let _: bool = self.owned.entry(owner).or_default().insert(key.clone());
         }
-        self.entries.insert(key, entry);
+        let _: Option<Entry<O>> = self.entries.insert(key, entry);
     }
 
     fn unlink(&mut self, key: &K) {
@@ -718,9 +771,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         if let Some(owner) = entry.owner
             && let Some(keys) = self.owned.get_mut(&owner)
         {
-            keys.remove(key);
+            let _: bool = keys.remove(key);
             if keys.is_empty() {
-                self.owned.remove(&owner);
+                let _: Option<BTreeSet<K>> = self.owned.remove(&owner);
             }
         }
     }
@@ -795,7 +848,7 @@ impl<K: Clone> Line<K> {
     }
 
     fn put(&mut self, entered: u64, key: K, held: usize) {
-        self.order.insert(entered, key);
+        let _: Option<K> = self.order.insert(entered, key);
         self.held += held;
     }
 
@@ -811,6 +864,11 @@ impl<K: Clone> Line<K> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
@@ -1104,15 +1162,17 @@ mod tests {
 
     #[test]
     fn given_bytes_fetched_ahead_and_never_read_when_evicted_should_not_be_remembered() {
-        let mut cache = ByteCache::new(30);
+        let mut cache = ByteCache::new(30).with_local_keys(|key| *key == 1);
         cache.insert(1, buffer(10), 10, Admission::Ahead);
         for key in [2, 3, 4] {
             read_into(&mut cache, key, 10);
         }
         assert!(!cache.entries.contains_key(&1));
+        assert_eq!(cache.take_evictions(), (1, 0, 1));
 
         // A reader that arrives late is a first reader.
         read_into(&mut cache, 1, 10);
+        assert_eq!(cache.take_evictions(), (0, 1, 0));
 
         assert_eq!(keys_in(&cache, Place::Main), [0_u32; 0]);
         assert_bounds(&cache);
@@ -1694,7 +1754,10 @@ mod tests {
             let fits = cache.held() + len <= cache.budget()
                 && cache.limit(&owner).is_none_or(|limit| len <= limit);
             // What the cache held before this step changes it.
-            #[allow(clippy::needless_collect)]
+            #[expect(
+                clippy::needless_collect,
+                reason = "the snapshot is of the cache before this step changes it"
+            )]
             let others: Vec<(u32, bool)> = cache
                 .entries
                 .iter()

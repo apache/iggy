@@ -17,16 +17,18 @@
 
 use crate::{plotting::chart_kind::ChartKind, report::BenchmarkReport};
 
-/// Returns a title for a benchmark report
 impl BenchmarkReport {
-    pub fn title(&self, kind: ChartKind) -> String {
-        if let Some(remark) = &self.params.remark {
-            format!(
-                "{} - {} Benchmark ({})",
-                kind, self.params.benchmark_kind, remark
-            )
-        } else {
-            format!("{} - {} Benchmark", kind, self.params.benchmark_kind)
-        }
+    /// Chart title: the chart kind, the benchmark kind and the remark of the run, if it has one.
+    #[must_use]
+    pub(crate) fn title(&self, kind: ChartKind) -> String {
+        self.params.remark.as_ref().map_or_else(
+            || format!("{} - {} Benchmark", kind, self.params.benchmark_kind),
+            |remark| {
+                format!(
+                    "{} - {} Benchmark ({})",
+                    kind, self.params.benchmark_kind, remark
+                )
+            },
+        )
     }
 }

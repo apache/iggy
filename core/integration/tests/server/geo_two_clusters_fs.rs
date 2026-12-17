@@ -650,7 +650,8 @@ async fn assert_bucket_holds_only_its_own(cluster: &GeoCluster, object: &TopicOb
     for (path, bytes) in &files {
         assert!(
             messages_in(bytes, peer).is_empty(),
-            "{path:?} in the bucket of {origin} holds messages of {peer}"
+            "{} in the bucket of {origin} holds messages of {peer}",
+            path.display()
         );
         own.extend(messages_in(bytes, origin));
     }

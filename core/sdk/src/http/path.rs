@@ -19,7 +19,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, PercentEncode, utf8_percent_e
 
 const PATH_SEGMENT: &AsciiSet = NON_ALPHANUMERIC;
 
-pub(crate) fn encode_segment(value: &str) -> PercentEncode<'_> {
+pub fn encode_segment(value: &str) -> PercentEncode<'_> {
     utf8_percent_encode(value, PATH_SEGMENT)
 }
 

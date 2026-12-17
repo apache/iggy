@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `iggy-bench` runs producers, consumers or both against an iggy-server and
+//! reports their throughput and latency, optionally as JSON and HTML charts.
+
 mod actors;
 mod analytics;
 mod args;
@@ -42,10 +45,7 @@ const RUN_START_TIME_FORMAT: &str = "_%Y%m%d-%H%M%S";
 
 #[tokio::main]
 async fn main() -> Result<(), IggyError> {
-    let standard_font = FIGlet::standard().unwrap();
-    let figure = standard_font.convert("Iggy Bench");
-    println!("{}", figure.unwrap());
-    println!("SDK framing: {SDK_FRAMING}");
+    print_banner();
 
     let mut args = IggyBenchArgs::parse();
     args.validate();
@@ -111,6 +111,17 @@ async fn main() -> Result<(), IggyError> {
     }
 
     Ok(())
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "the standard font is built in and has every character of the banner"
+)]
+fn print_banner() {
+    let standard_font = FIGlet::standard().unwrap();
+    let figure = standard_font.convert("Iggy Bench");
+    println!("{}", figure.unwrap());
+    println!("SDK framing: {SDK_FRAMING}");
 }
 
 /// The UTC start time tells repeated runs of one command apart. A label such as a branch

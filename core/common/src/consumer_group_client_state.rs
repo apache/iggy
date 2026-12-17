@@ -46,8 +46,6 @@ struct TopicPartitions {
     send_contexts_refused: bool,
 }
 
-/// Per-transport cache of group assignments, producer cursors and send
-/// contexts. Topic lookups borrow identifiers without formatting keys.
 /// The session and assignment generations under which a client read a group
 /// assignment.
 #[doc(hidden)]
@@ -57,6 +55,8 @@ pub struct AssignmentVersion {
     pub generation: u64,
 }
 
+/// Per-transport cache of group assignments, producer cursors and send
+/// contexts. Topic lookups borrow identifiers without formatting keys.
 #[derive(Debug, Default)]
 pub struct ConsumerGroupClientState {
     groups: Mutex<GroupState>,
@@ -77,7 +77,7 @@ struct GroupState {
 
 impl GroupState {
     fn set_assignment(&mut self, key: String, generation: u64, partitions: Vec<u32>) {
-        self.assignments.insert(
+        let _: Option<GroupAssignment> = self.assignments.insert(
             key,
             GroupAssignment {
                 partitions,
@@ -90,6 +90,10 @@ impl GroupState {
 impl ConsumerGroupClientState {
     /// Snapshot of the assignment version and partitions.
     #[doc(hidden)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the version and the partitions come from one lock, so they belong together"
+    )]
     pub fn assignment_snapshot(&self, key: &str) -> (AssignmentVersion, Vec<u32>) {
         let groups = self.groups();
         let assignment = groups.assignments.get(key);
@@ -126,6 +130,7 @@ impl ConsumerGroupClientState {
             })
     }
 
+    /// An empty state: no group, no assignment and no topic.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -148,12 +153,15 @@ impl ConsumerGroupClientState {
 
     /// Drop a group's cached assignment, so it must be synced again.
     pub fn invalidate_assignment(&self, key: &str) {
-        self.groups_mut().assignments.remove(key);
+        let _: Option<GroupAssignment> = self.groups_mut().assignments.remove(key);
     }
 
     /// The next `Balanced` produce partition for a topic, advancing the cursor.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the cursor is taken modulo a u32 partition count, so the partition fits in u32"
+    )]
     pub fn next_balanced_partition(
         &self,
         stream_id: &Identifier,
@@ -175,7 +183,7 @@ impl ConsumerGroupClientState {
             topic.cursor = topic.cursor.wrapping_add(1);
             return partition;
         }
-        map.entry(stream_id.clone()).or_default().insert(
+        let _: Option<TopicPartitions> = map.entry(stream_id.clone()).or_default().insert(
             topic_id.clone(),
             TopicPartitions {
                 cursor: 1,
@@ -185,6 +193,12 @@ impl ConsumerGroupClientState {
         0
     }
 
+    /// Replaces the cached send contexts of a topic with those of `partitions`,
+    /// and clears its refused mark. The balanced cursor stays.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the topic entry is a borrow of the locked map, so the lock lives as long as the entry"
+    )]
     pub fn set_topic_partitions(
         &self,
         stream_id: &Identifier,
@@ -207,6 +221,8 @@ impl ConsumerGroupClientState {
         topic.send_contexts_refused = false;
     }
 
+    /// The cached send context of a partition, `None` when the topic details
+    /// were not read since the last invalidation.
     #[must_use]
     pub fn partition_context(
         &self,
@@ -237,6 +253,8 @@ impl ConsumerGroupClientState {
             .send_contexts_refused = true;
     }
 
+    /// Whether the topic details were refused to this client, as
+    /// [`Self::refuse_send_contexts`] records it.
     #[must_use]
     pub fn send_contexts_refused(&self, stream_id: &Identifier, topic_id: &Identifier) -> bool {
         self.topic_partitions
@@ -247,6 +265,8 @@ impl ConsumerGroupClientState {
             .is_some_and(|topic| topic.send_contexts_refused)
     }
 
+    /// Drops the cached send contexts and the refused mark of one topic, so the
+    /// next send reads its details again. The balanced cursor stays.
     pub fn invalidate_topic(&self, stream_id: &Identifier, topic_id: &Identifier) {
         if let Some(topic) = self
             .topic_partitions
@@ -281,14 +301,16 @@ impl ConsumerGroupClientState {
         topic_id: Identifier,
         group_id: Identifier,
     ) {
-        self.groups_mut()
+        let _: Option<(Identifier, Identifier, Identifier)> = self
+            .groups_mut()
             .joined_groups
             .insert(key, (stream_id, topic_id, group_id));
     }
 
     /// Forget a group (after leave / delete) so the heartbeat stops re-syncing.
     pub fn deregister_group(&self, key: &str) {
-        self.groups_mut().joined_groups.remove(key);
+        let _: Option<(Identifier, Identifier, Identifier)> =
+            self.groups_mut().joined_groups.remove(key);
     }
 
     /// True if the last assignment sync observed this client as a member. A
@@ -326,6 +348,10 @@ impl ConsumerGroupClientState {
     /// Publishes membership and assignment together, only for the session that requested them.
     /// Returns whether the assignment differs from the cached one.
     #[doc(hidden)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "membership and assignment change under one lock, so no reader sees one without the other"
+    )]
     pub fn apply_group_assignment(
         &self,
         generation: u64,
@@ -337,16 +363,17 @@ impl ConsumerGroupClientState {
         if groups.generation != generation {
             return Err(IggyError::TransientNotAccepted);
         }
-        let Some((generation, partitions)) = assignment else {
-            groups.assignments.remove(&key);
-            groups.joined_groups.remove(&key);
+        let Some((assignment_generation, partitions)) = assignment else {
+            let _: Option<GroupAssignment> = groups.assignments.remove(&key);
+            let _: Option<(Identifier, Identifier, Identifier)> = groups.joined_groups.remove(&key);
             return Ok(false);
         };
         let changed = groups.assignments.get(&key).is_none_or(|cached| {
-            cached.generation != generation || cached.partitions != partitions
+            cached.generation != assignment_generation || cached.partitions != partitions
         });
-        groups.joined_groups.insert(key.clone(), identifiers);
-        groups.set_assignment(key, generation, partitions);
+        let _: Option<(Identifier, Identifier, Identifier)> =
+            groups.joined_groups.insert(key.clone(), identifiers);
+        groups.set_assignment(key, assignment_generation, partitions);
         Ok(changed)
     }
 
@@ -358,12 +385,17 @@ impl ConsumerGroupClientState {
     /// keeps an answer that the change made stale.
     fn groups_mut(&self) -> MutexGuard<'_, GroupState> {
         let groups = self.groups();
-        self.assignment_changes.fetch_add(1, Ordering::AcqRel);
+        let _: u64 = self.assignment_changes.fetch_add(1, Ordering::AcqRel);
         groups
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
 
@@ -371,10 +403,10 @@ mod tests {
         (0..count)
             .map(|id| crate::Partition {
                 id,
-                created_at: Default::default(),
+                created_at: crate::IggyTimestamp::default(),
                 segments_count: 0,
                 current_offset: 0,
-                size: Default::default(),
+                size: crate::IggyByteSize::default(),
                 messages_count: 0,
                 context: PartitionContext::default(),
                 members: Vec::new(),
@@ -481,7 +513,7 @@ mod tests {
     fn missing_assignment_yields_none() {
         let state = ConsumerGroupClientState::new();
         assert!(!state.has_assignment("s|t|g"));
-        assert!(state.assignment_snapshot("s|t|g").1.is_empty());
+        assert_eq!(state.assignment_snapshot("s|t|g").1, Vec::<u32>::new());
     }
 
     #[test]
@@ -527,7 +559,10 @@ mod tests {
         );
         state.invalidate_assignment("s|t|g");
 
-        assert!(state.registered_groups().is_empty());
+        assert_eq!(
+            state.registered_groups(),
+            Vec::<(Identifier, Identifier, Identifier)>::new()
+        );
         assert!(!state.is_registered("s|t|g"));
         assert!(!state.has_assignment("s|t|g"));
         // Topic state outlives the session: the produce cursor carries on and

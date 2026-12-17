@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `UpdatePermissions` response is empty.
 pub type UpdatePermissionsResponse = super::EmptyResponse;

@@ -93,13 +93,12 @@ async fn test_last_strategy(client: &IggyClient) {
     // Verify messages are from the last batch (offsets 1900-1999 -> message_1901 to message_2000)
     let start_message_num = MESSAGES_COUNT - BATCH_LENGTH + 1;
     for (i, msg) in received.iter().enumerate() {
-        let expected_payload = format!("message_{}", start_message_num + i as u32);
+        let expected_payload = format!("message_{}", start_message_num + u32::try_from(i).unwrap());
         let actual_payload =
             String::from_utf8(msg.payload.to_vec()).expect("Payload should be valid UTF-8");
         assert_eq!(
             actual_payload, expected_payload,
-            "Last strategy: message {} payload mismatch",
-            i
+            "Last strategy: message {i} payload mismatch"
         );
     }
 
@@ -122,8 +121,7 @@ fn assert_received_messages(received: &[IggyMessage], strategy_name: &str) {
             String::from_utf8(msg.payload.to_vec()).expect("Payload should be valid UTF-8");
         assert_eq!(
             actual_payload, expected_payload,
-            "{} strategy: message {} payload mismatch",
-            strategy_name, i
+            "{strategy_name} strategy: message {i} payload mismatch"
         );
     }
 }
@@ -151,7 +149,7 @@ async fn init_system(client: &IggyClient) {
 async fn produce_messages(client: &IggyClient) {
     let mut messages = Vec::with_capacity(MESSAGES_COUNT as usize);
     for i in 1..=MESSAGES_COUNT {
-        let payload = format!("message_{}", i);
+        let payload = format!("message_{i}");
         let message = IggyMessage::from_str(&payload).unwrap();
         messages.push(message);
     }
@@ -205,10 +203,10 @@ async fn consume_with_strategy(
                 received_messages.push(received.message);
                 consumed_count += 1;
             }
-            Ok(Some(Err(e))) => panic!("Error consuming message: {}", e),
+            Ok(Some(Err(e))) => panic!("Error consuming message: {e}"),
             Ok(None) => break,
-            Err(_) => panic!(
-                "Timeout after {:?} waiting for message {}/{} with {:?} strategy",
+            Err(elapsed) => panic!(
+                "Timeout after {:?} waiting for message {}/{} with {:?} strategy: {elapsed}",
                 CONSUME_TIMEOUT, consumed_count, expected_count, strategy.kind
             ),
         }

@@ -27,20 +27,24 @@ use crate::{FRESH_OBJECT_BYTES, FRESH_PENDING_BYTES_MAX};
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_object_store::{
-    FreshIndex, FreshObjectId, InlineTierExecutor, KeyLayout, MemoryStore, ObjectStore,
-    ObjectStoreError, PartitionManifest, RecordingStore, StoreCall, StoreCalls, TierScopeToken,
-    is_fresh_object,
+    FreshBatch, FreshIndex, FreshObjectHeader, FreshObjectId, FreshPartition, InlineTierExecutor,
+    KeyLayout, MemoryStore, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutOptions,
+    RecordingStore, SealedFreshObject, StoreCall, StoreCalls, TierScopeToken, is_fresh_object,
 };
+use metadata::stm::store_duties::StoreRelease;
+
 use partitions::{
     ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorObjects,
     FRESH_DELETES_PER_BATCH, FRESH_OBJECTS_PER_SWEEP, FreshDeleteOutcome, FreshListOutcome,
     FreshListRequest, FreshObjectSweeper, FreshObjectUploader, FreshUploadOutcome,
-    MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher, RemoteSegments,
+    MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome, ManifestPublisher,
+    RemoteSegments,
 };
 
 mod caps;
 mod manifests;
 mod merges;
+mod mode_switches;
 mod placing_backups;
 mod shard_sweeps;
 mod sweeps;
@@ -116,7 +120,6 @@ impl FreshObjectUploader for TestUploader {
 
 /// A shard whose partition [`namespace`] is a single-replica primary on disk
 /// that places its batches.
-#[allow(clippy::future_not_send)]
 pub(super) async fn placing_owner(directory: &Path) -> IoTestShard {
     Box::pin(placing_owner_of_topic(
         directory,
@@ -128,7 +131,6 @@ pub(super) async fn placing_owner(directory: &Path) -> IoTestShard {
 /// [`placing_owner`] whose committed topic resolves to the options
 /// `committed`. Proof rows wait for the windows of the test's sends, so
 /// that the store holds only the objects of those sends.
-#[allow(clippy::future_not_send)]
 async fn placing_owner_of_topic(directory: &Path, committed: TopicRuntimeOptions) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner_of_topic(&bus, None, None, None, committed);
@@ -137,7 +139,6 @@ async fn placing_owner_of_topic(directory: &Path, committed: TopicRuntimeOptions
 
 /// [`placing_owner`] whose committed topic is a geo topic that sets
 /// `durations` for itself.
-#[allow(clippy::future_not_send)]
 async fn placing_owner_of_geo_topic(
     directory: &Path,
     durations: iggy_common::GeoTopicDurations,
@@ -149,7 +150,6 @@ async fn placing_owner_of_geo_topic(
 
 /// `owner` with its partition [`namespace`] a single-replica primary on
 /// disk that places its batches.
-#[allow(clippy::future_not_send)]
 async fn placing(owner: IoTestShard, directory: &Path) -> IoTestShard {
     let partitions = owner.plane.partitions();
     partitions.set_io_notifier(
@@ -251,7 +251,6 @@ pub(super) fn submit_send_to(
 
 /// [`submit_send`] that waits for room in the shard's inbox, for a test that
 /// submits more sends at once than the inbox holds.
-#[allow(clippy::future_not_send)]
 async fn submit_send_when_room(
     owner: &IoTestShard,
     request: u64,
@@ -261,7 +260,6 @@ async fn submit_send_when_room(
 }
 
 /// [`submit_send_when_room`] to `partition`.
-#[allow(clippy::future_not_send)]
 async fn submit_send_to_when_room(
     owner: &IoTestShard,
     partition: IggyNamespace,
@@ -333,7 +331,6 @@ fn paced(owner: &IoTestShard, partition: IggyNamespace) -> bool {
 
 /// The whole store of one test: the fresh objects, the long-term segments,
 /// and the sweeps, all through one executor.
-#[allow(clippy::future_not_send)]
 pub(super) async fn swept_owner(directory: &Path) -> (IoTestShard, super::object_deletes::Shared) {
     with_swept_store(Box::pin(placing_owner(directory)).await)
 }
@@ -381,7 +378,6 @@ pub(super) fn fresh_objects(store: &MemoryStore) -> Vec<u128> {
 
 /// Run one sweep at `now` to the answer of every shard, and let the delete
 /// it started end.
-#[allow(clippy::future_not_send)]
 pub(super) async fn sweep(owner: &IoTestShard, now: IggyTimestamp) {
     let settled = owner.fresh_sweeps_settled();
     owner.request_sweep_fresh_objects(now);
@@ -398,13 +394,11 @@ pub(super) fn past_grace(now: IggyTimestamp) -> IggyTimestamp {
 }
 
 /// Rewrite the committed sends of the partition up to `floor`.
-#[allow(clippy::future_not_send)]
 pub(super) async fn rewrite_up_to(owner: &IoTestShard, floor: u64) {
     rewrite_partition_up_to(owner, namespace(), floor).await;
 }
 
 /// [`rewrite_up_to`] for `partition`.
-#[allow(clippy::future_not_send)]
 async fn rewrite_partition_up_to(owner: &IoTestShard, partition: IggyNamespace, floor: u64) {
     let partitions = owner.plane.partitions();
     let revision = partitions.get_by_ns(&partition).unwrap().created_revision();
@@ -577,7 +571,6 @@ impl partitions::LongTermMerger for GatedMerger {
 
 /// An owner that stores, rewrites and merges in one memory store, and the
 /// merger it merges with.
-#[allow(clippy::future_not_send)]
 async fn merging_owner(directory: &Path) -> (IoTestShard, Rc<GatedMerger>) {
     use super::object_deletes::Shared;
     use partitions::{ExecutorLongTermWriter, ExecutorObjects, RemoteSegments};
@@ -606,7 +599,6 @@ async fn merging_owner(directory: &Path) -> (IoTestShard, Rc<GatedMerger>) {
 
 /// Commit the send numbered `request` and wait until a long-term segment
 /// of its own holds it.
-#[allow(clippy::future_not_send)]
 async fn send_and_rewrite(owner: &IoTestShard, request: u64) {
     use crate::rewrite_pacing::RewriteResult;
     let revision = super::segment_uploads::staged_revision(owner);
@@ -649,7 +641,6 @@ fn long_term_ends(owner: &IoTestShard) -> Vec<u64> {
 /// Commit segments too large to merge after the ones the long-term log of
 /// the fixture's partition holds, until it holds `segments`. The store
 /// holds the object of none of them.
-#[allow(clippy::future_not_send)]
 async fn publish_healthy_segments(owner: &IoTestShard, segments: usize) {
     use iggy_object_store::{ManifestSegment, SEGMENT_HASH_LEN};
 

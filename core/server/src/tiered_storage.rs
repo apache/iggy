@@ -26,6 +26,7 @@
 
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use configs::geo::GeoConfig;
@@ -38,15 +39,15 @@ use iggy_object_store::gcs::{GcsAuth, GcsConfig, GcsStore};
 use iggy_object_store::s3::{AwsPartition, S3Config, S3Store, SharedCredentials, UrlStyle};
 use iggy_object_store::{
     Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, MockS3Latency, MockS3Store, ObjectStore,
-    ObjectStoreError, StoreIdentity,
+    ObjectStoreError, StoreIdentity, check_conditional_writes,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::IggyMessageBus;
 use partitions::{
     ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
     ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
-    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, ReadCache, ReadCacheSettings,
-    RemoteSegments,
+    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, LONG_TERM_SEGMENT_BYTES,
+    ReadCache, ReadCacheSettings, RemoteSegments,
 };
 use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
@@ -147,7 +148,7 @@ pub fn preflight(config: &TieredStorageConfig) -> Result<(), ServerError> {
             }
         }
     }
-    layout(config)?;
+    let _: KeyLayout = layout(config)?;
     Ok(())
 }
 
@@ -172,7 +173,7 @@ pub fn preflight_peer_copies(
                 "keep_copy needs a [tiered_storage] backend to hold the copy".to_owned(),
             ));
         }
-        layout(config)?
+        let _: KeyLayout = layout(config)?
             .peer_copy_root(&peer.origin)
             .map_err(|error| refuse(error.to_string()))?;
     }
@@ -184,24 +185,29 @@ pub fn preflight_peer_copies(
 /// work. A ranged read gets an error body where a HEAD gets none, so a store
 /// can tell a missing bucket from a missing object.
 ///
-/// When the object is there, the probe also sends a conditional create of
-/// the same bytes, which the store must refuse, see
-/// [`StoreIdentity::check_conditional_create`]. A store that takes it ignores
-/// the condition that uploads rely on. A root that no cluster claimed yet
-/// gets the same check from the store identity check, before any upload.
+/// When the object is there, the probe also checks that the store decides
+/// conditional puts, under a key of its own and never over the identity
+/// object, see [`check_conditional_writes`]. A store that fails one
+/// ignores a condition that uploads and partition manifests rely on. A root
+/// that no cluster claimed yet gets the same check from the store identity
+/// check, before any upload.
 ///
 /// Returns whether the store answered in time. Only a missing bucket,
-/// rejected credentials or a store that ignores conditional creates stop
-/// the boot. The store identity check judges any other answer, and a store
+/// rejected credentials or a store that ignores conditional writes stop the
+/// boot. The store identity check judges any other answer, and a store
 /// that does not answer is an outage that the node waits out.
 ///
 /// # Errors
 /// [`ServerError::TieredStorageProbe`] when the bucket is missing or the
 /// store refuses the credentials.
-/// [`ServerError::TieredStorageConditionalCreate`] when the store took the
-/// conditional create. [`ServerError::TieredStorageProbeRuntime`] when the
+/// [`ServerError::TieredStorageConditionalWrites`] when the store ignored a
+/// conditional put. [`ServerError::TieredStorageProbeRuntime`] when the
 /// runtime for the read cannot start.
-pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool, ServerError> {
+pub fn probe(
+    config: &TieredStorageConfig,
+    shared: &SharedStore,
+    replica_id: u8,
+) -> Result<bool, ServerError> {
     if config.backend == TieredStorageBackend::None {
         return Ok(true);
     }
@@ -219,53 +225,50 @@ pub fn probe(config: &TieredStorageConfig, shared: &SharedStore) -> Result<bool,
         let read = compio::time::timeout(timeout, StoreIdentity::read(&store, &layout))
             .await
             .ok();
-        let found = match &read {
-            Some(Ok(IdentityRead::Found(identity))) => Some(*identity),
-            _ => None,
-        };
+        let found = matches!(read, Some(Ok(IdentityRead::Found(_))));
         let answered = probe_verdict(layout.identity_key(), read)?;
-        if let Some(identity) = found {
-            probe_conditional_create(&store, &layout, identity, timeout, config.backend).await?;
+        if found {
+            probe_conditional_writes(&store, &layout, replica_id, timeout, config.backend).await?;
         }
         Ok(answered)
     })
 }
 
-/// The conditional create of the boot probe, over the identity object that
-/// the probe found. Only a store that took it stops the boot: any other
-/// answer leaves the check to the store identity check.
-async fn probe_conditional_create<S: ObjectStore>(
+/// The conditional puts of the boot probe. Only a store that ignored one
+/// stops the boot: any other answer leaves the check to the store identity
+/// check.
+async fn probe_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
-    identity: StoreIdentity,
+    replica_id: u8,
     timeout: Duration,
     backend: TieredStorageBackend,
 ) -> Result<(), ServerError> {
     let check =
-        compio::time::timeout(timeout, identity.check_conditional_create(store, layout)).await;
+        compio::time::timeout(timeout, check_conditional_writes(store, layout, replica_id)).await;
     match check {
         Ok(Ok(())) => Ok(()),
         Ok(Err(source @ ObjectStoreError::Unsupported(_))) => {
-            Err(ServerError::TieredStorageConditionalCreate {
-                key: layout.identity_key(),
+            Err(ServerError::TieredStorageConditionalWrites {
+                key: layout.meta_prefix(),
                 backend,
                 source,
             })
         }
         Ok(Err(error)) => {
             warn!(
-                key = layout.identity_key(),
+                key = layout.meta_prefix(),
                 %error,
-                "the object store failed the conditional create of the boot probe, so the store \
-                 identity check sends it again before any upload"
+                "the object store failed a conditional put of the boot probe, so the store \
+                 identity check sends them again before any upload"
             );
             Ok(())
         }
         Err(_) => {
             warn!(
-                key = layout.identity_key(),
-                "the object store did not answer the conditional create of the boot probe in \
-                 time, so the store identity check sends it again before any upload"
+                key = layout.meta_prefix(),
+                "the object store did not answer the conditional puts of the boot probe in \
+                 time, so the store identity check sends them again before any upload"
             );
             Ok(())
         }
@@ -275,14 +278,15 @@ async fn probe_conditional_create<S: ObjectStore>(
 /// What the `[tiered_storage]` settings of `config` say a shard keeps of what
 /// it reads.
 #[must_use]
-pub fn read_cache_settings(config: &TieredStorageConfig) -> ReadCacheSettings {
-    ReadCacheSettings {
+pub fn read_cache(config: &TieredStorageConfig) -> Rc<ReadCache> {
+    let settings = ReadCacheSettings {
         cache_bytes: usize::try_from(config.read_cache_size.as_bytes_u64()).unwrap_or(usize::MAX),
         block_bytes: config.read_cache_block_size.as_bytes_u64(),
         read_ahead: config.read_ahead.as_bytes_u64(),
         read_ahead_fetches: usize::try_from(config.jobs.speculative_fetches).unwrap_or(usize::MAX),
         read_ahead_fetch_bytes: config.jobs.speculative_fetch_bytes.as_bytes_u64(),
-    }
+    };
+    ReadCache::with_demand_limit(settings, config.jobs.demand_fetch_bytes.as_bytes_u64())
 }
 
 /// Give `shard` a tier service over the configured store, and run the store
@@ -297,6 +301,7 @@ pub fn start(
     bus: &Rc<IggyMessageBus>,
     shard: &Rc<ServerShard>,
     replica_id: u8,
+    replica_count: u8,
     node_store: &SharedStore,
 ) -> Option<Sender<()>> {
     // `preflight` and `probe` refused the boot already when these fail.
@@ -310,7 +315,10 @@ pub fn start(
             IdentityChecker::new(
                 store,
                 layout,
-                replica_id == 0,
+                replica_id,
+                1_u32
+                    .checked_shl(u32::from(replica_count))
+                    .map_or(u32::MAX, |bit| bit - 1),
                 identity_timeout(config),
                 recovery,
             )
@@ -366,6 +374,7 @@ where
         shard: shard.id,
         layout: Some(layout.clone()),
         counters: shard.metrics().tier_store_counters(),
+        frontier: Some(Arc::clone(shard.plane.metadata().applied_frontier())),
     };
     let service =
         TierService::with_writer(store, shard.bus.clone(), &service_config(config), writer);
@@ -373,13 +382,30 @@ where
         config.fresh_upload_interval.get_duration(),
         usize::try_from(config.jobs.fresh_uploads).unwrap_or(usize::MAX),
     );
+    // The manifests, the topic objects, the long-term segments and the peer
+    // copies that stream through the node put in the same job class. A paced
+    // upload holds its slot for long, so it leaves them a slot and bytes.
+    shard.set_segment_upload_limits(
+        usize::try_from(config.jobs.uploads)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1),
+        config
+            .jobs
+            .upload_bytes
+            .as_bytes_u64()
+            .saturating_sub(LONG_TERM_SEGMENT_BYTES as u64),
+    );
     shard.set_long_term_backlog_limit(config.long_term_backlog_limit.as_bytes_u64());
     shard.set_rewrite_store_on_node(config.backend == TieredStorageBackend::Fs);
     shard.set_fresh_pending_bytes(
         config.fresh_pending_bytes.as_bytes_u64(),
         config.fresh_partition_pending_bytes.as_bytes_u64(),
     );
-    let cache = ReadCache::new(read_cache_settings(config));
+    let cache = shard
+        .plane
+        .partitions()
+        .read_cache()
+        .unwrap_or_else(|| read_cache(config));
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
@@ -395,7 +421,10 @@ where
         .applied_frontier()
         .set_tiered_storage_ready(true);
     TierHandlers::new(
-        Rc::new(ExecutorUploader::new(service.clone(), layout.clone())),
+        Rc::new(
+            ExecutorUploader::new(service.clone(), layout.clone())
+                .with_pace(shard.segment_upload_pace()),
+        ),
         Rc::new(ExecutorDeleter::new(service.clone(), layout.clone())),
         Rc::new(ExecutorManifestPublisher::new(
             service.clone(),
@@ -448,6 +477,7 @@ pub fn service_config(config: &TieredStorageConfig) -> TierServiceConfig {
         speculative_fetch: limits(jobs.speculative_fetches, Some(jobs.speculative_fetch_bytes)),
         delete: limits(jobs.deletes, None),
         housekeeping: limits(jobs.housekeeping, None),
+        peer_copy: limits(jobs.peer_copies, None),
         calls: StoreCallPolicy {
             request_timeout: config.request_timeout.get_duration(),
             progress_timeout,
@@ -548,7 +578,7 @@ fn store_location(config: &TieredStorageConfig) -> String {
     }
 }
 
-fn mock_s3_latency(config: &TieredStorageConfig) -> MockS3Latency {
+const fn mock_s3_latency(config: &TieredStorageConfig) -> MockS3Latency {
     let mock = &config.mock_s3;
     MockS3Latency {
         put: mock.put_latency.get_duration(),
@@ -626,7 +656,7 @@ pub fn identity_timeout(config: &TieredStorageConfig) -> Duration {
     config.request_timeout.get_duration().min(IDENTITY_TIMEOUT)
 }
 
-fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
+pub fn layout(config: &TieredStorageConfig) -> Result<KeyLayout, ServerError> {
     KeyLayout::new(&config.prefix).map_err(|source| ServerError::TieredStoragePrefix {
         prefix: config.prefix.clone(),
         source,
@@ -655,17 +685,33 @@ fn probe_verdict(
         ObjectStoreError::Auth(_) | ObjectStoreError::BucketNotFound(_) => {
             Err(ServerError::TieredStorageProbe { key, source: error })
         }
-        error if matches!(error.class(), ErrorClass::Transient) => {
-            warn!(
-                key,
-                %error,
-                "the object store failed the boot probe, so the node boots with \
-                 object_store_unreachable raised"
-            );
-            Ok(false)
-        }
-        // The store answered, so the store identity check judges the answer.
-        error => {
+        error @ (ObjectStoreError::NotFound { .. }
+        | ObjectStoreError::PreconditionFailed { .. }
+        | ObjectStoreError::Throttled(_)
+        | ObjectStoreError::Unavailable(_)
+        | ObjectStoreError::Transport(_)
+        | ObjectStoreError::NotSent(_)
+        | ObjectStoreError::ChecksumMismatch { .. }
+        | ObjectStoreError::UploadConflict { .. }
+        | ObjectStoreError::Archived { .. }
+        | ObjectStoreError::Malformed(_)
+        | ObjectStoreError::InvalidRange { .. }
+        | ObjectStoreError::InvalidKey { .. }
+        | ObjectStoreError::InvalidRequest(_)
+        | ObjectStoreError::Unsupported(_)
+        | ObjectStoreError::ReadOnly { .. }
+        | ObjectStoreError::Body(_)
+        | _) => {
+            if matches!(error.class(), ErrorClass::Transient) {
+                warn!(
+                    key,
+                    %error,
+                    "the object store failed the boot probe, so the node boots with \
+                     object_store_unreachable raised"
+                );
+                return Ok(false);
+            }
+            // The store answered, so the store identity check judges the answer.
             warn!(
                 key,
                 %error,
@@ -678,13 +724,19 @@ fn probe_verdict(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use std::path::Path;
 
-    use iggy_object_store::{MemoryStore, PutBody, PutOptions};
+    use iggy_object_store::{MemoryStore, MockS3Store, PutBody, PutOptions};
 
     use super::*;
-    use crate::store_identity::test_stores::IgnoresCondition;
+    use crate::store_identity::test_stores::{IgnoresCondition, IgnoresIfMatch};
 
     fn fs_config(path: &Path) -> TieredStorageConfig {
         TieredStorageConfig {
@@ -701,6 +753,20 @@ mod tests {
         assert_eq!(
             service_config(&TieredStorageConfig::default()),
             TierServiceConfig::default()
+        );
+    }
+
+    #[test]
+    fn given_peer_copies_when_mapping_should_give_the_class_of_peer_copies_that_many_jobs() {
+        let mut config = TieredStorageConfig::default();
+        config.jobs.peer_copies = 32;
+
+        assert_eq!(
+            service_config(&config).peer_copy,
+            ClassLimits {
+                jobs: 32,
+                bytes: None
+            }
         );
     }
 
@@ -875,7 +941,7 @@ mod tests {
         let writer = store(&config, &shared).unwrap().unwrap();
         let reader = store(&config, &shared).unwrap().unwrap();
 
-        assert!(probe(&config, &shared).unwrap());
+        assert!(probe(&config, &shared, 0).unwrap());
         let read = server_common::create_shard_executor()
             .unwrap()
             .block_on(async {
@@ -895,18 +961,18 @@ mod tests {
 
     #[test]
     fn given_no_backend_when_probing_should_accept() {
-        assert!(probe(&TieredStorageConfig::default(), &SharedStore::default()).unwrap());
+        assert!(probe(&TieredStorageConfig::default(), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
     fn given_fs_backend_with_a_directory_when_probing_should_accept() {
         let directory = tempfile::tempdir().unwrap();
 
-        assert!(probe(&fs_config(directory.path()), &SharedStore::default()).unwrap());
+        assert!(probe(&fs_config(directory.path()), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
-    fn given_claimed_fs_root_when_probing_should_pass_the_conditional_create_and_boot() {
+    fn given_claimed_fs_root_when_probing_should_pass_the_conditional_writes_and_boot() {
         let directory = tempfile::tempdir().unwrap();
         let config = fs_config(directory.path());
         let identity = StoreIdentity { cluster_uid: 7 };
@@ -922,58 +988,62 @@ mod tests {
                 );
             });
 
-        assert!(probe(&config, &SharedStore::default()).unwrap());
+        assert!(probe(&config, &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
-    fn given_store_that_ignores_conditional_creates_when_probing_should_refuse_the_boot() {
-        let layout = KeyLayout::new("iggy").unwrap();
-        let identity = StoreIdentity { cluster_uid: 7 };
-        let ignoring = IgnoresCondition(MemoryStore::new());
-        let honoring = MemoryStore::new();
+    fn given_store_that_ignores_conditional_writes_when_probing_should_refuse_the_boot() {
+        async fn probe<S: ObjectStore>(store: &S) -> Result<(), ServerError> {
+            let layout = KeyLayout::new("iggy").unwrap();
+            StoreIdentity { cluster_uid: 7 }
+                .claim(store, &layout)
+                .await
+                .unwrap();
+            probe_conditional_writes(
+                store,
+                &layout,
+                0,
+                Duration::from_secs(5),
+                TieredStorageBackend::S3,
+            )
+            .await
+        }
 
         let (refused, passed) = server_common::create_shard_executor()
             .unwrap()
             .block_on(async {
-                identity.claim(&ignoring, &layout).await.unwrap();
-                identity.claim(&honoring, &layout).await.unwrap();
-                let timeout = Duration::from_secs(5);
                 (
-                    probe_conditional_create(
-                        &ignoring,
-                        &layout,
-                        identity,
-                        timeout,
-                        TieredStorageBackend::S3,
-                    )
-                    .await,
-                    probe_conditional_create(
-                        &honoring,
-                        &layout,
-                        identity,
-                        timeout,
-                        TieredStorageBackend::S3,
-                    )
-                    .await,
+                    [
+                        probe(&IgnoresCondition(MemoryStore::new())).await,
+                        probe(&IgnoresIfMatch(MemoryStore::new())).await,
+                    ],
+                    [
+                        probe(&MemoryStore::new()).await,
+                        probe(&MockS3Store::default()).await,
+                    ],
                 )
             });
 
-        let error = refused.unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ServerError::TieredStorageConditionalCreate {
-                    source: ObjectStoreError::Unsupported(_),
-                    ..
-                }
-            ),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("tiered_storage.endpoint"),
-            "{error}"
-        );
-        assert!(passed.is_ok());
+        for refused in refused {
+            let error = refused.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ServerError::TieredStorageConditionalWrites {
+                        source: ObjectStoreError::Unsupported(_),
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("tiered_storage.endpoint"),
+                "{error}"
+            );
+        }
+        for passed in passed {
+            assert!(passed.is_ok(), "{passed:?}");
+        }
     }
 
     /// A file that no node wrote fails the store identity check, but it
@@ -989,7 +1059,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(probe(&fs_config(directory.path()), &SharedStore::default()).unwrap());
+        assert!(probe(&fs_config(directory.path()), &SharedStore::default(), 0).unwrap());
     }
 
     #[test]
@@ -999,6 +1069,7 @@ mod tests {
         let error = probe(
             &fs_config(&directory.path().join("missing")),
             &SharedStore::default(),
+            0,
         )
         .unwrap_err();
 
@@ -1059,6 +1130,7 @@ mod tests {
         let error = probe(
             &s3_section("http://localhost:4566"),
             &SharedStore::default(),
+            0,
         )
         .unwrap_err();
 
@@ -1095,7 +1167,7 @@ mod tests {
 
     #[test]
     fn given_s3_endpoint_that_cannot_address_a_bucket_when_probing_should_refuse_the_boot() {
-        let error = probe(&s3_section("http://store/with-a-path"), &keys().into()).unwrap_err();
+        let error = probe(&s3_section("http://store/with-a-path"), &keys().into(), 0).unwrap_err();
 
         assert!(
             matches!(error, ServerError::TieredStorage { .. }),
@@ -1112,7 +1184,7 @@ mod tests {
         drop(listener);
 
         assert!(
-            !probe(&s3_section(&endpoint), &keys().into()).unwrap(),
+            !probe(&s3_section(&endpoint), &keys().into(), 0).unwrap(),
             "the store did not answer"
         );
     }
@@ -1167,6 +1239,7 @@ mod tests {
         let error = probe(
             &gcs_section("http://store/with-a-path"),
             &GcsAuth::Anonymous.into(),
+            0,
         )
         .unwrap_err();
 
@@ -1185,7 +1258,7 @@ mod tests {
         drop(listener);
 
         assert!(
-            !probe(&gcs_section(&endpoint), &GcsAuth::Anonymous.into()).unwrap(),
+            !probe(&gcs_section(&endpoint), &GcsAuth::Anonymous.into(), 0).unwrap(),
             "the store did not answer"
         );
     }

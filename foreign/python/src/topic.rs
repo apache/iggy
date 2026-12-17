@@ -56,10 +56,10 @@ impl TryFrom<RustIggyExpiry> for IggyExpiry {
 
     fn try_from(expiry: RustIggyExpiry) -> PyResult<Self> {
         Ok(match expiry {
-            RustIggyExpiry::ServerDefault => IggyExpiry::ServerDefault(),
-            RustIggyExpiry::ExpireDuration(duration) => IggyExpiry::ExpireDuration {
+            RustIggyExpiry::ServerDefault => Self::ServerDefault(),
+            RustIggyExpiry::ExpireDuration(duration) => Self::ExpireDuration {
                 duration: Python::attach(|py| {
-                    iggy_duration_to_py_delta(py, duration).map(|delta| delta.unbind())
+                    iggy_duration_to_py_delta(py, duration).map(pyo3::Bound::unbind)
                 })
                 .map_err(|err| {
                     PyValueError::new_err(format!(
@@ -67,7 +67,7 @@ impl TryFrom<RustIggyExpiry> for IggyExpiry {
                     ))
                 })?,
             },
-            RustIggyExpiry::NeverExpire => IggyExpiry::NeverExpire(),
+            RustIggyExpiry::NeverExpire => Self::NeverExpire(),
         })
     }
 }
@@ -77,7 +77,7 @@ impl TryFrom<&IggyExpiry> for RustIggyExpiry {
 
     fn try_from(expiry: &IggyExpiry) -> PyResult<Self> {
         Ok(match expiry {
-            IggyExpiry::ServerDefault() => RustIggyExpiry::ServerDefault,
+            IggyExpiry::ServerDefault() => Self::ServerDefault,
             IggyExpiry::ExpireDuration { duration } => {
                 let iggy_duration = py_delta_to_iggy_duration(duration)?;
                 if iggy_duration.is_zero() {
@@ -88,7 +88,7 @@ impl TryFrom<&IggyExpiry> for RustIggyExpiry {
                             .to_string(),
                     ));
                 }
-                if iggy_duration.get_duration().as_micros() >= u64::MAX as u128 {
+                if iggy_duration.get_duration().as_micros() >= u128::from(u64::MAX) {
                     return Err(PyValueError::new_err(
                         "duration must be greater than zero and less than the maximum \
                          representable microsecond count; those values are reserved for \
@@ -96,9 +96,9 @@ impl TryFrom<&IggyExpiry> for RustIggyExpiry {
                             .to_string(),
                     ));
                 }
-                RustIggyExpiry::ExpireDuration(iggy_duration)
+                Self::ExpireDuration(iggy_duration)
             }
-            IggyExpiry::NeverExpire() => RustIggyExpiry::NeverExpire,
+            IggyExpiry::NeverExpire() => Self::NeverExpire,
         })
     }
 }
@@ -127,11 +127,11 @@ pub enum MaxTopicSize {
 impl From<RustMaxTopicSize> for MaxTopicSize {
     fn from(max_size: RustMaxTopicSize) -> Self {
         match max_size {
-            RustMaxTopicSize::ServerDefault => MaxTopicSize::ServerDefault(),
-            RustMaxTopicSize::Custom(size) => MaxTopicSize::Custom {
+            RustMaxTopicSize::ServerDefault => Self::ServerDefault(),
+            RustMaxTopicSize::Custom(size) => Self::Custom {
                 bytes: size.as_bytes_u64(),
             },
-            RustMaxTopicSize::Unlimited => MaxTopicSize::Unlimited(),
+            RustMaxTopicSize::Unlimited => Self::Unlimited(),
         }
     }
 }
@@ -141,16 +141,16 @@ impl TryFrom<&MaxTopicSize> for RustMaxTopicSize {
 
     fn try_from(max_size: &MaxTopicSize) -> PyResult<Self> {
         Ok(match max_size {
-            MaxTopicSize::ServerDefault() => RustMaxTopicSize::ServerDefault,
+            MaxTopicSize::ServerDefault() => Self::ServerDefault,
             MaxTopicSize::Custom { bytes } => {
                 if *bytes == 0 || *bytes == u64::MAX {
                     return Err(PyValueError::new_err(
                         "bytes must be greater than zero and less than u64::MAX".to_string(),
                     ));
                 }
-                RustMaxTopicSize::Custom(IggyByteSize::from(*bytes))
+                Self::Custom(IggyByteSize::from(*bytes))
             }
-            MaxTopicSize::Unlimited() => RustMaxTopicSize::Unlimited,
+            MaxTopicSize::Unlimited() => Self::Unlimited,
         })
     }
 }
@@ -188,25 +188,25 @@ impl From<&RustTopic> for Topic {
 impl Topic {
     /// The unique identifier (numeric) of the topic.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     /// The unique name of the topic.
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// The total number of messages in the topic.
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     /// The total number of partitions in the topic.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -218,7 +218,7 @@ impl Topic {
 
     /// The total size of the topic in bytes.
     #[getter]
-    pub fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
@@ -420,25 +420,25 @@ impl From<RustTopicDetails> for TopicDetails {
 impl TopicDetails {
     /// The unique identifier (numeric) of the topic.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     /// The unique name of the topic.
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// The total number of messages in the topic.
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     /// The total number of partitions in the topic.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -450,7 +450,7 @@ impl TopicDetails {
 
     /// The total size of the topic in bytes.
     #[getter]
-    pub fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
@@ -664,7 +664,7 @@ impl From<RustPartition> for Partition {
 impl Partition {
     /// The unique identifier (numeric) of the partition.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -676,25 +676,25 @@ impl Partition {
 
     /// The number of segments in the partition.
     #[getter]
-    pub fn segments_count(&self) -> u32 {
+    pub const fn segments_count(&self) -> u32 {
         self.inner.segments_count
     }
 
     /// The current offset of the partition.
     #[getter]
-    pub fn current_offset(&self) -> u64 {
+    pub const fn current_offset(&self) -> u64 {
         self.inner.current_offset
     }
 
     /// The size of the partition in bytes.
     #[getter]
-    pub fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     /// The number of messages in the partition.
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
@@ -739,6 +739,10 @@ fn node_id_list<'a>(py: Python<'a>, node_ids: &[u8]) -> PyResult<Bound<'a, PyLis
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy::prelude::{
@@ -754,11 +758,16 @@ mod tests {
             (OptionKey::TopicType, RustTopicType::Geo.as_ref()),
             (OptionKey::GeoMode, RustGeoMode::GeoTiered.as_ref()),
         ]);
+        let geo_link = topic_options(&[
+            (OptionKey::TopicType, RustTopicType::Geo.as_ref()),
+            (OptionKey::GeoMode, RustGeoMode::GeoLink.as_ref()),
+        ]);
         let geo_without_mode =
             topic_options(&[(OptionKey::TopicType, RustTopicType::Geo.as_ref())]);
 
         for (options, topic_type, geo_mode) in [
             (geo_tiered, TopicType::Geo, Some(GeoMode::GeoTiered)),
+            (geo_link, TopicType::Geo, Some(GeoMode::GeoLink)),
             (geo_without_mode, TopicType::Geo, Some(GeoMode::Geo)),
             (ResourceOptions::new(), TopicType::Normal, None),
         ] {

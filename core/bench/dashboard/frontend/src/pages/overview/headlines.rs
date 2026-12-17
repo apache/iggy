@@ -66,7 +66,7 @@ pub struct HeadlineCard {
 
 /// The newest release that ran a headline workload. That's the latest release, unless it didn't run
 /// the workload.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CardRelease {
     pub version: String,
     pub runs: usize,
@@ -106,7 +106,7 @@ pub struct SinceRelease {
 
 /// The releases compare for one suite: the latest release against the newest build among the
 /// suite's rows.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReleaseLink {
     /// The suite's title.
     pub title: String,
@@ -419,8 +419,8 @@ mod tests {
         assert_eq!(card.headline.value, None);
         assert_eq!(card.headline.change, None);
         assert_eq!(headlines.machine, None);
-        assert!(headlines.trends.is_empty());
-        assert!(headlines.since_release.is_empty());
+        assert_eq!(headlines.trends, Vec::new());
+        assert_eq!(headlines.since_release, Vec::new());
     }
 
     #[test]
@@ -458,14 +458,14 @@ mod tests {
             Some("0.9.0")
         );
         assert_eq!(card.headline.change, None, "0.8.0 ran on another machine");
-        assert!(headlines.trends.is_empty());
+        assert_eq!(headlines.trends, Vec::new());
     }
 
     #[test]
     fn given_one_release_when_trending_should_hide_chart() {
         let runs = vec![official(1, RELEASE, 2.0), official(2, CANDIDATE, 1.0)];
 
-        assert!(headlines(&runs).trends.is_empty());
+        assert_eq!(headlines(&runs).trends, Vec::new());
     }
 
     #[test]
@@ -620,6 +620,6 @@ mod tests {
             official(3, RELEASE, 2.0),
         ];
 
-        assert!(headlines(&runs).since_release.is_empty());
+        assert_eq!(headlines(&runs).since_release, Vec::new());
     }
 }

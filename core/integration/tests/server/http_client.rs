@@ -40,7 +40,7 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 pub const LOGIN_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-const APPLIED_OP_HEADER: &str = "iggy-applied-op";
+pub(super) const APPLIED_OP_HEADER: &str = "iggy-applied-op";
 
 /// One authenticated HTTP session against the test server's shard-0 listener: a
 /// `reqwest` client, the listener base URL, and the bearer to send. The bearer
@@ -162,8 +162,7 @@ impl HttpClient {
             .expect("get request")
     }
 
-    /// Unauthenticated GET (no bearer): the public `/ping` probe and 401
-    /// assertions on protected routes.
+    /// Unauthenticated GET for public probes and 401 assertions.
     pub async fn get_anonymous(&self, path: &str) -> Response {
         self.client
             .get(self.url(path))
@@ -253,7 +252,7 @@ pub async fn leader_and_follower(harness: &TestHarness) -> (usize, usize) {
 
 /// Repeat `request` while the follower answers 503, which it does until it
 /// can resolve the primary from its own view; bounded by the shared warmup
-/// budget, as cluster_metadata_vsr does. A 503 is the retry-safe class: the
+/// budget, as `cluster_metadata_vsr` does. A 503 is the retry-safe class: the
 /// request provably never entered a pipeline.
 pub async fn until_primary_resolved<F, Fut>(request: F) -> Response
 where

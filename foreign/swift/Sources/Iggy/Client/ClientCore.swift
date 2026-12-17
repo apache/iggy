@@ -36,6 +36,8 @@ import Logging
 /// away. Either way no request goes out on the ended session, and every later
 /// request waits for the new one.
 actor ClientCore {
+    typealias ExchangeReply = (body: [UInt8], commit: UInt64, version: ProtocolVersion)
+
     /// Backoff before replaying a request the server answered with an explicit
     /// transient frame. The reply arrives promptly, so a short pause keeps the
     /// replay from spinning while the primary catches up.
@@ -73,6 +75,7 @@ actor ClientCore {
     /// next address in `currentAddress` while a connection still stands.
     private var connectionAddress = ""
     private var session: ConsensusSession
+    private(set) var negotiatedProtocol: ProtocolVersion = .minimum
     private var currentAddress: String
     private var rosterEndpoints: [String] = []
     private var rosterLearned = false
@@ -209,7 +212,7 @@ actor ClientCore {
     func exchangeWithCommit(
         code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
         lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
-    ) async throws -> (body: [UInt8], commit: UInt64) {
+    ) async throws -> ExchangeReply {
         let lineage = captured ?? lineage
         let deadline = requestDeadline(within: limit)
         guard let lane = RetainedWrites.lane(of: code, partition: partition) else {
@@ -234,7 +237,7 @@ actor ClientCore {
     /// its lane refuses, or that waits, costs no encoding.
     private nonisolated func exchangeAdmitted(
         code: UInt32, body: WriteBody, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
-    ) async throws -> (body: [UInt8], commit: UInt64) {
+    ) async throws -> ExchangeReply {
         try await checkCallGoesOn(lineage, code: code)
         try await retainedWrites.enter(lane, deadline: deadline)
         defer { retainedWrites.leave(lane) }
@@ -309,7 +312,7 @@ actor ClientCore {
     /// write, as in the Rust SDK. Any other write gives its place back.
     private func exchangeInLane(
         code: UInt32, payload: [UInt8], context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission
-    ) async throws -> (body: [UInt8], commit: UInt64) {
+    ) async throws -> ExchangeReply {
         var outcome = RetryOutcome()
         var backoff = PollRouter.Backoff()
         let reads = context == .empty && ConsensusOperation.forCode(code) == .nonReplicated
@@ -387,7 +390,7 @@ actor ClientCore {
     private func exchangeLoop(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
         request: inout VSRFrame.EncodedRequest?, failedEpoch: inout UInt64, outcome: inout RetryOutcome, backoff: inout PollRouter.Backoff
-    ) async throws -> (body: [UInt8], commit: UInt64) {
+    ) async throws -> ExchangeReply {
         // As in the Rust SDK, every lost connection is reconnected until the
         // deadline, so a write whose outcome is unknown keeps going under its
         // own session and request id.
@@ -539,11 +542,12 @@ actor ClientCore {
 
     var bindSecret: [UInt8] { session.bindSecret }
 
-    /// The connection that stands now, by the epoch it was installed at and
-    /// the address it was dialed at; nil while none stands. Requests made
-    /// between two reads that agree all ran on that connection.
-    var standingConnection: (epoch: UInt64, address: String)? {
-        connection == nil ? nil : (connectionEpoch, connectionAddress)
+    /// The connection that stands now, by the epoch it was installed at, the
+    /// address it was dialed at and the address it reached; nil while none
+    /// stands. Requests made between two reads that agree all ran on that
+    /// connection.
+    var standingConnection: (epoch: UInt64, address: String, reached: String?)? {
+        connection.map { (connectionEpoch, connectionAddress, $0.remoteAddress) }
     }
 
     /// The bound session as a data connection binds to it, at the metadata
@@ -784,7 +788,7 @@ actor ClientCore {
     private func sendRaw(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
         request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64, outcome: inout RetryOutcome
-    ) async throws -> (body: [UInt8], commit: UInt64) {
+    ) async throws -> ExchangeReply {
         switch state {
         case .shutdown:
             throw IggyError(.clientShutdown)
@@ -900,10 +904,21 @@ actor ClientCore {
         answer.code == .unauthenticated && ![.nonReplicated, .register, .logout].contains(operation)
     }
 
-    /// The cluster endpoints one request has already been refused on.
-    private struct RosterWalk: Sendable {
-        var visited = Set<String>()
+    /// The cluster nodes one request has already been refused on.
+    struct RosterWalk: Sendable {
+        /// Each node by the spelling it was dialed at and the address its
+        /// connection reached, nil while that is not known.
+        private var visited: [(dialed: String, reached: String?)] = []
         var checkedLeader = false
+
+        mutating func visit(dialed: String, reached: String?) {
+            visited.append((dialed, reached))
+        }
+
+        /// The first entry of `roster` that names none of the visited nodes.
+        func next(in roster: [String]) -> String? {
+            roster.first { entry in !visited.contains { stands(at: entry, dialed: $0.dialed, reached: $0.reached) } }
+        }
     }
 
     /// Moves the connection for a request the current node keeps refusing to
@@ -915,20 +930,20 @@ actor ClientCore {
         defer { routingLock.unlock() }
         if !walk.checkedLeader {
             walk.checkedLeader = true
-            walk.visited.insert(currentAddress)
+            walk.visit(dialed: currentAddress, reached: connection?.remoteAddress)
             if try await handleLeaderRedirection() {
                 try await connect()
                 return (true, walk)
             }
         }
-        guard let next = nextRosterEndpoint(excluding: walk.visited) else {
+        guard let next = walk.next(in: rosterEndpoints) else {
             return (false, walk)
         }
         // The roster names this node as the metadata leader, yet it keeps
         // refusing: its replica of the target partition group is not that
         // group's primary. Walk the roster instead of replaying into the same
         // refusal.
-        walk.visited.insert(next)
+        walk.visit(dialed: next, reached: nil)
         try await settle(on: next)
         try await connect(settleOffLeader: true)
         return (true, walk)
@@ -941,7 +956,7 @@ actor ClientCore {
     private func attempt(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
-    ) async throws -> Result<(body: [UInt8], commit: UInt64), IggyError> {
+    ) async throws -> Result<ExchangeReply, IggyError> {
         guard try await exchangeLock.lock(deadline: readDeadline) else {
             return .failure(IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
         }
@@ -961,7 +976,7 @@ actor ClientCore {
     private func exchangeLocked(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
-    ) async -> Result<(body: [UInt8], commit: UInt64), IggyError> {
+    ) async -> Result<ExchangeReply, IggyError> {
         if let refusal = lineageRefusal(lineage, code: code) {
             return .failure(refusal)
         }
@@ -1009,6 +1024,7 @@ actor ClientCore {
                 return .failure(outcome.isUncertain ? Self.sessionEnded(stamped, code: code) : IggyError(.transientNotAccepted, context: "the session ended"))
             }
             let raw: RawFrame
+            let version = negotiatedProtocol
             do {
                 raw = try await connection.exchange(stamped.bytes, timeout: remaining)
             } catch let error as IggyError {
@@ -1031,7 +1047,7 @@ actor ClientCore {
                 {
                     throw IggyError(.transientNotCommitted, context: "the reply does not prove the earlier attempt committed")
                 }
-                return .success((body: Array(body), commit: VSRFrame.readReplyCommit(header) ?? 0))
+                return .success((body: Array(body), commit: VSRFrame.readReplyCommit(header) ?? 0, version: version))
             } catch let answer as IggyError {
                 let evicted = VSRFrame.peekCommand(header) == .eviction
                 if evicted, answer.code == .staleClient || Self.endsSessionOfWrite(answer, stamped.operation) {
@@ -1352,17 +1368,7 @@ actor ClientCore {
         let clientID = session.clientID
         let started = lineage
         state = .authenticating
-        let payload = try Requests.bindSession(
-            clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret)
-        let body = try await exchangeOnce(code: CommandCode.bindSession.rawValue, payload: payload, context: .empty, lineage: started)
-        if let refusal = lineageRefusal(started, code: CommandCode.bindSession.rawValue) {
-            await disconnectTransport()
-            throw refusal
-        }
-        let resumed = try Responses.loginRegister(body[...])
-        guard resumed.session == bound else {
-            throw IggyError(.sessionMismatch, context: "asked to resume session \(bound), the server bound \(resumed.session)")
-        }
+        try await negotiateBinding(clientID: clientID, bound: bound, started: started, initial: .minimum)
         // An explicit disconnect or a shutdown while the bind was in flight
         // replaced the session, and the reply must not revive it.
         guard session.clientID == clientID, !disconnectedByCaller, state == .authenticating else {
@@ -1371,6 +1377,41 @@ actor ClientCore {
         logger.info("Resumed session \(bound)")
         state = .authenticated
         publish(.signedIn)
+    }
+
+    func refreshProtocol(lineage started: UInt64, deadline: ContinuousClock.Instant) async throws {
+        guard let bound = session.session, state == .authenticated else {
+            throw IggyError(.unauthenticated)
+        }
+        try await negotiateBinding(clientID: session.clientID, bound: bound, started: started, initial: .minimum, deadline: deadline)
+    }
+
+    private func negotiateBinding(
+        clientID: UInt128Value, bound: UInt64, started: UInt64, initial: ProtocolVersion, deadline: ContinuousClock.Instant? = nil
+    ) async throws {
+        let epoch = connectionEpoch
+        let code = CommandCode.bindSession.rawValue
+        func checkBinding() throws {
+            if let refusal = lineageRefusal(started, code: code) { throw refusal }
+            guard connectionEpoch == epoch, session.clientID == clientID, !disconnectedByCaller else {
+                throw IggyError(.notConnected)
+            }
+        }
+        do {
+            let version = try await ProtocolVersion.negotiateBinding(session: bound, initial: initial) { version in
+                try checkBinding()
+                let payload = try Requests.bindSession(
+                    clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret, version: version)
+                return try await exchangeOnce(code: code, payload: payload, context: .empty, deadline: deadline, lineage: started)
+            }
+            try checkBinding()
+            negotiatedProtocol = version
+        } catch {
+            if connectionEpoch == epoch, started != lineage || session.clientID != clientID {
+                await disconnectTransport()
+            }
+            throw error
+        }
     }
 
     /// `refusedByServer` is false when the caller signed in or out during
@@ -1425,10 +1466,6 @@ actor ClientCore {
             candidates.append(endpoint)
         }
         return candidates
-    }
-
-    private func nextRosterEndpoint(excluding visited: Set<String>) -> String? {
-        rosterEndpoints.first { candidate in !visited.contains { isSameSpelling($0, candidate) } }
     }
 
     private func establishBounded(_ address: String, candidates: [String]) async throws -> any IggyConnection {
@@ -1665,8 +1702,12 @@ actor ClientCore {
         do {
             response = try Responses.loginRegister(body[...])
             try session.bind(response.session)
+            let version = response.serverProtocolVersion.negotiated
+            if version != .minimum {
+                try await negotiateBinding(clientID: session.clientID, bound: response.session, started: started, initial: version, deadline: deadline)
+            }
         } catch {
-            resetSession()
+            if started == lineage { resetSession() }
             throw error
         }
         // Nothing synced or routed before the bind belongs to this session.
@@ -1712,6 +1753,7 @@ actor ClientCore {
     /// which only their own session can replay.
     private func resetSession() {
         session.reset()
+        negotiatedProtocol = .minimum
         retainedWrites.releaseAll()
         endSessionScope()
     }
@@ -1887,7 +1929,7 @@ actor ClientCore {
             }
             pollRouter.learnRoster(metadata)
             let endpoints = Self.transportEndpoints(metadata)
-            if metadata.nodes.count <= 1 {
+            if metadata.nodes.isEmpty || (metadata.nodes.count == 1 && !pollRouter.hasSeenCluster) {
                 return LeaderCheck(redirect: nil, endpoints: endpoints)
             }
             guard let leader = metadata.nodes.first(where: { $0.role == .leader && $0.status == .healthy }) else {
@@ -1899,13 +1941,13 @@ actor ClientCore {
                 continue
             }
             let leaderAddress = leader.tcpAddress
-            if isSameSpelling(currentAddress, leaderAddress) {
-                return LeaderCheck(redirect: nil, endpoints: endpoints)
+            let onLeader: Bool
+            if let peer = connection?.remoteAddress {
+                onLeader = await isPeer(peer, of: leaderAddress)
+            } else {
+                onLeader = await isSameAddress(currentAddress, leaderAddress)
             }
-            if await isSameAddress(currentAddress, leaderAddress) {
-                return LeaderCheck(redirect: nil, endpoints: endpoints)
-            }
-            return LeaderCheck(redirect: leaderAddress, endpoints: endpoints)
+            return LeaderCheck(redirect: onLeader ? nil : leaderAddress, endpoints: endpoints)
         }
     }
 

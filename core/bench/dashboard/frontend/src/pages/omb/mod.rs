@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The OpenMessaging Benchmark (OMB) part of the site: the run list, the run page and the compare
+//! The `OpenMessaging` Benchmark (OMB) part of the site: the run list, the run page and the compare
 //! page. OMB measures differently from iggy-bench, so these pages only show OMB runs, and every
 //! one of them carries the OMB banner.
 

@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `iggy-conformance` command: runs the corpus against an SDK agent,
+//! serves the agent of the Rust SDK, checks the test files, and joins the
+//! reports of several runs into one matrix.
+
 use clap::{Parser, Subcommand};
 use iggy_conformance::agent;
 use iggy_conformance::agent_host::AgentCommand;
@@ -217,15 +221,19 @@ fn matrix(paths: &[PathBuf], markdown: Option<&Path>) -> Result<(), CliError> {
         reports.push(report);
     }
     let table = report::matrix_markdown(&reports);
-    match markdown {
-        Some(path) => write(path, &table),
-        None => {
+    markdown.map_or_else(
+        || {
             print!("{table}");
             Ok(())
-        }
-    }
+        },
+        |path| write(path, &table),
+    )
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`stop` consumes `runner`, so nothing drops late"
+)]
 async fn run(args: RunArgs, record: bool) -> Result<(), CliError> {
     if record && args.agent != "rust" {
         return Err(CliError::RecordAgent);
@@ -297,8 +305,7 @@ async fn run(args: RunArgs, record: bool) -> Result<(), CliError> {
     }
     let violations = skips
         .as_ref()
-        .map(|list| list.violations(&report, args.filter.is_some()))
-        .unwrap_or_default();
+        .map_or_default(|list| list.violations(&report, args.filter.is_some()));
     for violation in &violations {
         eprintln!("{violation}");
     }

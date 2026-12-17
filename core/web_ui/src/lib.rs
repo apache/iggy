@@ -15,42 +15,86 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Apache Iggy web UI: a Dioxus single-page app that browses an Iggy
+//! server over its HTTP API. It runs in the browser as `wasm32-unknown-unknown`.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "the UI runs on the single browser thread, where dioxus tasks need \
+              not be Send, and its futures hold JS promises and dioxus signals"
+)]
+#![expect(
+    clippy::empty_enums,
+    reason = "the dioxus #[component] macro emits an empty enum per prop as a \
+              compile-time marker for a missing or repeated prop"
+)]
+
 mod api;
 mod auth;
+mod changes;
 mod components;
+mod config;
+mod decode;
 mod format;
 mod forms;
 mod models;
 mod pages;
 mod permissions;
+mod settings;
+mod storage;
 
 use dioxus::prelude::*;
 
 use crate::auth::Session;
-pub use crate::route::Route;
+use crate::components::RefreshTick;
+use crate::config::{ConfigError, RuntimeConfig};
+pub(crate) use crate::route::Route;
+use crate::settings::UiSettings;
 
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
 const STYLESHEET: Asset = asset!("/assets/main.css");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
 const FAVICON: Asset = asset!("/assets/favicon.svg");
-const LOGO: Asset = asset!("/assets/iggy-apache-darkbg.svg");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
+const LOGO_ON_DARK: Asset = asset!("/assets/iggy-apache-darkbg.svg");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
+const LOGO_ON_LIGHT: Asset = asset!("/assets/iggy-apache-lightbg.svg");
 
-// The `Routable` derive of dioxus 0.7.10 builds calls that take a value of an
-// empty error enum, and Rust 1.100 reports such a call as unreachable. An allow
-// on the enum does not reach derive output, so the module carries it.
-#[allow(unreachable_code)]
+// An attribute on the enum does not reach the derive output, so the module
+// carries it.
+#[expect(
+    unreachable_code,
+    reason = "the dioxus 0.7.10 Routable derive passes a value of an empty \
+              error enum, and Rust 1.100 reports that call as unreachable"
+)]
 mod route {
     use dioxus::prelude::*;
 
     use crate::pages::{
-        DashboardLayout, Messages, NotFound, Overview, SignIn, StreamPage, Streams, TopicPage,
-        Users,
+        Changes, DashboardLayout, MessageOrder, Messages, NotFound, Overview, SignIn, SignOut,
+        StreamPage, Streams, TopicPage, Users, WebUiSettings,
     };
 
-    #[derive(Debug, Clone, PartialEq, Routable)]
+    #[derive(Debug, Clone, PartialEq, Eq, Routable)]
     #[rustfmt::skip]
     pub enum Route {
         #[redirect("/", || Route::SignIn {})]
         #[route("/auth/sign-in")]
         SignIn {},
+        #[route("/auth/logout")]
+        SignOut {},
         #[layout(DashboardLayout)]
             #[redirect("/dashboard", || Route::Overview {})]
             #[route("/dashboard/overview")]
@@ -61,10 +105,14 @@ mod route {
             StreamPage { stream_id: u32 },
             #[route("/dashboard/streams/:stream_id/topics/:topic_id")]
             TopicPage { stream_id: u32, topic_id: u32 },
-            #[route("/dashboard/streams/:stream_id/topics/:topic_id/partitions/:partition_id/messages?:offset")]
-            Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64> },
+            #[route("/dashboard/streams/:stream_id/topics/:topic_id/partitions/:partition_id/messages?:offset&:direction")]
+            Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64>, direction: MessageOrder },
             #[route("/dashboard/settings/users")]
             Users {},
+            #[route("/dashboard/settings/webUI")]
+            WebUiSettings {},
+            #[route("/dashboard/changes")]
+            Changes {},
         #[end_layout]
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
@@ -80,11 +128,101 @@ pub fn launch() {
 
 #[component]
 fn App() -> Element {
-    use_context_provider(|| Signal::new(Session::restore()));
+    let _: Signal<Option<Session>> = use_context_provider(|| Signal::new(Session::restore()));
+    let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
+    let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
+    use_hook(move || settings::follow_other_tabs(settings));
+    // Nothing calls the API until the base URL is known.
+    let mut configured = use_resource(|| async {
+        let config = RuntimeConfig::load().await?;
+        api::set_api_base_url(config.api_url());
+        Ok::<(), ConfigError>(())
+    });
+    let content = match &*configured.read() {
+        Some(Ok(())) => rsx! { Router::<Route> {} },
+        Some(Err(error)) => rsx! {
+            main { class: "auth",
+                div { class: "auth-card",
+                    h1 { "The web UI could not start" }
+                    p { class: "error-box", "{error}" }
+                    button { onclick: move |_| configured.restart(), "Retry" }
+                }
+            }
+        },
+        None => rsx! {},
+    };
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: STYLESHEET }
-        Router::<Route> {}
+        div { class: "app", "data-theme": settings.read().theme.as_str(), {content} }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::pages::MessageOrder;
+
+    const MESSAGES: &str = "/dashboard/streams/1/topics/2/partitions/3/messages";
+
+    fn messages(offset: Option<u64>, direction: MessageOrder) -> Route {
+        Route::Messages {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            offset,
+            direction,
+        }
+    }
+
+    #[test]
+    fn given_svelte_messages_link_when_routing_should_keep_offset_and_order() {
+        assert_eq!(
+            format!("{MESSAGES}?offset=0&direction=asc")
+                .parse::<Route>()
+                .ok(),
+            Some(messages(Some(0), MessageOrder::OldestFirst))
+        );
+        assert_eq!(
+            format!("{MESSAGES}?offset=40&direction=desc")
+                .parse::<Route>()
+                .ok(),
+            Some(messages(Some(40), MessageOrder::NewestFirst))
+        );
+    }
+
+    #[test]
+    fn given_messages_link_without_a_known_order_when_routing_should_show_newest_first() {
+        for query in ["", "?offset=7", "?direction=sideways"] {
+            let route = format!("{MESSAGES}{query}").parse::<Route>().ok();
+            assert!(
+                matches!(
+                    route,
+                    Some(Route::Messages {
+                        direction: MessageOrder::NewestFirst,
+                        ..
+                    })
+                ),
+                "{query}: {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_message_order_when_written_to_a_link_should_parse_back() {
+        for direction in [MessageOrder::NewestFirst, MessageOrder::OldestFirst] {
+            let route = messages(Some(5), direction);
+            assert_eq!(route.to_string().parse::<Route>().ok(), Some(route));
+        }
+    }
+
+    #[test]
+    fn given_svelte_logout_path_when_routing_should_sign_out() {
+        assert_eq!(
+            "/auth/logout".parse::<Route>().ok(),
+            Some(Route::SignOut {})
+        );
     }
 }

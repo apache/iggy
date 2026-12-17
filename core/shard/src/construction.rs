@@ -20,9 +20,9 @@ use super::{
     MetadataSubmit, PARTITION_ARTIFACT_LEN_DEFAULT, PartitionConsensusConfig, PendingSegmentDelete,
     REPAIR_CHUNK_MAX, Receiver, SERVED_SEGMENT_CACHE_BYTES_DEFAULT, Sender, ServedSegmentCache,
     ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, boot_nonce, channel, commit_batch,
-    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, long_term_merges, partition_io,
-    peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads, topic_object_checks,
-    upload_pacing, validate_sender_ordering,
+    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, link_holds, link_pulls,
+    long_term_merges, partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance,
+    served_reads, topic_object_checks, upload_pacing, validate_sender_ordering,
 };
 
 use crate::host::{NoopHost, ShardHost};
@@ -138,7 +138,15 @@ where
     /// # Panics
     ///
     /// Panics if `poll_completion_capacity` is zero.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`IggyShardBuilder::build` and the `simulator` (`replica.rs`) call it with each input \
+                  of a shard, and a params struct would change the caller in another crate"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `IggyShard`"
+    )]
     pub fn new(
         identity: ShardIdentity,
         bus: B,
@@ -164,10 +172,13 @@ where
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            poll_completion_capacity,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
-        let poll_completions =
-            poll::completion::PollCompletionLane::new(poll_completion_capacity, &metrics);
         let partition_io = partition_io::PartitionIoLane::new(
             match partition_io_limits {
                 Some(limits) => limits,
@@ -197,11 +208,11 @@ where
             shards_table,
             partition_consensus,
             coordinator,
-            metrics,
+            metrics: Box::new(metrics),
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
+            upload_pacing: Box::new(RefCell::new(upload_pacing::UploadPacing::new(started))),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -222,8 +233,12 @@ where
             geo_positions: geo_positions::ShardGeoPositions::default(),
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),
+            peer_links: RefCell::default(),
+            link_handovers: link_pulls::LinkHandovers::default(),
+            link_holds: link_holds::LinkHolds::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
+            handovers: RefCell::default(),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
@@ -236,6 +251,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
+            metadata_cut_pull: Cell::new(None),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -254,14 +270,18 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
+            partition_view_moves_inflight: Cell::new(0),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
             primary_handoff: RefCell::default(),
+            pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
+            placement_coordinator: RefCell::default(),
+            release_activation: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),
@@ -273,7 +293,7 @@ where
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
             recovery_wait_warn: Cell::default(),
-            learner_start_view_requested_at: Cell::new(None),
+            learner_start_view_requested_at: RefCell::new(HashMap::new()),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
@@ -382,14 +402,16 @@ where
         client: u128,
         reply: Sender<ForwardRegisterResultHeader>,
     ) {
-        self.register_forwards
+        let _: Option<Sender<ForwardRegisterResultHeader>> = self
+            .register_forwards
             .borrow_mut()
             .insert((nonce, client), reply);
     }
 
     /// Drop a parked login (timeout, or a forward that never left the node).
     pub fn cancel_register_forward(&self, nonce: u128, client: u128) {
-        self.register_forwards.borrow_mut().remove(&(nonce, client));
+        let _: Option<Sender<ForwardRegisterResultHeader>> =
+            self.register_forwards.borrow_mut().remove(&(nonce, client));
     }
 
     /// Park a forwarded logout under `(nonce, client)` until the primary answers.
@@ -399,14 +421,16 @@ where
         client: u128,
         reply: Sender<ForwardLogoutResultHeader>,
     ) {
-        self.logout_forwards
+        let _: Option<Sender<ForwardLogoutResultHeader>> = self
+            .logout_forwards
             .borrow_mut()
             .insert((nonce, client), reply);
     }
 
     /// Drop a parked logout after timeout or a failed send.
     pub fn cancel_logout_forward(&self, nonce: u128, client: u128) {
-        self.logout_forwards.borrow_mut().remove(&(nonce, client));
+        let _: Option<Sender<ForwardLogoutResultHeader>> =
+            self.logout_forwards.borrow_mut().remove(&(nonce, client));
     }
 
     /// Bound outstanding resolution requests, reclaiming canceled receivers.
@@ -421,7 +445,7 @@ where
         if pending.len() >= MAX_SEGMENT_DELETE_FORWARDS {
             return false;
         }
-        pending.insert(
+        let _: Option<PendingSegmentDelete> = pending.insert(
             query.nonce,
             PendingSegmentDelete {
                 query,
@@ -432,8 +456,11 @@ where
         true
     }
 
+    /// Drop the parked resolution request of `nonce` once its caller stops
+    /// waiting for the answer.
     pub fn cancel_segment_delete_forward(&self, nonce: u128) {
-        self.segment_delete_forwards.borrow_mut().remove(&nonce);
+        let _: Option<PendingSegmentDelete> =
+            self.segment_delete_forwards.borrow_mut().remove(&nonce);
     }
 
     /// Hand a metadata consensus submit (login/logout) to shard 0.
@@ -488,7 +515,16 @@ where
     /// # Panics
     /// Panics when the target cannot address the largest supported partition I/O job.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::expect_used,
+        reason = "with the default capacity (16) and no byte limit, `PartitionIoLimits::new` \
+                  fails only when the largest legal job charge (at least `u32::MAX` bytes) does \
+                  not fit `isize`, which only a 32-bit target hits, as `# Panics` says"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `IggyShard`"
+    )]
     pub fn without_inbox(
         identity: ShardIdentity,
         bus: B,
@@ -510,6 +546,11 @@ where
         let (_tx, inbox) = channel(1);
         let (_reply_tx, reply_inbox) = channel(1);
         let metrics = crate::metrics::ShardMetrics::for_shard();
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            POLL_COMPLETION_CAPACITY,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
@@ -538,10 +579,7 @@ where
             inbox,
             reply_inbox,
             deferred_polls: poll::deferred::DeferredPolls::new(metrics.deferred_polls.clone()),
-            poll_completions: poll::completion::PollCompletionLane::new(
-                POLL_COMPLETION_CAPACITY,
-                &metrics,
-            ),
+            poll_completions,
             partition_io: partition_io::PartitionIoLane::new(
                 PartitionIoLimits::new(partition_io::DEFAULT_PARTITION_IO_CAPACITY, None)
                     .expect("simulator supports the production partition I/O limits"),
@@ -551,11 +589,11 @@ where
             cooperative_events: Cell::new(0),
             shards_table,
             partition_consensus,
-            metrics,
+            metrics: Box::new(metrics),
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
+            upload_pacing: Box::new(RefCell::new(upload_pacing::UploadPacing::new(started))),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -576,8 +614,12 @@ where
             geo_positions: geo_positions::ShardGeoPositions::default(),
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),
+            peer_links: RefCell::default(),
+            link_handovers: link_pulls::LinkHandovers::default(),
+            link_holds: link_holds::LinkHolds::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
+            handovers: RefCell::default(),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
@@ -590,6 +632,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
+            metadata_cut_pull: Cell::new(None),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -608,14 +651,18 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
+            partition_view_moves_inflight: Cell::new(0),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
             primary_handoff: RefCell::default(),
+            pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
+            placement_coordinator: RefCell::default(),
+            release_activation: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),
@@ -627,7 +674,7 @@ where
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
             recovery_wait_warn: Cell::default(),
-            learner_start_view_requested_at: Cell::new(None),
+            learner_start_view_requested_at: RefCell::new(HashMap::new()),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
@@ -642,16 +689,19 @@ where
         }
     }
 
+    /// The namespace-to-shard routing table of this shard.
     #[must_use]
     pub const fn shards_table(&self) -> &T {
         &self.shards_table
     }
 
+    /// The rule that places the partitions of this node on its shards.
     #[must_use]
     pub const fn partition_shards(&self) -> PartitionShards {
         self.partition_shards
     }
 
+    /// The observability handle of this shard.
     #[must_use]
     pub const fn metrics(&self) -> &crate::metrics::ShardMetrics {
         &self.metrics

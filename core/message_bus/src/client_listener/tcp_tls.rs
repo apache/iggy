@@ -37,7 +37,7 @@ use crate::AcceptedTlsClientFn;
 use crate::accept::pause_after_accept_error;
 use crate::client_listener::bind_nodelay_listener;
 use crate::lifecycle::ShutdownToken;
-use crate::transports::tls::{TlsServerCredentials, install_default_crypto_provider};
+use crate::transports::tls::{TlsServerCredentials, server_config_builder};
 use compio::net::TcpListener;
 use futures::FutureExt;
 use iggy_common::IggyError;
@@ -67,13 +67,12 @@ use tracing::{debug, error, info};
 /// - [`IggyError::IoError`] if building the TLS config, configuring
 ///   `TCP_NODELAY`, or reading the bound address fails.
 /// - [`IggyError::CannotBindToSocket`] if the TCP bind fails.
-#[allow(clippy::future_not_send)]
 pub fn bind(
     addr: SocketAddr,
     credentials: TlsServerCredentials,
 ) -> Result<(TcpListener, Arc<rustls::ServerConfig>, SocketAddr), IggyError> {
-    install_default_crypto_provider();
-    let mut cfg = rustls::ServerConfig::builder()
+    let mut cfg = server_config_builder()
+        .map_err(|e| IggyError::IoError(format!("TCP-TLS server config build failed: {e}")))?
         .with_no_client_auth()
         .with_single_cert(credentials.cert_chain, credentials.key_der)
         .map_err(|e| IggyError::IoError(format!("TCP-TLS server config build failed: {e}")))?;
@@ -94,7 +93,6 @@ pub fn bind(
 /// The callback owns the stream from that point on; production wiring
 /// delegates the raw fd and configuration through shard 0's coordinator.
 /// The destination shard calls [`crate::installer::install_client_tcp_tls`].
-#[allow(clippy::future_not_send)]
 pub async fn run(
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,

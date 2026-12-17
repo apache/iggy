@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::struct_field_names,
+    reason = "the field names are the argument names of the MCP tools"
+)]
+
 use std::collections::{BTreeMap, HashMap};
 
 use iggy::prelude;
@@ -135,7 +140,7 @@ pub struct CreateTopic {
     #[schemars(description = "compression algorithm (optional, can be one of 'none', 'gzip')")]
     pub compression_algorithm: Option<String>,
 
-    #[schemars(description = "message expiry (optional)")]
+    #[schemars(description = "message expiry like '7 days' or 'unlimited' (optional)")]
     pub message_expiry: Option<String>,
 
     #[schemars(description = "maximum size (optional)")]
@@ -327,10 +332,14 @@ pub struct GetClient {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Snapshot {
-    #[schemars(description = "compression (optional, string)")]
+    #[schemars(
+        description = "compression (optional, one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma', 'xz'; defaults to 'deflated'; unknown values fall back to 'deflated')"
+    )]
     pub compression: Option<String>,
 
-    #[schemars(description = "types")]
+    #[schemars(
+        description = "snapshot types (optional, any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config', 'all'; defaults to all types; unknown values are ignored, so a list with no known type collects all types, including server logs and configuration; 'all' together with any other known type, including a second 'all', is rejected)"
+    )]
     pub types: Option<Vec<String>>,
 }
 
@@ -426,7 +435,9 @@ pub struct CreatePersonalAccessToken {
     #[schemars(description = "personal access token name")]
     pub name: String,
 
-    #[schemars(description = "personal access token expiry(optional)")]
+    #[schemars(
+        description = "personal access token expiry like '7 days' or 'unlimited' (optional; when omitted, the token never expires)"
+    )]
     pub expiry: Option<String>,
 }
 
@@ -594,11 +605,8 @@ pub struct TopicPermissions {
 
 impl From<Permissions> for prelude::Permissions {
     fn from(permissions: Permissions) -> Self {
-        prelude::Permissions {
-            global: permissions
-                .global
-                .map(|global| global.into())
-                .unwrap_or_default(),
+        Self {
+            global: permissions.global.map_or_default(std::convert::Into::into),
             streams: permissions.streams.map(|streams| {
                 streams
                     .into_iter()
@@ -611,7 +619,7 @@ impl From<Permissions> for prelude::Permissions {
 
 impl From<GlobalPermissions> for prelude::GlobalPermissions {
     fn from(permissions: GlobalPermissions) -> Self {
-        prelude::GlobalPermissions {
+        Self {
             manage_servers: permissions.manage_servers.unwrap_or_default(),
             read_servers: permissions.read_servers.unwrap_or_default(),
             manage_users: permissions.manage_users.unwrap_or_default(),
@@ -628,7 +636,7 @@ impl From<GlobalPermissions> for prelude::GlobalPermissions {
 
 impl From<StreamPermissions> for prelude::StreamPermissions {
     fn from(permissions: StreamPermissions) -> Self {
-        prelude::StreamPermissions {
+        Self {
             manage_stream: permissions.manage_stream.unwrap_or_default(),
             read_stream: permissions.read_stream.unwrap_or_default(),
             manage_topics: permissions.manage_topics.unwrap_or_default(),
@@ -647,7 +655,7 @@ impl From<StreamPermissions> for prelude::StreamPermissions {
 
 impl From<TopicPermissions> for prelude::TopicPermissions {
     fn from(permissions: TopicPermissions) -> Self {
-        prelude::TopicPermissions {
+        Self {
             manage_topic: permissions.manage_topic.unwrap_or_default(),
             read_topic: permissions.read_topic.unwrap_or_default(),
             poll_messages: permissions.poll_messages.unwrap_or_default(),
@@ -732,15 +740,14 @@ mod tests {
                 .collect();
             let mut expected: BTreeSet<&str> = ids.iter().chain(&PAGE).copied().collect();
             if named {
-                expected.insert("name");
+                let _: bool = expected.insert("name");
             }
             assert_eq!(properties, expected, "{tool}");
 
             let required: BTreeSet<&str> = schema
                 .get("required")
                 .and_then(|required| required.as_array())
-                .map(|required| required.iter().filter_map(|id| id.as_str()).collect())
-                .unwrap_or_default();
+                .map_or_default(|required| required.iter().filter_map(|id| id.as_str()).collect());
             assert_eq!(required, ids.iter().copied().collect(), "{tool}");
 
             let description = schema

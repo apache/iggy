@@ -32,20 +32,21 @@ impl SegmentClient for HttpClient {
         partition_id: u32,
         segments_count: u32,
     ) -> Result<(), IggyError> {
-        self.delete_with_query(
-            &get_path(
-                &stream_id.as_cow_str(),
-                &topic_id.as_cow_str(),
-                partition_id,
-            ),
-            &DeleteSegments {
-                stream_id: stream_id.clone(),
-                topic_id: topic_id.clone(),
-                partition_id,
-                segments_count,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .delete_with_query(
+                &get_path(
+                    &stream_id.as_cow_str(),
+                    &topic_id.as_cow_str(),
+                    partition_id,
+                ),
+                &DeleteSegments {
+                    stream_id: stream_id.clone(),
+                    topic_id: topic_id.clone(),
+                    partition_id,
+                    segments_count,
+                },
+            )
+            .await?;
         Ok(())
     }
 }

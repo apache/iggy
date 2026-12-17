@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -715,7 +716,7 @@ func requireLastBindNamesTheSession(t *testing.T, client *IggyTcpClient, reads [
 	watermark := bindWatermark(t, lastBind)
 	assert.LessOrEqual(t, watermark, client.metadataWatermark.Load())
 	identity := consumerSession{client: client.session.ClientID(), session: client.session.SessionID(), watermark: watermark}
-	payload, err := vsr.SerializeBindSession(identity.bytes(), iggcon.Version, client.session.BindSecret())
+	payload, err := vsr.SerializeBindSessionAt(identity.bytes(), iggcon.Version, client.session.BindSecret(), vsr.ProtocolVersionMin)
 	require.NoError(t, err)
 	assert.Equal(t, payload, lastBind)
 }
@@ -1606,6 +1607,95 @@ func TestPartitionRouteLookupReadsAMissingRosterAndCachesTheRoute(t *testing.T) 
 	assert.Equal(t, query, recorded[1].payload)
 }
 
+func TestPartitionRouteOfflineOnRefreshedRosterLooksUpNewPrimary(t *testing.T) {
+	var moved atomic.Bool
+	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
+		if read.code() != uint32(command.GetPartitionRouteCode) {
+			return nil, false
+		}
+		if !moved.Load() {
+			return routeReply(t, read, 2), true
+		}
+		reply := routeReply(t, read, 1)
+		binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+		return reply, true
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	query := newRouteCacheProbe(t, fixture.client).query(0)
+	cached, err := fixture.client.consumerRoute(ctx, query)
+	require.NoError(t, err)
+	require.Equal(t, uint8(2), cached.primary)
+	moved.Store(true)
+	require.NoError(t, fixture.primaries[1].listener.Close())
+	fixture.client.links.replica(2).close(ierror.ErrNotConnected)
+	_, err = pollPrimaryPartition(ctx, fixture.client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
+}
+
+func TestPartitionRouteMissingFromRefreshedRosterLooksUpNewPrimary(t *testing.T) {
+	var routes atomic.Uint32
+	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
+		if read.code() != uint32(command.GetPartitionRouteCode) {
+			return nil, false
+		}
+		if routes.Add(1) == 1 {
+			return routeReply(t, read, 42), true
+		}
+		reply := routeReply(t, read, 1)
+		binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+		return reply, true
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), routes.Load())
+	assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
+}
+
+func TestPartitionRouteRepeatedMissingPrimaryRefreshesEachNewDestination(t *testing.T) {
+	var lookups, rosters atomic.Uint32
+	var coordinator, primary *testListener
+	primary = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		if read.code() == uint32(command.BindSessionCode) {
+			return bindReplyFrame(7, read.sessionID())
+		}
+		return replyFrame(vsr.OperationNonReplicated, emptyBatchBody(0))
+	})
+	coordinator = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 128)
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			if rosters.Add(1) < 3 {
+				return clusterMetadataFrame(t, 0, coordinator.address())
+			}
+			return clusterMetadataFrame(t, 0, coordinator.address(), primary.address())
+		case read.code() == uint32(command.GetPartitionRouteCode):
+			if lookups.Add(1) < 3 {
+				return routeReply(t, read, 2)
+			}
+			reply := routeReply(t, read, 1)
+			binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+			return reply
+		default:
+			return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
+		}
+	})
+	client := newDialingClient(t, coordinator.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	_, err := pollPrimaryPartition(ctx, client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(3), rosters.Load())
+	assert.Equal(t, 1, requestCount(primary.recorded(), command.PollMessagesCode))
+}
+
 func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) {
 	var routes atomic.Uint32
 	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
@@ -1615,11 +1705,18 @@ func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) 
 		routes.Add(1)
 		return pollRoutingReply(t, read, 42, 1), true
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
+	fixture.client.testHookPause = func(time.Duration) time.Duration {
+		if routes.Load() >= 3 {
+			cancel()
+		}
+		return 0
+	}
 	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
-	assert.Equal(t, uint32(1), routes.Load())
+	assert.Equal(t, uint32(3), routes.Load())
 	assert.Equal(t, 2, requestCount(fixture.coordinator.recorded(), command.GetClusterMetadataCode), "initial roster plus one refresh")
 	for _, primary := range fixture.primaries {
 		assert.LessOrEqual(t, primary.connections(), 1)
@@ -1843,8 +1940,8 @@ func (p routeCacheProbe) query(partition uint32) []byte {
 
 func (p routeCacheProbe) accept(partition uint32, incarnation uint64) error {
 	query := p.query(partition)
-	_, err := p.client.acceptRoute(p.client.sessionFence, string(query), query,
-		iggcon.PartitionRoute{Incarnation: incarnation, PartitionsCount: 1})
+	_, err := p.client.acceptLookup(p.client.sessionFence, string(query), query,
+		iggcon.PartitionRoute{Incarnation: incarnation, PartitionsCount: 1}, 0)
 	return err
 }
 
@@ -1984,7 +2081,7 @@ func BenchmarkAcceptRouteFullCache(b *testing.B) {
 	accept := func(history int) {
 		slot := history % len(queries)
 		route := iggcon.PartitionRoute{Incarnation: uint64(history), PartitionsCount: 1}
-		if _, err := client.acceptRoute(client.sessionFence, keys[slot], queries[slot], route); err != nil {
+		if _, err := client.acceptLookup(client.sessionFence, keys[slot], queries[slot], route, 0); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -2000,7 +2097,12 @@ func BenchmarkAcceptRouteFullCache(b *testing.B) {
 
 // BenchmarkRoutedOperation runs routed calls one after another on a pipe,
 // with their route cached. The server reads into one buffer and answers with
-// fixed replies, so allocs/op counts the client.
+// fixed replies, so allocs/op and B/op count the client. The frame of the
+// larger send is just under the ceiling of the buffer pools, so its B/op
+// shows whether the buffers of such a send go back to them. The last case
+// sends a shorter batch and then that one as one operation, so each longer
+// send grows the buffer that the shorter one left. Its B/op shows whether the
+// grown buffer stays within the ceiling.
 func BenchmarkRoutedOperation(b *testing.B) {
 	stream, _ := iggcon.NewIdentifier(uint32(1))
 	topic, _ := iggcon.NewIdentifier(uint32(2))
@@ -2009,6 +2111,19 @@ func BenchmarkRoutedOperation(b *testing.B) {
 	partition := uint32(0)
 	position := iggcon.ConsumerPosition{PartitionId: partition, Offset: 1, Context: iggcon.PartitionContext{Incarnation: 1, MetadataOp: 1}}
 	ctx := context.Background()
+	partitioning := iggcon.PartitionId(partition)
+	send := func(count int) func(client *IggyTcpClient) error {
+		payload := make([]byte, 204)
+		messages := make([]iggcon.IggyMessage, count)
+		for index := range messages {
+			messages[index].Payload = payload
+		}
+		return func(client *IggyTcpClient) error {
+			_, err := client.SendMessages(ctx, stream, topic, partitioning, messages)
+			return err
+		}
+	}
+	shorter, longer := send(13500), send(16384)
 	for _, bench := range []struct {
 		name string
 		call func(client *IggyTcpClient) error
@@ -2023,12 +2138,21 @@ func BenchmarkRoutedOperation(b *testing.B) {
 		{"store_position", func(client *IggyTcpClient) error {
 			return client.StoreConsumerPosition(ctx, consumer, stream, topic, position)
 		}},
+		{"send_1000_messages", send(1000)},
+		{"send_16384_messages", send(16384)},
+		{"send_13500_then_16384_messages", func(client *IggyTcpClient) error {
+			if err := shorter(client); err != nil {
+				return err
+			}
+			return longer(client)
+		}},
 	} {
 		b.Run(bench.name, func(b *testing.B) {
 			client, serverConn := newPipeClient(b)
 			route := pollRoutingReply(b, request{}, 0, 1)
 			polled := replyFrame(vsr.OperationNonReplicated, emptyBatchBody(partition))
 			stored := replyFrame(vsr.OperationStoreConsumerOffset, resultSection())
+			sent := replyFrame(vsr.OperationSendMessages, zeroConfirmations())
 			go answerInPlace(serverConn, func(read request) []byte {
 				switch {
 				case read.code() == uint32(command.GetPartitionRouteCode):
@@ -2037,10 +2161,16 @@ func BenchmarkRoutedOperation(b *testing.B) {
 					return polled
 				case read.operation() == vsr.OperationStoreConsumerOffset:
 					return stored
+				case read.operation() == vsr.OperationSendMessages:
+					return sent
 				default:
 					return nil
 				}
 			})
+			// Two collections empty the buffer pools, so a case starts on
+			// fresh buffers and not on those that the case before it left.
+			runtime.GC()
+			runtime.GC()
 			if err := bench.call(client); err != nil {
 				b.Fatal(err)
 			}

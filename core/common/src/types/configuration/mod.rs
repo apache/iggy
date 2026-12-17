@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod auth_config;
-pub(crate) mod http_config;
-pub(crate) mod pending_operations_config;
-pub(crate) mod quic_config;
-pub(crate) mod tcp_config;
-pub(crate) mod transport;
-pub(crate) mod websocket_config;
+pub mod auth_config;
+pub mod http_config;
+pub mod pending_operations_config;
+pub mod quic_config;
+pub mod tcp_config;
+pub mod transport;
+pub mod websocket_config;

@@ -171,6 +171,7 @@ enum Responses {
         case 2: "QUIC"
         case 3: "HTTP"
         case 4: "WebSocket"
+        case 5: "IPC"
         default: "Unknown"
         }
     }
@@ -351,6 +352,21 @@ enum Responses {
         }
     }
 
+    static func clusterIdentity(_ body: ArraySlice<UInt8>) throws -> ClusterIdentity {
+        try decode(body) { reader in
+            let name = try reader.readLongString()
+            let geoOrigin = try reader.readLongString()
+            let hasClusterUID = try reader.readUInt8()
+            guard hasClusterUID <= 1 else {
+                throw IggyError(.invalidCommand, context: "has_cluster_uid must be 0 or 1, got \(hasClusterUID)")
+            }
+            // The uid is on the wire in both cases, zero without the marker.
+            let clusterUID = try reader.readUInt128()
+            return ClusterIdentity(
+                name: name, geoOrigin: geoOrigin.isEmpty ? nil : geoOrigin, clusterUID: hasClusterUID == 1 ? ClusterUID(clusterUID) : nil)
+        }
+    }
+
     static func clusterNode(from reader: inout ByteReader) throws -> ClusterNode {
         let replicaID = try reader.readUInt8()
         let name = try reader.readLongString()
@@ -508,21 +524,25 @@ enum Responses {
         /// The configured replica id of the partition primary, as
         /// `GetClusterMetadata` reports it, never a roster position.
         let primaryReplica: UInt8
+        var configurationEpoch: UInt64 = 0
     }
 
     /// Decodes `[incarnation:8][metadata_op:8][view:4][partitions_count:4][primary_replica:1]`.
     /// A route names no consumer, so the context carries owner 0, as
     /// `PartitionRouteResponse::context` in the Rust protocol crate. A reply
     /// of any other length comes from a mismatched build.
-    static func partitionRoute(_ body: ArraySlice<UInt8>) throws -> PartitionRoute {
-        guard body.count == partitionRouteSize else {
-            throw IggyError(.invalidCommand, context: "partition route is \(body.count) bytes, expected \(partitionRouteSize)")
+    static func partitionRoute(_ body: ArraySlice<UInt8>, byEpoch: Bool = false) throws -> PartitionRoute {
+        let size = byEpoch ? partitionRouteSize + 8 : partitionRouteSize
+        guard body.count == size else {
+            throw IggyError(.invalidCommand, context: "partition route is \(body.count) bytes, expected \(size)")
         }
         return try decode(body) { reader in
-            let context = PartitionContext(incarnation: try reader.readUInt64(), ownerGeneration: 0, metadataOp: try reader.readUInt64())
+            let incarnation = try reader.readUInt64()
+            let epoch = byEpoch ? try reader.readUInt64() : 0
+            let context = PartitionContext(incarnation: incarnation, ownerGeneration: 0, metadataOp: try reader.readUInt64())
             let view = try reader.readUInt32()
             try reader.skip(MemoryLayout<UInt32>.size)
-            return PartitionRoute(context: context, view: view, primaryReplica: try reader.readUInt8())
+            return PartitionRoute(context: context, view: view, primaryReplica: try reader.readUInt8(), configurationEpoch: epoch)
         }
     }
 

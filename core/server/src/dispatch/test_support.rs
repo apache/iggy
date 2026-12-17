@@ -19,6 +19,14 @@
 //! client- and replica-bound frames instead of writing to sockets, and the
 //! builders below assemble minimal shards and wire frames.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that \
+              it does not check with `let _`"
+)]
+
 use bytes::Bytes;
 use consensus::client_table::SessionAttachment;
 use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
@@ -35,9 +43,12 @@ use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode,
     WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
+    WireStreamPermissions,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-use iggy_common::{EncryptorKind, ServerKeyContext, UserStatus, variadic};
+use iggy_common::{
+    EncryptorKind, GeoMode, ServerKeyContext, TopicCreateOptions, TopicType, UserStatus, variadic,
+};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
@@ -53,6 +64,7 @@ use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::stm::StateMachine as _;
 use metadata::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use metadata::stm::result::ApplyReply;
+use metadata::stm::shadow::ShadowTopicRequest;
 use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
@@ -143,7 +155,11 @@ impl SpyBus {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy bus records each replica frame in memory and refuses every client frame, \
+              so its sends have nothing to await"
+)]
 impl MessageBus for SpyBus {
     fn spawn(&self, future: impl Future<Output = ()> + 'static) {
         self.spawned.set(self.spawned.get() + 1);
@@ -202,6 +218,10 @@ impl MessageBus for SpyBus {
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy bus records each client reply in memory, so its send has nothing to await"
+)]
 impl ConnectionInstaller for SpyBus {
     fn install_replica_inbound_fd(
         &self,
@@ -270,7 +290,6 @@ impl ConnectionInstaller for SpyBus {
             .instance(client_id)
             .or_else(|| self.client_installs.insert_in_process(client_id))
     }
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance(
         &self,
         client_id: u128,
@@ -305,6 +324,38 @@ pub const UNDECLARED_OPERATION: u8 = 131;
 /// restart.
 pub fn test_shard(bus: &SpyBus, replica: u8, replica_count: u8, incarnation: u128) -> TestShard {
     test_shard_with_key_context(bus, replica, replica_count, incarnation, Arc::default())
+}
+
+pub async fn journaled_shard(bus: &SpyBus, directory: &std::path::Path) -> TestShard {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    shard.plane.metadata_mut().journal = Some(
+        PrepareJournal::open(&directory.join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    shard
+}
+
+/// The topic name fills the last bytes of a revision 16 prepare after the
+/// primary adds the derived options and the single partition assignment.
+pub async fn assert_shadow_topic_at_frame_limit(
+    stream: ShadowTopicRequest,
+    topic: ShadowTopicRequest,
+) {
+    const FRAME_LIMIT: usize = 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let shard = journaled_shard(&SpyBus::default(), directory.path()).await;
+    let metadata = shard.plane.metadata();
+    for request in [stream, topic] {
+        assert_eq!(
+            metadata
+                .submit_shadow_topic_in_process(request, FRAME_LIMIT)
+                .await,
+            Ok(0)
+        );
+    }
+    let headers = metadata.journal.as_ref().unwrap().iter_headers_from(0);
+    assert_eq!(headers.last().unwrap().size as usize, FRAME_LIMIT);
 }
 
 /// [`test_shard`] holding `key_context` as its server keys.
@@ -368,6 +419,7 @@ fn build_test_shard(
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
             preallocate_segments: false,
@@ -571,6 +623,7 @@ pub fn create_partitions_in(mux_stm: &TestMux, count: u32) -> Vec<IggyNamespace>
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -688,6 +741,7 @@ pub fn recreate_topic_in(mux_stm: &TestMux, namespace: IggyNamespace) {
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -763,6 +817,111 @@ pub fn recreate_consumer_group(shard: &TestShard) {
         .to_bytes(),
     );
     assert_eq!(created.code, 0);
+}
+
+/// The link group of the peer `dc-b` on the topics of
+/// [`create_link_group_topics`].
+pub const LINK_GROUP: &str = "__link_dc-b";
+/// The `geo_link` topic of [`create_link_group_topics`].
+pub const LINKED_TOPIC: u32 = 0;
+/// The normal topic of [`create_link_group_topics`].
+pub const PLAIN_TOPIC: u32 = 1;
+/// The user of [`create_link_group_topics`] that reads the stream.
+pub const STREAM_READER: u32 = 1;
+/// The user of [`create_link_group_topics`] that reads the stream and
+/// manages its topics.
+pub const TOPIC_MANAGER: u32 = 2;
+
+/// Creates stream 0 with the `geo_link` topic [`LINKED_TOPIC`] and the normal
+/// topic [`PLAIN_TOPIC`]. Each topic takes the group [`LINK_GROUP`] as group
+/// 0, and the `geo_link` one also the group `readers` as group 1. Creates the
+/// users [`STREAM_READER`] and [`TOPIC_MANAGER`].
+pub fn create_link_group_topics(mux_stm: &TestMux) {
+    mux_stm.users().ensure_root_user("iggy", "hash");
+    let mut op = 0;
+    let mut commit = |operation: Operation, body: Bytes| {
+        op += 1;
+        let reply = apply_metadata_op(mux_stm, op, operation, &body);
+        assert_eq!(reply.code, 0, "{operation:?}");
+    };
+    commit(
+        Operation::CreateStream,
+        CreateStreamRequest {
+            name: WireName::new("stream").unwrap(),
+            options: WireOptions::empty(),
+        }
+        .to_bytes(),
+    );
+    let geo_link = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..TopicCreateOptions::default()
+    };
+    for (topic_id, name, options) in [
+        (LINKED_TOPIC, "linked", geo_link.to_wire().unwrap()),
+        (PLAIN_TOPIC, "plain", WireOptions::empty()),
+    ] {
+        commit(
+            Operation::CreateTopicWithAssignments,
+            CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    partitions_count: 1,
+                    name: WireName::new(name).unwrap(),
+                    options,
+                },
+                derived_options: WireOptions::empty(),
+                partitions: vec![CreatedPartitionAssignment {
+                    partition_id: 0,
+                    consensus_group_id: FIRST_PARTITION_GROUP + u64::from(topic_id),
+                    initial_view: 0,
+                    members: Vec::new(),
+                }],
+                initial_segments_count: 1,
+            }
+            .to_bytes(),
+        );
+    }
+    for (topic_id, name) in [
+        (LINKED_TOPIC, LINK_GROUP),
+        (LINKED_TOPIC, "readers"),
+        (PLAIN_TOPIC, LINK_GROUP),
+    ] {
+        commit(
+            Operation::CreateConsumerGroup,
+            CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(topic_id),
+                name: WireName::new(name).unwrap(),
+            }
+            .to_bytes(),
+        );
+    }
+    let read_stream = WireStreamPermissions {
+        stream_id: 0,
+        manage_stream: false,
+        read_stream: true,
+        manage_topics: false,
+        read_topics: false,
+        poll_messages: false,
+        send_messages: false,
+        topics: Vec::new(),
+    };
+    for (name, manage_topics) in [("reader", false), ("manager", true)] {
+        let mut create = create_reader_request();
+        create.username = WireName::new(name).unwrap();
+        create.permissions = Some(WirePermissions {
+            global: WireGlobalPermissions {
+                poll_messages: false,
+                ..create.permissions.unwrap().global
+            },
+            streams: vec![WireStreamPermissions {
+                manage_topics,
+                ..read_stream.clone()
+            }],
+        });
+        commit(Operation::CreateUser, create.to_bytes());
+    }
 }
 
 /// A `CreateUser` request for a user that may read server state and poll

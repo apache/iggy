@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that changes the password of a user.
 pub mod change_password;
+/// The command that creates a user.
 pub mod create_user;
+/// Length limits of user credentials, and the default root user.
 pub mod defaults;
+/// The command that deletes a user.
 pub mod delete_user;
+/// The command that signs in with a username and a password.
 pub mod login_user;
+/// The command that updates the permissions of a user.
 pub mod update_permissions;

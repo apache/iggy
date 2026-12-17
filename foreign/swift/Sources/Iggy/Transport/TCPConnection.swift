@@ -36,6 +36,10 @@ struct RawFrame: Sendable {
 /// server answers.
 protocol IggyConnection: AnyObject, Sendable {
     var localAddress: String? { get }
+    /// The address that the connection reached, as `host:port`. A name with
+    /// an address for each node reaches any of them, so only this tells the
+    /// node.
+    var remoteAddress: String? { get }
     /// Whether the connection still takes requests. It stays open when a
     /// request ends alone, such as one that ran out of time.
     var isOpen: Bool { get }
@@ -122,12 +126,14 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     private let capacity = AsyncSemaphore(permits: TCPConnection.maxRequestsInFlight)
     private let queuedWrites = AsyncSemaphore(permits: TCPConnection.maxQueuedWrites)
     let localAddress: String?
+    let remoteAddress: String?
     var isOpen: Bool { handler.isOpen }
 
     private init(channel: Channel, handler: ExchangeHandler) {
         self.channel = channel
         self.handler = handler
         localAddress = channel.localAddress.map(Self.describe)
+        remoteAddress = channel.remoteAddress.map(Self.describe)
     }
 
     private static func describe(_ address: SocketAddress) -> String {

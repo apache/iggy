@@ -46,7 +46,6 @@ use std::rc::Rc;
 /// every connection locally. A request bound for another shard returns
 /// its reply over the request's own channel, and shard 0 sends that reply
 /// to this connection's installation.
-#[allow(clippy::future_not_send)]
 pub fn install_client_quic(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,

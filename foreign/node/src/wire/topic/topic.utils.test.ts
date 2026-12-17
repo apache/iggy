@@ -164,6 +164,54 @@ describe('deserializeBaseTopic', () => {
     assert.deepEqual(topic.options, { topic_type: 'geo' });
     assert.deepEqual(topic.derivedOptions, { geo_mode: 'geo_tiered' });
   });
+
+  it('reads a geo_link topic with the tiering and durabilities its mode fixes', () => {
+    const fixed = Buffer.alloc(34);
+    fixed.writeUInt8(1, 32);
+    fixed.write('l', 33);
+    const prefix = (block: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(block.length, 0);
+      return Buffer.concat([len, block]);
+    };
+    const explicit = serializeOptions([
+      { key: 'geo_mode', value: HeaderValue.String('geo_link') },
+      { key: 'topic_type', value: HeaderValue.String('geo') }
+    ]);
+    const derived = serializeOptions([
+      { key: 'consumer_offset_durability', value: HeaderValue.String('persisted') },
+      { key: 'durability', value: HeaderValue.String('persisted') },
+      { key: 'tiered_storage', value: HeaderValue.Bool(true) }
+    ]);
+
+    const { data: topic } = deserializeBaseTopic(Buffer.concat([fixed, prefix(explicit), prefix(derived)]));
+
+    assert.equal(topic.topicType, TopicType.Geo);
+    assert.equal(topic.geoMode, GeoMode.GeoLink);
+    assert.equal(topic.tieredStorage, true);
+    assert.deepEqual(topic.options, { geo_mode: 'geo_link', topic_type: 'geo' });
+    assert.deepEqual(topic.derivedOptions, {
+      consumer_offset_durability: 'persisted', durability: 'persisted', tiered_storage: true
+    });
+  });
+
+  it('reads a mode this build does not know as geo, and no mode on a normal topic', () => {
+    const topicWith = (topicType: string) => {
+      const fixed = Buffer.alloc(34);
+      fixed.writeUInt8(1, 32);
+      fixed.write('u', 33);
+      const explicit = serializeOptions([
+        { key: 'geo_mode', value: HeaderValue.String('geo_later') },
+        { key: 'topic_type', value: HeaderValue.String(topicType) }
+      ]);
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(explicit.length, 0);
+      return deserializeBaseTopic(Buffer.concat([fixed, length, explicit, Buffer.alloc(4)])).data;
+    };
+
+    assert.equal(topicWith('geo').geoMode, GeoMode.Geo);
+    assert.equal(topicWith('normal').geoMode, null);
+  });
 });
 
 describe('deserializeBaseTopic durations', () => {

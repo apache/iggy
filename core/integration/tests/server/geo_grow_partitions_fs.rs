@@ -26,8 +26,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use iggy::prelude::*;
+#[cfg(target_os = "linux")]
+use integration::harness::GeoSide;
 use integration::harness::{GeoCluster, GeoClusterPair};
 use tokio::time::{Instant, sleep, timeout};
+
+#[cfg(target_os = "linux")]
+use crate::cluster::release_compatibility::ServerBuild;
 
 const STREAM: &str = "orders";
 const TOPIC: &str = "payments";
@@ -119,15 +124,169 @@ async fn given_a_geo_topic_that_grows_under_traffic_should_serve_the_new_partiti
     }
 }
 
-async fn started_pair() -> GeoClusterPair {
-    let mut pair = GeoClusterPair::builder()
+fn growth_pair() -> GeoClusterPair {
+    GeoClusterPair::builder()
         .extra_env("IGGY_SHARDING_RECONCILE_PERIODIC_INTERVAL", "250ms")
         .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
         .extra_env("IGGY_GEO_LONG_TERM_REWRITE_MAX_INTERVAL", "1s")
         .build()
-        .expect("the pair");
+        .expect("the pair")
+}
+
+async fn started_pair() -> GeoClusterPair {
+    let mut pair = growth_pair();
     pair.start().await.expect("both clusters boot");
     pair
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires pinned origin and shadow builds"]
+async fn audit_old_shadow_first_adopts_after_growth() {
+    let mut pair = growth_pair();
+    let origin = ServerBuild::from_env("NEW");
+    let shadow = ServerBuild::from_env("OLD");
+    origin.assert_distinct(&shadow);
+    start_pinned_cluster(&mut pair, GeoSide::A, &origin).await;
+    let topic = create_topic(pair.a()).await;
+    let writer = pair.a().root_client().await.expect("origin client");
+    grow_and_publish(&pair, &writer, topic.id).await;
+    produce(&writer, 0..GROWN, 0..MESSAGES).await;
+    expect_partitions(&writer, &named(STREAM), GROWN, MESSAGES).await;
+
+    start_pinned_cluster(&mut pair, GeoSide::B, &shadow).await;
+    let reader = pair.b().root_client().await.expect("shadow client");
+    pair.b()
+        .wait_for_shadow_topic(&reader, STREAM, topic.id)
+        .await
+        .expect("an older reader adopts the already grown topic");
+    let shadow_stream = named(&pair.b().shadow_stream_name(STREAM));
+    wait_for_partitions(&reader, &shadow_stream, GROWN).await;
+    expect_partitions(&reader, &shadow_stream, GROWN, MESSAGES).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires a revision 8 shadow and a pinned newer origin"]
+async fn given_an_existing_revision_eight_shadow_when_its_origin_grows_should_keep_its_original_partitions()
+ {
+    let origin = ServerBuild::from_env("NEW");
+    let shadow = ServerBuild::from_env("OLD");
+    origin.assert_distinct(&shadow);
+    verify_existing_shadow_growth(&origin, &shadow, PARTITIONS).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires pinned builds with shadow growth support"]
+async fn given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition()
+ {
+    let origin = ServerBuild::from_env("NEW");
+    let shadow = ServerBuild::from_env("OLD");
+    verify_existing_shadow_growth(&origin, &shadow, GROWN).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn start_pinned_cluster(pair: &mut GeoClusterPair, side: GeoSide, build: &ServerBuild) {
+    let cluster = pair.cluster_mut(side);
+    for slot in 0..cluster.harness().cluster_size() {
+        build.select(cluster.harness_mut().node_mut(slot));
+    }
+    cluster.start().await.expect("start the pinned cluster");
+    for (slot, node) in cluster.harness().all_servers().iter().enumerate() {
+        build.assert_running(node, slot);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_existing_shadow_growth(
+    origin: &ServerBuild,
+    shadow: &ServerBuild,
+    expected_partitions: u32,
+) {
+    let mut pair = growth_pair();
+    start_pinned_cluster(&mut pair, GeoSide::A, origin).await;
+    let topic = create_topic(pair.a()).await;
+    let writer = pair.a().root_client().await.expect("origin client");
+    produce(&writer, 0..PARTITIONS, 0..MESSAGES).await;
+    start_pinned_cluster(&mut pair, GeoSide::B, shadow).await;
+    let reader = pair.b().root_client().await.expect("shadow client");
+    pair.b()
+        .wait_for_shadow_topic(&reader, STREAM, topic.id)
+        .await
+        .expect("shadow adopts before the origin grows");
+    let shadow_stream = named(&pair.b().shadow_stream_name(STREAM));
+    wait_for_partitions(&reader, &shadow_stream, PARTITIONS).await;
+    expect_partitions(&reader, &shadow_stream, PARTITIONS, MESSAGES).await;
+
+    grow_and_publish(&pair, &writer, topic.id).await;
+    produce(&writer, PARTITIONS..GROWN, 0..MESSAGES).await;
+    produce(&writer, 0..PARTITIONS, MESSAGES..MESSAGES + 1).await;
+    let origin_stream = named(STREAM);
+    for partition in 0..GROWN {
+        let count = MESSAGES + u32::from(partition < PARTITIONS);
+        assert_eq!(
+            read_partition(&writer, &origin_stream, partition, count).await,
+            (0..count).collect::<Vec<_>>(),
+        );
+    }
+    expect_partitions(&reader, &shadow_stream, PARTITIONS, MESSAGES + 1).await;
+    if expected_partitions == GROWN {
+        wait_for_partitions(&reader, &shadow_stream, GROWN).await;
+        for partition in PARTITIONS..GROWN {
+            assert_eq!(
+                read_partition(&reader, &shadow_stream, partition, MESSAGES).await,
+                (0..MESSAGES).collect::<Vec<_>>(),
+            );
+        }
+    } else {
+        let shadow_topic = reader
+            .get_topic(&shadow_stream, &named(TOPIC))
+            .await
+            .expect("read the shadow catalog")
+            .expect("the existing shadow remains visible");
+        assert_eq!(shadow_topic.partitions_count, PARTITIONS);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn grow_and_publish(pair: &GeoClusterPair, writer: &IggyClient, topic: u32) {
+    writer
+        .create_partitions(&named(STREAM), &named(TOPIC), GROWN - PARTITIONS)
+        .await
+        .expect("grow the origin topic");
+    let deadline = Instant::now() + FOLLOW_TIMEOUT;
+    loop {
+        let published = pair
+            .a()
+            .bucket()
+            .topic_objects()
+            .await
+            .expect("read origin topic objects");
+        if published.iter().any(|object| {
+            object.key.topic_id == u64::from(topic) && object.partition_count == GROWN
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the origin bucket never published the grown topic"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn expect_partitions(client: &IggyClient, stream: &Identifier, partitions: u32, count: u32) {
+    for partition in 0..partitions {
+        assert_eq!(
+            read_partition(client, stream, partition, count).await,
+            (0..count).collect::<Vec<_>>(),
+        );
+    }
 }
 
 /// Creates the stream and its geo topic in `cluster`.
@@ -235,9 +394,11 @@ async fn read_partition(
             return polled
                 .messages
                 .iter()
-                .map(|message| {
+                .enumerate()
+                .map(|(offset, message)| {
                     let (from, index) = parse(&message.payload);
                     assert_eq!(from, partition, "a message of partition {partition}");
+                    assert_eq!(message.header.offset, offset as u64);
                     index
                 })
                 .collect();

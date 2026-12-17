@@ -19,6 +19,18 @@
 //! Once the listener comes up on the same port, the connector picks it up
 //! within one reconnect period.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -46,7 +58,14 @@ async fn periodic_retry_picks_up_late_listener() {
     let on_message: MessageHandler = Rc::new(|_, _| {});
     let period = Duration::from_millis(100);
     let dial_delegate = install_dialed_replicas_locally(bus0.clone(), on_message.clone());
-    start_connector(&bus0, 0, vec![(1, addr)], dial_delegate, period).await;
+    start_connector(
+        &bus0,
+        0,
+        vec![(1, addr.try_into().unwrap())],
+        dial_delegate,
+        period,
+    )
+    .await;
     assert!(!bus0.replicas().contains(1), "first connect should fail");
 
     // Bring bus 1 online on the same address.

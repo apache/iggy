@@ -47,9 +47,9 @@ const INTERPRETER_EXITING: &str = "the Python interpreter is exiting";
 static EXIT_GATE: ExitGate = ExitGate::new();
 
 /// Registers the `atexit` handler that closes the exit gate.
-pub(crate) fn register_exit_gate(module: &Bound<'_, PyModule>) -> PyResult<()> {
+pub fn register_exit_gate(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let handler = wrap_pyfunction!(close_exit_gate, module)?;
-    module
+    let _: Bound<'_, PyAny> = module
         .py()
         .import("atexit")?
         .call_method1("register", (handler,))?;
@@ -59,7 +59,7 @@ pub(crate) fn register_exit_gate(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Converts an SDK future to an asyncio future, as `pyo3_async_runtimes::tokio::future_into_py`
 /// does, and hands its result to Python through the exit gate. A unit result resolves to `None`.
 /// Behind the closed gate the call fails at once.
-pub(crate) fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
+pub fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
@@ -76,7 +76,7 @@ where
 /// Each poll enters the Tokio runtime, because the SDK spawns tasks and arms timers. The waker of
 /// the coroutine takes the GIL, so it runs on the blocking pool instead of the Tokio worker that
 /// wakes it, and through the exit gate.
-pub(crate) async fn on_event_loop<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
+pub async fn on_event_loop<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
     start_call()?;
     let mut future = pin!(future);
     poll_fn(|cx| {
@@ -88,7 +88,7 @@ pub(crate) async fn on_event_loop<T>(future: impl Future<Output = PyResult<T>>) 
 }
 
 /// Takes the GIL on a thread that Python did not start, unless the interpreter is exiting.
-pub(crate) fn attach_unless_exiting<R>(
+pub fn attach_unless_exiting<R>(
     f: impl for<'py> FnOnce(Python<'py>) -> PyResult<R>,
 ) -> PyResult<R> {
     EXIT_GATE
@@ -99,7 +99,7 @@ pub(crate) fn attach_unless_exiting<R>(
 /// Polls a future that can take the GIL on a thread that Python did not start, inside the exit
 /// gate. The future of `into_future` does so when Python drops its awaitable unfinished. A poll
 /// behind the closed gate fails the future instead.
-pub(crate) async fn gated<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
+pub async fn gated<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
     let mut future = pin!(future);
     poll_fn(|cx| {
         EXIT_GATE
@@ -110,7 +110,7 @@ pub(crate) async fn gated<T>(future: impl Future<Output = PyResult<T>>) -> PyRes
 }
 
 /// Whether the exit gate is closed, so that no thread of the SDK can call into Python.
-pub(crate) fn exit_gate_closed() -> bool {
+pub fn exit_gate_closed() -> bool {
     EXIT_GATE.lock().closed_by.is_some()
 }
 
@@ -170,7 +170,7 @@ impl Runtime for GatedTokio {
         F: FnOnce() + Send + 'static,
     {
         get_runtime().spawn_blocking(move || {
-            EXIT_GATE.run(f);
+            let _: Option<()> = EXIT_GATE.run(f);
         })
     }
 }
@@ -196,7 +196,7 @@ struct BlockingWaker(Waker);
 
 impl Wake for BlockingWaker {
     fn wake(self: Arc<Self>) {
-        get_runtime().spawn_blocking(move || EXIT_GATE.run(|| self.0.wake_by_ref()));
+        drop(get_runtime().spawn_blocking(move || EXIT_GATE.run(|| self.0.wake_by_ref())));
     }
 }
 
@@ -255,6 +255,10 @@ impl ExitGate {
         state.closed_by.is_none()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "keep the guard through the operation it serializes"
+    )]
     fn enter(&self) -> Option<Pass<'_>> {
         let mut state = self.lock();
         if state.closed_by.is_some() {
@@ -284,6 +288,10 @@ impl Drop for Pass<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;

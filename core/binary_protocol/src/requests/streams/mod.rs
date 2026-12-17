@@ -15,11 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreateStream`, code 202.
 pub mod create_stream;
+/// `DeleteStream`, code 203.
 pub mod delete_stream;
+/// `GetStream`, code 200.
 pub mod get_stream;
+/// `GetStreams`, code 201: one page of the streams.
 pub mod get_streams;
+/// `RewrapStreamKeys`, operation 75: new wrap sets for encrypted streams after a key-encryption
+/// key rotation. No client sends it.
 pub mod rewrap_stream_keys;
+/// `UpdateStreamResolved`, operation 72: an `UpdateResource` on a stream after prepare. No client
+/// sends it.
 pub mod update_stream_resolved;
 
 pub use create_stream::CreateStreamRequest;

@@ -28,28 +28,49 @@ use std::sync::Arc;
 /// encoded bodies and ring order, so identical logs encode identically.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeLogSnapshot {
+    /// Checksum of op 1, the identity of the log. `None` until the log
+    /// applied or restored op 1.
     pub log_id: Option<u128>,
+    /// Op of the newest record appended in either class, 0 before the first.
     pub last_record_op: u64,
+    /// The resource class: streams, topics, partitions, consumer groups,
+    /// users and personal access tokens.
     pub resource: RingSnapshot,
+    /// The activity class: sessions and consumer group membership.
     pub activity: RingSnapshot,
 }
 
+/// One retention class of a [`ChangeLogSnapshot`]: the retained records and
+/// the position of the newest record the class evicted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingSnapshot {
+    /// Op of the newest evicted record, 0 when none was.
     pub evicted_through_op: u64,
+    /// Ordinal of the newest evicted record, 0 when none was.
     pub evicted_through_ordinal: u32,
+    /// Timestamp of the newest evicted record, 0 when none was.
     pub evicted_through_timestamp: u64,
+    /// The retained records, ascending by `(op, ordinal)`.
     pub entries: Vec<ChangeEntrySnapshot>,
 }
 
+/// One retained record of a [`RingSnapshot`], with its group and kind as
+/// wire codes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeEntrySnapshot {
+    /// Metadata op that produced the record.
     pub op: u64,
+    /// Index of the record among the records of `op`, from 0.
     pub ordinal: u32,
+    /// Prepare checksum of `op`.
     pub checksum: u128,
+    /// Prepare timestamp of `op` in microseconds.
     pub timestamp: u64,
+    /// The requesting user, `None` for a server action.
     pub actor_user_id: Option<u32>,
+    /// Group code of the record, the group of `kind`.
     pub group: u8,
+    /// Kind code of the record, see [`WireMetadataChangeKind`].
     pub kind: u8,
     /// A msgpack blob: the default sequence form spends two bytes on every
     /// byte at or above 0x80.
@@ -302,6 +323,10 @@ mod body_bytes {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::change_log::AppliedChange;

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 /// A permission's JSON field name, the label the form shows for it, and the
 /// grants that already give it. The implications follow the server's
 /// permissioner rules (`core/metadata/src/permissioner`).
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Flag {
     pub key: &'static str,
     pub label: &'static str,
@@ -171,7 +171,7 @@ pub enum Scope {
 }
 
 /// The creation times of the streams and topics the server lists now.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listed {
     pub streams: BTreeMap<u32, u64>,
     pub topics: BTreeMap<(u32, u32), u64>,
@@ -339,9 +339,9 @@ impl PermissionsDraft {
                 })
                 .collect();
             if !topics.is_empty() {
-                stream.insert("topics".to_owned(), Value::Object(topics));
+                let _: Option<Value> = stream.insert("topics".to_owned(), Value::Object(topics));
             }
-            streams.insert(stream_id.to_string(), Value::Object(stream));
+            let _: Option<Value> = streams.insert(stream_id.to_string(), Value::Object(stream));
         }
         json!({
             "global": flags_json(&GLOBAL_FLAGS, Some(&self.global)),
@@ -352,9 +352,9 @@ impl PermissionsDraft {
 
 fn toggle(keys: &mut BTreeSet<&'static str>, key: &'static str, granted: bool) {
     if granted {
-        keys.insert(key);
+        let _: bool = keys.insert(key);
     } else {
-        keys.remove(key);
+        let _: bool = keys.remove(key);
     }
 }
 
@@ -497,10 +497,10 @@ mod tests {
         };
         assert!(!draft.implies(flag(&TOPIC_FLAGS, "read_topic"), other_topic));
 
-        let mut draft = PermissionsDraft::default();
-        draft.set_topic(1, topic(5), "read_topic", true);
-        assert!(draft.implies(flag(&TOPIC_FLAGS, "poll_messages"), scope));
-        assert!(!draft.implies(flag(&TOPIC_FLAGS, "send_messages"), scope));
+        let mut read_only = PermissionsDraft::default();
+        read_only.set_topic(1, topic(5), "read_topic", true);
+        assert!(read_only.implies(flag(&TOPIC_FLAGS, "poll_messages"), scope));
+        assert!(!read_only.implies(flag(&TOPIC_FLAGS, "send_messages"), scope));
     }
 
     #[test]

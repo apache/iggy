@@ -24,5 +24,11 @@ public enum GeoMode
     Geo,
 
     /// <summary>Replicate first: a batch commits through replication, and sealed segments upload later.</summary>
-    GeoTiered
+    GeoTiered,
+
+    /// <summary>
+    ///     Replicate first: a batch commits through replication, and sealed segments tier into the cluster's own
+    ///     object store later. The other datacenters pull the committed messages over a link between the clusters.
+    /// </summary>
+    GeoLink
 }

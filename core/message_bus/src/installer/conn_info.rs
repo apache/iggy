@@ -31,14 +31,22 @@ use std::net::SocketAddr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClientTransportKind {
+    /// Plain TCP with the binary framing.
     Tcp,
+    /// TCP wrapped in TLS.
     TcpTls,
+    /// WebSocket over plain TCP.
     Ws,
+    /// WebSocket over TLS.
     Wss,
+    /// QUIC, one bidirectional stream per request.
     Quic,
+    /// Shared memory link of a client on the host of the server.
+    Ipc,
 }
 
 impl ClientTransportKind {
+    /// Lower-case name of the transport, as `Display` prints it.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -47,6 +55,7 @@ impl ClientTransportKind {
             Self::Ws => "ws",
             Self::Wss => "wss",
             Self::Quic => "quic",
+            Self::Ipc => "ipc",
         }
     }
 }
@@ -108,11 +117,17 @@ pub struct WsUpgradeInfo {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClientConnMeta {
+    /// Bus-wide client id; its top 16 bits name the owning shard.
     pub client_id: u128,
+    /// Remote address of the socket at accept time.
     pub peer_addr: SocketAddr,
+    /// Transport the connection arrived on.
     pub transport: ClientTransportKind,
+    /// TLS details; `None` today on every transport.
     pub tls: Option<TlsConnectionInfo>,
+    /// QUIC details; `None` today.
     pub quic: Option<QuicConnectionInfo>,
+    /// WebSocket upgrade details; `None` today.
     pub ws: Option<WsUpgradeInfo>,
 }
 

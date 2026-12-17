@@ -20,7 +20,7 @@ use clap::{Args, Subcommand};
 use iggy::prelude::Identifier;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum PartitionAction {
+pub enum PartitionAction {
     /// Create partitions for the specified topic ID
     /// and stream ID based on the given count.
     ///
@@ -62,7 +62,7 @@ pub(crate) enum PartitionAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PartitionCreateArgs {
+pub struct PartitionCreateArgs {
     /// Stream ID to create partitions
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -79,7 +79,7 @@ pub(crate) struct PartitionCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PartitionDeleteArgs {
+pub struct PartitionDeleteArgs {
     /// Stream ID to delete partitions
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -96,7 +96,7 @@ pub(crate) struct PartitionDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PartitionListArgs {
+pub struct PartitionListArgs {
     /// Stream ID to list partitions
     ///
     /// Stream ID can be specified as a stream name or ID

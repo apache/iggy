@@ -113,6 +113,41 @@ public class DeferredPollTests
     }
 
     /// <summary>
+    ///     A cancel that finds a committing poll parked, before any read, stores nothing. The server answers the
+    ///     poll once with a refusal, and the call ends as canceled.
+    /// </summary>
+    [Test]
+    public async Task CommittingDeferredPoll_When_Canceled_Should_EndAsCanceled_And_StoreNothing()
+    {
+        var (created, streamName) = await CreateTopicAsync(Protocol.Tcp);
+        using var client = created;
+        var stream = Identifier.String(streamName);
+        try
+        {
+            var topic = Identifier.String(TopicName);
+            var consumer = Consumer.New("cancel-check");
+            await SendAsync(client, streamName, 0);
+            using var canceled = new CancellationTokenSource();
+            // The poll waits for a second message, so the cancel finds it parked.
+            var polling = client.PollMessagesAsync(stream, topic, 0, consumer, PollingStrategy.Next(),
+                LongWait with { MinCount = 2, Commit = CommitPolicy.OnRead }, canceled.Token);
+            await Task.Delay(ParkDelay);
+            polling.IsCompleted.ShouldBeFalse();
+
+            await canceled.CancelAsync();
+
+            await Should.ThrowAsync<OperationCanceledException>(polling.WaitAsync(PromptReply));
+            var polled = await client.PollMessagesAsync(stream, topic, 0, consumer, PollingStrategy.Next(),
+                new PollOptions { Count = 10 });
+            polled.Messages.Count.ShouldBe(1);
+        }
+        finally
+        {
+            await client.DeleteStreamAsync(stream);
+        }
+    }
+
+    /// <summary>
     ///     On a cluster the three partitions have primaries on different nodes. The reader groups them by primary by
     ///     itself, and a message of each partition reaches it while its reads wait.
     /// </summary>

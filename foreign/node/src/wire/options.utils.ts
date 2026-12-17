@@ -139,7 +139,7 @@ export const OPTION_CATALOG: ReadonlyMap<string, OptionDescriptor> = new Map([
   ['local_retention_age', { scopes: [Topic], flags: Updatable | Resettable, internal: false }],
   ['local_retention_size', { scopes: [Topic], flags: Updatable | Resettable, internal: false }],
   ['topic_type', { scopes: [Topic], flags: Critical, internal: false }],
-  ['geo_mode', { scopes: [Topic], flags: Critical, internal: false }],
+  ['geo_mode', { scopes: [Topic], flags: Updatable | Critical, internal: false }],
   ['fresh_upload_interval', { scopes: [Topic], flags: Updatable, internal: false }],
   ['consumer_offset_upload_interval', { scopes: [Topic], flags: Updatable, internal: false }],
   ['positions_publish_interval', { scopes: [Topic], flags: Updatable, internal: false }],

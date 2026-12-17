@@ -144,6 +144,8 @@ struct ModelVectorTests {
         #expect(try OptionsBlock.encode(update.toPatch().set) == golden.bytes("options.topic_update.full"))
         let raw = TopicCreateOptions(raw: ["durability": "persisted"])
         #expect(try raw.encode() == golden.bytes("options.topic_create.raw"))
+        let geoLink = TopicCreateOptions(tieredStorage: true, topicType: .geo, geoMode: .geoLink)
+        #expect(try geoLink.encode() == golden.bytes("options.topic_create.geo_link"))
     }
 
     @Test func permissions() {

@@ -70,6 +70,10 @@ impl SeriesCache {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the entry borrows the guard up to the clone of its JSON, which only counts a reference"
+    )]
     pub fn get(&self, key: &SeriesKey) -> Option<Bytes> {
         let mut state = self.lock();
         state.clock += 1;
@@ -100,7 +104,8 @@ impl SeriesCache {
         state.clock += 1;
         let last_used = state.clock;
         state.bytes += json.len();
-        state.entries.insert(key, CachedSeries { json, last_used });
+        // The `remove` above took out an older entry of `key`.
+        let _: Option<CachedSeries> = state.entries.insert(key, CachedSeries { json, last_used });
     }
 
     pub fn clear(&self) {
@@ -194,7 +199,7 @@ impl BuildJob {
     }
 }
 
-fn sibling_metric(metric: SeriesMetric) -> SeriesMetric {
+const fn sibling_metric(metric: SeriesMetric) -> SeriesMetric {
     match metric {
         SeriesMetric::Latency => SeriesMetric::Throughput,
         SeriesMetric::Throughput => SeriesMetric::Latency,
@@ -237,6 +242,10 @@ pub fn read_report(path: &Path) -> Result<BenchmarkReport> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 
@@ -354,7 +363,7 @@ mod tests {
         cache.clear();
         cache.insert(key(NEW_RUN), json(ENTRY_BYTES), before_reload);
 
-        assert!(cached_runs(&cache).is_empty());
+        assert_eq!(cached_runs(&cache), Vec::<u128>::new());
         assert_eq!(cache.lock().bytes, 0);
         cache.insert(key(NEW_RUN), json(ENTRY_BYTES), cache.generation());
         assert_eq!(cached_runs(&cache), [NEW_RUN]);

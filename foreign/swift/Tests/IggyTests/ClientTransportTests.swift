@@ -82,6 +82,7 @@ private struct GatedCloseConnector: IggyConnector {
         let closed: Locked<Bool>
         let released: Locked<Bool>
         var localAddress: String? { underlying.localAddress }
+        var remoteAddress: String? { underlying.remoteAddress }
         var isOpen: Bool { underlying.isOpen }
 
         init(_ underlying: any IggyConnection, closed: Locked<Bool>, released: Locked<Bool>) {
@@ -103,6 +104,18 @@ private struct GatedCloseConnector: IggyConnector {
             closed.withLock { $0 = true }
             while !released.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(2)) }
         }
+    }
+}
+
+/// Dials `name` the way DNS would: it reaches the server at `target`. Any
+/// other endpoint is dialed as it is.
+private struct ResolvingConnector: IggyConnector {
+    let name: String
+    let target: String
+
+    func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> any IggyConnection {
+        let reached = endpoint.host == name ? try Endpoint(parsing: target) : endpoint
+        return try await NIOConnector().connect(to: reached, tls: tls, timeout: timeout, noDelay: noDelay)
     }
 }
 
@@ -299,6 +312,44 @@ struct ClientTransportTests {
 
         await expectCode(.unauthenticated) { _ = try await client.getStreams() }
         #expect(await server.requests.filter { $0.operation == .register }.count == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func aSupersededBindClosesItsTransportBeforeTheNextRegister(resuming: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        defer { Task { await client.shutdown() } }
+        if resuming {
+            try await client.connect()
+            await client.core.disconnectTransport()
+        }
+        let release = Locked(false)
+        defer { release.withLock { $0 = true } }
+        await server.respond { request in
+            if request.operation == .register {
+                let automatic = Self.username(in: request.payload) == "iggy"
+                return .ok(FakeVSRServer.registerBody(userID: automatic ? 0 : 7, protocolVersion: automatic ? .current : .minimum))
+            }
+            if request.code == CommandCode.bindSession.rawValue {
+                _ = await eventually { release.withLock { $0 } }
+                return .ok(FakeVSRServer.registerBody())
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let automatic = Task { try await client.connect() }
+        #expect(await eventually { await codes(server).contains(CommandCode.bindSession.rawValue) })
+        let started = await client.core.lineage
+        let explicit = Task { try await client.login(username: "other", password: "secret") }
+        #expect(await eventually { await client.core.lineage != started })
+        release.withLock { $0 = true }
+        await expectCode(.unauthenticated) { try await automatic.value }
+        #expect(try await explicit.value.userID == 7)
+        let requests = await server.requests
+        let binding = try #require(requests.first { $0.code == CommandCode.bindSession.rawValue })
+        let registration = try #require(requests.last { $0.operation == .register })
+        #expect(binding.connection != registration.connection)
+        #expect(await eventually { await server.openConnectionCount == 1 })
     }
 
     @Test func anExplicitSignInSupersedesAnAutomaticIdentity() async throws {
@@ -574,6 +625,44 @@ struct ClientTransportTests {
         let reads = await server.requests.filter { $0.code == CommandCode.getStreams.rawValue }
         #expect(reads.map(\.context.metadataOp) == [0, commit])
         #expect(await server.requests.first { $0.operation == .deleteStream }?.context == .empty)
+        await client.shutdown()
+    }
+
+    /// The identity read is a non-replicated read with an empty payload, and
+    /// a raw request of its code returns the body the typed call decodes. It
+    /// needs a signed-in session, and is refused before anything is sent
+    /// without one.
+    @Test func readingTheClusterIdentitySendsCode19AndDecodesTheReply() async throws {
+        let uid = ClusterUID(UInt128Value(0x0102))
+        let reply = FakeVSRServer.identityBody(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid)
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.code == CommandCode.getClusterIdentity.rawValue ? .ok(reply) : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, autoLogin: nil)
+        try await client.connect()
+        await expectCode(.unauthenticated) { _ = try await client.getClusterIdentity() }
+        #expect(await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }.isEmpty)
+
+        _ = try await client.login(username: "iggy", password: "iggy")
+        let identity = try await client.getClusterIdentity()
+        #expect(identity == ClusterIdentity(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid))
+        #expect(try await client.sendRawRequest(code: CommandCode.getClusterIdentity.rawValue, payload: []) == reply)
+        let sent = await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }
+        #expect(sent.map(\.operation) == [.nonReplicated, .nonReplicated])
+        #expect(sent.allSatisfy { $0.payload.isEmpty })
+        await client.shutdown()
+    }
+
+    /// The fake's own answer is the identity of a cluster that sets no
+    /// origin and has committed nothing yet.
+    @Test func anIdentityWithoutOriginOrUIDReadsAsNil() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        try await client.connect()
+        #expect(try await client.getClusterIdentity() == ClusterIdentity(name: "fake-cluster", geoOrigin: nil, clusterUID: nil))
         await client.shutdown()
     }
 
@@ -882,6 +971,95 @@ struct ClientTransportTests {
         let clock = ContinuousClock()
         let elapsed = try await clock.measure { try await client.deleteStream(1) }
         #expect(elapsed < ClientCore.transientFailoverCheckInterval)
+        #expect(await first.requests.filter { $0.operation == .deleteStream }.count == 1)
+        #expect(await second.requests.filter { $0.operation == .deleteStream }.count == 1)
+        #expect(await client.serverAddress == second.address)
+        await client.shutdown()
+    }
+
+    /// The roster can list the node a client stands on by the name the client
+    /// dialed. A walk away from a node that keeps refusing skips that node,
+    /// not only the address the connection reached.
+    @Test func aRefusalWalkSkipsTheNodeTheClientDialedByItsRosterName() async throws {
+        let first = try await FakeVSRServer.started()
+        let second = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await first.stop()
+                await second.stop()
+            }
+        }
+        // To the client "127.1" is a name: no literal and no loopback
+        // spelling, yet the system resolver maps it to 127.0.0.1.
+        let named = "127.1:\(first.port)"
+        let roster = FakeVSRServer.rosterBody([named, second.address], leaderIndex: 0)
+        await first.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return request.operation == .deleteStream ? .status(IggyErrorCode.notPrimary.rawValue) : .ok([])
+        }
+        await second.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return .ok([])
+        }
+        var configuration = ClientConfiguration(address: named, autoLogin: rootLogin)
+        configuration.reconnection = ReconnectionOptions(interval: .milliseconds(20), reestablishAfter: .zero)
+        configuration.connectTimeout = .seconds(2)
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        try await client.connect()
+        // The name reached the leader, so the client stayed on it.
+        #expect(await client.serverAddress == named)
+
+        try await client.deleteStream(1)
+
+        #expect(await first.requests.filter { $0.operation == .deleteStream }.count == 1)
+        #expect(await first.requests.filter { $0.code == CommandCode.bindSession.rawValue }.isEmpty)
+        #expect(await second.requests.filter { $0.operation == .deleteStream }.count == 1)
+        #expect(await client.serverAddress == second.address)
+        await client.shutdown()
+    }
+
+    /// Two replicas can share a port, one on each loopback address. A walk
+    /// away from the one that keeps refusing tries the other, whether the
+    /// client dialed the first by its address or by a name that reached it.
+    @Test(arguments: [false, true])
+    func aRefusalWalkTriesTheReplicaOnTheOtherLoopback(dialedByName: Bool) async throws {
+        let first = try await FakeVSRServer.started()
+        let second = FakeVSRServer()
+        defer {
+            Task {
+                await first.stop()
+                await second.stop()
+            }
+        }
+        try await second.startOn(host: "::1", port: first.port)
+        let roster = FakeVSRServer.rosterBody([first.address, second.address], leaderIndex: 0)
+        await first.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return request.operation == .deleteStream ? .status(IggyErrorCode.notPrimary.rawValue) : .ok([])
+        }
+        await second.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return .ok([])
+        }
+        // "localhost" reaches only the first replica here, so the name must
+        // not stand for the second one as well.
+        let name = "localhost"
+        let address = dialedByName ? "\(name):\(first.port)" : first.address
+        var configuration = ClientConfiguration(address: address, autoLogin: rootLogin)
+        configuration.reconnection = ReconnectionOptions(interval: .milliseconds(20), reestablishAfter: .zero)
+        configuration.connectTimeout = .seconds(2)
+        let connector = ResolvingConnector(name: name, target: first.address)
+        let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
+        try await client.connect()
+        // The first replica leads, so the client stayed on it.
+        #expect(await client.serverAddress == address)
+
+        await #expect(throws: Never.self) { try await client.deleteStream(1) }
+
         #expect(await first.requests.filter { $0.operation == .deleteStream }.count == 1)
         #expect(await second.requests.filter { $0.operation == .deleteStream }.count == 1)
         #expect(await client.serverAddress == second.address)
@@ -1822,9 +2000,14 @@ struct ClientTransportTests {
             }
             return isFirst ? .close : .ok([])
         }
-        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        let client = makeClient(server)
         try await client.connect()
-        let first = Task { try await reportedError { try await client.deleteStream(1) } }
+        let first = Task {
+            try await reportedError {
+                _ = try await client.core.exchange(
+                    code: CommandCode.deleteStream.rawValue, payload: Requests.identifierOnly(1), deadline: .now + shortTimeout)
+            }
+        }
         #expect(await eventually { await operations(server).contains(.deleteStream) })
 
         let blocked = try await reportedError { try await client.deleteStream(2) }
@@ -2749,6 +2932,163 @@ struct ClientTransportTests {
         try await client.connect()
         let raw = try await client.sendRawRequest(code: CommandCode.getStats.rawValue, payload: [])
         #expect(raw == body)
+        await client.shutdown()
+    }
+
+    /// A name with an address for each node reaches any of them, so the leader
+    /// check goes by the node that the connection reached, not by the name.
+    @Test(arguments: [true, false])
+    func aClientDialedByNameMovesOnlyFromAFollower(reachesLeader: Bool) async throws {
+        let leader = try await FakeVSRServer.started()
+        let follower = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await leader.stop()
+                await follower.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([follower.address, leader.address], leaderIndex: 1)
+        for server in [leader, follower] {
+            await server.respond { request in
+                if let reply = FakeVSRServer.sessionReply(request) { return reply }
+                if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+                return .ok([])
+            }
+        }
+        let name = "cluster.invalid"
+        let connector = ResolvingConnector(name: name, target: reachesLeader ? leader.address : follower.address)
+        var configuration = ClientConfiguration(address: "\(name):8090", autoLogin: rootLogin)
+        configuration.connectTimeout = .seconds(2)
+        let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
+
+        try await client.connect()
+
+        #expect(await client.state == .authenticated)
+        #expect(await leader.connectionCount == 1)
+        #expect(await follower.connectionCount == (reachesLeader ? 0 : 1))
+        #expect(await client.serverAddress == (reachesLeader ? "\(name):8090" : leader.address))
+        await client.shutdown()
+    }
+
+    /// Two replicas can share a port, one on each loopback address. A name
+    /// that reaches the follower on ::1 moves the client to the leader on
+    /// 127.0.0.1.
+    @Test func aClientDialedByNameMovesFromAFollowerOnTheOtherLoopback() async throws {
+        let leader = try await FakeVSRServer.started()
+        let follower = FakeVSRServer()
+        defer {
+            Task {
+                await leader.stop()
+                await follower.stop()
+            }
+        }
+        // A host without an IPv6 loopback cannot hold the second listener.
+        guard (try? await follower.startOn(host: "::1", port: leader.port)) != nil else { return }
+        let roster = FakeVSRServer.rosterBody([follower.address, leader.address], leaderIndex: 1)
+        for server in [leader, follower] {
+            await server.respond { request in
+                if let reply = FakeVSRServer.sessionReply(request) { return reply }
+                if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+                return .ok([])
+            }
+        }
+        let name = "cluster.invalid"
+        var configuration = ClientConfiguration(address: "\(name):\(leader.port)", autoLogin: rootLogin)
+        configuration.connectTimeout = .seconds(2)
+        let connector = ResolvingConnector(name: name, target: follower.address)
+        let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
+
+        try await client.connect()
+
+        #expect(await follower.connectionCount == 1)
+        #expect(await client.serverAddress == leader.address)
+        #expect(await leader.requests.contains { $0.code == CommandCode.bindSession.rawValue })
+        await client.shutdown()
+    }
+
+    /// A name with an address for each node that reaches the metadata
+    /// primary leaves the client there, dialed by the name. A send that the
+    /// primary misses is still final, as on a client dialed at the address
+    /// the roster lists for the primary.
+    @Test func aSendMissedByTheMetadataPrimaryReachedByNameIsFinal() async throws {
+        let primary = try await FakeVSRServer.started()
+        let backup = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await primary.stop()
+                await backup.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([primary.address, backup.address], leaderIndex: 0)
+        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1)
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return .ok(route)
+            case .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            default: return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let name = "cluster.invalid"
+        var configuration = ClientConfiguration(address: "\(name):\(primary.port)", autoLogin: rootLogin)
+        configuration.connectTimeout = .seconds(2)
+        configuration.requestTimeout = shortTimeout
+        let connector = ResolvingConnector(name: name, target: primary.address)
+        let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
+        try await client.connect()
+        // The name reached the leader, so the client stayed on it.
+        #expect(await client.serverAddress == "\(name):\(primary.port)")
+
+        await expectCode(.topicIdNotFound) {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
+        }
+
+        #expect(await primary.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.count == 1)
+        // The route came over the client's own connection, not over a second
+        // one to the same node.
+        #expect(await primary.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// A roster can list the metadata primary by a host name, which no
+    /// reached address spells. A client dialed at that name stands at the
+    /// primary, so a send the primary misses is final.
+    @Test func aSendMissedByTheMetadataPrimaryListedByNameIsFinal() async throws {
+        let primary = try await FakeVSRServer.started()
+        let backup = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await primary.stop()
+                await backup.stop()
+            }
+        }
+        // To the client "127.1" is a name: no literal and no loopback
+        // spelling, yet the system resolver maps it to 127.0.0.1.
+        let named = "127.1:\(primary.port)"
+        let roster = FakeVSRServer.rosterBody([named, backup.address], leaderIndex: 0)
+        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1)
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return .ok(route)
+            case .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            default: return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        var configuration = ClientConfiguration(address: named, autoLogin: rootLogin)
+        configuration.connectTimeout = .seconds(2)
+        configuration.requestTimeout = shortTimeout
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        try await client.connect()
+        // The name reached the leader, so the client stayed on it.
+        #expect(await client.serverAddress == named)
+
+        await expectCode(.topicIdNotFound) {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
+        }
+
+        #expect(await primary.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.count == 1)
+        #expect(await primary.connectionCount == 1)
         await client.shutdown()
     }
 

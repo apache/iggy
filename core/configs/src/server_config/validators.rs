@@ -25,12 +25,13 @@
 use super::COMPONENT;
 use super::cluster::STATE_CHUNK_HEADER_LEN;
 use super::partition::{CONCURRENT_SERVED_SEGMENTS, SEGMENT_SIZE_OVERSHOOT_BYTES};
-use super::server::ServerConfig;
+use super::server::{QUIC_ADDRESS, ServerConfig};
 use crate::common::http::HMAC_JWT_ALGORITHMS;
 use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
 use err_trail::ErrContext;
 use iggy_common::{IggyExpiry, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{
     CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT, MIN_COMMIT_BATCH_FRAME_SIZE,
     MIN_CONSUMER_SESSION_HEARTBEAT_SIZE,
@@ -49,6 +50,81 @@ const WS_DEFAULT_WRITE_BUFFER_SIZE: u64 = 128 * 1024;
 
 impl Validatable<ConfigurationError> for ServerConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_formation(0)
+    }
+}
+
+impl ServerConfig {
+    /// Validate a durable formation. Only a proven release can free a historical
+    /// replica endpoint for a joiner. The formation itself is still checked in full.
+    ///
+    /// # Errors
+    /// Returns the first invalid setting or unresolved roster conflict.
+    pub fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
+        self.validate_sections(released_slots)?;
+        self.validate_http()?;
+        self.validate_cluster_ports()?;
+
+        // Validate the bus knobs BEFORE any cross-section bound derived from
+        // them: `max_message_size` has a frozen ceiling in there, and an
+        // operator who raised it past the ceiling must meet that error first
+        // -- not the artifact-floor error below, which would send them off
+        // to raise `transfer_artifact_bytes_max` and only then learn the
+        // edit was impossible.
+        self.message_bus
+            .validate()
+            .error(|e: &ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to validate message_bus config")
+            })?;
+
+        self.validate_transfer_bounds()?;
+        self.validate_bus_frame_floors()?;
+        self.validate_websocket_limits()?;
+        self.quic.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate quic config")
+        })?;
+        self.ipc.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
+        })?;
+        self.validate_session_timeouts()
+    }
+}
+
+/// `(resident_len, slots)`: the size a SEALED segment actually reaches, and how
+/// many of them the served-payload budget holds at once.
+///
+/// Reproduces what `IggyShard::partition_transfer_admission_cap` computes at the
+/// shipped defaults, which is what really decides how many rejoins one shard
+/// serves concurrently. The shard divides by the CONFIGURED segment size plus
+/// overshoot; this divides by the compile-time segment ceiling, and the two
+/// coincide only because bootstrap pins the deployed segment size to
+/// `DEFAULT_SEGMENT_SIZE`. Where they diverge this side is the conservative one,
+/// so the warning it drives can over-fire but never under-fire.
+///
+/// The divisor is the sealed size rather than the configured target because
+/// rotation checks the cap after appending. Segment size is per topic now, so
+/// the sealed bound is the LARGEST segment any topic may legally declare, not a
+/// configured value. The `max` floor is never zero, so the division always
+/// holds, and the quotient carries the shard's own one-slot clamp so the warning
+/// never claims a slot count the runtime would not admit.
+fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
+    let resident_len = config
+        .partition
+        .transfer_artifact_bytes_max
+        .as_bytes_u64()
+        .max(SEGMENT_MAX_SIZE_BYTES.saturating_add(SEGMENT_SIZE_OVERSHOOT_BYTES));
+    let slots = (config
+        .partition
+        .transfer_served_cache_bytes_max
+        .as_bytes_u64()
+        / resident_len)
+        .max(1);
+    (resident_len, slots)
+}
+
+impl ServerConfig {
+    /// Validate each section on its own, in boot order.
+    fn validate_sections(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.memory_pool
             .validate()
             .error(|e: &ConfigurationError| {
@@ -72,9 +148,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.sharding.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate sharding config")
         })?;
-        self.cluster.validate().error(|e: &ConfigurationError| {
-            format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
-        })?;
+        self.cluster
+            .validate_formation(released_slots)
+            .error(|e: &ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to validate cluster config")
+            })?;
         self.node.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate node config")
         })?;
@@ -86,6 +164,9 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.partition.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate partition config")
         })?;
+        if self.partition.disk_io == DiskIo::Direct {
+            self.tiered_storage.validate_direct_cache()?;
+        }
         self.logging.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate logging config")
         })?;
@@ -106,7 +187,7 @@ impl Validatable<ConfigurationError> for ServerConfig {
             format!("{COMPONENT} (error: {e}) - failed to validate geo config")
         })?;
         // The tier services of the peers run on the tiered storage tuning.
-        if !self.geo.peers.is_empty() {
+        if self.geo.has_store_peers() {
             self.tiered_storage
                 .validate_tuning()
                 .error(|e: &ConfigurationError| {
@@ -116,10 +197,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                     )
                 })?;
         }
+        Ok(())
+    }
 
-        if self.http.enabled
-            && let IggyExpiry::ServerDefault = self.http.jwt.access_token_expiry
-        {
+    /// Checks of the `[http]` section that need its JWT and TLS settings.
+    fn validate_http(&self) -> Result<(), ConfigurationError> {
+        if self.http.enabled && self.http.jwt.access_token_expiry == IggyExpiry::ServerDefault {
             eprintln!("http.jwt.access_token_expiry cannot be ServerDefault when HTTP is enabled");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -151,7 +234,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// Every enabled transport needs a roster port on each cluster node.
+    fn validate_cluster_ports(&self) -> Result<(), ConfigurationError> {
         // Cluster mode has no port fallbacks: the roster is the single source
         // of listener ports, so every enabled transport needs an explicit
         // per-node port. Falling back to the port of a transport's top-level
@@ -178,19 +265,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate the bus knobs BEFORE any cross-section bound derived from
-        // them: `max_message_size` has a frozen ceiling in there, and an
-        // operator who raised it past the ceiling must meet that error first
-        // -- not the artifact-floor error below, which would send them off
-        // to raise `transfer_artifact_bytes_max` and only then learn the
-        // edit was impossible.
-        self.message_bus
-            .validate()
-            .error(|e: &ConfigurationError| {
-                format!("{COMPONENT} (error: {e}) - failed to validate message_bus config")
-            })?;
-
+    /// Bounds between the HTTP body cap, the state-transfer limits and the
+    /// message bus frame cap.
+    fn validate_transfer_bounds(&self) -> Result<(), ConfigurationError> {
         // The HTTP produce path builds its bus message in-process, so the
         // framing decoder's `max_message_size` cap never runs on it: the
         // request body is the only bound on the widest batch record that
@@ -262,7 +342,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 resident_len.saturating_mul(CONCURRENT_SERVED_SEGMENTS)
             );
         }
+        Ok(())
+    }
 
+    /// The bus frame cap must carry a repair round, a state-transfer chunk,
+    /// a consumer-session heartbeat and a one-entry commit batch.
+    fn validate_bus_frame_floors(&self) -> Result<(), ConfigurationError> {
         // Repair frames ride the bounded per-peer message-bus queue. A repair
         // round of cluster.repair_chunk_max frames that meets or overruns
         // message_bus.peer_queue_capacity drops its own tail silently, wedging
@@ -300,7 +385,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The `[websocket]` size limits, against each other and the bus frame cap.
+    fn validate_websocket_limits(&self) -> Result<(), ConfigurationError> {
         // WS frame chain: websocket.max_frame_size <= websocket.max_message_size
         // <= message_bus.max_message_size. The bus's WS / WSS install path takes
         // its frame tuning from [websocket], so a WS ceiling above the bus's own
@@ -384,11 +473,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }
         }
+        Ok(())
+    }
 
-        self.quic.validate().error(|e: &ConfigurationError| {
-            format!("{COMPONENT} (error: {e}) - failed to validate quic config")
-        })?;
-
+    /// The session timeout against the report cadence and the cluster heartbeat.
+    fn validate_session_timeouts(&self) -> Result<(), ConfigurationError> {
         // These knobs sit on shared section structs, so the rejects live
         // here rather than in those types' own `Validatable` impls. `0` /
         // `disabled` / `unlimited` all parse to the same zero duration.
@@ -433,43 +522,8 @@ impl Validatable<ConfigurationError> for ServerConfig {
         }
         Ok(())
     }
-}
-
-/// `(resident_len, slots)`: the size a SEALED segment actually reaches, and how
-/// many of them the served-payload budget holds at once.
-///
-/// Reproduces what `IggyShard::partition_transfer_admission_cap` computes at the
-/// shipped defaults, which is what really decides how many rejoins one shard
-/// serves concurrently. The shard divides by the CONFIGURED segment size plus
-/// overshoot; this divides by the compile-time segment ceiling, and the two
-/// coincide only because bootstrap pins the deployed segment size to
-/// `DEFAULT_SEGMENT_SIZE`. Where they diverge this side is the conservative one,
-/// so the warning it drives can over-fire but never under-fire.
-///
-/// The divisor is the sealed size rather than the configured target because
-/// rotation checks the cap after appending. Segment size is per topic now, so
-/// the sealed bound is the LARGEST segment any topic may legally declare, not a
-/// configured value. The `max` floor is never zero, so the division always
-/// holds, and the quotient carries the shard's own one-slot clamp so the warning
-/// never claims a slot count the runtime would not admit.
-fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
-    let resident_len = config
-        .partition
-        .transfer_artifact_bytes_max
-        .as_bytes_u64()
-        .max(SEGMENT_MAX_SIZE_BYTES.saturating_add(SEGMENT_SIZE_OVERSHOOT_BYTES));
-    let slots = (config
-        .partition
-        .transfer_served_cache_bytes_max
-        .as_bytes_u64()
-        / resident_len)
-        .max(1);
-    (resident_len, slots)
-}
-
-impl ServerConfig {
     fn validate_tcp_bind_address(&self) -> Result<(), ConfigurationError> {
-        parse_bind_address("tcp.address", &self.tcp.address)?;
+        let _: SocketAddr = parse_bind_address("tcp.address", &self.tcp.address)?;
         Ok(())
     }
 
@@ -481,7 +535,7 @@ impl ServerConfig {
     /// is unreachable from outside that network namespace, which is warned
     /// with or without a cluster.
     fn validate_client_facing_address(&self) -> Result<(), ConfigurationError> {
-        self.validate_client_facing_address_in_env(is_container())?;
+        let _: Vec<String> = self.validate_client_facing_address_in_env(is_container())?;
         Ok(())
     }
 
@@ -505,6 +559,9 @@ impl ServerConfig {
             }
         }
 
+        let join_endpoint = (self.cluster.enabled && self.cluster.join.enabled)
+            .then(|| self.cluster.join.endpoint_address())
+            .transpose()?;
         let mut warnings = Vec::new();
         for listener in self.client_listeners() {
             if !listener.enabled {
@@ -513,9 +570,25 @@ impl ServerConfig {
             let bind = parse_bind_address(listener.key, listener.address)?;
             let ip = bind.ip().to_canonical();
 
+            // A DNS endpoint binds the wildcard. Detect collisions before a seed
+            // can bind the admission to this disk.
+            if let Some(replica) = &join_endpoint
+                && listener.key != QUIC_ADDRESS
+                && bind.port() == replica.port()
+                && replica
+                    .socket()
+                    .is_none_or(|addr| ip.is_unspecified() || addr.ip().to_canonical() == ip)
+            {
+                eprintln!(
+                    "{COMPONENT} - cluster.join.endpoint {replica} conflicts with {} {bind}",
+                    listener.key
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+
             if ip.is_loopback() && is_container {
-                let env_var = ServerConfig::find_by_config_path(listener.key)
-                    .map_or(listener.key, |m| m.env_name);
+                let env_var =
+                    Self::find_by_config_path(listener.key).map_or(listener.key, |m| m.env_name);
                 let port = bind.port();
                 // The roster replaces the port in cluster mode, so only the ip
                 // of this address is what the listener binds there.
@@ -602,7 +675,7 @@ fn is_container_indicators(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = cgroup_path;
+    let _: &str = cgroup_path;
 
     false
 }
@@ -623,6 +696,11 @@ fn parse_bind_address(context: &str, address: &str) -> Result<SocketAddr, Config
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::super::cluster::{ClusterNodeConfig, TransportPorts};
     use super::*;
@@ -666,6 +744,26 @@ mod tests {
             config.validate().is_err(),
             "an artifact budget under segment maximum + one frame must refuse boot"
         );
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_section_when_validating_should_reject() {
+        for key in ["chunk_size = \"0\"", "chunk_size = \"4 GiB\""] {
+            let config = config_with_override(&format!("[ipc]\n{key}\n"));
+            assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
+        }
+    }
+
+    /// The link is on by default, and the boot keeps it off without the TCP
+    /// listener and on a system that is not Linux. So neither case may refuse
+    /// boot.
+    #[test]
+    fn given_the_link_on_without_the_tcp_listener_when_validating_should_accept() {
+        let config = config_with_override("[tcp]\nenabled = false\n[ipc]\nenabled = true\n");
+
+        config
+            .validate()
+            .expect("the boot keeps the link off without the TCP listener");
     }
 
     #[test]
@@ -1296,7 +1394,8 @@ mod tests {
         ClusterNodeConfig {
             rack: None,
             name: format!("node-{replica_id}"),
-            ip: "127.0.0.1".to_string(),
+            ip: Some("127.0.0.1".to_string()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id,
@@ -1317,6 +1416,40 @@ mod tests {
         cfg.cluster.name = "test-cluster".to_string();
         cfg.cluster.nodes = nodes;
         cfg
+    }
+
+    #[test]
+    fn validate_join_rejects_replica_conflicts_with_enabled_tcp_listeners() {
+        let mut cfg = clustered_http_config(Vec::new());
+        cfg.cluster.auth.enabled = true;
+        cfg.cluster.auth.shared_secret = "0123456789abcdef0123456789abcdef".to_string();
+        cfg.cluster.join.enabled = true;
+        cfg.cluster.join.operation_id = 1;
+        cfg.cluster.join.seeds = vec!["seed.example:9090".to_string()];
+        cfg.tcp.enabled = true;
+        cfg.tcp.address = "0.0.0.0:8090".to_string();
+        cfg.http.address = "127.0.0.1:3000".to_string();
+        cfg.websocket.enabled = true;
+        cfg.websocket.address = "0.0.0.0:8092".to_string();
+        cfg.quic.enabled = true;
+        cfg.quic.address = "0.0.0.0:8080".to_string();
+
+        for endpoint in ["joiner.example:8080", "127.0.0.2:3000"] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_ok(), "{endpoint} should be available");
+        }
+        for endpoint in [
+            "joiner.example:8090",
+            "joiner.example:8092",
+            "127.0.0.1:8090",
+            "127.0.0.1:3000",
+            "joiner.example:3000",
+        ] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_err(), "{endpoint} should conflict");
+        }
+        cfg.http.enabled = false;
+        assert!(cfg.validate().is_ok());
     }
 
     // Keyless cluster+http boots: forwarding degrades to off instead of

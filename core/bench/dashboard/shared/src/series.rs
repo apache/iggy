@@ -30,15 +30,21 @@ use serde::{Deserialize, Serialize};
 /// same points that the bench-report charts draw.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkSeries {
+    /// What each series measures.
     pub metric: SeriesMetric,
     /// `ms` or `MB/s`.
     pub unit: String,
+    /// One series per group or per actor, as the scope asks.
     pub series: Vec<ChartSeries>,
 }
 
+/// One line of a chart: the series of one group or one actor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChartSeries {
+    /// The group or the actor that the points belong to.
     pub source: SeriesSource,
+    /// The points that LTTB keeps, in the order of the report. The time is in seconds since the
+    /// actors started.
     pub points: Vec<TimePoint>,
 }
 
@@ -49,12 +55,17 @@ pub struct ChartSeries {
 pub enum SeriesSource {
     /// A group's total MB/s, or the average latency of its actors.
     Group(GroupMetricsKind),
+    /// The MB/s or the latency of one actor.
     Actor {
+        /// The role of the actor.
         kind: ActorKind,
+        /// The number of the actor among the actors of its kind, from 1.
         id: u32,
     },
 }
 
+/// What the series of a [`BenchmarkSeries`] measure. The series endpoint reads it from its
+/// `metric` query parameter, for example `latency`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeriesMetric {
@@ -64,6 +75,8 @@ pub enum SeriesMetric {
     Throughput,
 }
 
+/// Whose series a [`BenchmarkSeries`] holds. The series endpoint reads it from its `scope` query
+/// parameter, for example `actors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeriesScope {
@@ -75,6 +88,9 @@ pub enum SeriesScope {
 }
 
 impl BenchmarkSeries {
+    /// The `metric` series of `report` for `scope`, each reduced to at most `MAX_CHART_POINTS`
+    /// points.
+    #[must_use]
     pub fn new(report: &BenchmarkReport, metric: SeriesMetric, scope: SeriesScope) -> Self {
         let series = match scope {
             SeriesScope::Group => report
@@ -124,6 +140,7 @@ impl SeriesMetric {
 
 impl SeriesSource {
     /// The group itself, or the group that holds the actor.
+    #[must_use]
     pub fn group(self) -> GroupMetricsKind {
         match self {
             Self::Group(kind) => kind,
@@ -174,6 +191,10 @@ mod tests {
         serde_json::from_str(OLD_ERA_RUN).expect("the fixture parses as a full report")
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the window index is below `LONG_SERIES_LEN`, far below 2^53"
+    )]
     fn flat_line_with_one_spike() -> TimeSeries {
         TimeSeries {
             points: (0..LONG_SERIES_LEN)

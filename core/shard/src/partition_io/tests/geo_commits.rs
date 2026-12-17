@@ -23,6 +23,7 @@ use super::object_deletes::layout;
 use super::segment_uploads::namespace;
 use super::*;
 use crate::geo_commits::HeldReader;
+use crate::geo_link_positions::LinkPositions;
 use crate::geo_positions::GeoPositionSettings;
 use consensus::build_reply_message_with;
 use iggy_common::{GeoMode, IggyError};
@@ -62,6 +63,8 @@ fn shadow_owner() -> IoTestShard {
         publish_interval: Duration::from_secs(1),
         offset_upload_interval: Some(Duration::from_millis(50)),
         resume_timeout: Duration::from_secs(10),
+        link_peers: Vec::new(),
+        link_positions: LinkPositions::default(),
     }));
     owner.set_topic_objects(Some(Rc::new(ExecutorTopicObjects::new(
         InlineTierExecutor::new(MemoryStore::new()),
@@ -305,6 +308,8 @@ fn given_a_shadow_partition_once_the_wait_ended_when_a_plain_consumer_or_the_gat
         publish_interval: Duration::from_secs(1),
         offset_upload_interval: Some(Duration::from_millis(50)),
         resume_timeout: Duration::ZERO,
+        link_peers: Vec::new(),
+        link_positions: LinkPositions::default(),
     }));
 
     assert_eq!(

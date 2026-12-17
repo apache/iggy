@@ -20,7 +20,11 @@
 //! in-process (`common/server.rs`), never the compiled binary an operator actually runs - this
 //! type closes that gap for #3539's docker-compose-shaped end-to-end test.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output};
@@ -157,6 +161,12 @@ impl TestGateway {
     }
 
     /// Sends SIGTERM, as an orchestrator does, and returns at once.
+    #[expect(
+        unsafe_code,
+        reason = "`kill` takes no pointer, and the one caller, a readiness test, signals before \
+                  anything reaps the child: it calls neither `wait_ready` nor `is_running` \
+                  before, and `Drop` runs after"
+    )]
     pub fn terminate(&mut self) {
         // Safety: the child has not been reaped: `Drop` is the only wait.
         unsafe {

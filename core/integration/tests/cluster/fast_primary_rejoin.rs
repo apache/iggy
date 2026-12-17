@@ -180,10 +180,11 @@ async fn require_acked_sends(
                 last_error = Some(error);
                 sleep(RETRY_PAUSE).await;
             }
-            Err(_elapsed) => {
+            Err(elapsed) => {
                 panic!(
                     "{label}: an attempt outlived the whole {budget:?} budget \
-                     ({acked}/{count} acked, {attempt} attempts, last error: {last_error:?})"
+                     ({acked}/{count} acked, {attempt} attempts, last error: {last_error:?}): \
+                     {elapsed}"
                 );
             }
         }

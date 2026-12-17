@@ -19,6 +19,12 @@
 //! prepare below timestamps already in the replicated log, even when its
 //! wall clock lags the predecessor's.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::{LocalPipeline, ViewChangeReason};
 use iggy_binary_protocol::{CommitEntry, StartViewHeader};

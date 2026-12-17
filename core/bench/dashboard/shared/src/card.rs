@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The preview card of a run page: the image that a link preview shows. A preview shrinks the
-//! image to about 500 px wide, so the card holds a few lines of large text and no chart. It names
-//! the workload and the numbers that the run is about. The server draws it.
+//! The preview card of a run page: the image that a link preview shows.
+//!
+//! A preview shrinks the image to about 500 px wide, so the card holds a few lines of large text
+//! and no chart. It names the workload and the numbers that the run is about. The server draws it.
 
 use crate::delta::Metric;
 use crate::embed::PngSize;
@@ -38,8 +39,8 @@ use chrono::DateTime;
 pub const CARD_SIZE: PngSize = PngSize::OPEN_GRAPH;
 /// The file of the card below the embed path of a run, for example `/embed/{uuid}/card.png`.
 pub const CARD_FILE: &str = "card.png";
-pub const IGGY_BENCH_SOURCE: &str = "iggy-bench";
-pub const OMB_SOURCE: &str = "OpenMessaging Benchmark";
+pub(crate) const IGGY_BENCH_SOURCE: &str = "iggy-bench";
+pub(crate) const OMB_SOURCE: &str = "OpenMessaging Benchmark";
 const PRODUCT: &str = "Apache Iggy";
 const PUBLISH_THROUGHPUT: &str = "Publish throughput";
 const PUBLISH_P99: &str = "Publish P99";
@@ -62,9 +63,12 @@ pub struct RunCard {
     pub footer: String,
 }
 
+/// One number of a card: a label above a large value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardNumber {
+    /// The metric, for example `P99` or `Publish throughput`.
     pub label: &'static str,
+    /// The value with its unit, for example `1.28 ms`.
     pub value: String,
     /// The line below the value: the message rate of a throughput.
     pub detail: Option<String>,
@@ -90,7 +94,7 @@ impl RunCard {
         };
         let numbers = summary
             .group(summary.kind_family.primary_group())
-            .map(|group| {
+            .map_or_default(|group| {
                 metrics
                     .iter()
                     .map(|&metric| CardNumber {
@@ -100,8 +104,7 @@ impl RunCard {
                             .then(|| messages_text(group.throughput_messages_per_second)),
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let mut footer = vec![
             format!("{PRODUCT} {}", version_tag(summary)),
             MachineName(&summary.machine).to_string(),
@@ -260,7 +263,7 @@ mod tests {
 
         let card = RunCard::run(&run);
 
-        assert!(card.numbers.is_empty());
+        assert_eq!(card.numbers, [] as [CardNumber; 0]);
         assert_eq!(
             card.alt(),
             "Pinned producer, 20 producers · 3 nodes, replicated · rate limit 800 MB/s · 1,000 B \

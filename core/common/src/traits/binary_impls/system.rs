@@ -18,10 +18,11 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::clients_from_wire;
 use crate::{
-    BinaryClient, ClientInfo, ClientInfoDetails, IggyError, MetadataChanges, MetadataChangesQuery,
-    NonZeroIggyDuration, OptionSpec, OptionsScope, Snapshot, SnapshotCompression, Stats,
-    SystemClient, SystemSnapshotType,
+    BinaryClient, ClientInfo, ClientInfoDetails, IggyError, MetadataChangeGroups, MetadataChanges,
+    MetadataChangesQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Snapshot,
+    SnapshotCompression, Stats, SystemClient, SystemSnapshotType,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_ME_CODE,
@@ -96,7 +97,8 @@ impl<B: BinaryClient> SystemClient for B {
     }
 
     async fn ping(&self) -> Result<(), IggyError> {
-        self.send_raw_with_response(PING_CODE, PingRequest.to_bytes())
+        let _: Bytes = self
+            .send_raw_with_response(PING_CODE, PingRequest.to_bytes())
             .await?;
         Ok(())
     }
@@ -137,7 +139,7 @@ impl<B: BinaryClient> SystemClient for B {
         query: &MetadataChangesQuery,
     ) -> Result<MetadataChanges, IggyError> {
         fail_if_not_authenticated(self).await?;
-        query.validate()?;
+        let _: MetadataChangeGroups = query.validate()?;
         let response = self
             .send_raw_with_response(
                 GET_METADATA_CHANGES_CODE,

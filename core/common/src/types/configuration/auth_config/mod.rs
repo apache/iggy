@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod auto_login;
-pub(crate) mod connection_string;
-pub(crate) mod connection_string_options;
-pub(crate) mod credentials;
+pub mod auto_login;
+pub mod connection_string;
+pub mod connection_string_options;
+pub mod credentials;

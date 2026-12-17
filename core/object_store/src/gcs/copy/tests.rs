@@ -15,13 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::error::ErrorClass;
 use crate::gcs::{GcsAuth, GcsConfig};
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::store::ObjectStore;
 
 /// Whether an error is the one that a case expects.
@@ -36,7 +42,7 @@ const ENCODED_FROM: &str = "dc-a%2Fx%20y%2Bz.log";
 const ENCODED_TO: &str = "dc-b%2Fpeers%2Fdc-a%2F00000000000000000009.log";
 
 fn store(endpoint: &str) -> GcsStore {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     GcsStore::new(GcsConfig {
         endpoint: endpoint.to_owned(),
         bucket: "dc-b".to_owned(),
@@ -50,10 +56,6 @@ fn source(endpoint: &str) -> CopySource {
         endpoint: endpoint.to_owned(),
         bucket: "dc-a".to_owned(),
     }
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 fn rewrite_path() -> String {

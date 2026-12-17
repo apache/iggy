@@ -33,10 +33,25 @@
 //!
 //! A cluster can also read its peer's bucket through a [`BucketMirror`], so a
 //! watch on the mirror sees that cluster's reads alone.
+//!
+//! A cluster can dial its peer over a geo link as well, or in place of
+//! reading its bucket, see [`PeerAccess`]. The link dials a [`LinkRelay`] in
+//! front of each node of the cluster it reaches, so its addresses are known
+//! before either cluster starts, and a test can cut and restore the link:
+//!
+//! ```ignore
+//! let mut pair = GeoClusterPair::builder()
+//!     .geo_mode(GeoMode::GeoLink)
+//!     .link_only()
+//!     .build()?;
+//! pair.start().await?;
+//! pair.b().link_relay().expect("a link").cut();
+//! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,8 +62,8 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use iggy::prelude::{
-    GeoMode, Identifier, IggyClient, IggyError, StreamClient, StreamDetails, TopicClient,
-    TopicCreateOptions, TopicDetails, TopicType,
+    DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, GeoMode, Identifier, IggyClient, IggyError,
+    StreamClient, StreamDetails, TopicClient, TopicCreateOptions, TopicDetails, TopicType,
 };
 use iggy_object_store::{
     ErrorClass, FsStore, IdentityRead, KeyLayout, ListRequest, ListedObject, ObjectStore,
@@ -58,8 +73,10 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::time::sleep;
 
+use crate::harness::ServerHandle;
 use crate::harness::config::TestServerConfig;
 use crate::harness::error::TestBinaryError;
+use crate::harness::link_relay::LinkRelay;
 use crate::harness::orchestrator::TestHarness;
 use crate::harness::traits::TestBinary;
 
@@ -107,11 +124,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// One of the two clusters of a [`GeoClusterPair`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeoSide {
+    /// The first cluster, which starts first.
     A,
+    /// The second cluster.
     B,
 }
 
 impl GeoSide {
+    /// Both sides, A first.
     pub const BOTH: [Self; 2] = [Self::A, Self::B];
 
     /// The other cluster, which reads this one's bucket.
@@ -133,6 +153,44 @@ impl GeoSide {
     }
 }
 
+/// How a cluster of a [`GeoClusterPair`] reaches its peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerAccess {
+    /// It reads the peer's bucket and has no link.
+    #[default]
+    Store,
+    /// It reads the peer's bucket and dials the peer over a link.
+    StoreAndLink,
+    /// It dials the peer over a link and reads nothing of the peer's
+    /// bucket: the peer's backend is `none`.
+    Link,
+}
+
+impl PeerAccess {
+    /// Whether the cluster can dial its peer over a geo link.
+    #[must_use]
+    pub const fn has_link(self) -> bool {
+        matches!(self, Self::StoreAndLink | Self::Link)
+    }
+
+    /// Whether the cluster can read its peer's bucket.
+    #[must_use]
+    pub const fn has_store(self) -> bool {
+        matches!(self, Self::Store | Self::StoreAndLink)
+    }
+}
+
+/// The cluster that the link of a cluster of a [`GeoClusterPair`] reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// The peer, as it should.
+    #[default]
+    Peer,
+    /// The cluster itself: a link that reaches a cluster with another
+    /// origin than the peer's.
+    Itself,
+}
+
 /// Builds a [`GeoClusterPair`]. Nothing starts until
 /// [`GeoClusterPair::start`].
 pub struct GeoClusterPairBuilder {
@@ -145,6 +203,13 @@ pub struct GeoClusterPairBuilder {
     /// Environment variables of the nodes of one cluster alone, by side.
     side_envs: [HashMap<String, String>; 2],
     mirrored: Option<GeoSide>,
+    /// How each cluster reaches its peer, by side.
+    access: [PeerAccess; 2],
+    /// Where the link of each cluster leads, by side.
+    link_targets: [LinkTarget; 2],
+    /// The user and password that the link of each cluster signs in with,
+    /// by side.
+    link_credentials: [(String, String); 2],
 }
 
 impl Default for GeoClusterPairBuilder {
@@ -173,6 +238,14 @@ impl Default for GeoClusterPairBuilder {
             ]),
             side_envs: [HashMap::new(), HashMap::new()],
             mirrored: None,
+            access: [PeerAccess::Store; 2],
+            link_targets: [LinkTarget::Peer; 2],
+            link_credentials: [0, 1].map(|_| {
+                (
+                    DEFAULT_ROOT_USERNAME.to_owned(),
+                    DEFAULT_ROOT_PASSWORD.to_owned(),
+                )
+            }),
         }
     }
 }
@@ -246,6 +319,51 @@ impl GeoClusterPairBuilder {
         self
     }
 
+    /// How cluster `side` reaches its peer, [`PeerAccess::Store`] by
+    /// default.
+    #[must_use]
+    pub const fn peer_access(mut self, side: GeoSide, access: PeerAccess) -> Self {
+        self.access[side.index()] = access;
+        self
+    }
+
+    /// Both clusters read each other's bucket and dial each other over a
+    /// link.
+    #[must_use]
+    pub const fn linked(self) -> Self {
+        self.peer_access(GeoSide::A, PeerAccess::StoreAndLink)
+            .peer_access(GeoSide::B, PeerAccess::StoreAndLink)
+    }
+
+    /// Both clusters dial each other over a link and read nothing of each
+    /// other's bucket.
+    #[must_use]
+    pub const fn link_only(self) -> Self {
+        self.peer_access(GeoSide::A, PeerAccess::Link)
+            .peer_access(GeoSide::B, PeerAccess::Link)
+    }
+
+    /// Where the link of cluster `side` leads, [`LinkTarget::Peer`] by
+    /// default.
+    #[must_use]
+    pub const fn link_target(mut self, side: GeoSide, target: LinkTarget) -> Self {
+        self.link_targets[side.index()] = target;
+        self
+    }
+
+    /// The user of the peer that the link of cluster `side` signs in as,
+    /// the root user by default.
+    #[must_use]
+    pub fn link_credentials(
+        mut self,
+        side: GeoSide,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        self.link_credentials[side.index()] = (username.into(), password.into());
+        self
+    }
+
     /// Build both clusters and create their buckets.
     ///
     /// # Errors
@@ -281,7 +399,39 @@ impl GeoClusterPairBuilder {
             };
             cluster.point_at_buckets(&read_from);
         }
+        for side in GeoSide::BOTH {
+            if self.access[side.index()].has_link() {
+                self.link(&mut clusters, side)?;
+            }
+        }
         Ok(GeoClusterPair { clusters })
+    }
+
+    /// Give cluster `side` a link through relays to the cluster that its
+    /// link target names.
+    fn link(&self, clusters: &mut [GeoCluster; 2], side: GeoSide) -> Result<(), TestBinaryError> {
+        let target = match self.link_targets[side.index()] {
+            LinkTarget::Peer => side.peer(),
+            LinkTarget::Itself => side,
+        };
+        let nodes = clusters[target.index()].harness.cluster_size();
+        let relay = LinkRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), nodes)?;
+        let addresses = relay
+            .addresses()
+            .iter()
+            .map(|address| format!("\"{address}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (username, password) = &self.link_credentials[side.index()];
+        let cluster = &mut clusters[side.index()];
+        for node in 0..cluster.harness.cluster_size() {
+            let server = cluster.harness.node_mut(node);
+            server.add_env("IGGY_GEO_PEERS_0_LINK_ADDRESSES", format!("[{addresses}]"));
+            server.add_env("IGGY_GEO_PEERS_0_LINK_USERNAME", username.clone());
+            server.add_env("IGGY_GEO_PEERS_0_LINK_PASSWORD", password.clone());
+        }
+        cluster.link = Some((relay, target));
+        Ok(())
     }
 
     /// The cluster of `side`, with its bucket created and every setting but
@@ -300,7 +450,9 @@ impl GeoClusterPairBuilder {
             "IGGY_GEO_PEERS_0_ORIGIN".to_owned(),
             self.origins[side.peer().index()].clone(),
         );
-        envs.insert("IGGY_GEO_PEERS_0_BACKEND".to_owned(), "fs".to_owned());
+        let access = self.access[side.index()];
+        let backend = if access.has_store() { "fs" } else { "none" };
+        envs.insert("IGGY_GEO_PEERS_0_BACKEND".to_owned(), backend.to_owned());
         let harness = TestHarness::builder()
             .test_name(format!("{test_name}_{origin}"))
             .cluster_nodes(self.nodes)
@@ -311,8 +463,10 @@ impl GeoClusterPairBuilder {
             origin: origin.clone(),
             peer_origin: self.origins[side.peer().index()].clone(),
             geo_mode: self.geo_mode,
+            access,
             bucket,
             peer_mirror: None,
+            link: None,
             harness,
         })
     }
@@ -325,36 +479,59 @@ pub struct GeoClusterPair {
 }
 
 impl GeoClusterPair {
+    /// A builder with its defaults. Nothing starts until [`Self::start`].
     #[must_use]
     pub fn builder() -> GeoClusterPairBuilder {
         GeoClusterPairBuilder::default()
     }
 
-    /// Start cluster A, then cluster B.
+    /// Start cluster A, then cluster B. Each link forwards to the cluster
+    /// it reaches from the time that cluster runs.
     ///
     /// # Errors
     /// A cluster does not start.
     pub async fn start(&mut self) -> Result<(), TestBinaryError> {
-        for cluster in &mut self.clusters {
-            cluster.start().await?;
+        for side in GeoSide::BOTH {
+            self.clusters[side.index()].start().await?;
+            self.aim_links();
         }
         Ok(())
     }
 
+    /// Forward each link to the client listeners of the cluster it reaches.
+    /// The listeners keep their addresses when a cluster starts again.
+    fn aim_links(&self) {
+        for cluster in &self.clusters {
+            if let Some((relay, target)) = &cluster.link {
+                let targets: Vec<Option<SocketAddr>> = self.clusters[target.index()]
+                    .harness
+                    .all_servers()
+                    .iter()
+                    .map(ServerHandle::tcp_addr)
+                    .collect();
+                relay.aim(&targets);
+            }
+        }
+    }
+
+    /// The cluster of `side`.
     #[must_use]
     pub const fn cluster(&self, side: GeoSide) -> &GeoCluster {
         &self.clusters[side.index()]
     }
 
+    /// The cluster of `side`, to stop, start or reconfigure it.
     pub const fn cluster_mut(&mut self, side: GeoSide) -> &mut GeoCluster {
         &mut self.clusters[side.index()]
     }
 
+    /// Cluster A.
     #[must_use]
     pub const fn a(&self) -> &GeoCluster {
         self.cluster(GeoSide::A)
     }
 
+    /// Cluster B.
     #[must_use]
     pub const fn b(&self) -> &GeoCluster {
         self.cluster(GeoSide::B)
@@ -399,8 +576,11 @@ pub struct GeoCluster {
     origin: String,
     peer_origin: String,
     geo_mode: GeoMode,
+    access: PeerAccess,
     bucket: Bucket,
     peer_mirror: Option<BucketMirror>,
+    /// The relays that the link dials, with the cluster they lead to.
+    link: Option<(LinkRelay, GeoSide)>,
     harness: TestHarness,
 }
 
@@ -410,10 +590,13 @@ impl GeoCluster {
     fn point_at_buckets(&mut self, peer_bucket: &Path) {
         let own = self.bucket.path.to_string_lossy().into_owned();
         let peer = peer_bucket.to_string_lossy().into_owned();
+        let reads_peer = self.access.has_store();
         for node in 0..self.harness.cluster_size() {
             let server = self.harness.node_mut(node);
             server.add_env("IGGY_TIERED_STORAGE_PATH", own.clone());
-            server.add_env("IGGY_GEO_PEERS_0_PATH", peer.clone());
+            if reads_peer {
+                server.add_env("IGGY_GEO_PEERS_0_PATH", peer.clone());
+            }
         }
     }
 
@@ -429,9 +612,23 @@ impl GeoCluster {
         &self.peer_origin
     }
 
+    /// The `[geo] mode` of this cluster.
     #[must_use]
     pub const fn geo_mode(&self) -> GeoMode {
         self.geo_mode
+    }
+
+    /// How this cluster reaches its peer.
+    #[must_use]
+    pub const fn peer_access(&self) -> PeerAccess {
+        self.access
+    }
+
+    /// The relays that this cluster's link dials, `None` for a cluster
+    /// without a link. Cut them to cut the link.
+    #[must_use]
+    pub fn link_relay(&self) -> Option<&LinkRelay> {
+        self.link.as_ref().map(|(relay, _)| relay)
     }
 
     /// The bucket this cluster writes and its peer reads.
@@ -448,11 +645,13 @@ impl GeoCluster {
         self.peer_mirror.as_ref()
     }
 
+    /// The harness of the nodes of this cluster.
     #[must_use]
     pub const fn harness(&self) -> &TestHarness {
         &self.harness
     }
 
+    /// The harness of the nodes of this cluster, to reach a node or a client.
     pub const fn harness_mut(&mut self) -> &mut TestHarness {
         &mut self.harness
     }
@@ -576,7 +775,7 @@ impl Bucket {
             path: path.to_owned(),
             source,
         })?;
-        let layout = KeyLayout::new(BUCKET_PREFIX).map_err(store_error)?;
+        let layout = KeyLayout::new(BUCKET_PREFIX).map_err(|error| store_error(&error))?;
         Ok(Self {
             path: path.to_owned(),
             layout,
@@ -589,6 +788,8 @@ impl Bucket {
         &self.path
     }
 
+    /// The key layout of the bucket, under the prefix that every cluster of
+    /// the pair writes.
     #[must_use]
     pub const fn layout(&self) -> &KeyLayout {
         &self.layout
@@ -604,7 +805,7 @@ impl Bucket {
         let read =
             on_compio(move || async move { StoreIdentity::read(&reader(&path), &layout).await })
                 .await?
-                .map_err(store_error)?;
+                .map_err(|error| store_error(&error))?;
         match read {
             IdentityRead::Found(identity) => Ok(Some(identity.cluster_uid)),
             IdentityRead::Missing => Ok(None),
@@ -641,7 +842,7 @@ impl Bucket {
             Ok(objects)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every object of consumer group positions in the bucket.
@@ -668,7 +869,7 @@ impl Bucket {
             Ok(objects)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every partition manifest in the bucket.
@@ -688,7 +889,10 @@ impl Bucket {
         &self,
         origin: &str,
     ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
-        let layout = self.layout.peer_copy_root(origin).map_err(store_error)?;
+        let layout = self
+            .layout
+            .peer_copy_root(origin)
+            .map_err(|error| store_error(&error))?;
         let path = self.path.clone();
         on_compio(move || async move {
             let store = reader(&path);
@@ -715,7 +919,7 @@ impl Bucket {
             Ok(manifests)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every manifest that `layout` builds the key of in the bucket.
@@ -742,7 +946,7 @@ impl Bucket {
             Ok(manifests)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// The body of the object under `key`, `None` when there is none.
@@ -753,7 +957,7 @@ impl Bucket {
         let (path, key) = (self.path.clone(), key.to_owned());
         on_compio(move || async move { read_current(&reader(&path), &key).await })
             .await?
-            .map_err(store_error)
+            .map_err(|error| store_error(&error))
     }
 
     /// The bytes of every file in the bucket but scratch files and other
@@ -808,10 +1012,20 @@ impl Bucket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BucketEvent {
     /// A file or directory was opened.
-    Read { at: Instant, paths: Vec<PathBuf> },
+    Read {
+        /// When the watch got the event.
+        at: Instant,
+        /// The paths that the event names.
+        paths: Vec<PathBuf>,
+    },
     /// Anything else: a create, a write, a rename, a delete, a change of
     /// metadata, or events the watch lost.
-    Change { kind: String, paths: Vec<PathBuf> },
+    Change {
+        /// What happened, as the watch describes it.
+        kind: String,
+        /// The paths that the event names.
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Records every read and every change under a bucket while it lives. A
@@ -840,10 +1054,10 @@ impl BucketWatch {
             };
             lock(&recorded).push(event);
         })
-        .map_err(watch_error)?;
+        .map_err(|error| watch_error(&error))?;
         watcher
             .watch(root, RecursiveMode::Recursive)
-            .map_err(watch_error)?;
+            .map_err(|error| watch_error(&error))?;
         Ok(Self {
             events,
             _watcher: watcher,
@@ -927,7 +1141,12 @@ impl From<Event> for BucketEvent {
                 at: Instant::now(),
                 paths: event.paths,
             },
-            kind => Self::Change {
+            kind @ (EventKind::Any
+            | EventKind::Access(_)
+            | EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Remove(_)
+            | EventKind::Other) => Self::Change {
                 kind: if lost {
                     "events lost".to_owned()
                 } else {
@@ -939,10 +1158,11 @@ impl From<Event> for BucketEvent {
     }
 }
 
-/// A copy of a bucket that a thread keeps in step with it while it lives,
-/// which one cluster reads in place of its peer's bucket. The cluster that
-/// owns the bucket reads it too, for its own sweeps and rewrites, so a watch
-/// on the bucket cannot tell whose reads it saw. A watch on the mirror can.
+/// A copy of a bucket that a thread keeps in step with it while it lives.
+///
+/// One cluster reads it in place of its peer's bucket. The cluster that owns
+/// the bucket reads it too, for its own sweeps and rewrites, so a watch on the
+/// bucket cannot tell whose reads it saw. A watch on the mirror can.
 ///
 /// Every `MIRROR_INTERVAL` the thread copies each file that is new or was
 /// replaced, through a scratch file that it renames over the copy, and
@@ -959,6 +1179,7 @@ pub struct BucketMirror {
 /// A file a [`BucketMirror`] copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorCopy {
+    /// When the copy was renamed into place.
     pub at: Instant,
     /// The path of the copy under the mirror.
     pub path: PathBuf,
@@ -976,7 +1197,7 @@ impl BucketMirror {
         })?;
         let stop = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(Mutex::new(Vec::new()));
-        let mut step = MirrorStep {
+        let mut mirror_step = MirrorStep {
             bucket: bucket.to_owned(),
             mirror: path.to_owned(),
             copies: Arc::clone(&copies),
@@ -990,7 +1211,7 @@ impl BucketMirror {
             .name("geo-bucket-mirror".to_owned())
             .spawn(move || {
                 while !stopped.load(Ordering::Acquire) {
-                    step.run();
+                    mirror_step.run();
                     finished.fetch_add(1, Ordering::Release);
                     thread::sleep(MIRROR_INTERVAL);
                 }
@@ -1152,13 +1373,13 @@ fn lock(events: &Mutex<Vec<BucketEvent>>) -> MutexGuard<'_, Vec<BucketEvent>> {
     events.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn watch_error(error: notify::Error) -> TestBinaryError {
+fn watch_error(error: &notify::Error) -> TestBinaryError {
     TestBinaryError::InvalidState {
         message: format!("cannot watch the bucket: {error}"),
     }
 }
 
-fn store_error(error: ObjectStoreError) -> TestBinaryError {
+fn store_error(error: &ObjectStoreError) -> TestBinaryError {
     TestBinaryError::InvalidState {
         message: format!("cannot read the bucket: {error}"),
     }

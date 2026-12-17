@@ -21,6 +21,7 @@ use super::admission::{
 use super::placement::placement_request;
 use super::topic_options::prepare_topic_with;
 use super::*;
+use crate::impls::metadata::placement_admission::pending_headers;
 use iggy_binary_protocol::ConsensusHeader;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, ManageClusterResolvedRequest};
 
@@ -59,6 +60,146 @@ fn given_create_user_when_building_prepare_should_not_store_body_hash_as_request
 }
 
 #[test]
+fn given_a_grown_metadata_group_when_admitting_a_membership_change_should_name_the_configured_roster()
+ {
+    let consensus = VsrConsensus::with_members(
+        1,
+        0,
+        consensus::ReplicaSet::new(&[0, 1, 2, 3, 4]).expect("members"),
+        server_common::sharding::METADATA_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+        consensus::ConsensusClock::system(),
+    );
+    consensus.init();
+    let metadata: IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> =
+        IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
+        .expect("register");
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    metadata.set_static_roster(3);
+    let request = ManageClusterRequest {
+        request_id: 4,
+        expected_revision: 10,
+        action: WireClusterAction::CancelAdmission { operation_id: 12 },
+    };
+
+    let prepare = metadata
+        .prepare_request(pat_request(
+            1,
+            1,
+            Operation::ManageCluster,
+            &request.to_bytes(),
+        ))
+        .expect("a membership change prepares");
+
+    assert_eq!(
+        ManageClusterResolvedRequest::decode_from(prepare.body())
+            .expect("resolved")
+            .static_roster,
+        0b111
+    );
+}
+
+#[test]
+fn given_no_manage_servers_when_preparing_cluster_actions_should_deny_before_checking_state() {
+    let metadata = placement_metadata();
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(4, 42, [0x5a; 32], register_reply(4, 1))
+        .unwrap();
+    metadata.set_pinned_slots(Some(0b111));
+    let pending = metadata
+        .prepare_request(placement_request(1, "pending", 1))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &pending);
+    for action in [
+        WireClusterAction::MovePartition(WireMovePartition {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            target_nodes: vec![0, 1, 3],
+            primary_node: 3,
+        }),
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+        WireClusterAction::CancelAdmission { operation_id: 12 },
+    ] {
+        let request = ManageClusterRequest {
+            request_id: 4,
+            expected_revision: 10,
+            action,
+        };
+        let result = metadata.prepare_request(pat_request(
+            4,
+            1,
+            Operation::ManageCluster,
+            &request.to_bytes(),
+        ));
+        assert!(
+            matches!(result, Err(IggyError::Unauthorized)),
+            "{:?} returned {:?}",
+            request.action,
+            result.err()
+        );
+    }
+}
+
+#[test]
+fn given_pinned_voter_certificates_when_promoting_an_unpinned_slot_should_refuse() {
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        server_common::sharding::METADATA_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let metadata: IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> =
+        IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
+        .expect("register");
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    metadata.set_pinned_slots(Some(0b1_0111));
+    let promote = |request_id: u64, nodes: Vec<u8>| {
+        let request = ManageClusterRequest {
+            request_id: u128::from(request_id),
+            expected_revision: 10,
+            action: WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                nodes,
+                primary_node: 0,
+            }),
+        };
+        metadata.prepare_request(pat_request(
+            1,
+            request_id,
+            Operation::ManageCluster,
+            &request.to_bytes(),
+        ))
+    };
+
+    assert!(matches!(
+        promote(1, vec![3, 4]),
+        Err(IggyError::ClusterVoterCertificateUnpinned)
+    ));
+    assert!(promote(2, vec![4]).is_ok(), "slot 4 has a pin");
+}
+
+#[test]
 fn given_a_membership_change_when_resolving_should_keep_the_request_and_name_the_static_roster() {
     let request = ManageClusterRequest {
         request_id: 4,
@@ -78,6 +219,32 @@ fn given_a_membership_change_when_resolving_should_keep_the_request_and_name_the
     assert_eq!(
         resolve_manage_cluster(resolved.request, 1).static_roster,
         0b1
+    );
+}
+
+#[test]
+fn given_a_partition_move_when_resolving_should_keep_the_request_through_the_resolved_bytes() {
+    let request = ManageClusterRequest {
+        request_id: 5,
+        expected_revision: 11,
+        action: WireClusterAction::MovePartition(WireMovePartition {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            target_nodes: vec![0, 1, 3],
+            primary_node: 3,
+        }),
+    };
+
+    let resolved = resolve_manage_cluster(request.clone(), 3);
+    let decoded = ManageClusterResolvedRequest::decode_from(&resolved.to_bytes()).unwrap();
+
+    assert_eq!(
+        decoded,
+        ManageClusterResolvedRequest {
+            static_roster: 0b111,
+            request,
+        }
     );
 }
 
@@ -621,6 +788,7 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
         action: WireClusterAction::CancelAdmission { operation_id: 12 },
     };
     let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
 
     let prepare = metadata
         .prepare_request(pat_request(
@@ -632,6 +800,17 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
         .unwrap();
 
     assert_eq!(prepare.header().operation, Operation::ManageClusterResolved);
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &prepare);
+    assert_eq!(
+        metadata
+            .prepare_request(placement_request(2, "topic", 1))
+            .err(),
+        Some(IggyError::TransientNotAccepted)
+    );
     assert_eq!(
         ManageClusterResolvedRequest::decode_from(prepare.body()).unwrap(),
         ManageClusterResolvedRequest {
@@ -811,6 +990,46 @@ fn given_a_receipt_without_a_table_entry_when_committing_should_stop_the_process
     );
 }
 
+/// Apply and replay both ask this question, so a client id and an operation
+/// must get one answer on both paths. The two completions never cache a
+/// receipt, whatever the client id.
+#[test]
+fn given_each_client_kind_when_choosing_to_cache_a_reply_should_skip_server_ids_and_two_completions()
+ {
+    let cases = [
+        (message_bus::RESERVED_CLIENT_ID, ClientKind::Reserved, false),
+        (1, ClientKind::External, true),
+        (
+            message_bus::server_internal_client_id(0),
+            ClientKind::Completion,
+            true,
+        ),
+        (
+            message_bus::AUTO_COMMIT_CLIENT_ID,
+            ClientKind::Shared,
+            false,
+        ),
+    ];
+
+    for (client_id, kind, caches_ordinary_operation) in cases {
+        assert_eq!(ClientKind::of(client_id), kind, "client id {client_id:#x}");
+        assert_eq!(
+            caches_commit_reply(client_id, Operation::CreateStream),
+            caches_ordinary_operation,
+            "{kind:?} with an ordinary operation"
+        );
+        for operation in [
+            Operation::CompleteConsumerGroupRevocation,
+            Operation::CompleteLifecycle,
+        ] {
+            assert!(
+                !caches_commit_reply(client_id, operation),
+                "{kind:?} with {operation:?}"
+            );
+        }
+    }
+}
+
 /// A replay that still carries the hash stored for its token comes from a
 /// sender that holds the committed secret, so it gets the cached success.
 /// Any other hash would splice a secret that authenticates nothing.
@@ -885,7 +1104,6 @@ fn given_a_full_pipeline_when_listing_pending_headers_should_return_every_entry(
 }
 
 /// [`metadata_plane`] over `streams`, with a WAL, so a submit commits.
-#[allow(clippy::future_not_send)]
 async fn metadata_plane_with_journal(
     directory: &Path,
     streams: StreamsInner,

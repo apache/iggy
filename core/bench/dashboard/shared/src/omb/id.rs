@@ -30,22 +30,28 @@ const ID_BYTES: usize = 8;
 const ID_CHARS: usize = ID_BYTES * 2;
 
 /// The first 8 bytes of the BLAKE3 hash of the result file, written as 16 lowercase hexadecimal
-/// digits. A moved or copied file keeps its id, so links stay valid, and two copies of one file are
-/// one run. An edited file gets a new id. The id is not a UUID, so an iggy-bench run id never
-/// names an OMB run, and the reverse.
+/// digits.
+///
+/// A moved or copied file keeps its id, so links stay valid, and two copies of one file are one
+/// run. An edited file gets a new id. The id is not a UUID, so an iggy-bench run id never names an
+/// OMB run, and the reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OmbRunId(u64);
 
+/// Text that is not an [`OmbRunId`], for example in a request path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OmbRunIdError {
+    /// The text has another length than 16 characters. Holds its length in characters.
     #[error("an OMB run id has 16 characters, but this one has {0}")]
     WrongLength(usize),
+    /// The text has 16 characters, but one is not a lowercase hexadecimal digit.
     #[error("an OMB run id holds the lowercase hexadecimal digits 0 to 9 and a to f only")]
     NotHexadecimal,
 }
 
 impl OmbRunId {
     /// The id of the result file with the content `bytes`.
+    #[must_use]
     pub fn of_file(bytes: &[u8]) -> Self {
         let hash = blake3::hash(bytes);
         let mut prefix = [0; ID_BYTES];

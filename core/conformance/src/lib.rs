@@ -21,17 +21,22 @@
 //! fault proxy. Each SDK supplies a thin agent that turns JSON commands into
 //! SDK calls. See `conformance/README.md` for the format and the protocol.
 
+#![expect(
+    clippy::empty_enums,
+    reason = "serde's Deserialize derive emits an empty field enum for `NoArgs` and `NextArgs`"
+)]
+
 pub mod agent;
 pub mod agent_host;
-pub mod api;
-pub mod canonical;
+mod api;
+mod canonical;
 pub mod format;
-pub mod iggy_errors;
-pub mod matcher;
-pub mod protocol;
-pub mod proxy;
+mod iggy_errors;
+mod matcher;
+mod protocol;
+mod proxy;
 pub mod report;
 pub mod runner;
 pub mod skips;
 mod sync;
-pub mod wire;
+mod wire;

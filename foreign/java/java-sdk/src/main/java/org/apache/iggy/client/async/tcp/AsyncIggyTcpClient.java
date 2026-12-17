@@ -1008,7 +1008,8 @@ public class AsyncIggyTcpClient {
                     }
                     CompletableFuture<Void> recheck = rejection instanceof IggyServerException serverError
                                     && serverError.getRawErrorCode() == AsyncTcpConnection.NOT_PRIMARY
-                            ? findLeaderElsewhere(connectionInfo, requestDeadlineNanos)
+                            ? findLeaderElsewhere(
+                                            LeaderAwareness.reachedNode(source, connectionInfo), requestDeadlineNanos)
                                     .thenCompose(target -> target.isPresent()
                                             ? retarget(target.get(), requestDeadlineNanos, pending)
                                             : CompletableFuture.completedFuture(null))
@@ -1566,7 +1567,7 @@ public class AsyncIggyTcpClient {
             if (!wanted.getAsBoolean()) {
                 return CompletableFuture.completedFuture(identity);
             }
-            ConnectionInfo currentTarget = connectionInfo;
+            ConnectionInfo currentTarget = LeaderAwareness.reachedNode(connection.get(), connectionInfo);
             return findLeaderElsewhere(currentTarget, deadline).thenCompose(leaderTarget -> {
                 if (leaderTarget.isEmpty() || !wanted.getAsBoolean()) {
                     return CompletableFuture.completedFuture(identity);
@@ -1596,7 +1597,7 @@ public class AsyncIggyTcpClient {
             long requestDeadlineNanos,
             AsyncTcpConnection.TransientFailoverState failoverState,
             BooleanSupplier wanted) {
-        ConnectionInfo currentTarget = connectionInfo;
+        ConnectionInfo currentTarget = LeaderAwareness.reachedNode(connection.get(), connectionInfo);
         failoverState.visitedTargets().add(currentTarget);
         List<ConnectionInfo> targets = new ArrayList<>(
                 LeaderAwareness.rosterWalkTargets(rosterTargets, currentTarget, failoverState.visitedTargets()));
@@ -1675,15 +1676,17 @@ public class AsyncIggyTcpClient {
                                 }),
                         currentTarget,
                         remaining,
-                        pause)
+                        pause,
+                        pollRouter::hasSeenCluster)
                 .thenApply(LeaderAwareness.LeaderLookup::redirect);
     }
 
     private ClusterMetadata observeTopology(ClusterMetadata metadata) {
         if (!metadata.nodes().isEmpty()) {
-            rememberRoster(new LeaderAwareness.LeaderLookup(
-                    Optional.empty(), LeaderAwareness.nodeTargets(metadata, seedConnectionInfo)));
             pollRouter.observeTopology(metadata);
+            rememberRoster(new LeaderAwareness.LeaderLookup(
+                    Optional.empty(),
+                    LeaderAwareness.nodeTargets(metadata, pollRouter.hasSeenCluster() ? null : seedConnectionInfo)));
         }
         return metadata;
     }

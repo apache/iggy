@@ -19,7 +19,7 @@ use std::fmt::{Display, Formatter, Result};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-pub(crate) enum CmdToolError {
+pub enum CmdToolError {
     MissingCredentials,
     InvalidEncryptionKey,
 }
@@ -38,7 +38,7 @@ impl Display for CmdToolError {
 }
 
 #[derive(Error, Debug)]
-pub(crate) enum IggyCmdError {
+pub enum IggyCmdError {
     #[error("Iggy client error")]
     IggyClient(#[from] iggy::prelude::ClientError),
 

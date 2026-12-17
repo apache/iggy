@@ -46,7 +46,7 @@ struct TestUserPasswordCmd {
 }
 
 impl TestUserPasswordCmd {
-    fn new(
+    const fn new(
         username: String,
         password: String,
         new_password: String,
@@ -272,13 +272,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "password", "--help"],
-            format!(
-                r#"Change password for user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "password", "--help"],
+        format!(
+            r"Change password for user with given ID
 
 The user ID can be specified as either a username or an ID
 
@@ -315,22 +314,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "password", "-h"],
-            format!(
-                r#"Change password for user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "password", "-h"],
+        format!(
+            r"Change password for user with given ID
 
 {USAGE_PREFIX} user password <USER_ID> [CURRENT_PASSWORD] [NEW_PASSWORD]
 
@@ -341,8 +338,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

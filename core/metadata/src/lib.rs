@@ -17,11 +17,33 @@
 
 //! Iggy metadata module
 
+#![expect(
+    clippy::future_not_send,
+    reason = "every metadata replica lives on one compio shard thread, and its futures borrow \
+              `Rc`, `Cell` and `RefCell` state that never crosses threads"
+)]
+
 pub mod applied_frontier;
+/// The change log: the public results of the committed metadata operations,
+/// their snapshot form, and the change and current state pages.
 pub mod change_log;
+/// What shard 0 of a node observes of the metadata group, for the membership
+/// reads.
 pub mod cluster_evidence;
+/// The metadata replica and its boot recovery.
 pub mod impls;
+/// The permission checks of the server, indexed from the grants of each user.
 pub mod permissioner;
+/// The planner of the placement operations and their status pages.
+///
+/// The metadata primary plans the next step of each operation from committed
+/// state and what it observes of its peers.
+pub mod placement_plan;
+/// The replicated state machines of the metadata and their snapshots.
+///
+/// They hold the streams, users, consumer groups and cluster membership, with
+/// its partition moves, placement operations, metadata voter transitions and
+/// store duties.
 pub mod stm;
 
 // The node-wide read frontier the read gates park on; minted by the bootstrap

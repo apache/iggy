@@ -171,6 +171,11 @@ impl Bundle {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
 

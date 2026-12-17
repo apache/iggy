@@ -24,8 +24,11 @@ use crate::version::ClientVersionInfo;
 use bytes::{BufMut, BytesMut};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 
+/// Length of a bind secret and of its verifier.
 pub const BIND_SECRET_BYTES: usize = 32;
+/// Wire size of a [`CredentialProof`]: three little-endian `u64` fields.
 pub const CREDENTIAL_PROOF_BYTES: usize = 3 * size_of::<u64>();
+/// Wire size of a [`RegisterRequest`]: the credential proof, then the bind verifier.
 pub const REGISTER_REQUEST_BYTES: usize = CREDENTIAL_PROOF_BYTES + BIND_SECRET_BYTES;
 
 /// What a verified credential proved about its account. It names a revision, a token or both.
@@ -43,7 +46,10 @@ pub struct CredentialProof {
 /// Server-verified credential proof and binding proof replicated by Register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegisterRequest {
+    /// What the verified credential proved. Decode refuses a proof that names neither a revision
+    /// nor a token.
     pub credential: CredentialProof,
+    /// Verifier of the bind secret of the client. A later `BindSession` presents the secret.
     pub bind_verifier: [u8; BIND_SECRET_BYTES],
 }
 
@@ -134,6 +140,7 @@ impl WireDecode for RegisterRequest {
 pub struct BindSecret(SecretBox<[u8; BIND_SECRET_BYTES]>);
 
 impl BindSecret {
+    /// Wraps a secret. It is zeroed on drop and hidden from `Debug`.
     #[must_use]
     pub fn new(secret: Box<[u8; BIND_SECRET_BYTES]>) -> Self {
         Self(SecretBox::new(secret))
@@ -196,10 +203,17 @@ impl ExposeSecret<[u8; BIND_SECRET_BYTES]> for BindSecret {
 /// share a protocol number without compatible layouts.
 #[derive(Debug, Clone)]
 pub struct LoginRegisterRequest {
+    /// Protocol and build version of the client, decoded first so that the server can refuse an
+    /// incompatible client before the rest.
     pub version_info: ClientVersionInfo,
+    /// Secret that the client keeps for the session, to bind later connections with
+    /// `BindSession`.
     pub bind_secret: BindSecret,
+    /// User name, 1 to 255 bytes.
     pub username: WireName,
+    /// Password, at most 255 bytes.
     pub password: SecretString,
+    /// Client context text, `None` when its length is 0.
     pub client_context: Option<String>,
 }
 
@@ -223,12 +237,18 @@ impl WireEncode for LoginRegisterRequest {
             u8::try_from(password.len()).is_ok(),
             "password exceeds u8 length prefix; callers must validate before encoding"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a password within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(password.len() as u8);
         buf.put_slice(password.as_bytes());
         match &self.client_context {
             Some(c) => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a client context is a short client description, far below `u32::MAX` bytes"
+                )]
                 buf.put_u32_le(c.len() as u32);
                 buf.put_slice(c.as_bytes());
             }

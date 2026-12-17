@@ -46,7 +46,9 @@ pub const GROUP_METADATA_KEY_VERSION: i16 = 2;
 pub struct OffsetCommit<'a> {
     /// The next offset the group reads, as `OffsetFetch` answers it.
     pub offset: i64,
+    /// The leader epoch the client committed with, or `-1` when it sent none.
     pub leader_epoch: i32,
+    /// The free-form string the client committed with the offset.
     pub metadata: &'a str,
     /// Milliseconds since the epoch.
     pub commit_timestamp_ms: i64,

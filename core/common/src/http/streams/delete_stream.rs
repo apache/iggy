@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// `DeleteStream` command is used to delete an existing stream.
 /// It has additional payload:
 /// - `stream_id` - unique stream ID (numeric or name).
-#[derive(Debug, Serialize, Deserialize, PartialEq, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct DeleteStream {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]

@@ -17,30 +17,30 @@
 **/node_modules
 **/.gradle
 /foreign/swift/.build
-/bdd/swift/**/.build
 /examples/swift/**/.build
 /foreign/java/**/build
-/bdd/java/build
 /examples/java/**/build
-/web/build
 /foreign/csharp/**/bin
 /foreign/csharp/**/obj
 /foreign/cpp/bazel-*
 /foreign/php/vendor
 # Selectively exclude scripts/ subdirs not needed in container builds.
-# scripts/ci/third-party-licenses.sh + render-node-licenses.mjs are
-# required by the convenience-binary Dockerfiles to render LICENSE-binary
-# at build time.
+# scripts/ci/third-party-licenses.sh is required by the convenience-binary
+# Dockerfiles to render LICENSE-binary at build time. scripts/build-web-ui.sh
+# and scripts/ci/install-dx.sh build the web UI bundle for the server and web
+# UI images.
 /scripts/dashboard
 /scripts/performance
 /scripts/*.sh
+!/scripts/build-web-ui.sh
 /scripts/ci/*
 !/scripts/ci/third-party-licenses.sh
-!/scripts/ci/render-node-licenses.mjs
+!/scripts/ci/install-dx.sh
 **/target
 /target
 !/target/debug/iggy
 !/target/debug/iggy-server
 !/target/debug/iggy-mcp
-/web/node_modules
-/web/dist
+!/target/release/iggy
+!/target/release/iggy-server
+/core/web_ui/dist

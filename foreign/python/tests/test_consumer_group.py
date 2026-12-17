@@ -19,6 +19,8 @@
 # + consumer_group setup once test fixture is in place.
 
 import asyncio
+import contextlib
+import gc
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -1195,6 +1197,49 @@ class TestConsumerGroup:
         await asyncio.gather(consumer.consume_messages(take, shutdown_event), send())
 
         assert received_messages == test_messages
+
+    @pytest.mark.asyncio
+    async def test_consume_messages_with_unreferenced_shutdown_event(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test that a run outlives a collection of an event only it references."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        received_messages = []
+        received = asyncio.Event()
+
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        consumer = await iggy_client.consumer_group(
+            consumer_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.Next(),
+            poll_options=POLL_OPTIONS,
+        )
+
+        async def take(message: ReceiveMessage) -> None:
+            received_messages.append(message.payload().decode())
+            received.set()
+
+        run = asyncio.ensure_future(consumer.consume_messages(take, asyncio.Event()))
+        try:
+            await asyncio.sleep(0.5)
+            gc.collect()
+            await iggy_client.send_messages(
+                stream_name, topic_name, partition_id, [Message("after gc")]
+            )
+            await asyncio.wait_for(received.wait(), timeout=5)
+
+            assert not run.done()
+            assert received_messages == ["after gc"]
+        finally:
+            run.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run
 
     @pytest.mark.asyncio
     async def test_consume_messages_can_read_user_headers(

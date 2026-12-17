@@ -33,6 +33,13 @@
 //! `WHITELIST` carries the known survivors. Each entry must still be a live
 //! cycle - a stale entry fails the test, so the list can only shrink.
 
+#![expect(
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it does \
+              not assert on"
+)]
+
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
@@ -209,7 +216,7 @@ fn tokens_mention_test(tokens: TokenStream) -> bool {
     tokens.into_iter().any(|tree| match tree {
         TokenTree::Ident(ident) => ident == "test",
         TokenTree::Group(group) => tokens_mention_test(group.stream()),
-        _ => false,
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
     })
 }
 
@@ -237,7 +244,7 @@ fn scan_tokens(tokens: TokenStream, paths: &mut Vec<Vec<String>>) {
                     index += 1;
                 }
             }
-            _ => index += 1,
+            TokenTree::Punct(_) | TokenTree::Literal(_) => index += 1,
         }
     }
 }

@@ -261,10 +261,12 @@ async fn given_group_offset_ahead_of_local_metadata_when_group_is_unknown_should
             dispatch_partition_request(
                 &shard,
                 request,
-                CLIENT,
-                SESSION,
-                ClientOrigin::capture(&shard.bus, TRANSPORT),
-                Some(DEFAULT_ROOT_USER_ID),
+                PartitionRequester {
+                    vsr_client_id: CLIENT,
+                    bound_session: SESSION,
+                    origin: ClientOrigin::capture(&shard.bus, TRANSPORT),
+                    acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+                },
                 Some((CLIENT, attachment.clone())),
                 None,
                 None,
@@ -389,11 +391,11 @@ async fn given_other_owner_generation_when_member_polls_should_name_the_member_c
         ))
         .unwrap();
     }
-    let installed = mux
+    let metadata = mux
         .streams()
         .poll_metadata(namespace, Some(u64::from(GROUP_ID)), MEMBER_CLIENT_ID)
-        .unwrap()
-        .context(0);
+        .unwrap();
+    let installed = metadata.context(0);
     let request = request_message(Operation::NonReplicated, MEMBER_CLIENT_ID, SESSION, 1, &[])
         .transmute_header(|old, header: &mut RoutedRequestHeader| {
             *header = old;
@@ -413,7 +415,7 @@ async fn given_other_owner_generation_when_member_polls_should_name_the_member_c
         &request,
         poll,
         &attachment,
-        MEMBER_CLIENT_ID,
+        metadata,
     )
     .await
     else {
@@ -452,6 +454,13 @@ fn given_non_member_when_resolving_group_poll_should_name_the_full_client_id() {
     };
 
     let refusal = resolve_poll_request(&shard, &wire, CLIENT_ID).err();
+    assert!(matches!(
+        resolve_binary_poll(&shard, &wire, CLIENT_ID),
+        Err(IggyError::ConsumerGroupPartitionNotOwned(
+            CLIENT_ID,
+            PARTITION_ID
+        ))
+    ));
 
     assert!(
         matches!(

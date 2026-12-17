@@ -98,7 +98,7 @@ pub enum EndToEnd {
 }
 
 impl EndToEnd {
-    pub fn of(run: &OmbRunSummary) -> Self {
+    pub const fn of(run: &OmbRunSummary) -> Self {
         match run.end_to_end_latency_ms {
             Some(latency) => Self::Measured(latency),
             None if run.workload.consumers_per_topic == 0 => Self::NoConsumers,
@@ -152,7 +152,7 @@ pub fn runs_status(data: &OmbData) -> Html {
 /// What a list without runs says: the server has no OMB results directory, or the directory has
 /// no runs yet. `None` for a list with runs.
 pub fn empty_state(list: &OmbRunList) -> Option<Html> {
-    let (title, note) = match (list.enabled, list.runs.is_empty()) {
+    let (title, caption) = match (list.enabled, list.runs.is_empty()) {
         (_, false) => return None,
         (false, true) => (
             "No OMB results directory",
@@ -170,7 +170,7 @@ pub fn empty_state(list: &OmbRunList) -> Option<Html> {
     Some(html! {
         <div class="explore-empty" role="status">
             <p class="explore-empty-title">{ title }</p>
-            <p class="explore-empty-note">{ note }</p>
+            <p class="explore-empty-note">{ caption }</p>
         </div>
     })
 }

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Validation of the shared sections. A failed check prints its reason to
+//! stderr, because config loading runs before the logger starts.
+
 use super::COMPONENT;
 use super::server::{DataMaintenanceConfig, MessagesMaintenanceConfig, TelemetryConfig};
 use super::server::{MemoryPoolConfig, PersonalAccessTokenConfig};
@@ -165,14 +168,14 @@ impl Validatable<ConfigurationError> for LoggingConfig {
 
 impl Validatable<ConfigurationError> for MemoryPoolConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        const MIN_POOL_SIZE: u64 = 512 * 1024 * 1024; // 512 MiB
+        const MIN_BUCKET_CAPACITY: u32 = 128;
+        const DEFAULT_PAGE_SIZE: u64 = 4096;
+
         if self.enabled && self.size == 0 {
             eprintln!("Configured memory_pool.enabled is true and memory_pool.size is 0");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
-
-        const MIN_POOL_SIZE: u64 = 512 * 1024 * 1024; // 512 MiB
-        const MIN_BUCKET_CAPACITY: u32 = 128;
-        const DEFAULT_PAGE_SIZE: u64 = 4096;
 
         if self.enabled && self.size < MIN_POOL_SIZE {
             eprintln!(
@@ -228,7 +231,6 @@ pub(crate) fn validate_cpu_allocation(
         .get();
 
     match cpu_allocation {
-        CpuAllocation::All => Ok(()),
         CpuAllocation::Count(count) => {
             if *count == 0 {
                 eprintln!("Invalid sharding configuration: cpu_allocation count cannot be 0");
@@ -270,7 +272,7 @@ pub(crate) fn validate_cpu_allocation(
         }
         // NUMA topology validation requires hwlocality (runtime dep).
         // Full NUMA validation happens in shard_allocator at startup.
-        CpuAllocation::NumaAware(_) => Ok(()),
+        CpuAllocation::All | CpuAllocation::NumaAware(_) => Ok(()),
     }
 }
 
@@ -411,6 +413,10 @@ mod logging_tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

@@ -67,7 +67,9 @@ pub struct SegmentVerifyJob {
 /// What the store answered to the HEAD of one object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectHead {
+    /// The store holds the object, with this metadata.
     Found(ObjectMeta),
+    /// The store holds no object under the key.
     NotFound,
 }
 
@@ -76,6 +78,7 @@ pub enum ObjectHead {
 pub struct SegmentHeads {
     /// The record the answers are compared with.
     pub record: SegmentRecord,
+    /// The answer for the `.log`.
     pub log: ObjectHead,
     /// `None` when the `.index` was not asked for, as beside a missing
     /// `.log`, or got no answer beside a `.log` that differs from the record.
@@ -86,7 +89,10 @@ pub struct SegmentHeads {
 /// not.
 #[derive(Debug)]
 pub struct Unanswered {
+    /// The offset of the first message of the segment that the HEAD asked
+    /// about.
     pub start_offset: u64,
+    /// The error that the store returned.
     pub error: ObjectStoreError,
 }
 
@@ -97,6 +103,7 @@ pub struct SegmentVerifyReport {
     /// last one can also be the segment of `unanswered`, when the HEAD of its
     /// `.log` already shows a finding.
     pub answered: Vec<SegmentHeads>,
+    /// The HEAD that stopped the job, `None` when every HEAD got an answer.
     pub unanswered: Option<Unanswered>,
 }
 
@@ -200,6 +207,7 @@ impl From<&SegmentRecord> for SegmentMetadata {
             max_timestamp: record.max_timestamp,
             size: record.size,
             hash: record.hash,
+            starts_after_gap: record.starts_after_gap,
         }
     }
 }
@@ -257,8 +265,11 @@ pub enum VerifyBegin {
     PassEnded,
     /// Run `job` under `scope`, and hand its result back with `id`.
     Job {
+        /// The id that the job's result goes back with.
         id: u64,
+        /// The segments to check.
         job: SegmentVerifyJob,
+        /// The scope of the job. Its cancellation stops the job.
         scope: TierScopeToken,
     },
 }
@@ -382,7 +393,7 @@ impl SegmentVerifies {
             .first_key_value()
             .is_some_and(|(_, record)| trimmed(record))
         {
-            self.set_aside.pop_first();
+            let _: Option<(u64, SegmentRecord)> = self.set_aside.pop_first();
         }
         let mut dropped = 0;
         while let Some(entry) = self.findings.first_entry()
@@ -490,7 +501,7 @@ impl SegmentVerifies {
         for heads in &report.answered {
             let record = heads.record;
             let start_offset = record.start_offset;
-            self.set_aside.remove(&start_offset);
+            let _: Option<SegmentRecord> = self.set_aside.remove(&start_offset);
             if !set_aside {
                 self.cursor = Some(start_offset.saturating_add(1));
             }
@@ -504,7 +515,7 @@ impl SegmentVerifies {
             let previous = self.findings.get(&start_offset).map(|(_, found)| *found);
             match (previous, finding(heads)) {
                 (Some(cleared), None) => {
-                    self.findings.remove(&start_offset);
+                    let _: Option<(u64, Finding)> = self.findings.remove(&start_offset);
                     *self.count_of(cleared) -= 1;
                     settled.transitions.push(Transition::Cleared {
                         record,
@@ -512,7 +523,8 @@ impl SegmentVerifies {
                     });
                 }
                 (previous, Some(found)) if previous != Some(found) => {
-                    self.findings
+                    let _: Option<(u64, Finding)> = self
+                        .findings
                         .insert(start_offset, (record.end_offset, found));
                     if let Some(previous) = previous {
                         *self.count_of(previous) -= 1;
@@ -555,7 +567,7 @@ impl SegmentVerifies {
     ) -> bool {
         let start_offset = unanswered.start_offset;
         if set_aside {
-            self.set_aside.remove(&start_offset);
+            let _: Option<SegmentRecord> = self.set_aside.remove(&start_offset);
             return true;
         }
         self.cursor = Some(start_offset.saturating_add(1));
@@ -567,7 +579,7 @@ impl SegmentVerifies {
             self.retrying = Some((start_offset, failed));
             self.cursor = Some(start_offset);
         } else if let Some(record) = stored(start_offset) {
-            self.set_aside.insert(start_offset, record);
+            let _: Option<SegmentRecord> = self.set_aside.insert(start_offset, record);
         }
         false
     }

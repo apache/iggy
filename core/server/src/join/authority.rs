@@ -19,16 +19,17 @@ use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
+use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
-use message_bus::MessageBus;
 use message_bus::replica::auth;
 use message_bus::replica::join::{
     DirectoryMember, JoinAcceptance, JoinAuthority, JoinDecision, JoinRefusal, JoinRequest,
+    JoinVoters,
 };
+use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
 use std::cell::RefCell;
-use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use tracing::{info, warn};
 
@@ -38,6 +39,7 @@ pub struct ServerJoinAuthority {
     shard: Weak<ServerShard>,
     cluster_id: u128,
     static_members: Vec<DirectoryMember>,
+    formation: Option<Vec<u8>>,
     /// Operations with a bind submitted from this seed and not answered yet.
     binds_in_flight: Rc<RefCell<AHashSet<u64>>>,
 }
@@ -48,7 +50,7 @@ enum Assessment {
     /// The operation is bound to the presenting disk.
     Accept {
         slot: u8,
-        endpoint: SocketAddr,
+        endpoint: ReplicaEndpoint,
     },
     /// The operation waits for a disk and the request may bind it.
     Bind,
@@ -56,12 +58,12 @@ enum Assessment {
 }
 
 impl Assessment {
-    const fn at_seed(self, caught_up_primary: bool) -> Self {
+    fn at_seed(self, caught_up_primary: bool) -> Self {
         match self {
             Self::Bind | Self::Refuse(_) if !caught_up_primary => {
                 Self::Refuse(JoinRefusal::Unavailable)
             }
-            assessment => assessment,
+            assessment @ (Self::Accept { .. } | Self::Bind | Self::Refuse(_)) => assessment,
         }
     }
 }
@@ -73,11 +75,17 @@ impl ServerJoinAuthority {
             shard,
             cluster_id: auth::cluster_domain_id(&config.cluster.name),
             static_members: static_members(config),
+            formation: serde_json::to_vec(&config.cluster.nodes).ok(),
             binds_in_flight: Rc::default(),
         }
     }
 
-    fn submit_bind(&self, shard: Rc<ServerShard>, request: &JoinRequest) {
+    fn submit_bind(
+        &self,
+        shard: Rc<ServerShard>,
+        request: &JoinRequest,
+        certificate: Option<[u8; 32]>,
+    ) {
         let operation_id = request.operation_id;
         if !self.binds_in_flight.borrow_mut().insert(operation_id) {
             return;
@@ -88,9 +96,9 @@ impl ServerJoinAuthority {
             let outcome = shard
                 .plane
                 .metadata()
-                .submit_bind_node_in_process(operation_id, storage_incarnation)
+                .submit_bind_node_in_process(operation_id, storage_incarnation, certificate)
                 .await;
-            binds_in_flight.borrow_mut().remove(&operation_id);
+            let _: bool = binds_in_flight.borrow_mut().remove(&operation_id);
             match outcome {
                 Ok(NodeBinding::Bound(binding)) => info!(
                     operation_id,
@@ -114,7 +122,11 @@ impl ServerJoinAuthority {
 }
 
 impl JoinAuthority for ServerJoinAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(
+        &self,
+        request: &JoinRequest,
+        presented_certificate: Option<[u8; 32]>,
+    ) -> JoinDecision {
         let Some(shard) = self.shard.upgrade() else {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         };
@@ -125,16 +137,46 @@ impl JoinAuthority for ServerJoinAuthority {
         }
         let streams = metadata.mux_stm.streams();
         let record = streams.admission(request.operation_id);
+        if record.as_ref().is_some_and(|entry| {
+            entry.certificate.is_some() && entry.certificate != presented_certificate
+        }) {
+            return JoinDecision::Refused(JoinRefusal::Consumed);
+        }
         match assess(record.as_ref(), request, self.cluster_id, now_us)
             .at_seed(metadata.is_caught_up_primary())
         {
-            Assessment::Accept { slot, endpoint } => JoinDecision::Accepted(
-                streams
-                    .read(|inner| acceptance(&inner.cluster, &self.static_members, slot, endpoint)),
-            ),
+            Assessment::Accept {
+                slot: accepted_slot,
+                endpoint,
+            } => streams.read(|inner| {
+                let certificate = |slot: u8| {
+                    shard
+                        .bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        })
+                };
+                acceptance(
+                    &inner.cluster,
+                    &self.static_members,
+                    self.formation.as_deref(),
+                    accepted_slot,
+                    endpoint,
+                    certificate,
+                )
+                .map_or(
+                    JoinDecision::Refused(JoinRefusal::Unavailable),
+                    JoinDecision::Accepted,
+                )
+            }),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
-                self.submit_bind(Rc::clone(&shard), request);
+                self.submit_bind(Rc::clone(&shard), request, presented_certificate);
                 JoinDecision::Pending
             }
         }
@@ -182,13 +224,8 @@ fn assess(
     if request.slot != reserved {
         return Assessment::Refuse(JoinRefusal::SlotMismatch { admitted: reserved });
     }
-    let endpoint = record.endpoint.replica_endpoint();
-    if endpoint
-        != Some(SocketAddr::new(
-            request.endpoint.ip().to_canonical(),
-            request.endpoint.port(),
-        ))
-    {
+    let endpoint = record.endpoint.replica_target();
+    if endpoint.as_ref() != Some(&request.endpoint) {
         return Assessment::Refuse(JoinRefusal::EndpointMismatch);
     }
     match (state, endpoint) {
@@ -202,35 +239,71 @@ fn assess(
     }
 }
 
-/// The acceptance of `slot`: the directory revision and every other member
-/// with its disk and replica endpoint.
+/// The acceptance of `joiner_slot`: the directory revision and every other
+/// member with its disk and replica endpoint.
 fn acceptance(
     state: &ClusterState,
     static_members: &[DirectoryMember],
-    slot: u8,
-    endpoint: SocketAddr,
-) -> JoinAcceptance {
+    formation: Option<&[u8]>,
+    joiner_slot: u8,
+    endpoint: ReplicaEndpoint,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<JoinAcceptance> {
+    let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
             slot: admission.slot.get(),
             storage_incarnation: admission.bound_incarnation,
-            endpoint: admission.endpoint.replica_endpoint()?,
+            endpoint: admission.endpoint.replica_target()?,
         })
     });
-    let mut members: Vec<DirectoryMember> = static_members
-        .iter()
-        .copied()
-        .chain(admitted)
-        .filter(|member| member.slot != slot)
+    let mut members: Vec<DirectoryMember> = admitted
+        .chain(
+            static_members
+                .iter()
+                .filter(|member| released_slots & (1 << member.slot) == 0)
+                .cloned(),
+        )
+        .filter(|member| member.slot != joiner_slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
-    JoinAcceptance {
-        slot,
+    let configuration = if let Some(group) = state.metadata_configuration() {
+        let voters = group
+            .members
+            .iter()
+            .zip(&group.incarnations)
+            .map(|(&slot, &storage_incarnation)| {
+                let member = members.iter().find(|peer| peer.slot == slot)?;
+                let admission = state.bound_nodes().find(|admission| {
+                    admission.slot.get() == slot
+                        && admission.bound_incarnation == storage_incarnation
+                });
+                Some(DirectoryPeer {
+                    slot,
+                    storage_incarnation,
+                    endpoint: member.endpoint.clone(),
+                    certificate: admission
+                        .map_or_else(|| certificate(slot), |admission| admission.certificate),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(JoinVoters {
+            released_slots,
+            formation: formation?.to_vec(),
+            epoch: group.epoch,
+            members: voters,
+        })
+    } else {
+        None
+    };
+    Some(JoinAcceptance {
+        configuration,
+        slot: joiner_slot,
         endpoint,
         directory_revision: state.revision,
         members,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -239,6 +312,7 @@ mod tests {
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
     use metadata::stm::cluster::AdmissionState;
     use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::str::FromStr;
 
     const CLUSTER: u128 = 0x00C0_FFEE;
@@ -271,6 +345,7 @@ mod tests {
             rack: None,
             verifier: Some(verifier()),
             bound_incarnation: StorageIncarnation::from(bound),
+            certificate: None,
             created_at_us: 0,
             expires_at_op_timestamp: NOW_US + 1,
             updated_op: 7,
@@ -380,7 +455,9 @@ mod tests {
             .map(|slot| DirectoryMember {
                 slot,
                 storage_incarnation: StorageIncarnation::UNBOUND,
-                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071)),
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .unwrap(),
             })
             .collect();
         let mut other = record(AdmissionState::Bound, OTHER_DISK);
@@ -400,10 +477,12 @@ mod tests {
                 (pending.operation_id, pending),
             ]),
             requests: BTreeMap::new(),
+            ..ClusterState::default()
         };
         let endpoint = "10.0.0.3:8071".parse().expect("endpoint");
 
-        let accepted = acceptance(&state, &static_members, 3, endpoint);
+        let accepted =
+            acceptance(&state, &static_members, None, 3, endpoint, |_| None).expect("accepted");
 
         assert_eq!(accepted.slot, 3);
         assert_eq!(accepted.directory_revision, 11);

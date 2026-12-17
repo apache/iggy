@@ -98,6 +98,11 @@ pub fn dup_fd(stream: &TcpStream) -> io::Result<DupedFd> {
 /// Split from [`dup_fd`] so a test can pass an fd that no stream owns,
 /// which is the only way to make `fcntl(2)` fail without a process-wide
 /// `RLIMIT_NOFILE` cap.
+#[expect(
+    unsafe_code,
+    reason = "fcntl(F_DUPFD_CLOEXEC) only adds a new fd, which the returned `DupedFd` owns, \
+              and fails with EBADF on an fd that is not open"
+)]
 fn dup_raw_fd(original: RawFd) -> io::Result<DupedFd> {
     // SAFETY: F_DUPFD_CLOEXEC allocates the lowest-numbered free fd >= 0
     // referring to the same open file description as `original`, with
@@ -119,6 +124,11 @@ fn dup_raw_fd(original: RawFd) -> io::Result<DupedFd> {
 /// the fd originated from [`dup_fd`] and (b) ownership is transferred
 /// into the returned `TcpStream`, which will close the fd on drop.
 #[must_use]
+#[expect(
+    unsafe_code,
+    reason = "`DupedFd` owns an open TCP fd, and `into_raw` hands that ownership to the \
+              `TcpStream`, so nothing else closes it"
+)]
 pub fn wrap_duped_fd(fd: DupedFd) -> TcpStream {
     let raw = fd.into_raw();
     // SAFETY: `DupedFd` guarantees `raw` is an open TCP fd whose
@@ -131,6 +141,10 @@ pub fn wrap_duped_fd(fd: DupedFd) -> TcpStream {
 /// Logs a warning on anything other than `EINTR` since that signals a
 /// resource accounting issue (wrong fd, double-close, or kernel fd
 /// table corruption) that callers cannot recover from here.
+#[expect(
+    unsafe_code,
+    reason = "only `DupedFd::drop` calls it, once, with the fd that it owns"
+)]
 fn close_fd(fd: RawFd) {
     // SAFETY: caller (DupedFd::drop) owns this fd and is closing it.
     let rc = unsafe { libc::close(fd) };
@@ -196,7 +210,10 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        unsafe_code,
+        reason = "F_GETFD only reads the flags of an fd that `duped` still owns"
+    )]
     async fn dup_fd_sets_fd_cloexec() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -220,7 +237,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn duped_fd_drops_close_underlying_fd() {
         const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

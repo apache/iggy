@@ -300,12 +300,15 @@ public sealed class VsrReplyDecoderTests
         Assert.Equal(expected, exception.StatusCode);
     }
 
-    [Fact]
-    public void Decode_IncompatibleProtocolReportsTheAcceptedWindow()
+    [Theory]
+    [InlineData(LoginRegister.PROTOCOL_VERSION_MIN)]
+    [InlineData(LoginRegister.PROTOCOL_VERSION | LoginRegister.ROUTES_BY_EPOCH)]
+    public void Decode_IncompatibleProtocolReportsTheAcceptedWindow(uint declaredProtocol)
     {
         var exception = Assert.Throws<IggyInvalidStatusCodeException>(() =>
             VsrReplyDecoder.Decode(EvictionHeader(EvictionReason.IncompatibleProtocol, 10243, 10240),
-                ReadOnlyMemory<byte>.Empty));
+                ReadOnlyMemory<byte>.Empty, declaredProtocol));
+        Assert.Contains($"version {declaredProtocol & ~LoginRegister.ROUTES_BY_EPOCH} ", exception.Message);
 
         Assert.Equal(VsrError.INCOMPATIBLE_PROTOCOL_VERSION, exception.StatusCode);
         Assert.Contains("10240..10243", exception.Message);

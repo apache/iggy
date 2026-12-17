@@ -53,6 +53,8 @@ mis = "mis"
 CNA = "CNA"
 # Yann Collet, author of xxHash
 Collet = "Collet"
+# Linux names io_uring worker threads "iou-wrk-<id>"
+wrk = "wrk"
 
 # Exclude auto-generated/non-editable files from typos check
 [files]

@@ -107,7 +107,17 @@ impl Transfer {
             {
                 self.target = Target::Restarted;
             }
-            _ => return None,
+            Action::SealMiddle
+            | Action::CopyCut
+            | Action::CopyFromSource
+            | Action::CopyFromMiddle
+            | Action::CrashMiddle
+            | Action::RestartMiddle
+            | Action::EnterTarget
+            | Action::ConfirmTarget
+            | Action::ReleaseLease
+            | Action::RetireSource
+            | Action::RestartTarget => return None,
         }
         Some(self)
     }

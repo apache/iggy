@@ -19,6 +19,20 @@
 //! sends a Request, the handler echoes a Reply back via
 //! `bus.send_to_client_instance`, the client reads the Reply.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{header_only, install_clients_locally, loopback};
@@ -180,7 +194,6 @@ async fn unexpected_command_is_ignored() {
 /// request id and then reads end of stream or a reset instead of waiting for
 /// the lost replies. Another connection keeps working.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_stalled_reader_when_reply_queue_refuses_should_close_only_that_connection() {
     const SHARD: u16 = 3;
     const QUEUE_CAPACITY: usize = 2;

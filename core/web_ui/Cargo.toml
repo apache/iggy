@@ -18,7 +18,7 @@
 [package]
 name = "iggy-web-ui"
 license = "Apache-2.0"
-version = "0.1.0"
+version = "0.5.1-edge.1"
 edition = "2024"
 publish = false
 
@@ -31,11 +31,26 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 dioxus = { workspace = true }
 gloo-net = { workspace = true }
+gloo-timers = { workspace = true }
 js-sys = { workspace = true }
+roxmltree = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
-web-sys = { workspace = true, features = ["RequestRedirect", "Storage"] }
+web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
+    "Document",
+    "Element",
+    "EventTarget",
+    "HtmlElement",
+    "RequestRedirect",
+    "Storage",
+    "StorageEvent",
+] }
+
+[dev-dependencies]
+futures = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iggy_common = { workspace = true }

@@ -146,7 +146,11 @@ impl TryFrom<&[u8]> for Header {
 impl PendingHeader {
     /// The header of `metadata`, which `validate_metadata` accepted, so the
     /// header fits in [`MAX_HEADER_LEN`] and both lengths fit in a `u32`.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "validate_metadata caps the metadata at MAX_METADATA_LEN bytes, so both \
+                  lengths stay under MAX_HEADER_LEN, far below u32::MAX"
+    )]
     pub(super) fn new(metadata: &UserMetadata) -> Self {
         let mut encoded = Vec::new();
         for (name, value) in metadata {
@@ -224,6 +228,10 @@ fn decode_metadata(bytes: &[u8]) -> Result<UserMetadata, HeaderError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::store::validate_metadata;

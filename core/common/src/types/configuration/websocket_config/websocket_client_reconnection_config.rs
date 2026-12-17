@@ -18,7 +18,6 @@
 use crate::{IggyDuration, NonZeroIggyDuration};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
-use std::str::FromStr;
 
 /// WebSocket client reconnection configuration.
 /// It consists of the following fields:
@@ -46,11 +45,11 @@ pub struct WebSocketClientReconnectionConfig {
 
 impl Default for WebSocketClientReconnectionConfig {
     fn default() -> Self {
-        WebSocketClientReconnectionConfig {
+        Self {
             enabled: true,
             max_retries: None,
-            interval: NonZeroIggyDuration::from_str("1s").unwrap(),
-            reestablish_after: IggyDuration::from_str("5s").unwrap(),
+            interval: NonZeroIggyDuration::ONE_SECOND,
+            reestablish_after: IggyDuration::new_from_secs(5),
         }
     }
 }

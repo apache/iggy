@@ -25,6 +25,8 @@
 
 use kafka_protocol::messages::ApiKey;
 
+/// The request header version of `api_key` at `api_version`, from `kafka_protocol`'s table, and
+/// 1 for a key that the table does not hold.
 #[must_use]
 pub fn request_header_version(api_key: i16, api_version: i16) -> i16 {
     ApiKey::try_from(api_key).map_or(1, |key| key.request_header_version(api_version))

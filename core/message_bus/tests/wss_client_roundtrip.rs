@@ -15,6 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! End-to-end over WSS: `start_on_shard_zero` binds the WSS client
+//! listener, and a real WSS client round-trips a request through it.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::bounded;
@@ -29,7 +45,9 @@ use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::replica::io::start_on_shard_zero;
 use message_bus::replica::listener::MessageHandler;
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{
+    client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
+};
 use message_bus::transports::wss::WssTransportConn;
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, Shutdown, framing};
@@ -105,7 +123,8 @@ async fn start_on_shard_zero_wss_round_trip() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );

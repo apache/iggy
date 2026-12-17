@@ -22,6 +22,7 @@ use super::{
     prepare_is_placed,
 };
 use crate::PartitionsConfig;
+use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
@@ -30,14 +31,21 @@ use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::stamp_prepare_for_persistence;
+use server_common::send_messages::{decode_prepare_batch_trusted, stamp_prepare_for_persistence};
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use consensus::Consensus;
 use journal::Journal;
 use tracing::warn;
+
+/// How long a primary transfer waits for the prepares in the pipeline to
+/// commit. The transfer refuses new requests meanwhile, and a starved primary
+/// commits late. Past the wait, the view change leaves the prepares to the next
+/// primary, as a failover does, and a client sends the same request there.
+const PRIMARY_TRANSFER_PIPELINE_WAIT: Duration = Duration::from_millis(500);
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -51,6 +59,9 @@ where
         let header = *message.header();
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
+        }
+        if self.linked {
+            return self.append_linked_messages(message).await;
         }
 
         // Only here: this is the only path that mints. A backup re-stamps what
@@ -71,7 +82,7 @@ where
         // the persisted `base_timestamp` (and the `batch_checksum` derived from
         // it) byte-identical across replicas. A local `now()` diverges per node.
         let batch_timestamp = header.timestamp;
-        if prepare_is_placed(&message) != self.places_batches() {
+        if !self.holds_batches_of(prepare_is_placed(&message)) {
             return Err(IggyError::CannotAppendMessage);
         }
         let (message, batch, batch_messages_count) =
@@ -82,17 +93,44 @@ where
         self.append_stamped_messages(message, batch).await
     }
 
+    /// Journal the batch of a linked prepare this primary sequenced, at the
+    /// offsets and with the timestamps the batch carries. Admission checked
+    /// that the batch continues the log, and this replica has journaled
+    /// nothing since.
+    async fn append_linked_messages(
+        &mut self,
+        message: Message<PrepareHeader>,
+    ) -> Result<JournaledMessages, IggyError> {
+        let batch = decode_prepare_batch_trusted(message.as_slice())
+            .map_err(|_| IggyError::CannotAppendMessage)?;
+        let Some(start) = batch.linked else {
+            return Err(IggyError::CannotAppendMessage);
+        };
+        if batch.placement.is_some()
+            || !Self::linked_batch_continues_log(
+                start,
+                batch.header.base_offset,
+                self.mint_frontier(),
+            )
+        {
+            return Err(IggyError::CannotAppendMessage);
+        }
+        self.append_stamped_messages(message, batch.header).await
+    }
+
     #[must_use]
-    pub(crate) fn namespace(&self) -> IggyNamespace {
+    pub(crate) const fn namespace(&self) -> IggyNamespace {
         IggyNamespace::from_raw(self.consensus.group())
     }
 
+    /// The process-unique identity of this partition owner, which its I/O
+    /// identities carry.
     #[must_use]
     pub const fn incarnation(&self) -> crate::PartitionIncarnation {
         self.incarnation
     }
 
-    pub fn set_io_notifier(&self, notifier: crate::PartitionIoNotifier, bytes_max: usize) {
+    pub(crate) fn set_io_notifier(&self, notifier: crate::PartitionIoNotifier, bytes_max: usize) {
         self.io_bytes_max.set(bytes_max);
         *self.io_notifier.borrow_mut() = Some(notifier);
         self.notify_io();
@@ -117,6 +155,9 @@ where
         }
     }
 
+    /// Whether the I/O lane must run this partition again: an interrupted
+    /// lane while a shutdown runs that is not complete, otherwise an idle
+    /// lane with work.
     #[must_use]
     pub fn needs_io_retry(&self) -> bool {
         if self.io_active.is_interrupted() {
@@ -151,11 +192,14 @@ where
             || self.queued_requests_ready()
     }
 
+    /// Whether a selected commit still runs on the I/O lane.
     #[must_use]
     pub const fn has_pending_commit(&self) -> bool {
         self.pending_commit.is_some()
     }
 
+    /// Whether a retiring lane, a deferred view change, an install or a
+    /// quarantine can still change the history that reads see.
     #[must_use]
     pub fn read_history_is_changing(&self) -> bool {
         self.io_active.is_retiring()
@@ -190,8 +234,9 @@ where
             || self.transition.is_some()
     }
 
-    /// Fence new admission while accepted history work drains for this grant.
-    /// Refusal leaves the current history owner unchanged.
+    /// Fence new admission while accepted history work drains for this grant,
+    /// and the prepares in the pipeline for `PRIMARY_TRANSFER_PIPELINE_WAIT`
+    /// at most. Refusal leaves the current history owner unchanged.
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()
             || !self.deferred_views.is_empty()
@@ -199,8 +244,11 @@ where
         {
             return false;
         }
+        let pipeline_until =
+            self.consensus.message_bus().monotonic_now() + PRIMARY_TRANSFER_PIPELINE_WAIT;
         self.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-            request,
+            request: Box::new(request),
+            pipeline_until,
             drain: None,
         });
         self.notify_io();
@@ -219,6 +267,8 @@ where
     fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
         request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
+            // A grant computed before a move names a view of the old voter set.
+            && request.configuration_epoch == self.consensus.configuration_epoch()
             && request.expected_view == self.consensus.view()
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
@@ -286,6 +336,9 @@ where
         self.io_notifier.borrow().is_some()
     }
 
+    /// Cuts `ops` from the log on the I/O lane once the persistence queue
+    /// drains, then returns `actions` and `peer` as
+    /// [`crate::PartitionIoStep::ViewApplied`].
     pub fn defer_view_truncation(
         &mut self,
         ops: std::ops::RangeInclusive<u64>,
@@ -313,6 +366,8 @@ where
         }
     }
 
+    /// Whether a log cut from [`Self::defer_view_truncation`] still waits for
+    /// the I/O lane.
     #[must_use]
     pub const fn view_truncation_pending(&self) -> bool {
         matches!(
@@ -321,6 +376,9 @@ where
         )
     }
 
+    /// Whether the reservation of `identity` still belongs to the `NoAck`
+    /// head of this incarnation on a lane that is not retiring, so the lane
+    /// keeps it between turns.
     #[must_use]
     pub fn retains_io_reservation(&self, identity: crate::PartitionIoIdentity) -> bool {
         identity.incarnation == self.incarnation
@@ -351,7 +409,6 @@ where
         step
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn resume_io_inner(
         &mut self,
         config: &PartitionsConfig,
@@ -432,6 +489,15 @@ where
             self.finish_shutdown_without_flush();
             return Ok(crate::PartitionIoStep::Pending);
         }
+        self.resume_commit_io(config).await
+    }
+
+    /// Replication and commit work, reached once no I/O is in flight and
+    /// no superblock write or fatal commit is due.
+    async fn resume_commit_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<crate::PartitionIoStep, IggyError> {
         let has_pending_wire_actions = self.pending_wire_actions.borrow().is_some();
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
@@ -499,6 +565,21 @@ where
                 return Ok(crate::PartitionIoStep::Progress);
             }
         }
+        self.resume_handoff_io(config).await
+    }
+
+    /// Hands the partition over to a new primary or applies a deferred view
+    /// change once the committed prefix and the persistence queue drained.
+    #[expect(
+        clippy::expect_used,
+        reason = "`transition` is `View` only while `deferred_views` holds a message: \
+                  `defer_view_transition` and `resume_io_inner` set it with a message queued, \
+                  and the one `swap_remove` of a message runs after `transition.take()` here"
+    )]
+    async fn resume_handoff_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<crate::PartitionIoStep, IggyError> {
         if matches!(
             self.transition,
             Some(PendingPartitionTransition::PrimaryTransfer { .. })
@@ -508,11 +589,11 @@ where
                 .await;
             return Ok(crate::PartitionIoStep::Progress);
         }
-        if matches!(
-            self.transition,
-            Some(PendingPartitionTransition::PrimaryTransfer { .. })
-        ) && (self.consensus.commit_min() < self.consensus.commit_max()
-            || !self.consensus.pipeline_is_empty())
+        if let Some(PendingPartitionTransition::PrimaryTransfer { pipeline_until, .. }) =
+            &self.transition
+            && (self.consensus.commit_min() < self.consensus.commit_max()
+                || (!self.consensus.pipeline_is_empty()
+                    && self.consensus.message_bus().monotonic_now() < *pipeline_until))
         {
             // Commit selection refuses history transitions. This synchronous
             // window keeps admission fenced between pump events while draining
@@ -549,7 +630,7 @@ where
             if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) =
                 self.transition.take()
             {
-                return Ok(crate::PartitionIoStep::PrimaryTransfer(request));
+                return Ok(crate::PartitionIoStep::PrimaryTransfer(*request));
             }
             let next = self
                 .deferred_views
@@ -561,11 +642,27 @@ where
             let message = self.deferred_views.swap_remove(next);
             return Ok(crate::PartitionIoStep::Transition(message));
         }
-        if let Some(PendingPartitionTransition::Truncate { ops, drain, .. }) = &mut self.transition
+        self.resume_truncate_or_install_io(config).await
+    }
+
+    /// Cuts the log after a view change or drives a state transfer install.
+    #[expect(
+        clippy::expect_used,
+        reason = "the branch above stores a drain when the truncation has none"
+    )]
+    async fn resume_truncate_or_install_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<crate::PartitionIoStep, IggyError> {
+        if let Some(PendingPartitionTransition::Truncate {
+            ops: truncated_ops,
+            drain,
+            ..
+        }) = &mut self.transition
         {
             if let Some(persistence) = &self.persistence {
                 if drain.is_none() {
-                    persistence.truncate_from(*ops.start());
+                    persistence.truncate_from(*truncated_ops.start());
                     if persistence.start() {
                         self.consensus
                             .message_bus()
@@ -609,6 +706,15 @@ where
         ) {
             return Ok(self.drive_install_io().await);
         }
+        self.resume_background_io(config).await
+    }
+
+    /// State transfer, maintenance, queued requests, new commits and shutdown,
+    /// in that order of priority.
+    async fn resume_background_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<crate::PartitionIoStep, IggyError> {
         if !self.is_shutting_down()
             && self.transfer().is_some_and(|session| {
                 session.target_accepted
@@ -947,6 +1053,8 @@ where
         outcome
     }
 
+    /// Fails or drops the work of `continuation` when its file job could not
+    /// be captured, and wakes the I/O lane.
     pub fn reject_io_capture(
         &mut self,
         continuation: crate::PartitionIoContinuation,
@@ -973,7 +1081,10 @@ where
             crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
             crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
-            _ => self.fail_io_work(
+            crate::PartitionIoContinuation::Commit
+            | crate::PartitionIoContinuation::Materialization
+            | crate::PartitionIoContinuation::Superblock
+            | crate::PartitionIoContinuation::Checkpoint => self.fail_io_work(
                 &error,
                 continuation == crate::PartitionIoContinuation::Checkpoint,
             ),
@@ -981,6 +1092,8 @@ where
         self.notify_io();
     }
 
+    /// Fences the partition through [`Self::fence_flush_failure`] when
+    /// `identity` is the job in flight, and wakes the I/O lane.
     pub fn interrupt_io(&mut self, identity: crate::PartitionIoIdentity) {
         if self.io_active.get() == Some(identity) {
             self.fence_flush_failure();
@@ -988,6 +1101,9 @@ where
         }
     }
 
+    /// Starts the shutdown drain of accepted work, unless a shutdown phase
+    /// already runs. A flush that a transfer plan asked for now fences the
+    /// partition when it fails, as a shutdown flush does.
     pub fn begin_shutdown_io(&mut self) {
         if self.maintenance.shutdown.is_none() {
             self.maintenance.shutdown = Some(PartitionShutdownPhase::DrainAccepted);
@@ -1002,6 +1118,10 @@ where
         self.maintenance.shutdown.is_some()
     }
 
+    /// Whether shutdown finished. No job may be in flight unless it was
+    /// interrupted. Then either the shutdown phase is complete and nothing
+    /// more can or must be flushed, or the partition is being deleted and its
+    /// persistence queue is idle.
     #[must_use]
     pub fn shutdown_io_complete(&self) -> bool {
         (self.io_active.get().is_none() || self.io_active.is_interrupted())
@@ -1342,13 +1462,14 @@ where
             .repair_header(header.op)
             .is_none_or(|stored| stored.checksum != header.checksum)
         {
-            self.pending_persisted_acks.borrow_mut().remove(&header.op);
+            let _: Option<PrepareHeader> =
+                self.pending_persisted_acks.borrow_mut().remove(&header.op);
             return true;
         }
         if !self.send_prepare_ok(&header).await {
             return false;
         }
-        self.pending_persisted_acks.borrow_mut().remove(&header.op);
+        let _: Option<PrepareHeader> = self.pending_persisted_acks.borrow_mut().remove(&header.op);
         true
     }
 
@@ -1396,7 +1517,7 @@ where
     /// exit over it. A fault the commit path already recorded is kept, since
     /// it names the op that first diverged; `commit_min` here only bounds
     /// where the unpersisted prefix ends.
-    pub fn fence_flush_failure(&mut self) {
+    pub const fn fence_flush_failure(&mut self) {
         if self.fatal.is_none() {
             self.fatal = Some(FatalCommit {
                 namespace_raw: self.namespace().inner(),
@@ -1486,23 +1607,32 @@ where
     /// batch headers, or `None` while the partition has committed nothing.
     ///
     /// Both counters are relaxed loads that retention also decrements, so this
-    /// is a hint and nothing reads it as a bound. Its one consumer sizes the
-    /// first read of a disk poll, where being wrong costs an extra read.
+    /// is a hint. It sizes the reads of a disk poll and what they reserve,
+    /// where being wrong costs an extra read or a shorter reply.
     pub(super) fn mean_encoded_message_size(&self) -> Option<u32> {
         let messages = self.stats.messages_count_inconsistent();
         let bytes = self.stats.size_bytes_inconsistent();
         (messages > 0).then(|| u32::try_from(bytes / messages).unwrap_or(u32::MAX))
     }
 
-    /// Widest observed committed batch, for the disk walk's chunk floor.
-    /// Recovered history starts unknown; each walk learns its own batch floor
-    /// when an incomplete batch requires an exact reread.
+    /// The bytes that a poll for `count` messages is expected to read, at
+    /// least what a read allocates for the widest batch the partition knows
+    /// of, as a read takes whole batches. `None` while the partition has
+    /// committed nothing.
     ///
-    /// A high-water, never lowered: retention cannot make an older batch
-    /// narrower, and the read path clamps it to the chunk ceiling anyway, so
-    /// the worst a stale value costs is the fixed-size read polls did before
-    /// they were sized at all.
-    pub(super) const fn widest_committed_batch(&self) -> u64 {
-        self.widest_batch_bytes.get()
+    /// An expectation, not a bound: a batch can be wider. A read that budgets
+    /// for it needs [`crate::PollPlan::with_first_batch_limit`].
+    #[must_use]
+    pub fn expected_poll_bytes(&self, count: u32) -> Option<u32> {
+        let selected =
+            u64::from(self.mean_encoded_message_size()?).saturating_mul(u64::from(count));
+        let bytes = match self.read_policy.widest_batch() {
+            0 => selected,
+            widest => {
+                let widest = usize::try_from(widest).unwrap_or(usize::MAX);
+                selected.max(prepare_allocation(widest) as u64)
+            }
+        };
+        Some(u32::try_from(bytes).unwrap_or(u32::MAX))
     }
 }

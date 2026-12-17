@@ -63,7 +63,8 @@ impl cyper::resolve::Resolve for ShardResolver {
             return Ok(stream::iter(addresses.clone()));
         }
         let addresses = lookup(host.to_owned()).await?;
-        self.cache
+        let _: Option<(Instant, Vec<IpAddr>)> = self
+            .cache
             .borrow_mut()
             .insert(host.to_owned(), (Instant::now(), addresses.clone()));
         Ok(stream::iter(addresses))
@@ -73,30 +74,34 @@ impl cyper::resolve::Resolve for ShardResolver {
 /// The addresses of `host`, from the system resolver on a thread of its own.
 async fn lookup(host: String) -> io::Result<Vec<IpAddr>> {
     let (sender, receiver) = oneshot::channel();
-    std::thread::Builder::new()
-        .name(LOOKUP_THREAD.to_owned())
-        .spawn(move || {
-            let addresses = (host.as_str(), 0).to_socket_addrs().map(|addresses| {
-                let mut found: Vec<IpAddr> = Vec::new();
-                for address in addresses {
-                    if !found.contains(&address.ip()) {
-                        found.push(address.ip());
+    // The thread ends on its own once the lookup returns, so nothing joins it.
+    drop(
+        std::thread::Builder::new()
+            .name(LOOKUP_THREAD.to_owned())
+            .spawn(move || {
+                let addresses = (host.as_str(), 0).to_socket_addrs().map(|addresses| {
+                    let mut found: Vec<IpAddr> = Vec::new();
+                    for address in addresses {
+                        if !found.contains(&address.ip()) {
+                            found.push(address.ip());
+                        }
                     }
-                }
-                found
-            });
-            let addresses = addresses.and_then(|found| {
-                if found.is_empty() {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{host} resolves to no address"),
-                    ))
-                } else {
-                    Ok(found)
-                }
-            });
-            let _ = sender.send(addresses);
-        })?;
+                    found
+                });
+                let addresses = addresses.and_then(|found| {
+                    if found.is_empty() {
+                        Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("{host} resolves to no address"),
+                        ))
+                    } else {
+                        Ok(found)
+                    }
+                });
+                // A receiver that is gone stopped waiting for the answer.
+                let _: Option<()> = sender.send(addresses).ok();
+            })?,
+    );
     receiver
         .await
         .map_err(|_| io::Error::other("the lookup thread stopped without an answer"))?

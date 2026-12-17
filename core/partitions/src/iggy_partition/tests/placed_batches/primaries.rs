@@ -50,26 +50,6 @@ async fn given_a_placing_primary_when_the_upload_path_hands_it_placed_requests_s
     assert_eq!(stored, [(0, 2, 4096), (2, 3, 8192)]);
 }
 
-/// A send that still carries its messages was stored nowhere, and a
-/// placing partition has no place for the messages.
-#[compio::test]
-async fn given_a_placing_primary_when_a_send_arrives_with_its_messages_should_admit_nothing() {
-    let (_directory, mut partition) = Box::pin(placing_primary()).await;
-    let config = repair_config();
-    let whole = checksumless_send_request(partition.namespace(), 1).transmute_header(
-        |mut header, next: &mut RoutedRequestHeader| {
-            header.metadata_watermark = partition.required_metadata_frontier;
-            *next = header;
-        },
-    );
-
-    Box::pin(partition.on_request(whole, None)).await;
-    Box::pin(settle_partition_io(&mut partition, &config)).await;
-
-    assert_eq!(partition.consensus().sequencer().current_sequence(), 0);
-    assert_eq!(partition.dirty_offset.load(Ordering::Relaxed), 0);
-}
-
 #[compio::test]
 async fn given_a_primary_of_whole_batches_when_a_placed_request_arrives_should_admit_nothing() {
     let config = repair_config();

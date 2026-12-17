@@ -23,6 +23,7 @@ use crate::error::IggyBenchDashboardServerError;
 use crate::public_url::PublicUrl;
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::header::map::Removed;
 use actix_web::http::header::{CacheControl, CacheDirective, ContentType, HeaderValue};
 use actix_web::middleware::Next;
 use actix_web::{HttpResponse, route, web};
@@ -84,7 +85,7 @@ pub async fn noindex_api_and_embeds(
         .any(|prefix| is_under(req.path(), prefix));
     let mut response = next.call(req).await?;
     if noindex {
-        response
+        let _: Removed = response
             .headers_mut()
             .insert(X_ROBOTS_TAG, HeaderValue::from_static("noindex"));
     }
@@ -94,7 +95,8 @@ pub async fn noindex_api_and_embeds(
 fn robots_text(public_url: Option<&PublicUrl>) -> String {
     let mut text = String::from("User-agent: *\nAllow: /\n");
     if let Some(public_url) = public_url {
-        let _ = write!(text, "\nSitemap: {}\n", public_url.join(SITEMAP_PATH));
+        // Writing into a String cannot fail.
+        let _: Option<()> = write!(text, "\nSitemap: {}\n", public_url.join(SITEMAP_PATH)).ok();
     }
     text
 }
@@ -137,14 +139,17 @@ fn sitemap(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
+    // Writing into a String cannot fail.
     for (path, modified) in pages {
-        let _ = write!(xml, "<url><loc>{}</loc>", xml_text(&public_url.join(&path)));
+        let _: Option<()> =
+            write!(xml, "<url><loc>{}</loc>", xml_text(&public_url.join(&path))).ok();
         if let Some(modified) = modified {
-            let _ = write!(
+            let _: Option<()> = write!(
                 xml,
                 "<lastmod>{}</lastmod>",
                 modified.to_rfc3339_opts(SecondsFormat::Secs, true)
-            );
+            )
+            .ok();
         }
         xml.push_str("</url>\n");
     }
@@ -172,6 +177,10 @@ fn is_under(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the media type is a constant that parses"
+)]
 fn mime_xml() -> actix_web::mime::Mime {
     "application/xml; charset=utf-8"
         .parse()
@@ -359,7 +368,7 @@ mod tests {
     async fn given_run_times_when_building_sitemap_should_write_utc_seconds_or_omit_lastmod() {
         let dist = FrontendDist::new();
         let state = site_state(&dist, Some(PUBLIC_URL), false);
-        let mut runs = state.runs.get_summaries().as_ref().clone();
+        let mut runs = state.runs.get_summaries().to_vec();
         runs.truncate(2);
         runs[0].timestamp = "2026-11-13T11:16:23.870591+02:00".to_owned();
         runs[1].timestamp = "yesterday".to_owned();
@@ -393,7 +402,7 @@ mod tests {
     {
         let dist = FrontendDist::new();
         let state = site_state(&dist, Some(PUBLIC_URL), false);
-        let mut runs = state.runs.get_summaries().as_ref().clone();
+        let mut runs = state.runs.get_summaries().to_vec();
         runs.truncate(2);
         runs[0].timestamp = "2026-11-13T09:00:00Z".to_owned();
         runs[0].suite = Some("i4i-cluster3".to_owned());

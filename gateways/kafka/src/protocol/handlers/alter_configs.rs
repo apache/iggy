@@ -45,16 +45,21 @@ use crate::protocol::handlers::topic_config::{
     null_values, plan_replace, topic_cap_and_duplicates, topic_cap_message, write_alter,
 };
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, is_supported_version, respond_or_close,
-    unsupported_version_response,
+    decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_ALTER_CONFIGS,
     min_version: 0,
     max_version: 2,
 };
 
+/// Answers one `AlterConfigs` request: each named topic gets the whole set of settings that the
+/// request carries.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every resource. `None`, on a listener
+/// that authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     principal: Option<&AuthenticatedPrincipal>,
@@ -72,7 +77,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            tracing::debug!(%error, "Failed to decode AlterConfigs request");
+            log_undecoded_admin_request(
+                "AlterConfigs",
+                "one INVALID_REQUEST result for a resource with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "AlterConfigs",
@@ -89,10 +98,15 @@ pub async fn handle(
             "AlterConfigs",
         );
     }
-    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources);
+    let cap = state.max_topics_per_admin_request;
+    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
     if exceeds_cap {
-        let message = StrBytes::from(topic_cap_message("AlterConfigs"));
-        tracing::warn!("AlterConfigs request addresses too many distinct topics; rejecting");
+        let message = StrBytes::from(topic_cap_message("AlterConfigs", cap));
+        tracing::warn!(
+            max = cap,
+            "AlterConfigs request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
+        );
         let responses = req
             .resources
             .iter()
@@ -265,7 +279,7 @@ async fn alter_one(
     // Existence is checked before config keys. A missing topic is
     // UNKNOWN_TOPIC_OR_PARTITION even when a key would also be invalid.
     // A deadline that has already passed must not start the lockstep Iggy call.
-    let topic = match cache.lookup(bridge, name, deadline, "AlterConfigs").await {
+    let snapshot = match cache.lookup(bridge, name, deadline, "AlterConfigs").await {
         TopicLoad::Found(topic) => *topic,
         TopicLoad::Missing => {
             return resource_error(resource, ERROR_UNKNOWN_TOPIC_OR_PARTITION, None);
@@ -281,7 +295,7 @@ async fn alter_one(
 
     // Kafka's AlterConfigs replaces the whole configuration, so a stored key the resource
     // leaves out, or an empty list, goes back to its default.
-    let update = match plan_replace(configs(), &topic, &alter.context) {
+    let update = match plan_replace(configs(), &snapshot, &alter.context) {
         Ok(update) => update,
         Err(fault) => {
             return resource_error(
@@ -340,6 +354,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 

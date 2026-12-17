@@ -15,10 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The context files and the [`common::ContextManager`] that reads and changes them.
 pub mod common;
 
+/// `iggy context create`.
 pub mod create_context;
+/// `iggy context delete`.
 pub mod delete_context;
+/// `iggy context list`.
 pub mod get_contexts;
+/// `iggy context show`: the settings of one context, secrets masked.
 pub mod show_context;
+/// `iggy context use`: choose the active context.
 pub mod use_context;

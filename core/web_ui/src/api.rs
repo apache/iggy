@@ -15,27 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use web_sys::RequestRedirect;
+use web_sys::{AbortController, AbortSignal, RequestRedirect};
 
 use crate::auth::Session;
+use crate::changes::MetadataChanges;
 use crate::models::{
     CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
     LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
     TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
 };
 
-/// Empty by default so requests go to the server that served the UI. Set at
-/// build time to point `dx serve` at a separately running server, see the
-/// crate README.
-const API_BASE_URL: &str = match option_env!("IGGY_WEB_UI_API_URL") {
-    Some(url) => url,
-    None => "",
-};
+/// Set once at start-up from `config.json`. Unset or empty means the server
+/// that served the UI, which is how the embedded UI reaches its API.
+static API_BASE_URL: OnceLock<String> = OnceLock::new();
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub fn set_api_base_url(url: &str) {
+    // Only the first call wins, and start-up makes exactly one.
+    let _: Option<()> = API_BASE_URL.set(url.trim_end_matches('/').to_owned()).ok();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     /// The session is not valid any more.
     #[error("session expired or not authorized")]
@@ -70,16 +76,37 @@ impl ApiError {
     }
 }
 
+thread_local! {
+    static REQUESTS_IN_FLIGHT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts the clients from `ApiClient::tracked` that are still alive. The
+/// refresh timer waits for zero, so a tick never cancels a slow reload.
+pub fn requests_in_flight() -> u32 {
+    REQUESTS_IN_FLIGHT.get()
+}
+
 /// Thin client for the server's HTTP API, scoped to one session.
 #[derive(Debug, Clone, Default)]
 pub struct ApiClient {
     access_token: Option<String>,
+    _in_flight: Option<Rc<InFlight>>,
 }
 
 impl ApiClient {
     pub fn new(session: Option<&Session>) -> Self {
         Self {
             access_token: session.map(|session| session.access_token.clone()),
+            _in_flight: None,
+        }
+    }
+
+    /// A client that counts as in flight until it is dropped, which also
+    /// covers a request whose resource was cancelled.
+    pub fn tracked(session: Option<&Session>) -> Self {
+        Self {
+            _in_flight: Some(Rc::new(InFlight::start())),
+            ..Self::new(session)
         }
     }
 
@@ -122,6 +149,13 @@ impl ApiClient {
 
     pub async fn user(&self, user_id: u32) -> Result<UserInfoDetails, ApiError> {
         self.get(&format!("/users/{user_id}"), &[]).await
+    }
+
+    pub async fn metadata_changes(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<MetadataChanges, ApiError> {
+        self.get("/metadata/changes", query).await
     }
 
     pub async fn stats(&self) -> Result<Stats, ApiError> {
@@ -271,8 +305,12 @@ impl ApiClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let builder =
-            Request::get(&url(path)).query(query.iter().map(|(key, value)| (*key, value.as_str())));
+        // Lives until the body is read, so dropping this future, as a
+        // cancelled task or resource does, also stops the browser's request.
+        let abort = AbortOnDrop::new();
+        let builder = Request::get(&url(path))
+            .query(query.iter().map(|(key, value)| (*key, value.as_str())))
+            .abort_signal(abort.signal().as_ref());
         decode(self.send(builder).await?).await
     }
 
@@ -310,8 +348,49 @@ impl ApiClient {
     }
 }
 
+/// Aborts its request when dropped. Aborting a request that already
+/// finished does nothing.
+struct AbortOnDrop(Option<AbortController>);
+
+impl AbortOnDrop {
+    /// Without `AbortController` the request still runs, it just cannot be
+    /// stopped early.
+    fn new() -> Self {
+        Self(AbortController::new().ok())
+    }
+
+    fn signal(&self) -> Option<AbortSignal> {
+        self.0.as_ref().map(AbortController::signal)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        REQUESTS_IN_FLIGHT.set(REQUESTS_IN_FLIGHT.get() + 1);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        REQUESTS_IN_FLIGHT.set(REQUESTS_IN_FLIGHT.get() - 1);
+    }
+}
+
 fn url(path: &str) -> String {
-    format!("{API_BASE_URL}{path}")
+    let base = API_BASE_URL.get().map_or("", String::as_str);
+    format!("{base}{path}")
 }
 
 /// Reads the body as bytes, because `Response::json` goes through one JS

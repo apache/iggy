@@ -18,10 +18,14 @@
 use crate::ConsumerKind;
 use serde::{Deserialize, Serialize};
 
+/// The HTTP query of a consumer offset delete. The path names the stream, the
+/// topic and the consumer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteConsumerOffset {
+    /// The kind of the consumer, a single consumer when absent.
     #[serde(default)]
     pub consumer_kind: ConsumerKind,
+    /// The partition of the offset, partition 0 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<u32>,
 }

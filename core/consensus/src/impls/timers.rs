@@ -25,22 +25,24 @@ use crate::{
     StoredDvc, ViewChangeLogEvent, ViewChangeReason, dvc_quorum_array_empty, dvc_record,
     emit_sim_event,
 };
-use iggy_binary_protocol::{HeartbeatState, PrepareHeader};
+use iggy_binary_protocol::{CommitEntry, HeartbeatState, PrepareHeader};
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Ref;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// Whether `view` makes this replica its primary. View math only, as
+    /// [`Self::is_primary`].
     #[must_use]
     pub const fn is_primary_for_view(&self, view: u32) -> bool {
-        self.primary_index(view) == self.replica
+        self.primary_index(view) == self.replica.get()
     }
 
     /// Count SVCs from OTHER replicas (excluding self).
     pub(super) fn svc_count_excluding_self(&self) -> usize {
         let svc = self.start_view_change_from_all_replicas.borrow();
         let total = svc.count();
-        if svc.contains(self.replica as usize) {
+        if svc.contains(self.replica.get() as usize) {
             total.saturating_sub(1)
         } else {
             total
@@ -79,7 +81,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     pub(super) fn clear_dvcs(&self) {
-        self.do_view_change_from_all_replicas.replace(None);
+        let _: Option<Box<DvcQuorumArray>> = self.do_view_change_from_all_replicas.replace(None);
         self.unrecorded_votes.set(0);
         self.gone_votes.set(0);
     }
@@ -103,7 +105,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.sent_own_do_view_change.set(false);
         // A merge parked for the superseded view may describe a different log, so
         // drop it and let the new attempt re-derive from the DVCs it collects.
-        self.pending_view_log.borrow_mut().take();
+        *self.pending_view_log.borrow_mut() = None;
         self.loopback_queue.borrow_mut().clear();
         self.commit_announcements.borrow_mut().reset();
         let mut pipeline = self.pipeline.borrow_mut();
@@ -141,7 +143,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// ([`Self::handle_start_view_change`]). Nothing else is held: a replica in
     /// a view change still votes for the next view, and a recovering replica
     /// still elects after unanswered probes.
-    #[allow(clippy::too_many_lines)]
     pub fn tick_with_grid(
         &self,
         plane: PlaneKind,
@@ -205,108 +206,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         if !history_fenced && timeouts.fired(TimeoutKind::RequestStartViewMessage) {
             drop(timeouts);
-            // Two probers share this timeout, both asking "resend me the
-            // current StartView":
-            // - Recovering (boot probe): re-broadcast until the settled
-            //   primary answers or an election's StartView adopts us.
-            // - ViewChange backup: the election may have concluded with our
-            //   copy of the StartView lost; re-requesting it is a
-            //   two-message fix, while the ViewChangeStatus backstop votes
-            //   for a fresh cluster-wide election. The primary candidate of
-            //   the view skips the probe (it concludes the view itself, or
-            //   probes from its status timeout once it saw a newer view).
-            match self.status.get() {
-                Status::Recovering => {
-                    // A probe answered by nobody, repeatedly, means nobody is
-                    // settled -- the whole cluster restarted together and
-                    // every group sits quorum-invisible waiting for a primary
-                    // that cannot exist. Fall back to an election: recovered
-                    // WALs compete on (log_view, op) in the DVC exchange, so
-                    // the best surviving log leads; a group whose members all
-                    // rejoined journal-less elects on equal terms and stands
-                    // on its recovered durable state. Any still-live settled
-                    // primary answers well before the fallback fires.
-                    let attempts = self.probe_attempts.get().saturating_add(1);
-                    self.probe_attempts.set(attempts);
-                    if !self.awaits_recovery_view()
-                        && attempts >= self.probe_attempts_max.get()
-                        && self.may_elect_after_unanswered_probe()
-                    {
-                        // Nobody answered: full-cluster bootstrap, so there
-                        // is no live primary to fetch state from. Local
-                        // recovery is authoritative; abandon the transfer
-                        // and elect on recovered logs.
-                        if self.state_transfer_stage.get() != StateTransferStage::Idle {
-                            tracing::info!(
-                                target: "consensus::impls",
-                                replica = self.replica,
-                                namespace_raw = self.group,
-                                "view probe exhausted; abandoning state transfer (cluster bootstrap)"
-                            );
-                            self.set_state_transfer_stage(StateTransferStage::Idle);
-                        }
-                        self.finish_view_probe();
-                        // "Nobody answered" does not prove nobody is alive: a
-                        // survivor mid view change answers no probe. If this log
-                        // can lack acknowledged ops, a quorum of restarted
-                        // replicas could otherwise elect past a survivor holding
-                        // committed ops that only it still has. Only a log read
-                        // back after a restart can be short of what it acked.
-                        if self.rejoined_on_recovered_log.get()
-                            && !self.recovered_log_complete.get()
-                        {
-                            tracing::info!(
-                                target: "consensus::impls",
-                                replica = self.replica,
-                                namespace_raw = self.group,
-                                view = self.view.get(),
-                                "view probe exhausted on a log that may lack acknowledged ops; \
-                                 electing, but marking the log untrusted in every DoViewChange"
-                            );
-                            self.untrusted_log.set(true);
-                            self.untrusted_view_change_timeouts.set(0);
-                        }
-                        actions.extend(
-                            self.start_election(plane, ViewChangeReason::ViewProbeUnanswered),
-                        );
-                    } else {
-                        // A restart settles within a few probes, while peers make their
-                        // view durable. Only a voter that stays silent longer is backed off.
-                        let silent = attempts.saturating_sub(self.probe_attempts_max.get());
-                        let mut timeouts = self.timeouts.borrow_mut();
-                        if self.awaits_recovery_view() && silent > 0 {
-                            timeouts.backoff_recovery_probe(
-                                jitter_salt(self.group, self.replica),
-                                silent,
-                            );
-                        } else {
-                            timeouts.reset(TimeoutKind::RequestStartViewMessage);
-                        }
-                        drop(timeouts);
-                        actions.push(VsrAction::SendRequestStartView {
-                            view: self.view.get(),
-                            group: self.group,
-                        });
-                    }
-                }
-                Status::ViewChange if self.primary_index(self.view.get()) != self.replica => {
-                    self.timeouts
-                        .borrow_mut()
-                        .reset(TimeoutKind::RequestStartViewMessage);
-                    actions.push(VsrAction::SendRequestStartView {
-                        view: self.view.get(),
-                        group: self.group,
-                    });
-                }
-                _ => {
-                    // Stale arm (e.g. went Normal without passing an exit
-                    // that stops it): silence it instead of refiring every
-                    // tick.
-                    self.timeouts
-                        .borrow_mut()
-                        .stop(TimeoutKind::RequestStartViewMessage);
-                }
-            }
+            self.handle_request_start_view_message_timeout(plane, &mut actions);
             timeouts = self.timeouts.borrow_mut();
         }
 
@@ -317,6 +217,115 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         actions
+    }
+
+    /// Called when `request_start_view_message` fires: a recovering replica
+    /// probes again or, once its probes went unanswered, elects; a backup in a
+    /// view change asks again for the `StartView`.
+    fn handle_request_start_view_message_timeout(
+        &self,
+        plane: PlaneKind,
+        actions: &mut Vec<VsrAction>,
+    ) {
+        // Two probers share this timeout, both asking "resend me the
+        // current StartView":
+        // - Recovering (boot probe): re-broadcast until the settled
+        //   primary answers or an election's StartView adopts us.
+        // - ViewChange backup: the election may have concluded with our
+        //   copy of the StartView lost; re-requesting it is a
+        //   two-message fix, while the ViewChangeStatus backstop votes
+        //   for a fresh cluster-wide election. The primary candidate of
+        //   the view skips the probe (it concludes the view itself, or
+        //   probes from its status timeout once it saw a newer view).
+        match self.status.get() {
+            Status::Recovering => {
+                // A probe answered by nobody, repeatedly, means nobody is
+                // settled -- the whole cluster restarted together and
+                // every group sits quorum-invisible waiting for a primary
+                // that cannot exist. Fall back to an election: recovered
+                // WALs compete on (log_view, op) in the DVC exchange, so
+                // the best surviving log leads; a group whose members all
+                // rejoined journal-less elects on equal terms and stands
+                // on its recovered durable state. Any still-live settled
+                // primary answers well before the fallback fires.
+                let attempts = self.probe_attempts.get().saturating_add(1);
+                self.probe_attempts.set(attempts);
+                if !self.awaits_recovery_view()
+                    && attempts >= self.probe_attempts_max.get()
+                    && self.may_elect_after_unanswered_probe()
+                {
+                    // Nobody answered: full-cluster bootstrap, so there
+                    // is no live primary to fetch state from. Local
+                    // recovery is authoritative; abandon the transfer
+                    // and elect on recovered logs.
+                    if self.state_transfer_stage.get() != StateTransferStage::Idle {
+                        tracing::info!(
+                            target: "consensus::impls",
+                            replica = self.replica.get(),
+                            namespace_raw = self.group,
+                            "view probe exhausted; abandoning state transfer (cluster bootstrap)"
+                        );
+                        self.set_state_transfer_stage(StateTransferStage::Idle);
+                    }
+                    self.finish_view_probe();
+                    // "Nobody answered" does not prove nobody is alive: a
+                    // survivor mid view change answers no probe. If this log
+                    // can lack acknowledged ops, a quorum of restarted
+                    // replicas could otherwise elect past a survivor holding
+                    // committed ops that only it still has. Only a log read
+                    // back after a restart can be short of what it acked.
+                    if self.rejoined_on_recovered_log.get() && !self.recovered_log_complete.get() {
+                        tracing::info!(
+                            target: "consensus::impls",
+                            replica = self.replica.get(),
+                            namespace_raw = self.group,
+                            view = self.view.get(),
+                            "view probe exhausted on a log that may lack acknowledged ops; \
+                             electing, but marking the log untrusted in every DoViewChange"
+                        );
+                        self.untrusted_log.set(true);
+                        self.untrusted_view_change_timeouts.set(0);
+                    }
+                    actions
+                        .extend(self.start_election(plane, ViewChangeReason::ViewProbeUnanswered));
+                } else {
+                    // A restart settles within a few probes, while peers make their
+                    // view durable. Only a voter that stays silent longer is backed off.
+                    let silent = attempts.saturating_sub(self.probe_attempts_max.get());
+                    let mut timeouts = self.timeouts.borrow_mut();
+                    if self.awaits_recovery_view() && silent > 0 {
+                        timeouts.backoff_recovery_probe(
+                            jitter_salt(self.group, self.replica.get()),
+                            silent,
+                        );
+                    } else {
+                        timeouts.reset(TimeoutKind::RequestStartViewMessage);
+                    }
+                    drop(timeouts);
+                    actions.push(VsrAction::SendRequestStartView {
+                        view: self.view.get(),
+                        group: self.group,
+                    });
+                }
+            }
+            Status::ViewChange if self.primary_index(self.view.get()) != self.replica.get() => {
+                self.timeouts
+                    .borrow_mut()
+                    .reset(TimeoutKind::RequestStartViewMessage);
+                actions.push(VsrAction::SendRequestStartView {
+                    view: self.view.get(),
+                    group: self.group,
+                });
+            }
+            Status::Normal | Status::ViewChange => {
+                // Stale arm (e.g. went Normal without passing an exit
+                // that stops it): silence it instead of refiring every
+                // tick.
+                self.timeouts
+                    .borrow_mut()
+                    .stop(TimeoutKind::RequestStartViewMessage);
+            }
+        }
     }
 
     /// Called when `normal_heartbeat` timeout fires: the backup did not hear its
@@ -364,7 +373,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.observed_newer_view.get() > self.view.get() {
             tracing::info!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 namespace_raw = self.group,
                 view = self.view.get(),
                 observed_newer_view = self.observed_newer_view.get(),
@@ -406,7 +415,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             // A fresh static roster elects its configured first primary after every disk reports.
             current.checked_add(
-                u32::from(self.replica_count) - current % u32::from(self.replica_count),
+                u32::from(self.replica_count.get()) - current % u32::from(self.replica_count.get()),
             )
         } else {
             current.checked_add(1)
@@ -432,7 +441,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .max(self.vote_view.get());
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             view = self.view.get(),
             next_view = view,
@@ -461,9 +470,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let (vote_count, own_vote_is_new) = {
             let mut voters = self.start_view_change_from_all_replicas.borrow_mut();
             if let Some(voter) = voter {
-                voters.insert(usize::from(voter));
+                let _: bool = voters.insert(usize::from(voter));
             }
-            let own_vote_is_new = voters.insert(usize::from(self.replica));
+            let own_vote_is_new = voters.insert(usize::from(self.replica.get()));
             (voters.count(), own_vote_is_new)
         };
         if vote_count >= self.quorum_view_change() {
@@ -602,9 +611,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);
-        self.start_view_change_from_all_replicas
+        let _: bool = self
+            .start_view_change_from_all_replicas
             .borrow_mut()
-            .insert(self.replica as usize);
+            .insert(self.replica.get() as usize);
 
         {
             let mut timeouts = self.timeouts.borrow_mut();
@@ -733,9 +743,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let primary = self.primary_index(view);
         let awaited_do_view_change: Vec<u8> = if self.is_primary_for_view(view) {
             let received = self.dvc_quorum();
-            (0..self.replica_count)
+            (0..self.replica_count.get())
                 .filter(|replica| {
-                    *replica != self.replica && received[usize::from(*replica)].is_none()
+                    *replica != self.replica.get() && received[usize::from(*replica)].is_none()
                 })
                 .collect()
         } else {
@@ -743,7 +753,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         };
         tracing::warn!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             view,
             primary,
@@ -785,8 +795,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     fn prepare_timeout_targets(&self) -> (Vec<(PrepareHeader, Vec<u8>)>, Vec<u64>) {
         let pipeline = self.pipeline.borrow();
         let current_op = self.sequencer.current_sequence();
-        let replica_count = self.replica_count;
-        let self_replica = self.replica;
+        let replica_count = self.replica_count.get();
+        let self_replica = self.replica.get();
         let mut retransmits = Vec::new();
         let mut local_retries = Vec::new();
 
@@ -847,13 +857,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // In-flight ops all have their acks; re-check after backoff.
             self.timeouts
                 .borrow_mut()
-                .backoff_prepare(jitter_salt(self.group, self.replica));
+                .backoff_prepare(jitter_salt(self.group, self.replica.get()));
             return Vec::new();
         }
 
         tracing::debug!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             view = self.view.get(),
             targets = targets.len(),
             first_retransmit_op = targets.first().map(|(h, _)| h.op),
@@ -863,7 +873,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         );
         self.timeouts
             .borrow_mut()
-            .backoff_prepare(jitter_salt(self.group, self.replica));
+            .backoff_prepare(jitter_salt(self.group, self.replica.get()));
 
         let mut actions =
             Vec::with_capacity(local_retries.len() + usize::from(!targets.is_empty()));
@@ -899,7 +909,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.observed_newer_view.get() > self.view.get() {
             tracing::info!(
                 target: "consensus::impls",
-                replica = self.replica,
+                replica = self.replica.get(),
                 namespace_raw = self.group,
                 view = self.view.get(),
                 observed_newer_view = self.observed_newer_view.get(),
@@ -1000,10 +1010,39 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// its ack. Requests and acks before a tick share one `Commit` per backup,
     /// and none is sent while the newest prepare already carries `commit_min`.
     pub fn request_eager_commit(&self) {
-        if self.replica_count > 1 && self.is_acting_primary() {
+        if self.replica_count.get() > 1 && self.is_acting_primary() {
             self.commit_announcements.borrow_mut().eager = self.commit_min.get();
             self.eager_commit.set(true);
         }
+    }
+
+    /// The `Commit` the learners are owed: `commit_min` once it passed the
+    /// last one they were sent, recorded as sent. Learners get no prepares,
+    /// so without it they learn each commit a heartbeat late. It carries the
+    /// counter of the last heartbeat, so the heartbeat accounting of the
+    /// members stays as it was.
+    #[must_use]
+    pub fn take_learner_commit(&self) -> Option<CommitEntry> {
+        if !self.is_acting_primary() || self.has_observed_newer_view() || self.learners().is_empty()
+        {
+            return None;
+        }
+        let commit = self.commit_min.get();
+        let mut announcements = self.commit_announcements.borrow_mut();
+        if commit <= announcements.learners {
+            return None;
+        }
+        announcements.learners = commit;
+        Some(CommitEntry::new(
+            self.group,
+            self.partition_incarnation(),
+            self.view.get(),
+            commit,
+            self.heartbeat_watermark.get().1,
+            HeartbeatState::Eager,
+            self.replica.get(),
+            self.configuration_epoch(),
+        ))
     }
 
     /// The `Commit`s owed since [`Self::request_eager_commit`], unless the
@@ -1023,8 +1062,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         }
         let mut announcements = self.commit_announcements.borrow_mut();
-        (0..self.replica_count)
-            .filter(|&replica| replica != self.replica)
+        (0..self.replica_count.get())
+            .filter(|&replica| replica != self.replica.get())
             .filter_map(|replica| {
                 let commit = announcements.take_owed(replica, commit_min)?;
                 Some(self.commit_message(Some(replica), commit, HeartbeatState::Eager))
@@ -1062,7 +1101,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .front()
             .is_some_and(|&(_, tick)| tick.saturating_add(window) <= now)
         {
-            sent.pop_front();
+            let _: Option<(u64, u64)> = sent.pop_front();
         }
         sent.push_back((ts, now));
 

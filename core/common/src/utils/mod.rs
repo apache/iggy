@@ -15,23 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod byte_size;
-pub(crate) mod checksum;
-pub(crate) mod crypto;
-pub(crate) mod duration;
-pub(crate) mod expiry;
-pub(crate) mod hash;
-pub(crate) mod net;
-pub(crate) mod personal_access_token_expiry;
+pub mod byte_size;
+pub mod checksum;
+pub mod crypto;
+pub mod duration;
+pub mod expiry;
+pub mod hash;
+pub mod net;
+pub mod personal_access_token_expiry;
+/// Random ids for messages.
 pub mod random_id;
 pub mod serde_secret;
 pub mod stream_key;
+/// Base64 encoding of binary values.
 pub mod text;
-pub(crate) mod timestamp;
-pub(crate) mod topic_size;
-pub(crate) mod versioning;
+pub mod timestamp;
+pub mod topic_size;
+pub mod versioning;
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(2 * bytes.len());
     for byte in bytes {

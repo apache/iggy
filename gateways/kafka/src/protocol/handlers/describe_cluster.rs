@@ -43,7 +43,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_CLUSTER,
     min_version: 0,
     max_version: 2,
@@ -65,7 +65,7 @@ const MISMATCHED_CONTROLLER_MESSAGE: &str = concat!(
     clippy::unused_async,
     reason = "the shared handler signature, kept until a handler awaits the bridge"
 )]
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,

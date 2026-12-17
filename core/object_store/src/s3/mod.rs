@@ -18,6 +18,7 @@
 //! The S3 provider, for AWS S3 and the stores with its API, such as Ceph RGW
 //! and R2.
 
+mod compose;
 mod copy;
 pub mod credentials;
 mod partition;
@@ -31,6 +32,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
@@ -42,14 +44,15 @@ pub use credentials::SharedCredentials;
 pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    PartsLimits, PartsUpload, PutBody, PutMode, PutOptions, StoredPart, SweptUploads, UserMetadata,
-    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PartsLimits, PartsUpload, PutBody, PutMode, PutOptions, PutOutcome, StoredPart, SweptUploads,
+    UserMetadata, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 use sigv4::{EMPTY_PAYLOAD_SHA256, SigningRequest, UNSIGNED_PAYLOAD};
 
@@ -91,8 +94,11 @@ pub struct S3Config {
     /// The base URL of the store, without a path, such as
     /// `https://s3.eu-central-1.amazonaws.com` or `http://localhost:4566`.
     pub endpoint: String,
+    /// The region that each request is signed for, such as `eu-central-1`.
     pub region: String,
+    /// The name of the bucket that holds the objects.
     pub bucket: String,
+    /// Whether the bucket goes in the path or in the host of each request.
     pub url_style: UrlStyle,
     /// What the store signs with: fixed keys, or the credentials that a
     /// refresher of the node keeps fresh.
@@ -187,10 +193,11 @@ impl S3Store {
         {
             return Err(invalid("has a path, a query or user information"));
         }
-        let host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
-        let authority = endpoint
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let endpoint_host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
+        let authority = endpoint.port().map_or_else(
+            || endpoint_host.to_owned(),
+            |port| format!("{endpoint_host}:{port}"),
+        );
         let aws = AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
@@ -367,7 +374,7 @@ impl S3Store {
             // without an error before the request goes out.
             let mut pieces = body.into_pieces();
             while let Some(piece) = pieces.next().await {
-                piece.map_err(ObjectStoreError::Body)?;
+                let _: Bytes = piece.map_err(ObjectStoreError::Body)?;
             }
             cyper::Body::empty()
         } else {
@@ -421,7 +428,7 @@ impl ObjectStore for S3Store {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let mut headers: Vec<(String, String)> = options
@@ -429,10 +436,8 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match &options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
-            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -446,7 +451,11 @@ impl ObjectStore for S3Store {
         };
         let response = self.send_body(request, body).await?;
         if response.status().is_success() {
-            return Ok(());
+            // The store committed the object, so an answer without a
+            // readable `ETag` must not fail the put.
+            return Ok(PutOutcome {
+                etag: etag(response.headers()).ok(),
+            });
         }
         let (status, date, error) = read_failure(response).await;
         Err(self.failure(status, date, &error, &Subject::Object(key)))
@@ -467,7 +476,7 @@ impl ObjectStore for S3Store {
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
-            self.head(key).await?;
+            let _: ObjectMeta = self.head(key).await?;
             return Err(invalid_range());
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
@@ -481,12 +490,12 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (status, date, error) = read_failure(response).await;
+            let (failure_status, date, error) = read_failure(response).await;
             let subject = Subject::Range {
                 key,
                 range: range.clone(),
             };
-            return Err(self.failure(status, date, &error, &subject));
+            return Err(self.failure(failure_status, date, &error, &subject));
         }
         let etag = etag(response.headers())?;
         let size = match status {
@@ -719,7 +728,8 @@ impl ObjectStore for S3Store {
     /// and a body that holds neither is [`ObjectStoreError::Unavailable`].
     /// Both can follow a completion that created the object. A
     /// `ConditionalRequestConflict` ends the upload for S3, which asks for a
-    /// new one, so it is [`ObjectStoreError::UploadConflict`].
+    /// new one, so it is [`ObjectStoreError::UploadConflict`]. A store that
+    /// does not implement the completion is [`ObjectStoreError::Unsupported`].
     async fn complete_parts(
         &self,
         upload: &PartsUpload,
@@ -738,10 +748,8 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match &options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
-            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), if_match(etag))),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         let request = S3Request {
             method: Method::POST,
@@ -753,26 +761,20 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::from(body)).await?;
         if !response.status().is_success() {
             let (status, date, error) = read_failure(response).await;
-            if error.code == CONDITIONAL_CONFLICT {
-                return Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                });
-            }
-            return Err(self.failure(status, date, &error, &Subject::Object(key)));
+            return Err(refused_completion(status, &error, key)
+                .unwrap_or_else(|| self.failure(status, date, &error, &Subject::Object(key))));
         }
         let answer = response.bytes().await.map_err(transport)?;
         match xml::parse_complete(&answer) {
             Ok(xml::Completion::Created) => Ok(()),
-            Ok(xml::Completion::Failed(error)) if error.code == CONDITIONAL_CONFLICT => {
-                Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                })
+            Ok(xml::Completion::Failed(error)) => {
+                Err(
+                    refused_completion(StatusCode::OK, &error, key).unwrap_or_else(|| {
+                        let status = embedded_status(&error.code);
+                        classify(status, &error, &Subject::Object(key), &self.bucket)
+                    }),
+                )
             }
-            Ok(xml::Completion::Failed(error)) => Err(embedded_failure(
-                &error,
-                &Subject::Object(key),
-                &self.bucket,
-            )),
             Err(unread) => Err(ObjectStoreError::Unavailable(format!(
                 "a 200 answer to the completion of {key:?} holds neither its result nor an \
                  error: {unread}"
@@ -865,6 +867,32 @@ impl ObjectStore for S3Store {
     ) -> Result<CopiedObject, ObjectStoreError> {
         self.copy(source, from, to, size).await
     }
+
+    /// One part for each source.
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::parts_allowed(sources)?;
+        Ok(sources.chunks(1).collect())
+    }
+
+    /// `UploadPartCopy` of the one source of the part.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let [source] = sources else {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "part {number} of {:?} copies {} objects, and S3 takes one",
+                upload.key,
+                sources.len()
+            )));
+        };
+        self.copy_into_part(upload, number, source).await
+    }
 }
 
 impl Subject<'_> {
@@ -907,8 +935,11 @@ fn classify(
         (404, _) => ObjectStoreError::BucketNotFound(bucket.to_owned()),
         (412, _) if subject.key().is_some() => ObjectStoreError::PreconditionFailed { key: key() },
         (416, _) => match subject {
-            Subject::Range { key, range } => ObjectStoreError::InvalidRange {
-                key: (*key).to_owned(),
+            Subject::Range {
+                key: range_key,
+                range,
+            } => ObjectStoreError::InvalidRange {
+                key: (*range_key).to_owned(),
                 start: range.start,
                 end: range.end,
             },
@@ -949,30 +980,59 @@ fn classify(
 /// take multipart uploads, or not with a full object CRC32C, rather than that
 /// something about this call is wrong.
 fn refuses_multipart(status: StatusCode, error: &xml::ErrorBody) -> bool {
-    matches!(
-        (status.as_u16(), error.code.as_str()),
-        (501, _) | (_, "NotImplemented") | (400, "InvalidArgument" | "InvalidRequest")
-    )
+    not_implemented(status, error)
+        || matches!(
+            (status.as_u16(), error.code.as_str()),
+            (400, "InvalidArgument" | "InvalidRequest")
+        )
 }
 
-/// The error that the body of a 200 answer to `CompleteMultipartUpload`
-/// holds. The status was sent before the failure, so the code alone decides,
-/// as a server-side failure where it names nothing else.
-fn embedded_failure(
+/// Whether the store refused a call that it does not implement.
+fn not_implemented(status: StatusCode, error: &xml::ErrorBody) -> bool {
+    status == StatusCode::NOT_IMPLEMENTED || error.code == "NotImplemented"
+}
+
+/// The error of a completion of the upload of `key` that ends the upload,
+/// also in the body of a 200, `None` for any other failure.
+fn refused_completion(
+    status: StatusCode,
     error: &xml::ErrorBody,
-    subject: &Subject<'_>,
-    bucket: &str,
-) -> ObjectStoreError {
-    let status = match error.code.as_str() {
+    key: &str,
+) -> Option<ObjectStoreError> {
+    if error.code == CONDITIONAL_CONFLICT {
+        return Some(ObjectStoreError::UploadConflict {
+            key: key.to_owned(),
+        });
+    }
+    not_implemented(status, error).then(|| {
+        ObjectStoreError::Unsupported(format!(
+            "completions of multipart uploads: {}",
+            detail(status, error)
+        ))
+    })
+}
+
+/// The status that the code of an error in the body of a 200 answer stands
+/// for. The store sent its own status before the failure, so the code alone
+/// decides, as a server-side failure where it names nothing else.
+fn embedded_status(code: &str) -> StatusCode {
+    match code {
+        "AccessDenied" => StatusCode::FORBIDDEN,
+        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
         "PreconditionFailed" => StatusCode::PRECONDITION_FAILED,
         "NoSuchUpload" | "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
         "ConditionalRequestConflict" | "OperationAborted" => StatusCode::CONFLICT,
-        "BadDigest" | "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall" | "InvalidRequest" => {
-            StatusCode::BAD_REQUEST
-        }
+        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
+        "BadDigest"
+        | "XAmzContentChecksumMismatch"
+        | "InvalidPart"
+        | "InvalidPartOrder"
+        | "EntityTooSmall"
+        | "EntityTooLarge"
+        | "InvalidArgument"
+        | "InvalidRequest" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    classify(status, error, subject, bucket)
+    }
 }
 
 /// The CRC32C of the S3 headers and bodies: the big-endian value in base64.
@@ -1005,10 +1065,24 @@ fn detail(status: StatusCode, error: &xml::ErrorBody) -> String {
     }
 }
 
-/// The `If-Match` value of `etag`, which every read gives without its
-/// quotes, as the entity tag that the header takes.
-fn if_match(etag: &str) -> String {
-    format!("\"{}\"", xml::unquote_etag(etag))
+fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStoreError> {
+    Ok(match mode {
+        PutMode::Overwrite => None,
+        PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
+        PutMode::IfMatch(tag) => {
+            let tag = xml::unquote_etag(tag);
+            if tag.is_empty()
+                || !tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+            {
+                return Err(ObjectStoreError::Malformed(
+                    "invalid S3 object etag".to_owned(),
+                ));
+            }
+            Some(("if-match".to_owned(), format!("\"{tag}\"")))
+        }
+    })
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1079,6 +1153,11 @@ fn header_crc32c(headers: &HeaderMap) -> Result<Option<u32>, ObjectStoreError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::time::Duration;
 
@@ -1087,7 +1166,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorClass;
-    use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+    use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
     use crate::store::PUT_ID_METADATA;
 
     /// Whether an error is the one that a case expects.
@@ -1269,7 +1348,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = crate::contract::shard_runtime().block_on(store.head("a/b"));
+        let result = run(store.head("a/b"));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("no credentials")),
@@ -1328,16 +1407,34 @@ mod tests {
         .unwrap()
     }
 
-    fn put_to(store: &S3Store) -> Result<(), ObjectStoreError> {
+    #[test]
+    fn given_a_stale_etag_when_putting_should_send_if_match_and_report_the_refusal() {
+        let fake = Recorder::start(|_| {
+            (
+                412,
+                Vec::new(),
+                b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+            )
+        });
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("prior".to_owned()),
+            ..PutOptions::default()
+        };
+        let result = run(store.put("a/b", PutBody::from_bytes("version"), &options));
+        assert!(matches!(
+            result,
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(fake.requests()[0].headers["if-match"], "\"prior\"");
+    }
+
+    fn put_to(store: &S3Store) -> Result<PutOutcome, ObjectStoreError> {
         let options = PutOptions {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     #[test]
@@ -1349,14 +1446,34 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
-            .unwrap();
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "PUT");
         assert_eq!(request.headers["if-match"], "\"e1\"");
         assert!(!request.headers.contains_key("if-none-match"));
+    }
+
+    /// The etag a put returns is the one a range read reports, so the next
+    /// `IfMatch` put needs no read. A store that leaves `ETag` out of its
+    /// answer still stored the object, and the put says it knows no etag.
+    #[test]
+    fn given_an_answer_to_a_put_when_putting_should_return_the_etag_a_range_read_reports() {
+        let fake = Recorder::start(|request| match request.headers.get("if-match") {
+            Some(_) => (200, Vec::new(), Vec::new()),
+            None => (200, vec![("etag", "\"abc\"".to_owned())], Vec::new()),
+        });
+        let store = static_store(&fake.endpoint);
+        let if_match = PutOptions {
+            mode: PutMode::IfMatch("abc".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let stored = run(store.put("a/b", PutBody::from_bytes("bytes"), &PutOptions::default()));
+        let without_etag = run(store.put("a/b", PutBody::from_bytes("bytes"), &if_match));
+
+        assert_eq!(stored.unwrap(), PutOutcome::with_etag("abc"));
+        assert_eq!(without_etag.unwrap(), PutOutcome { etag: None });
     }
 
     #[test]
@@ -1430,7 +1547,7 @@ mod tests {
     fn closes_when_dropped(silent: &crate::http::test_endpoints::Silent, body: PutBody) -> bool {
         let store = static_store(&silent.endpoint);
         let options = PutOptions::default();
-        crate::contract::shard_runtime().block_on(async {
+        run(async {
             let put = Box::pin(store.put("a/b", body, &options));
             let wait = std::pin::pin!(compio::time::sleep(Duration::from_millis(200)));
             let raced = futures::future::select(put, wait).await;
@@ -1438,8 +1555,8 @@ mod tests {
                 panic!("the store answered a put it never answers");
             };
             drop(put);
-            // The connection task runs on this runtime, so it must close the
-            // connection before the runtime goes.
+            // The connection task runs only while this block does, so it must
+            // close the connection here.
             compio::time::sleep(Duration::from_millis(200)).await;
             silent.client_closed(Duration::from_secs(2)).await
         })
@@ -1475,10 +1592,6 @@ mod tests {
             key: key.to_owned(),
             id: UPLOAD.to_owned(),
         }
-    }
-
-    fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-        crate::contract::shard_runtime().block_on(call)
     }
 
     fn error_answer(status: u16, code: &str) -> Answer {
@@ -1660,7 +1773,27 @@ mod tests {
 
     #[test]
     fn given_answers_to_a_completion_when_classifying_should_map_each_and_read_errors_in_a_200() {
-        let cases: [(Answers, Expected); 8] = [
+        let cases: [(Answers, Expected); 13] = [
+            (
+                |_| error_answer(200, "AccessDenied"),
+                |error| matches!(error, ObjectStoreError::Auth(_)),
+            ),
+            (
+                |_| error_answer(200, "InvalidArgument"),
+                |error| matches!(error, ObjectStoreError::InvalidRequest(_)),
+            ),
+            (
+                |_| error_answer(200, "XAmzContentChecksumMismatch"),
+                |error| matches!(error, ObjectStoreError::ChecksumMismatch { .. }),
+            ),
+            (
+                |_| error_answer(501, ""),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
+            (
+                |_| error_answer(200, "NotImplemented"),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
             (
                 |_| error_answer(412, "PreconditionFailed"),
                 |error| matches!(error, ObjectStoreError::PreconditionFailed { key } if key == "a/b"),

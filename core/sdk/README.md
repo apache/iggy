@@ -28,6 +28,7 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 - **Transports**: TCP (custom binary), QUIC, HTTP, WebSocket. One unified `IggyClient` API across all four.
 - **TLS**: TCP and WebSocket expose TLS connection-string options; QUIC always uses TLS; HTTP uses an HTTPS URL configured through the builder.
 - **Connection strings**: `iggy://` (TCP default), `iggy+tcp://`, `iggy+quic://`, `iggy+http://`, `iggy+ws://`. Binary transports apply credentials on `connect()`; HTTP requires an explicit login. Option keys and reconnection support differ by transport.
+- **Shared memory link**: with the optional Cargo feature `ipc` (Linux only), a TCP client can move its connections to a server on the same host to shared memory. See [Installation](#installation).
 - **Authentication**: username/password and Personal Access Tokens (PAT).
 - **Async, non-blocking** client built on Tokio with custom zero-copy (de)serialization.
 - **High-level builders** on `IggyClient`: `producer(stream, topic)`, `consumer(name, stream, topic)`, `consumer_group(name, stream, topic)`, and `reader(stream, topic, consumer)`.
@@ -50,17 +51,24 @@ unreleased changes, build the SDK and server from the same source checkout.
 This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
-Mixed versions and rolling upgrades are unsupported. Binary clients share one
-logical session across replica links using BindSession (15) and discover
-partition primaries with GetPartitionRoute (105). The minimum binary protocol
-version is 0.12.3. Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients
-use server-side forwarding.
+Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.5. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
 
 ```bash
 cargo add iggy
 ```
 
-All four transports are included; this crate declares no optional Cargo features.
+All four transports are included. The shared memory link needs the optional Cargo feature `ipc`:
+
+```bash
+cargo add iggy --features ipc
+```
+
+With `ipc`, a TCP client can move its connections to a server on the same host
+to a shared memory link. The feature is Linux only. See
+[Shared memory link](https://iggy.apache.org/docs/sdk/rust/intro/#shared-memory-link).
+
+`TcpClientConfig` adds the public field `ipc_enabled`, so a struct literal must
+name it or end with `..Default::default()`.
 
 The durable session API adds required `session_identity` and `session_bind_secret`
 methods to `VsrSessionControl`. External transport implementations must provide
@@ -829,6 +837,7 @@ Stable releases follow semver (`x.y.z`). Edge releases (`x.y.z-edge.N`) are cut 
 
 - [`iggy_common`](https://crates.io/crates/iggy_common): shared types and traits.
 - [`iggy_binary_protocol`](https://crates.io/crates/iggy_binary_protocol): wire protocol codec.
+- [`iggy_ipc`](https://crates.io/crates/iggy_ipc): shared memory link to a server on the same host, behind the `ipc` feature.
 - [`iggy-cli`](https://crates.io/crates/iggy-cli): command-line tool, `cargo install iggy-cli`.
 
 ## License

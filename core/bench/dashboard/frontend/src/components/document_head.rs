@@ -47,12 +47,14 @@ pub fn document_head() -> Html {
     let scope = location
         .as_ref()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
-        .map(ExploreScope::of_query)
-        .unwrap_or_default();
+        .map_or_default(ExploreScope::of_query);
     // The path and the query. A fragment alone does not make another page.
-    let address = location
-        .map(|location| format!("{}{}", location.path(), location.query_str()))
-        .unwrap_or_default();
+    let address =
+        location.map_or_default(|location| format!("{}{}", location.path(), location.query_str()));
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below DataProvider, so the context is there"
+    )]
     let data = use_context::<DashboardData>().expect("DataProvider wraps the router");
     // The contexts, not `use_dashboard_data` and `use_omb_data`, which would fetch the runs on
     // every page.
@@ -69,10 +71,10 @@ pub fn document_head() -> Html {
             return;
         }
         *moved.borrow_mut() = true;
-        let tags = match head {
-            Some(head) => head.tags(public_url(&document).as_deref()).to_string(),
-            None => format!("<title>{}</title>", escape(&document.title())),
-        };
+        let tags = head.as_ref().map_or_else(
+            || format!("<title>{}</title>", escape(&document.title())),
+            |head| head.tags(public_url(&document).as_deref()).to_string(),
+        );
         if let Err(e) = replace_head_tags(&document, &tags) {
             error!("Can't write the head of the page:", e);
         }
@@ -119,13 +121,13 @@ fn replace_head_tags(document: &Document, tags: &str) -> Result<(), JsValue> {
         node = current.next_sibling();
     };
     for old in between {
-        head.remove_child(&old)?;
+        let _: Node = head.remove_child(&old)?;
     }
     // Tags parsed in a detached element: a script among them, the structured data, never runs.
     let parsed = document.create_element("div")?;
     parsed.set_inner_html(tags);
     while let Some(tag) = parsed.first_child() {
-        head.insert_before(&tag, Some(&end))?;
+        let _: Node = head.insert_before(&tag, Some(&end))?;
     }
     Ok(())
 }

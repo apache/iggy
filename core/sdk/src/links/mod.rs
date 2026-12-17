@@ -32,37 +32,55 @@ use iggy_common::DiagnosticEvent;
 use iggy_common::IggyError;
 use mux::MuxLink;
 use quic::QuicLink;
+use rustls::crypto::CryptoProvider;
+use std::fmt;
 use std::future::pending;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
-pub(crate) mod connect;
+pub mod connect;
 mod dial;
 #[cfg(test)]
-pub(crate) mod fake_cluster;
-pub(crate) mod mux;
-pub(crate) mod quic;
+pub mod fake_cluster;
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+pub mod ipc;
+pub mod mux;
+pub mod quic;
 mod replicas;
 
-pub(crate) use dial::Dialer;
-pub(crate) use replicas::{ReconnectPolicy, ReplicaLinks, Target};
+pub use dial::Dialer;
+pub use replicas::{ReconnectPolicy, ReplicaLinks, Target};
 
 #[cfg(test)]
-pub(crate) use crate::diagnostic_events::DIAGNOSTIC_EVENT_CAPACITY as EVENT_CHANNEL_CAPACITY;
-pub(crate) use crate::diagnostic_events::diagnostic_event_channel as event_channel;
+pub use crate::diagnostic_events::DIAGNOSTIC_EVENT_CAPACITY as EVENT_CHANNEL_CAPACITY;
+pub use crate::diagnostic_events::diagnostic_event_channel as event_channel;
 
 /// The longest that one request waits, from its first attempt to its last
 /// reply.
-pub(crate) const OPERATION_TIMEOUT: Duration = iggy_common::BINARY_OPERATION_TIMEOUT;
+pub const OPERATION_TIMEOUT: Duration = iggy_common::BINARY_OPERATION_TIMEOUT;
 
 /// The pauses between the attempts of one request grow from the base to the
 /// cap, see [`backoff`].
-pub(crate) const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(50);
-pub(crate) const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
+pub const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(50);
+pub const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+pub fn tls_crypto_provider() -> Result<Arc<CryptoProvider>, IggyError> {
+    if CryptoProvider::get_default().is_none() {
+        // A concurrent installer may win. Use the process default in either case.
+        let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+    }
+    CryptoProvider::get_default()
+        .cloned()
+        .ok_or(IggyError::InvalidConfiguration)
+}
 
 /// Takes the one reply of a cancelled committing request, or the error that ended its link.
-pub(crate) type LateReply = Box<dyn FnOnce(Result<Reply, IggyError>) + Send>;
+pub type LateReply = Box<dyn FnOnce(Result<Reply, IggyError>) + Send>;
 
 tokio::task_local! {
     /// Turns true when the reader cancels the committing read of this task: at its close, or
@@ -73,7 +91,7 @@ tokio::task_local! {
 }
 
 /// Resolves once the committing reads of this task are to cancel. Never without the signal.
-pub(crate) async fn committing_cancelled() {
+pub async fn committing_cancelled() {
     let Ok(mut cancel) = CANCEL_COMMITTING.try_with(Clone::clone) else {
         return pending().await;
     };
@@ -83,7 +101,7 @@ pub(crate) async fn committing_cancelled() {
 }
 
 /// Whether the committing reads of this task are to cancel.
-pub(crate) fn committing_cancel_requested() -> bool {
+pub fn committing_cancel_requested() -> bool {
     CANCEL_COMMITTING
         .try_with(|cancel| *cancel.borrow())
         .unwrap_or(false)
@@ -91,16 +109,59 @@ pub(crate) fn committing_cancel_requested() -> bool {
 
 /// A connection to one replica.
 #[derive(Debug)]
-pub(crate) enum Link {
+pub enum Link {
     Mux(MuxLink),
     Quic(QuicLink),
 }
 
+/// What carries a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A TCP connection to `peer`, plain or TLS.
+    Tcp {
+        peer: SocketAddr,
+    },
+    WebSocket,
+    Quic,
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(dead_code, reason = "only the ipc feature on Linux opens one")
+    )]
+    SharedMemory,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp { .. } => "TCP",
+            Self::WebSocket => "WebSocket",
+            Self::Quic => "QUIC",
+            Self::SharedMemory => "shared memory",
+        })
+    }
+}
+
 impl Link {
+    pub(crate) const fn transport(&self) -> Transport {
+        match self {
+            Self::Mux(link) => link.transport(),
+            Self::Quic(_) => Transport::Quic,
+        }
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         match self {
             Self::Mux(link) => link.no_session_eviction(),
             Self::Quic(link) => link.no_session_eviction(),
+        }
+    }
+
+    /// The address that the connection reached. A name with an address per
+    /// node reaches any of them, so only this tells the replica.
+    pub(crate) fn peer(&self) -> SocketAddr {
+        match self {
+            Self::Mux(link) => link.peer(),
+            Self::Quic(link) => link.peer(),
         }
     }
 
@@ -136,9 +197,12 @@ impl Link {
             Self::Mux(link) => link.send(frame, deadline, sent, late).await,
             Self::Quic(link) => link.send(frame, deadline, sent, late).await,
         };
-        result.map_err(|error| match error {
-            IggyError::StaleClient => IggyError::Disconnected,
-            error => error,
+        result.map_err(|error| {
+            if matches!(error, IggyError::StaleClient) {
+                IggyError::Disconnected
+            } else {
+                error
+            }
         })
     }
 
@@ -170,7 +234,7 @@ impl Link {
 }
 
 /// Sends one request on `link` and decodes its reply, without a retry.
-pub(crate) async fn exchange(
+pub async fn exchange(
     session: &SessionOwner,
     link: &Link,
     code: u32,
@@ -186,7 +250,7 @@ pub(crate) async fn exchange(
 
 /// Raises the metadata watermark from `reply` and returns its body, or the
 /// refusal that it carries.
-pub(crate) fn read_reply(session: &SessionOwner, reply: Reply) -> Result<Bytes, IggyError> {
+pub fn read_reply(session: &SessionOwner, reply: Reply) -> Result<Bytes, IggyError> {
     session.observe_metadata_reply(&reply.header);
     decode_reply(&reply.header, reply.body)
 }
@@ -195,7 +259,7 @@ pub(crate) fn read_reply(session: &SessionOwner, reply: Reply) -> Result<Bytes, 
 /// the same one after a redial, can carry it again. A reply with
 /// `StaleClient` is not one: the link stands, but the server no longer
 /// attaches it to the session, for example because the session ended.
-pub(crate) fn lost_link(error: &IggyError) -> bool {
+pub const fn lost_link(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::Disconnected | IggyError::EmptyResponse | IggyError::NotConnected
@@ -205,7 +269,7 @@ pub(crate) fn lost_link(error: &IggyError) -> bool {
 /// The full jitter pause before attempt `attempt`: a random time in
 /// `[0, min(cap, base * 2^attempt)]`. `draw` is the random fraction of that
 /// range, from `[0, 1]`.
-pub(crate) fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) -> Duration {
+pub fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) -> Duration {
     let ceiling = 1_u32
         .checked_shl(attempt)
         .and_then(|factor| base.checked_mul(factor))
@@ -217,7 +281,7 @@ pub(crate) fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) ->
 /// Sleeps the [`backoff`] pause before retry `retry` of a request. Returns
 /// false instead if the retry cannot start before `deadline`. `draw` is the
 /// random fraction of the pause.
-pub(crate) async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64) -> bool {
+pub async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64) -> bool {
     let pause = backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, draw);
     if Instant::now() + pause >= deadline {
         return false;
@@ -231,7 +295,7 @@ pub(crate) async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64)
 /// A request header and its body. TCP writes them back to back, WebSocket
 /// sends them as one message, and QUIC writes them on one stream.
 #[derive(Debug, Clone)]
-pub(crate) struct Frame {
+pub struct Frame {
     pub(crate) header: RequestHeader,
     pub(crate) body: Bytes,
 }
@@ -260,14 +324,19 @@ impl Frame {
 }
 
 #[derive(Debug)]
-pub(crate) struct Reply {
+pub struct Reply {
     pub(crate) header: [u8; HEADER_SIZE],
     pub(crate) body: Bytes,
 }
 
 /// Frames and a QUIC server for the tests of the links and the transports.
 #[cfg(test)]
-pub(crate) mod test_support {
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+pub mod test_support {
     use super::Frame;
     use bytes::Bytes;
     use iggy_binary_protocol::codes::PING_CODE;
@@ -278,23 +347,23 @@ pub(crate) mod test_support {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    pub(crate) const CLIENT: u128 = 7;
-    pub(crate) const LOCALHOST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    pub const CLIENT: u128 = 7;
+    pub const LOCALHOST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     /// The buffer of each direction of an in-memory stream.
-    pub(crate) const DUPLEX_CAPACITY: usize = 64 * 1024;
-    pub(crate) const SERVER_NAME: &str = "localhost";
+    pub const DUPLEX_CAPACITY: usize = 64 * 1024;
+    pub const SERVER_NAME: &str = "localhost";
 
     /// A request whose body names its id, so a peer can tell a torn frame.
-    pub(crate) fn request(id: u64, session: u64) -> Frame {
+    pub fn request(id: u64, session: u64) -> Frame {
         request_with_body(id, session, Bytes::copy_from_slice(&id.to_le_bytes()))
     }
 
-    pub(crate) fn request_with_body(id: u64, session: u64, body: Bytes) -> Frame {
+    pub fn request_with_body(id: u64, session: u64, body: Bytes) -> Frame {
         let header = RequestHeader::for_request(PING_CODE, CLIENT, id, session, &body).unwrap();
         Frame { header, body }
     }
 
-    pub(crate) fn reply(request: u64, body: &[u8]) -> Vec<u8> {
+    pub fn reply(request: u64, body: &[u8]) -> Vec<u8> {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
@@ -309,7 +378,12 @@ pub(crate) mod test_support {
     }
 
     /// A reply that refuses the request with the status `error`.
-    pub(crate) fn refusal(request: u64, error: &IggyError) -> Vec<u8> {
+    pub fn refusal(request: u64, error: &IggyError) -> Vec<u8> {
+        refusal_in_view(request, error, 0)
+    }
+
+    /// [`refusal`] from a replica in `view`.
+    pub fn refusal_in_view(request: u64, error: &IggyError, view: u32) -> Vec<u8> {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
@@ -317,17 +391,23 @@ pub(crate) mod test_support {
             request,
             size: u32::try_from(HEADER_SIZE).unwrap(),
             status: error.as_code(),
+            view,
             ..Default::default()
         };
         bytemuck::bytes_of(&header).to_vec()
     }
 
-    pub(crate) fn read_request_header(header: &[u8; HEADER_SIZE]) -> RequestHeader {
+    pub fn read_request_header(header: &[u8; HEADER_SIZE]) -> RequestHeader {
         bytemuck::checked::try_pod_read_unaligned(header).unwrap()
     }
 
     /// A QUIC server on a free local port, and the certificate it presents.
-    pub(crate) fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
+    pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
+        quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] on `address`.
+    pub fn quic_server_on(address: SocketAddr) -> (quinn::Endpoint, CertificateDer<'static>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
@@ -335,13 +415,17 @@ pub(crate) mod test_support {
         let config =
             quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
         (
-            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            quinn::Endpoint::server(config, address).unwrap(),
             certificate,
         )
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, request};
     use super::*;
@@ -411,7 +495,7 @@ mod tests {
         Link::shutdown(Arc::new(link)).await;
         let mut written = Vec::new();
         server.read_to_end(&mut written).await.unwrap();
-        assert!(written.is_empty());
+        assert_eq!(written, Vec::<u8>::new());
     }
 
     #[test]

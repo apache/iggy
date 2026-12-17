@@ -27,6 +27,7 @@ use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
 use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::wire_conversions::identifier_to_wire;
+use integration::harness::disk::collect_comparable_files;
 use integration::harness::{TestBinary, TestHarness};
 use integration::iggy_harness;
 use std::path::{Path, PathBuf};
@@ -284,7 +285,7 @@ async fn given_an_idempotent_producer_when_its_chunk_comes_again_should_answer_t
     assert_eq!(poll_payloads(&client).await, ["a", "b"]);
 }
 
-pub(crate) async fn connect(harness: &TestHarness) -> IggyClient {
+pub async fn connect(harness: &TestHarness) -> IggyClient {
     harness
         .node(0)
         .tcp_client()
@@ -317,7 +318,7 @@ async fn reconnect(harness: &TestHarness) -> IggyClient {
 }
 
 /// One persisted partition that writes each commit to its segment.
-pub(crate) async fn create_topic(client: &IggyClient) {
+pub async fn create_topic(client: &IggyClient) {
     client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
@@ -339,11 +340,7 @@ pub(crate) async fn create_topic(client: &IggyClient) {
 }
 
 /// The offset of the batch's first message, as the reply confirms it.
-pub(crate) async fn send(
-    client: &IggyClient,
-    producer: BatchProducer,
-    payloads: &[&str],
-) -> Option<u64> {
+pub async fn send(client: &IggyClient, producer: BatchProducer, payloads: &[&str]) -> Option<u64> {
     try_send(client, producer, payloads)
         .await
         .expect("send a producer batch")
@@ -444,7 +441,7 @@ async fn partition_primary(client: &IggyClient) -> usize {
     )
 }
 
-pub(crate) async fn poll_payloads(client: &IggyClient) -> Vec<String> {
+pub async fn poll_payloads(client: &IggyClient) -> Vec<String> {
     client
         .poll_messages(
             &stream_id(),
@@ -475,13 +472,8 @@ fn topic_id() -> Identifier {
 
 /// The header of every batch in the node's segment files.
 fn stored_batches(data_path: &Path) -> Vec<BatchHeader> {
-    let mut segments = Vec::new();
-    collect_files(data_path, &mut segments, &|path| {
-        path.extension().is_some_and(|extension| extension == "log")
-    });
     let mut headers = Vec::new();
-    for segment in segments {
-        let bytes = std::fs::read(&segment).expect("read a segment file");
+    for bytes in collect_comparable_files(data_path, false).into_values() {
         let mut position = 0;
         while let Ok(header) = BatchHeader::decode(&bytes[position..]) {
             position += header.total_size();

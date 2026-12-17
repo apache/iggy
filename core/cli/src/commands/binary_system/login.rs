@@ -32,19 +32,25 @@ const DEFAULT_LOGIN_SESSION_TIMEOUT: u64 = SEC_IN_MICRO * 15 * 60;
 /// cleaner prunes them, so a freshly expired session is caught here rather than
 /// waiting for the token to disappear from the listing.
 fn session_pat_expired(pat: &PersonalAccessTokenInfo) -> bool {
-    match pat.expiry_at {
-        None => false,
-        Some(expiry) => expiry.as_micros() <= IggyTimestamp::now().as_micros(),
-    }
+    pat.expiry_at
+        .is_some_and(|expiry| expiry.as_micros() <= IggyTimestamp::now().as_micros())
 }
 
+/// Starts a login session: creates a personal access token for this CLI
+/// and stores it in the OS keyring.
 pub struct LoginCmd {
     server_session: ServerSession,
     login_session_expiry: Option<LoginSessionExpiry>,
 }
 
 impl LoginCmd {
-    pub fn new(server_address: String, login_session_expiry: Option<LoginSessionExpiry>) -> Self {
+    /// Creates the command for the server at `server_address`. The session
+    /// expires after `login_session_expiry`, or after 15 minutes when `None`.
+    #[must_use]
+    pub const fn new(
+        server_address: String,
+        login_session_expiry: Option<LoginSessionExpiry>,
+    ) -> Self {
         Self {
             server_session: ServerSession::new(server_address),
             login_session_expiry,
@@ -104,10 +110,8 @@ impl CliCommand for LoginCmd {
         let token = client
             .create_personal_access_token(
                 &self.server_session.get_token_name(),
-                match &self.login_session_expiry {
-                    None => Some(DEFAULT_LOGIN_SESSION_TIMEOUT).into(),
-                    Some(value) => *value,
-                },
+                self.login_session_expiry
+                    .unwrap_or_else(|| Some(DEFAULT_LOGIN_SESSION_TIMEOUT).into()),
             )
             .await
             .with_context(|| {

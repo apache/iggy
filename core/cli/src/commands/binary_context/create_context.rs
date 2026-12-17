@@ -23,13 +23,17 @@ use iggy_common::Client;
 
 use super::common::{ContextConfig, ContextManager, validate_transport};
 
+/// Adds a context to `contexts.toml`.
 pub struct CreateContextCmd {
     context_name: String,
     context_config: ContextConfig,
 }
 
 impl CreateContextCmd {
-    pub fn new(context_name: String, context_config: ContextConfig) -> Self {
+    /// Creates the command for the context `context_name` with
+    /// `context_config`.
+    #[must_use]
+    pub const fn new(context_name: String, context_config: ContextConfig) -> Self {
         Self {
             context_name,
             context_config,

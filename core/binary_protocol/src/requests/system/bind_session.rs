@@ -25,12 +25,18 @@ use secrecy::ExposeSecret;
 /// Registered identity and the minimum metadata frontier required by a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionIdentity {
+    /// Consensus client id of the session.
     pub client_id: u128,
+    /// Session epoch, the commit op of the `Register` that created the session. Zero in a bind
+    /// that resolves a lost registration reply.
     pub session: u64,
+    /// Applied metadata op that a node needs before it serves the binding.
     pub metadata_watermark: u64,
 }
 
 impl SessionIdentity {
+    /// Wire size in bytes: `client_id` as a little-endian `u128`, then `session` and
+    /// `metadata_watermark` as little-endian `u64`.
     pub const ENCODED_SIZE: usize = 32;
 }
 
@@ -63,8 +69,11 @@ impl WireDecode for SessionIdentity {
 /// a lost registration reply using the retained client secret.
 #[derive(Debug, Clone)]
 pub struct BindSessionRequest {
+    /// Protocol and build version of the client, decoded first.
     pub version_info: ClientVersionInfo,
+    /// The session to bind.
     pub identity: SessionIdentity,
+    /// Secret that the client keeps for the session. The server holds only its verifier.
     pub bind_secret: BindSecret,
 }
 

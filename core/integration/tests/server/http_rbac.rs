@@ -209,7 +209,7 @@ fn text_message(id: u128, payload: &str) -> IggyMessage {
 }
 
 /// No permissions at all: the permissioner holds no entry, so every rule denies.
-fn no_permissions() -> Value {
+const fn no_permissions() -> Value {
     Value::Null
 }
 
@@ -522,7 +522,7 @@ async fn given_raw_pat_bearer_when_reading_and_writing_should_act_as_its_owner(
     // as a user without this grant, would get another status below.
     let permissions = Permissions {
         streams: Some(BTreeMap::from([(
-            stream_id as usize,
+            usize::try_from(stream_id).unwrap(),
             StreamPermissions {
                 send_messages: true,
                 ..Default::default()

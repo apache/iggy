@@ -20,6 +20,7 @@
 
 /// `text` with the five characters that HTML gives a meaning escaped, so it can stand in element
 /// text and in a quoted attribute value.
+#[must_use]
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -38,14 +39,18 @@ pub fn escape(text: &str) -> String {
 /// `script` with every `</` and `<!--` escaped, so no text in it can end the `<script>` element
 /// early. After `<!--<script`, the HTML parser does not take the next `</script>` as the end of
 /// the element.
+#[must_use]
 pub fn script_safe(script: &str) -> String {
     script.replace("</", "<\\/").replace("<!--", "<\\!--")
 }
 
 /// `json` with every `<` written as `\u003c`, for a `<script>` element of JSON data such as
-/// JSON-LD. [`script_safe`] does not fit there, because `\!` is no JSON escape. A `<` stands only
-/// in a JSON string, where the escape keeps the value the same, and without it no text can end the
-/// element or open a comment.
+/// JSON-LD.
+///
+/// [`script_safe`] does not fit there, because `\!` is no JSON escape. A `<` stands only in a JSON
+/// string, where the escape keeps the value the same, and without it no text can end the element
+/// or open a comment.
+#[must_use]
 pub fn json_script_safe(json: &str) -> String {
     json.replace('<', "\\u003c")
 }

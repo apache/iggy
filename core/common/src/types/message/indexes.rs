@@ -25,7 +25,7 @@ use std::ops::{Deref, Index as StdIndex};
 /// A container for binary-encoded index data.
 /// Optimized for efficient storage and I/O operations.
 #[serde_as]
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IggyIndexes {
     #[serde(skip)]
     base_position: u32,
@@ -35,7 +35,7 @@ pub struct IggyIndexes {
 
 impl IggyIndexes {
     /// Creates a new empty container
-    pub fn new(indexes: Bytes, base_position: u32) -> Self {
+    pub const fn new(indexes: Bytes, base_position: u32) -> Self {
         Self {
             buffer: indexes,
             base_position,
@@ -43,7 +43,8 @@ impl IggyIndexes {
     }
 
     /// Creates a new empty container
-    pub fn empty() -> Self {
+    #[must_use]
+    pub const fn empty() -> Self {
         Self {
             buffer: Bytes::new(),
             base_position: 0,
@@ -51,12 +52,20 @@ impl IggyIndexes {
     }
 
     /// Gets the number of indexes in the container
-    pub fn count(&self) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each 16-byte entry points to a message of 64 bytes or more at a u32 position, so the buffer holds at most 1 GiB"
+    )]
+    pub const fn count(&self) -> u32 {
         self.buffer.len() as u32 / INDEX_SIZE as u32
     }
 
     /// Gets the size of the buffer in bytes
-    pub fn size(&self) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each 16-byte entry points to a message of 64 bytes or more at a u32 position, so the buffer holds at most 1 GiB"
+    )]
+    pub const fn size(&self) -> u32 {
         self.buffer.len() as u32
     }
 
@@ -82,7 +91,7 @@ impl IggyIndexes {
     }
 
     /// Gets a slice of the container
-    pub fn slice_by_offset(&self, relative_start_offset: u32, count: u32) -> Option<IggyIndexes> {
+    pub fn slice_by_offset(&self, relative_start_offset: u32, count: u32) -> Option<Self> {
         if self.count() == 0 || relative_start_offset >= self.count() {
             return None;
         }
@@ -105,20 +114,29 @@ impl IggyIndexes {
         let slice = self.buffer.slice(start_byte..end_byte);
 
         let base_position = if relative_start_offset > 0 {
-            match self.get(relative_start_offset - 1) {
-                Some(index) => index.position(),
-                None => self.base_position,
-            }
+            self.get(relative_start_offset - 1)
+                .map_or(self.base_position, |index| index.position())
         } else {
             self.base_position
         };
 
-        Some(IggyIndexes::new(slice, base_position))
+        Some(Self::new(slice, base_position))
     }
 
     /// Finds an index by timestamp using binary search
     /// If an exact match isn't found, returns the index with the nearest timestamp
     /// that is greater than or equal to the requested timestamp
+    ///
+    /// # Panics
+    ///
+    /// If `get` returns `None` for an index below `count()`. The search reads
+    /// only indexes in that range.
+    #[expect(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the search reads only indexes in 0..count(), which fit u32 and which get returns"
+    )]
     pub fn find_by_timestamp(&self, timestamp: u64) -> Option<IggyIndexView<'_>> {
         if self.count() == 0 {
             return None;
@@ -139,7 +157,7 @@ impl IggyIndexes {
         }
 
         let mut left = 0;
-        let mut right = self.count() as isize - 1;
+        let mut right = i64::from(self.count()) - 1;
         let mut result: Option<IggyIndexView<'_>> = None;
 
         while left <= right {
@@ -148,16 +166,12 @@ impl IggyIndexes {
             let current_timestamp = view.timestamp();
 
             match current_timestamp.cmp(&timestamp) {
-                std::cmp::Ordering::Equal => {
+                std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {
                     result = Some(view);
                     right = mid - 1;
                 }
                 std::cmp::Ordering::Less => {
                     left = mid + 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    result = Some(view);
-                    right = mid - 1;
                 }
             }
         }
@@ -166,15 +180,13 @@ impl IggyIndexes {
     }
 
     /// Gets the base position of the container
-    pub fn base_position(&self) -> u32 {
+    pub const fn base_position(&self) -> u32 {
         self.base_position
     }
 
     /// Helper method to get the last index position
     pub fn last_position(&self) -> u32 {
-        self.get(self.count() - 1)
-            .map(|idx| idx.position())
-            .unwrap_or(0)
+        self.get(self.count() - 1).map_or(0, |idx| idx.position())
     }
 
     /// Decompose the container into its components

@@ -37,13 +37,13 @@ use crate::observability::health::ReadyState;
 /// What a scrape reads of a serving gateway.
 #[derive(Debug, Clone, Default)]
 pub struct Census {
-    pub listeners: Vec<ListenerCensus>,
-    pub pools: Vec<PoolCensus>,
+    pub(crate) listeners: Vec<ListenerCensus>,
+    pub(crate) pools: Vec<PoolCensus>,
     /// Bytes of decoded Produce partitions held now, and the most the gateway holds at once.
     pub produce_memory: Option<(usize, usize)>,
     /// `None` without a bridge.
     pub produce_sessions: Option<ProduceSessionCensus>,
-    pub groups: GroupCensus,
+    pub(crate) groups: GroupCensus,
     /// `None` without the coordinator log.
     pub coordinator: Option<CoordinatorCensus>,
     /// Produce sends that may have landed although the client got an error. `None` without a
@@ -56,9 +56,9 @@ pub struct Census {
 /// The connections of one listener.
 #[derive(Debug, Clone, Copy)]
 pub struct ListenerCensus {
-    pub protocol: SecurityProtocol,
-    pub open: usize,
-    pub limit: usize,
+    pub(crate) protocol: SecurityProtocol,
+    pub(crate) open: usize,
+    pub(crate) limit: usize,
 }
 
 /// A pool of slots that requests wait for.
@@ -72,6 +72,9 @@ pub enum Pool {
     Authentication,
     /// Lookups of the Iggy user a client certificate names.
     CertificateLookup,
+    /// Places reserved for waits in Iggy for the next record of a topic that Fetches wait on
+    /// (`IGGY_KAFKA_RECORD_WAITS`). A place can be reserved with no wait in Iggy.
+    RecordWait,
 }
 
 impl Pool {
@@ -81,6 +84,7 @@ impl Pool {
             Self::ProduceLarge => "produce_large",
             Self::Authentication => "authentication",
             Self::CertificateLookup => "certificate_lookup",
+            Self::RecordWait => "record_wait",
         }
     }
 }
@@ -88,9 +92,9 @@ impl Pool {
 /// The slots of one pool in use, and how many it has.
 #[derive(Debug, Clone, Copy)]
 pub struct PoolCensus {
-    pub pool: Pool,
-    pub used: usize,
-    pub capacity: usize,
+    pub(crate) pool: Pool,
+    pub(crate) used: usize,
+    pub(crate) capacity: usize,
 }
 
 /// The Iggy sessions of Produce.
@@ -109,7 +113,7 @@ pub struct ProduceSessionCensus {
 pub struct GroupCensus {
     /// Groups per Kafka state, as `ListGroups` reports them.
     pub states: Vec<(&'static str, usize)>,
-    pub members: usize,
+    pub(crate) members: usize,
 }
 
 /// This gateway's part of the coordinator log.
@@ -127,6 +131,7 @@ pub struct CoordinatorCensus {
 /// Answers the census of a serving gateway.
 #[async_trait]
 pub trait CensusSource: Send + Sync {
+    /// The gateway's state as the census reports it now.
     async fn census(&self) -> Census;
 }
 

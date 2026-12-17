@@ -31,12 +31,19 @@ use bytes::{BufMut, BytesMut};
 /// Each node list is a `u8` count followed by that many `u8` node ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionResponse {
+    /// Partition id within the topic.
     pub id: u32,
+    /// Creation time of the partition in microseconds.
     pub created_at: u64,
+    /// Number of segments. A partition without storage yet reads as one empty segment.
     pub segments_count: u32,
+    /// Offset of the newest message of the partition.
     pub current_offset: u64,
+    /// Size in bytes of the stored messages. A node-local counter, not a consistent read.
     pub size_bytes: u64,
+    /// Number of stored messages. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Context of the partition incarnation that requests route with.
     pub context: PartitionContext,
     /// Node ids that store the partition, in member order.
     pub members: Vec<u8>,
@@ -130,7 +137,9 @@ impl WireDecode for PartitionResponse {
 /// The number of partitions must match `topic.partitions_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetTopicResponse {
+    /// The topic. The decoder reads `partitions_count` partitions after it.
     pub topic: TopicResponse,
+    /// Partitions of the topic.
     pub partitions: Vec<PartitionResponse>,
 }
 
@@ -226,9 +235,9 @@ mod tests {
         let hex = "01000000004cf1238e01000002000000630000000000000000040000000000006400000000000000\
                    17000000000000000000000000000000650000000000000003010304020104";
         let bytes = sample_partition(1).to_bytes();
-        let encoded = bytes.iter().fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
+        let encoded = bytes.iter().fold(String::new(), |mut out, byte| {
+            write!(out, "{byte:02x}").unwrap();
+            out
         });
         assert_eq!(encoded, hex);
     }

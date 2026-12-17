@@ -241,6 +241,7 @@ fn given_descending_topic_deletes_when_round_tripping_a_snapshot_should_keep_vac
             request: make_topic_request(0, 0, name),
             derived_options: WireOptions::empty(),
             partitions: Vec::new(),
+            initial_segments_count: 1,
         };
         assert_eq!(
             StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
@@ -311,6 +312,7 @@ fn given_duplicate_partition_ids_on_topic_create_should_reject() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
     assert_eq!(
@@ -341,6 +343,7 @@ fn given_duplicate_partition_offsets_when_adding_should_reject() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -398,6 +401,7 @@ fn given_distinct_partition_offsets_when_adding_should_admit() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -464,6 +468,7 @@ fn given_descending_partition_ids_on_topic_create_should_reject() {
         request: make_topic_request(0, 2, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
     assert_eq!(
@@ -488,6 +493,7 @@ fn given_descending_partition_offsets_when_adding_should_reject() {
         request: make_topic_request(0, 1, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(0)],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -527,6 +533,7 @@ fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refus
         request: make_topic_request(0, 2, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(0), ordered_assignment(1)],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
@@ -635,6 +642,76 @@ fn given_ascending_deletes_when_round_tripping_a_snapshot_should_keep_vacant_key
 }
 
 #[test]
+fn given_a_moved_partition_when_reading_its_route_should_require_epoch_routes_and_read_only_reports_of_its_epoch()
+ {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let request = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 3, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: (0..3).map(ordered_assignment).collect(),
+        initial_segments_count: 1,
+    };
+    assert_eq!(
+        StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let topic = &mut inner
+        .items
+        .make_mut(0, crate::stm::stamped_slab::WITHOUT_OP)
+        .unwrap()
+        .topics[0];
+    topic.partitions[1].configuration_epoch = 1;
+    topic.partitions[1].epoch_view = 7;
+    topic.partitions[2].transition = Some(20);
+    let streams: Streams = inner.into();
+    let [unmoved, moved, moving] = [0, 1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    let requires = |namespace| {
+        streams
+            .partition_route(namespace)
+            .expect("committed route")
+            .requires_epoch_routes
+    };
+    assert!(!requires(unmoved));
+    assert!(requires(moved));
+    assert!(
+        requires(moving),
+        "a started move needs epoch routes before its target can serve"
+    );
+    assert!(streams.requires_epoch_routes(moving));
+    assert!(!streams.requires_epoch_routes(unmoved));
+    assert!(!streams.requires_epoch_routes(IggyNamespace::new(0, 0, 9)));
+
+    let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+    let status = |configuration_epoch, view| PartitionStatusEntry {
+        namespace: moved.inner(),
+        created_revision: incarnation,
+        configuration_epoch,
+        view,
+        commit: 0,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: 0,
+    };
+    let answered = || {
+        streams
+            .partition_route_inputs(moved)
+            .map(|route| (route.configuration_epoch, route.view))
+    };
+    assert_eq!(answered(), Some((1, 7)), "the view the epoch started in");
+    streams.record_partition_statuses(&[status(0, 12)], 0, 3, Instant::now());
+    assert_eq!(
+        answered(),
+        Some((1, 7)),
+        "a view of the sealed source names no target primary"
+    );
+    streams.record_partition_statuses(&[status(1, 9)], 0, 3, Instant::now());
+    assert_eq!(answered(), Some((1, 9)));
+}
+
+#[test]
 fn given_directory_reports_when_batching_for_a_peer_should_relay_committed_ones_narrowed_and_retain_in_chunks()
  {
     let streams = Streams::default();
@@ -651,6 +728,7 @@ fn given_directory_reports_when_batching_for_a_peer_should_relay_committed_ones_
     let status = |namespace: IggyNamespace| PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,

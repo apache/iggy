@@ -37,11 +37,15 @@ pub const KIND_EXTERNAL_GROUP: u8 = 3;
 /// - kind=3: external group
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireConsumer {
+    /// [`KIND_CONSUMER`], [`KIND_CONSUMER_GROUP`] or [`KIND_EXTERNAL_GROUP`]. Decode refuses any
+    /// other byte.
     pub kind: u8,
+    /// Id of the consumer or of the group.
     pub id: WireIdentifier,
 }
 
 impl WireConsumer {
+    /// A single consumer, kind [`KIND_CONSUMER`].
     #[must_use]
     pub const fn consumer(id: WireIdentifier) -> Self {
         Self {
@@ -50,6 +54,7 @@ impl WireConsumer {
         }
     }
 
+    /// A consumer group, kind [`KIND_CONSUMER_GROUP`].
     #[must_use]
     pub const fn consumer_group(id: WireIdentifier) -> Self {
         Self {
@@ -58,6 +63,7 @@ impl WireConsumer {
         }
     }
 
+    /// A group managed outside Iggy, kind [`KIND_EXTERNAL_GROUP`]. Offset commands only.
     #[must_use]
     pub const fn external_group(id: WireIdentifier) -> Self {
         Self {
@@ -67,7 +73,7 @@ impl WireConsumer {
     }
 
     pub(crate) fn skip(buf: &[u8]) -> Result<usize, WireError> {
-        Self::decode_kind(buf)?;
+        let _: u8 = Self::decode_kind(buf)?;
         WireIdentifier::skip(&buf[1..]).map(|consumed| 1 + consumed)
     }
 

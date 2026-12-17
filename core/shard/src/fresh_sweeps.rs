@@ -51,8 +51,9 @@
 //! the sweep it belongs to and nothing else. The next sweep lists again.
 
 use crate::shards_table::ShardsTable;
-use crate::{IggyShard, LifecycleFrame, ShardFrame};
+use crate::{IggyShard, LifecycleFrame, MetadataSubmit, ShardFrame};
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_common::IggyTimestamp;
 use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
@@ -64,7 +65,7 @@ use partitions::{
 };
 use server_common::sharding::IggyNamespace;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -83,14 +84,14 @@ const SWEEP_TICKS_MAX: u32 = 8;
 
 /// What the task listing the fresh objects hands back to the pump.
 pub struct FinishedFreshListing {
-    pub sweep: u64,
-    pub outcome: FreshListOutcome,
+    pub(crate) sweep: u64,
+    pub(crate) outcome: FreshListOutcome,
 }
 
 /// The fresh objects the partitions of one shard still need.
 pub struct FreshObjectsReport {
-    pub sweep: u64,
-    pub shard: u16,
+    pub(crate) sweep: u64,
+    pub(crate) shard: u16,
     /// `None` when the shard cannot tell.
     pub in_use: Option<BTreeSet<u128>>,
     /// The long-term floors of its placing partitions.
@@ -101,12 +102,13 @@ pub struct FreshObjectsReport {
 pub struct FinishedFreshDelete {
     /// The objects the delete was for.
     pub objects: Vec<u128>,
-    pub outcome: FreshDeleteOutcome,
+    pub(crate) outcome: FreshDeleteOutcome,
 }
 
 /// A sweep between its listing and the last shard's answer.
 struct Sweep {
     id: u64,
+    replica: u8,
     now: IggyTimestamp,
     /// `None` until the listing ended.
     listing: Option<FreshListing>,
@@ -167,7 +169,9 @@ impl HeldSweeps {
 /// What the first shard keeps for the sweep of fresh objects.
 pub struct FreshSweeps {
     sweeper: RefCell<Option<Rc<dyn FreshObjectSweeper>>>,
-    state: RefCell<FreshSweep>,
+    /// By the replica whose objects a sweep lists: this node's, and those of
+    /// retired nodes whose objects passed to it.
+    state: RefCell<BTreeMap<u8, FreshSweep>>,
     sweep: RefCell<Option<Sweep>>,
     /// Boxed, as the shard is held by value in the futures of its tests.
     deleting: RefCell<Option<Box<Deleting>>>,
@@ -254,14 +258,21 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::SweepFreshObjects {
-            now,
-        }));
+        // A refused frame drops this extra sweep, and the tick still starts
+        // the next one when it is due.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::SweepFreshObjects {
+                now,
+            }))
+            .ok();
     }
 
     /// The pump's tick: start a sweep when one is due. The first sweep is
     /// due one interval after the shard got its sweeper.
-    pub(crate) fn tick_fresh_sweeps(&self) {
+    pub(crate) fn tick_fresh_sweeps(&self)
+    where
+        M: StreamsFrontend,
+    {
         let sweeps = &self.fresh_sweeps;
         if self.id != 0 || sweeps.sweeper.borrow().is_none() {
             return;
@@ -279,12 +290,18 @@ where
         self.on_sweep_fresh_objects(IggyTimestamp::from(self.bus.realtime_micros()));
     }
 
-    pub(crate) fn on_sweep_fresh_objects(&self, now: IggyTimestamp) {
+    pub(crate) fn on_sweep_fresh_objects(&self, now: IggyTimestamp)
+    where
+        M: StreamsFrontend,
+    {
         let sweeps = &self.fresh_sweeps;
         let Some(sweeper) = sweeps.sweeper.borrow().clone() else {
             return;
         };
-        if self.id != 0 || sweeps.running.get() {
+        if self.id != 0
+            || sweeps.running.get()
+            || !self.plane.metadata().applied_frontier().storage_verified()
+        {
             return;
         }
         // No job runs, so the frame of a delete was refused. What that sweep
@@ -300,8 +317,20 @@ where
             }
             let id = sweeps.sweeps.get() + 1;
             sweeps.sweeps.set(id);
+            let own = self.partition_consensus.self_replica_id;
+            let roster = 1_u32
+                .checked_shl(u32::from(self.partition_consensus.replica_count))
+                .map_or(u32::MAX, |bit| bit - 1);
+            let swept = self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.swept_replicas(own, roster));
+            let turn = usize::try_from(id).unwrap_or(0) % swept.len().max(1);
             *sweep = Some(Sweep {
                 id,
+                replica: swept.get(turn).copied().unwrap_or(own),
                 now,
                 listing: None,
                 reports: vec![None; self.senders.len()],
@@ -312,12 +341,21 @@ where
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;
         };
-        let sweep = sweeps.sweeps.get();
-        let replica = self.partition_consensus.self_replica_id;
-        let shards = u16::try_from(self.senders.len()).unwrap_or(u16::MAX);
+        let sweep_id = sweeps.sweeps.get();
+        let Some(replica) = sweeps.sweep.borrow().as_ref().map(|sweep| sweep.replica) else {
+            return;
+        };
+        // A retired node's shard count is unknown, so its replica scope lists all.
+        let shards = if replica == self.partition_consensus.self_replica_id {
+            u16::try_from(self.senders.len()).unwrap_or(u16::MAX)
+        } else {
+            0
+        };
         let requests = sweeps
             .state
-            .borrow()
+            .borrow_mut()
+            .entry(replica)
+            .or_default()
             .plan(shards, sweeps.keys_per_sweep.get());
         let scope = sweeps.scope.token();
         let running = Rc::clone(&sweeps.running);
@@ -327,10 +365,17 @@ where
         self.bus.spawn(async move {
             let outcome = sweeper.list(replica, requests, scope).await;
             running.set(false);
-            let finished = Box::new(FinishedFreshListing { sweep, outcome });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsListed(
-                finished,
-            )));
+            let finished = Box::new(FinishedFreshListing {
+                sweep: sweep_id,
+                outcome,
+            });
+            // A refused frame loses this sweep, which a later start replaces
+            // once it waited `SWEEP_TICKS_MAX` starts.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsListed(
+                    finished,
+                )))
+                .ok();
         });
     }
 
@@ -346,14 +391,47 @@ where
             *slot = None;
             return;
         };
+        let replica = sweep.replica;
+        let own = self.partition_consensus.self_replica_id;
+        if replica != own
+            && sweeps
+                .state
+                .borrow_mut()
+                .entry(replica)
+                .or_default()
+                .found_nothing(&listing)
+        {
+            // Sent on each sweep that finds it so, until metadata drops the
+            // replica from this node's sweeps.
+            tracing::debug!(
+                replica,
+                "No fresh object of retired node {replica} is left, reporting the sweep duty ended"
+            );
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: own,
+                    duty: WireStoreDuty::NamespaceSwept { replica },
+                },
+            ));
+        }
         if listing.scopes.iter().all(|scope| scope.objects.is_empty())
-            && sweeps.state.borrow().is_empty()
+            && sweeps
+                .state
+                .borrow()
+                .get(&replica)
+                .is_none_or(FreshSweep::is_empty)
         {
             // Nothing to ask the shards about.
             let now = sweep.now;
             *slot = None;
             drop(slot);
-            self.settle_fresh_sweep(&listing, &BTreeSet::new(), ProofFloors::default(), now);
+            self.settle_fresh_sweep(
+                replica,
+                &listing,
+                &BTreeSet::new(),
+                ProofFloors::default(),
+                now,
+            );
             return;
         }
         sweep.listing = Some(listing);
@@ -391,7 +469,17 @@ where
         } else {
             None
         };
-        let floors = self.plane.partitions().proof_floors();
+        let mut floors = self.plane.partitions().proof_floors();
+        // Only the holders of a moved group know its floor, so keep all of it.
+        if shard == 0 {
+            let replica = self.partition_consensus.self_replica_id;
+            let replicas = self.partition_consensus.replica_count;
+            for (namespace, created_revision) in
+                streams.read(|inner| inner.placing_partitions_without(replica, replicas))
+            {
+                floors.retain_remote(namespace, created_revision);
+            }
+        }
         let certain = reads.is_some();
         let reads = reads.unwrap_or_default();
         self.bus.spawn(async move {
@@ -411,9 +499,13 @@ where
                 in_use,
                 floors,
             });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsReported(
-                report,
-            )));
+            // A refused answer loses the sweep, which a later start replaces
+            // once it waited `SWEEP_TICKS_MAX` starts.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsReported(
+                    report,
+                )))
+                .ok();
         });
     }
 
@@ -433,7 +525,7 @@ where
                 stream
                     .topics
                     .iter()
-                    .filter(|(_, topic)| topic.resolved.runtime.places_batches)
+                    .filter(|(_, topic)| topic.resolved.runtime.keeps_long_term_log())
                     .all(|(topic_id, topic)| {
                         topic.partitions.iter().all(|partition| {
                             let namespace = IggyNamespace::new(stream.id, topic_id, partition.id);
@@ -451,22 +543,22 @@ where
     pub(crate) fn on_fresh_objects_reported(&self, report: FreshObjectsReport) {
         let sweeps = &self.fresh_sweeps;
         let mut slot = sweeps.sweep.borrow_mut();
-        let Some(sweep) = slot.as_mut().filter(|sweep| sweep.id == report.sweep) else {
+        let Some(waiting) = slot.as_mut().filter(|sweep| sweep.id == report.sweep) else {
             return;
         };
-        let Some(in_use) = report.in_use else {
-            let now = sweep.now;
+        let Some(shard_in_use) = report.in_use else {
+            let now = waiting.now;
             *slot = None;
             drop(slot);
             self.hold_fresh_sweep(report.shard, now);
             return;
         };
-        let Some(answer) = sweep.reports.get_mut(report.shard as usize) else {
+        let Some(answer) = waiting.reports.get_mut(report.shard as usize) else {
             return;
         };
-        *answer = Some(in_use);
-        sweep.floors.extend(report.floors);
-        if sweep.reports.iter().any(Option::is_none) {
+        *answer = Some(shard_in_use);
+        waiting.floors.extend(report.floors);
+        if waiting.reports.iter().any(Option::is_none) {
             return;
         }
         let Some(sweep) = slot.take() else {
@@ -477,7 +569,7 @@ where
             return;
         };
         let in_use: BTreeSet<u128> = sweep.reports.into_iter().flatten().flatten().collect();
-        self.settle_fresh_sweep(&listing, &in_use, sweep.floors, sweep.now);
+        self.settle_fresh_sweep(sweep.replica, &listing, &in_use, sweep.floors, sweep.now);
     }
 
     /// `shard` cannot tell which fresh objects it needs, so the sweep at
@@ -510,6 +602,7 @@ where
     /// is due and `floors` does not keep for its proof rows.
     fn settle_fresh_sweep(
         &self,
+        replica: u8,
         listing: &FreshListing,
         in_use: &BTreeSet<u128>,
         floors: ProofFloors,
@@ -517,9 +610,13 @@ where
     ) {
         let sweeps = &self.fresh_sweeps;
         let (settled, unnamed) = {
-            let mut state = sweeps.state.borrow_mut();
-            let settled = state.settle(listing, in_use, now, FRESH_OBJECT_GRACE);
-            (settled, state.len())
+            let mut states = sweeps.state.borrow_mut();
+            let settled =
+                states
+                    .entry(replica)
+                    .or_default()
+                    .settle(listing, in_use, now, FRESH_OBJECT_GRACE);
+            (settled, states.values().map(FreshSweep::len).sum())
         };
         self.metrics.set_fresh_objects(
             listing.objects().len(),
@@ -545,6 +642,10 @@ where
     /// Start the next delete job of the sweep, or end the sweep when nothing
     /// is left for one.
     fn delete_due_fresh_objects(&self) {
+        if !self.plane.metadata().applied_frontier().storage_verified() {
+            self.end_fresh_sweep(0);
+            return;
+        }
         let sweeps = &self.fresh_sweeps;
         let (batch, floors): (Vec<u128>, _) = {
             let mut deleting = sweeps.deleting.borrow_mut();
@@ -577,9 +678,13 @@ where
                 objects: batch,
                 outcome,
             });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsDeleted(
-                finished,
-            )));
+            // A refused frame ends the deletes of this sweep: the next sweep
+            // starts by dropping them, and finds the objects again.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsDeleted(
+                    finished,
+                )))
+                .ok();
         });
     }
 
@@ -605,7 +710,9 @@ where
                 "some fresh objects were not deleted; the next sweep sends them again"
             );
         }
-        sweeps.state.borrow_mut().forget(&deleted);
+        for state in sweeps.state.borrow_mut().values_mut() {
+            state.forget(&deleted);
+        }
         self.metrics.record_fresh_objects_deleted(deleted.len());
         if let Some(deleting) = sweeps.deleting.borrow_mut().as_mut() {
             deleting.deleted += deleted.len();

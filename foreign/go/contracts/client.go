@@ -48,6 +48,13 @@ type Client interface {
 	// Authentication is required.
 	GetClusterMetadata(ctx context.Context) (*ClusterMetadata, error)
 
+	// GetClusterIdentity gets what tells this cluster apart from every other
+	// one: its name, its geo origin and its cluster uid. Any node answers,
+	// from its configuration and the id of the metadata change log, so the
+	// answer of one cluster never differs between its nodes.
+	// Authentication is required, and no permission.
+	GetClusterIdentity(ctx context.Context) (*ClusterIdentity, error)
+
 	// RetireGeoOrigin retires the geo peer origin, a datacenter that never
 	// returns. The cluster then follows nothing of it again: its shadow topics
 	// serve what they hold until their retention removes it, and a client may
@@ -58,6 +65,8 @@ type Client interface {
 	RetireGeoOrigin(ctx context.Context, origin string) error
 
 	// GetStream get the info about a specific stream by unique ID or name.
+	// If the stream does not exist, it returns a nil stream and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the streams.
 	GetStream(ctx context.Context, streamId Identifier) (*StreamDetails, error)
 
@@ -132,6 +141,16 @@ type Client interface {
 	// ierror.ErrInvalidCommand before anything is sent.
 	// Authentication is required, and the permission to manage the servers.
 	GetMetadataChanges(ctx context.Context, query MetadataChangesQuery) (*MetadataChanges, error)
+
+	// Snapshot returns a ZIP archive of the requested server diagnostics.
+	// It requires authentication and the global manage_servers permission.
+	// A nil or empty snapshotTypes slice requests an empty archive. Pass
+	// SystemSnapshotTypeAll alone for all diagnostics except the test section.
+	// Snapshot returns ierror.ErrInvalidCommand without sending a request
+	// if compression is zero, the list exceeds 255 types, or All appears
+	// alongside another type.
+	// The call has a 30-second timeout unless ctx has an earlier deadline.
+	Snapshot(ctx context.Context, compression SnapshotCompression, snapshotTypes []SystemSnapshotType) ([]byte, error)
 
 	// CreateTopic create a new topic. Nil options select the defaults.
 	// Authentication is required, and the permission to manage the topics.
@@ -494,4 +513,35 @@ type Client interface {
 	// The replica's own refusal, such as ierror.ErrNotPrimary, is returned and never
 	// retried on another replica.
 	SendBinaryRequestToReplica(ctx context.Context, code uint32, payload []byte, replicaID uint8) ([]byte, error)
+}
+
+// ClusterClient manages cluster membership and placement on a supported transport.
+// Read the membership revision with GetClusterMembersPage. For each new mutation,
+// ExpectedRevision must match that revision. Retry a request with the same
+// RequestID, arguments and ExpectedRevision to recover the original operation.
+type ClusterClient interface {
+	// GetClusterMembersPage reads a page of nodes and the cluster membership revision.
+	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
+	// GetClusterOperation reads the selected operation and one page of partition progress.
+	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
+	// AdmitClusterNode reserves a learner slot for a joining node.
+	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
+	// CancelClusterOperation requests cancellation of an operation that still allows it.
+	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
+	// MoveClusterPartition moves a partition to the specified replicas and primary.
+	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
+	// EvacuateClusterNode moves copies off a node before removing it.
+	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
+	// RedistributeClusterNodes balances partition copies across the selected nodes.
+	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)
+	// ReplaceClusterNode moves a node's copies to a spare before removal.
+	ReplaceClusterNode(ctx context.Context, request ReplaceClusterNode) (*ClusterMutation, error)
+	// MaintainClusterNode opens a maintenance window so the caller can assess whether the node may stop.
+	MaintainClusterNode(ctx context.Context, request MaintainClusterNode) (*ClusterMutation, error)
+	// PromoteMetadataVoters adds bound learners to the metadata voter set.
+	PromoteMetadataVoters(ctx context.Context, request PromoteMetadataVoters) (*ClusterMutation, error)
+	// RemoveMetadataVoter removes a node from the metadata voter set.
+	RemoveMetadataVoter(ctx context.Context, request RemoveMetadataVoter) (*ClusterMutation, error)
+	// ActivateRelease requests activation of a new release level.
+	ActivateRelease(ctx context.Context, request ActivateRelease) (*ClusterMutation, error)
 }

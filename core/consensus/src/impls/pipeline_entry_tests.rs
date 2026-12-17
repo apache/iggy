@@ -22,6 +22,11 @@
 //! Reverting to header-destructure (the original bug) would wake every
 //! subscriber `Canceled` even on happy path. Tests pin both halves.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use iggy_binary_protocol::{Command, ReplyHeader};
 use server_common::Message;
@@ -105,7 +110,10 @@ fn new_entry_has_no_sender() {
 /// verify a full queue instead of tripping the capacity assert: the bound
 /// tracks the configured depth, not the default const.
 #[test]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of a wire header fits in a `u32`"
+)]
 fn given_prepare_queue_depth_above_default_when_verify_should_not_panic() {
     let depth = PIPELINE_PREPARE_QUEUE_MAX * 2;
     let mut pipeline = LocalPipeline::with_capacities(depth, depth * 2);

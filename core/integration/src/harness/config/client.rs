@@ -16,17 +16,25 @@
 // under the License.
 
 use bon::Builder;
-use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
+use iggy::prelude::{
+    DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, TcpClientConfig, TcpClientReconnectionConfig,
+};
 use iggy_common::TransportProtocol;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// The user that a client logs in as right after it connects.
 #[derive(Debug, Clone)]
 pub struct AutoLoginConfig {
+    /// The user name.
     pub username: String,
+    /// The password, in plain text.
     pub password: String,
 }
 
 impl AutoLoginConfig {
+    /// The default root user of the server.
+    #[must_use]
     pub fn root() -> Self {
         Self {
             username: DEFAULT_ROOT_USERNAME.to_string(),
@@ -34,6 +42,7 @@ impl AutoLoginConfig {
         }
     }
 
+    /// Login as `username` with `password`.
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
@@ -42,20 +51,43 @@ impl AutoLoginConfig {
     }
 }
 
+/// A client that the harness connects to a server at start. The TLS fields
+/// apply to TCP and WebSocket only.
 #[derive(Debug, Clone, Builder)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool switches one independent option of the test client, and tests set them by field name through the bon builder, so an enum would change the public config"
+)]
 pub struct ClientConfig {
+    /// The transport. Default TCP.
     #[builder(default)]
     pub transport: TransportProtocol,
+    /// Sets `TCP_NODELAY` on a TCP client. Default `false`.
     #[builder(default)]
     pub tcp_nodelay: bool,
+    /// Whether a TCP client moves to the shared memory link of the server.
+    /// Default `false`.
+    #[builder(default)]
+    pub ipc: bool,
+    /// Whether the TCP client dials no lost connection again. It still dials
+    /// TCP once when a shared memory link closes. Default `false`.
+    #[builder(default)]
+    pub reconnection_disabled: bool,
+    /// Whether the client connects over TLS. Default `false`.
     #[builder(default)]
     pub tls_enabled: bool,
+    /// The server name that the client expects in the certificate. Empty when
+    /// `None`.
     #[builder(into)]
     pub tls_domain: Option<String>,
+    /// The CA certificate that the client trusts. The harness sets it to the
+    /// CA of the server when it generated one.
     #[builder(into)]
     pub tls_ca_file: Option<PathBuf>,
+    /// Whether the client validates the server certificate. Default `false`.
     #[builder(default)]
     pub tls_validate_certificate: bool,
+    /// The user to log in as after connect, none when `None`.
     pub auto_login: Option<AutoLoginConfig>,
 }
 
@@ -66,20 +98,26 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// A TCP client that does not log in.
+    #[must_use]
     pub fn tcp() -> Self {
         Self::default()
     }
 
     /// Creates TCP client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_tcp() -> Self {
         Self::builder().auto_login(AutoLoginConfig::root()).build()
     }
 
+    /// A QUIC client that does not log in.
+    #[must_use]
     pub fn quic() -> Self {
         Self::builder().transport(TransportProtocol::Quic).build()
     }
 
     /// Creates QUIC client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_quic() -> Self {
         Self::builder()
             .transport(TransportProtocol::Quic)
@@ -87,11 +125,14 @@ impl ClientConfig {
             .build()
     }
 
+    /// An HTTP client that does not log in.
+    #[must_use]
     pub fn http() -> Self {
         Self::builder().transport(TransportProtocol::Http).build()
     }
 
     /// Creates HTTP client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_http() -> Self {
         Self::builder()
             .transport(TransportProtocol::Http)
@@ -99,6 +140,8 @@ impl ClientConfig {
             .build()
     }
 
+    /// A WebSocket client that does not log in.
+    #[must_use]
     pub fn websocket() -> Self {
         Self::builder()
             .transport(TransportProtocol::WebSocket)
@@ -106,6 +149,7 @@ impl ClientConfig {
     }
 
     /// Creates WebSocket client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_websocket() -> Self {
         Self::builder()
             .transport(TransportProtocol::WebSocket)
@@ -113,11 +157,31 @@ impl ClientConfig {
             .build()
     }
 
-    pub fn with_nodelay(mut self) -> Self {
+    /// Sets `TCP_NODELAY` on a TCP client.
+    #[must_use]
+    pub const fn with_nodelay(mut self) -> Self {
         self.tcp_nodelay = true;
         self
     }
 
+    /// Lets the TCP client move its connection to the shared memory link.
+    #[must_use]
+    pub const fn with_ipc(mut self) -> Self {
+        self.ipc = true;
+        self
+    }
+
+    /// The TCP client dials no lost connection again. It still dials TCP
+    /// once when a shared memory link closes.
+    #[must_use]
+    pub const fn with_reconnection_disabled(mut self) -> Self {
+        self.reconnection_disabled = true;
+        self
+    }
+
+    /// Connects over TLS to the server name `domain`. `ca_file` is the CA to
+    /// trust, and `validate` turns on the check of the server certificate.
+    #[must_use]
     pub fn with_tls(
         mut self,
         domain: impl Into<String>,
@@ -132,6 +196,7 @@ impl ClientConfig {
     }
 
     /// Add auto-login to any client config.
+    #[must_use]
     pub fn with_auto_login(
         mut self,
         username: impl Into<String>,
@@ -142,15 +207,37 @@ impl ClientConfig {
     }
 
     /// Add root auto-login to any client config.
+    #[must_use]
     pub fn with_root_login(mut self) -> Self {
         self.auto_login = Some(AutoLoginConfig::root());
         self
+    }
+
+    pub(crate) fn tcp_client_config(&self, server_address: SocketAddr) -> TcpClientConfig {
+        TcpClientConfig {
+            server_address: server_address.to_string(),
+            nodelay: self.tcp_nodelay,
+            ipc_enabled: self.ipc,
+            tls_enabled: self.tls_enabled,
+            tls_domain: self.tls_domain.clone().unwrap_or_default(),
+            tls_ca_file: self
+                .tls_ca_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            tls_validate_certificate: self.tls_validate_certificate,
+            reconnection: TcpClientReconnectionConfig {
+                enabled: !self.reconnection_disabled,
+                ..TcpClientReconnectionConfig::default()
+            },
+            ..TcpClientConfig::default()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_client_config() {
@@ -164,6 +251,23 @@ mod tests {
         let tls = ClientConfig::tcp().with_tls("localhost", None, false);
         assert!(tls.tls_enabled);
         assert_eq!(tls.tls_domain, Some("localhost".to_string()));
+    }
+
+    #[test]
+    fn test_with_ipc() {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let tcp = ClientConfig::tcp().tcp_client_config(address);
+        assert_eq!(tcp.server_address, address.to_string());
+        assert!(!tcp.ipc_enabled);
+        assert!(tcp.reconnection.enabled);
+
+        let ipc = ClientConfig::tcp().with_ipc().tcp_client_config(address);
+        assert!(ipc.ipc_enabled);
+
+        let once = ClientConfig::tcp()
+            .with_reconnection_disabled()
+            .tcp_client_config(address);
+        assert!(!once.reconnection.enabled);
     }
 
     #[test]

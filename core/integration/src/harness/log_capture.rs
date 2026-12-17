@@ -39,6 +39,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
+/// Installs the per-test log capture in a test binary. Call it once at the
+/// crate root.
+///
+/// It defines a `ctor` constructor that calls
+/// [`install`](crate::harness::log_capture::install) and a `dtor` destructor
+/// that calls [`finish`](crate::harness::log_capture::finish), so the calling
+/// crate depends on `ctor` and `dtor`.
 #[macro_export]
 macro_rules! install_log_capture {
     () => {

@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `ChangePassword` response is empty.
 pub type ChangePasswordResponse = super::EmptyResponse;

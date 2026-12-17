@@ -58,7 +58,7 @@ const REPORT_ROWS: [(&str, GroupValue); 4] = [
 /// The rows whose changes the page summary repeats, in the summary's order.
 const SUMMARY_METRICS: [Metric; 2] = [Metric::Throughput, Metric::P99];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixRow {
     pub kind: RowKind,
     pub label: &'static str,
@@ -77,7 +77,7 @@ pub enum RowKind {
     Latency,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     /// `None` shows a dash.
     pub value: Option<String>,
@@ -88,7 +88,7 @@ pub struct Cell {
     pub change: Option<CellChange>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
     pub judgment: Judgment,
     /// For example `+4.6%`.
@@ -209,7 +209,7 @@ fn metric_cell(
             baseline,
             delta.verdict,
             (delta.base.median, delta.head.median),
-            |value| metric_value_text(metric, value),
+            |median| metric_value_text(metric, median),
         )
     });
     Cell {
@@ -589,7 +589,7 @@ mod tests {
         assert!(comparable.iter().all(|line| line.len() == 2));
         assert_eq!(mixed.len(), 2);
         assert_eq!(mixed[0].len(), 2);
-        assert!(mixed[1].is_empty());
+        assert_eq!(mixed[1], Vec::new());
     }
 
     #[test]

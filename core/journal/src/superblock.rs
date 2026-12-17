@@ -40,10 +40,6 @@
 //! `parent_checksum` an N-copy in-place quorum variant would need, so that
 //! migration stays contained to a second `impl SuperblockStore`.
 
-// Every future here drives compio single-threaded file I/O and is `!Send` by
-// construction, like the sibling `FileStorage`/`PrepareJournal`.
-#![allow(clippy::future_not_send)]
-
 use std::cell::Cell;
 use std::hash::Hasher;
 use std::io;
@@ -116,7 +112,10 @@ pub enum SuperblockContents {
     /// copy, or one clean record beside a copy that does not verify, whose lost
     /// `sequence` may have been the newer. `version` names an unrecognized format
     /// version when that was the cause (a downgrade). Never "fresh".
-    Unreadable { version: Option<u16> },
+    Unreadable {
+        /// The unrecognized format version, when that was the cause.
+        version: Option<u16>,
+    },
 }
 
 /// A durable store for a single small record.
@@ -570,6 +569,10 @@ async fn atomic_replace(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step of a scenario"
+)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -812,7 +815,7 @@ mod tests {
         // Polling both together parks the first on its `atomic_replace` await
         // holding the writer flag, so the second trips the assert on the same poll.
         let (first, second) = futures::future::join(sb.write(b"first"), sb.write(b"second")).await;
-        let _ = (first, second);
+        drop((first, second));
     }
 
     // A dropped write future must not latch the tripwire: the flag is a

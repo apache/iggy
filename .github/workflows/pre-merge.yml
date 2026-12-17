@@ -16,8 +16,30 @@
 # under the License.
 
 # PR gate: detects changed components, builds test matrices, and runs
-# lint/test/build/BDD/examples jobs only for affected languages.
+# lint/test/build/conformance/examples jobs only for affected languages.
 # All jobs must pass before merge.
+#
+# Some Linux x86_64 jobs run on the self-hosted runner that ASF Infra
+# manages, because jobs on the shared GitHub-hosted pool of the ASF often
+# wait half an hour for a runner (INFRA-28560). The Infra runner takes the
+# common checks except License headers and Typos, change detection,
+# finalize_pr, and the Rust and SDK tasks listed in _rust.yml and
+# _test.yml. Everything else stays on GitHub-hosted runners.
+#
+# A pull request from a fork selects GitHub-hosted runners. This is routing,
+# not a security boundary: a fork can edit these files in its pull request,
+# so the approval policy for outside contributors is what keeps their code
+# off the Infra runner. Setting the repository variable ASF_INFRA_RUNNER to
+# false moves every job back to GitHub-hosted runners.
+#
+# The Infra image has Ubuntu 24.04 and no sudo, and it lacks musl-tools and
+# the keyring tools that the Rust test shards install. Its runners share
+# HOME, /tmp, one Docker daemon and one host network. A job stays hosted
+# when it binds a fixed port, tags a shared Docker image, or keeps state in
+# the shared HOME or /tmp (Bazel, Miri, golangci-lint, typos, HawkEye,
+# setup-java). The CI artifact builds stay hosted too: the test archive and
+# the coverage data record paths of the machine that built them, and the
+# Rust cache keys include runner paths.
 
 name: Pre-merge
 on:
@@ -186,6 +208,14 @@ jobs:
     with:
       matrix: ${{ needs.detect.outputs.swift_matrix }}
 
+  test-helm-smoke:
+    name: Helm
+    needs: [detect, runtime]
+    if: ${{ !cancelled() && !failure() && fromJson(needs.detect.outputs.helm_smoke_matrix).include[0].component != 'noop' }}
+    uses: ./.github/workflows/_test.yml
+    with:
+      matrix: ${{ needs.detect.outputs.helm_smoke_matrix }}
+
   # Other components
   test-other:
     name: Other
@@ -195,16 +225,14 @@ jobs:
     with:
       matrix: ${{ needs.detect.outputs.other_matrix }}
 
-  # BDD Tests
-  test-bdd:
-    name: BDD
+  # Conformance corpus, one agent per SDK
+  test-conformance:
+    name: Conformance
     needs: [detect, runtime]
-    if: ${{ !cancelled() && !failure() && fromJson(needs.detect.outputs.bdd_matrix).include[0].component != 'noop' }}
-    uses: ./.github/workflows/_test_bdd.yml
+    if: ${{ !cancelled() && !failure() && fromJson(needs.detect.outputs.conformance_matrix).include[0].component != 'noop' }}
+    uses: ./.github/workflows/_test_conformance.yml
     with:
-      matrix: ${{ needs.detect.outputs.bdd_matrix }}
-    secrets:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      matrix: ${{ needs.detect.outputs.conformance_matrix }}
 
   # Examples Tests
   test-examples:
@@ -226,9 +254,9 @@ jobs:
 
   # Final status check
   finalize_pr:
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
-    needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-bdd, test-examples, test-docs, test-other]
+    needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-conformance, test-examples, test-docs, test-helm-smoke, test-other]
     if: ${{ !cancelled() }}
     steps:
       # The durations only fill the summary table. A GitHub API error here
@@ -253,7 +281,7 @@ jobs:
             const groups = {
               rust: 'Rust', rust_tests: 'Rust tests', python: 'Python', php: 'PHP', node: 'Node',
               go: 'Go', java: 'Java', csharp: 'C#', cpp: 'C++', swift: 'Swift',
-              bdd: 'BDD', examples: 'Examples', docs: 'Docs', other: 'Other',
+              conformance: 'Conformance', examples: 'Examples', docs: 'Docs', helm: 'Helm', other: 'Other',
               common: 'Common checks', detect: 'Detect changes', runtime: 'Runtime binaries',
               rust_test_build: 'Rust test artifacts', rust_runtime_checks: 'Rust runtime checks',
             };
@@ -362,9 +390,10 @@ jobs:
           csharp_status=$(format_status "${{ needs.test-csharp.result }}" "${{ steps.times.outputs.csharp_time }}")
           cpp_status=$(format_status "${{ needs.test-cpp.result }}" "${{ steps.times.outputs.cpp_time }}")
           swift_status=$(format_status "${{ needs.test-swift.result }}" "${{ steps.times.outputs.swift_time }}")
-          bdd_status=$(format_status "${{ needs.test-bdd.result }}" "${{ steps.times.outputs.bdd_time }}")
+          conformance_status=$(format_status "${{ needs.test-conformance.result }}" "${{ steps.times.outputs.conformance_time }}")
           examples_status=$(format_status "${{ needs.test-examples.result }}" "${{ steps.times.outputs.examples_time }}")
           docs_status=$(format_status "${{ needs.test-docs.result }}" "${{ steps.times.outputs.docs_time }}")
+          helm_status=$(format_status "${{ needs.test-helm-smoke.result }}" "${{ steps.times.outputs.helm_time }}")
           other_status=$(format_status "${{ needs.test-other.result }}" "${{ steps.times.outputs.other_time }}")
 
           echo "| 🦀 Rust | $rust_status | ${{ steps.times.outputs.rust_time }} |" >> "$GITHUB_STEP_SUMMARY"
@@ -378,9 +407,10 @@ jobs:
           echo "| 🔷 C# | $csharp_status | ${{ steps.times.outputs.csharp_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 🔶 C++ | $cpp_status | ${{ steps.times.outputs.cpp_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 🐦 Swift | $swift_status | ${{ steps.times.outputs.swift_time }} |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 🧪 BDD | $bdd_status | ${{ steps.times.outputs.bdd_time }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 🧪 Conformance | $conformance_status | ${{ steps.times.outputs.conformance_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📚 Examples | $examples_status | ${{ steps.times.outputs.examples_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📖 Docs | $docs_status | ${{ steps.times.outputs.docs_time }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Helm smoke | $helm_status | ${{ steps.times.outputs.helm_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📦 Other | $other_status | ${{ steps.times.outputs.other_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Total workflow time:** ${{ steps.times.outputs.total_time }}" >> "$GITHUB_STEP_SUMMARY"

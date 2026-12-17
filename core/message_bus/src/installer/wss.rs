@@ -45,7 +45,6 @@ use tracing::warn;
 ///
 /// Called on the destination shard after raw-fd delegation. Both TLS and
 /// WebSocket state are created and driven exclusively on this runtime.
-#[allow(clippy::future_not_send)]
 pub fn install_client_wss(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,

@@ -17,6 +17,77 @@
 
 use super::*;
 
+#[compio::test]
+async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 3);
+    let members = ReplicaSet::all(3);
+    let learner = Learner {
+        node: 4,
+        incarnation: StorageIncarnation::from(1),
+    };
+    let consensus = VsrConsensus::learner(
+        1,
+        learner.node,
+        GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner]).unwrap(),
+        namespace.inner(),
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    let partitions = owner.plane.partitions();
+    partitions.insert(
+        namespace,
+        IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            IggyByteSize::from(SEGMENT_BYTES),
+        ),
+    );
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    partition.set_partition_dir(path.to_owned());
+    partitions::state_transfer::mark_materialization_missing(path, 0)
+        .await
+        .unwrap();
+    Box::pin(partition.open_persistence()).await.unwrap();
+    assert!(partition.requires_state_transfer());
+    partition.consensus().init();
+    partition.consensus().advance_commit_max(1);
+    owner.arm_partition_transfer(partition, 0).await;
+    let nonce = partition.transfer().unwrap().nonce;
+    owner
+        .on_message(transient_transfer_refusal(namespace, (0, nonce)))
+        .await;
+    assert!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .is_none()
+    );
+
+    assert_eq!(
+        stall_rounds(&owner, namespace, 2).await,
+        [(None, None), (None, Some(0))]
+    );
+    assert_ne!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .unwrap()
+            .nonce,
+        nonce
+    );
+}
+
 /// The order a lagging backup saw under load. Its repair peer had evicted
 /// the bottom of the window, so the reply carried `RangeEvicted` and then
 /// ops above a hole. The backup armed a transfer, the peer refused it as
@@ -192,7 +263,6 @@ async fn given_hole_below_a_repaired_op_when_a_live_prepare_does_not_chain_to_it
 /// A backup that journaled the first of three ops from the live stream and
 /// the third from repair, so the second is a hole below a repaired op.
 /// Returned with the three prepares.
-#[allow(clippy::future_not_send)]
 async fn backup_with_repaired_op_above_a_hole(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1046,7 +1116,6 @@ async fn given_hole_filled_while_a_long_re_arm_waits_when_a_new_gap_opens_should
 /// A backup lagging from op 1 to the last of `prepares` whose first repair
 /// met a peer that evicted every op up to `floor`. The backup journaled the
 /// prepares served above the floor and armed a transfer.
-#[allow(clippy::future_not_send)]
 async fn floor_converted_backup(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1112,7 +1181,6 @@ const FRAMES_ABOVE_FLOOR: u64 = 4;
 /// Answer the repair request `(peer, nonce)` as a peer that evicted every
 /// op up to `floor`: `RangeEvicted`, the next [`FRAMES_ABOVE_FLOOR`]
 /// prepares, then `RepairDone`.
-#[allow(clippy::future_not_send)]
 async fn serve_above_floor(
     owner: &IoTestShard,
     namespace: IggyNamespace,
@@ -1248,7 +1316,9 @@ async fn given_backup_of_a_group_when_its_transfer_is_requested_should_refuse_wi
                 header.seal();
             });
 
-    owner.on_partition_request_state_transfer(&request).await;
+    owner
+        .on_partition_request_state_transfer(&request, TransferPeer::Member(REQUESTER))
+        .await;
     owner.state_transfer_offers.borrow_mut().clear();
 
     let refusals: Vec<_> = sent

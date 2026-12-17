@@ -88,46 +88,54 @@ pub fn overview() -> Html {
         },
     );
 
-    let content = match &*headlines {
-        Some(headlines) => html! {
-            <>
-                { hero(headlines) }
-                { cards(headlines) }
-                { trends(headlines) }
-                { since_release(headlines) }
-                { how_we_measure() }
-            </>
+    let content = (*headlines).as_ref().map_or_else(
+        || {
+            html! {
+                <>
+                    { page_head(Html::default(), Some(EYEBROW), PRODUCT, LEAD_END, Html::default()) }
+                    <section class="page-container">{ data_status(&data) }</section>
+                </>
+            }
         },
-        None => html! {
-            <>
-                { page_head(Html::default(), Some(EYEBROW), PRODUCT, LEAD_END, Html::default()) }
-                <section class="page-container">{ data_status(&data) }</section>
-            </>
+        |headlines| {
+            html! {
+                <>
+                    { hero(headlines) }
+                    { cards(headlines) }
+                    { trends(headlines) }
+                    { since_release(headlines) }
+                    { how_we_measure() }
+                </>
+            }
         },
-    };
+    );
     page_shell(&scroll_ref, content)
 }
 
 fn hero(headlines: &Headlines) -> Html {
-    let lead = match &headlines.machine {
-        Some(machine) => format!("{LEAD_START}, on {}. {LEAD_END}", MachineName(machine)),
-        None => format!("{LEAD_START}. {LEAD_END}"),
-    };
-    match &headlines.latest_release {
-        Some(release) => page_head_with_title_tag(
-            Some(EYEBROW),
-            &format!("{PRODUCT} {release}"),
-            LATEST_RELEASE_TAG,
-            &lead,
-        ),
-        None => page_head(
-            Html::default(),
-            Some(EYEBROW),
-            PRODUCT,
-            &lead,
-            Html::default(),
-        ),
-    }
+    let lead = headlines.machine.as_ref().map_or_else(
+        || format!("{LEAD_START}. {LEAD_END}"),
+        |machine| format!("{LEAD_START}, on {}. {LEAD_END}", MachineName(machine)),
+    );
+    headlines.latest_release.as_ref().map_or_else(
+        || {
+            page_head(
+                Html::default(),
+                Some(EYEBROW),
+                PRODUCT,
+                &lead,
+                Html::default(),
+            )
+        },
+        |release| {
+            page_head_with_title_tag(
+                Some(EYEBROW),
+                &format!("{PRODUCT} {release}"),
+                LATEST_RELEASE_TAG,
+                &lead,
+            )
+        },
+    )
 }
 
 fn cards(headlines: &Headlines) -> Html {
@@ -168,8 +176,8 @@ fn card_view(card: &HeadlineCard, latest: Option<&str>) -> Html {
     let older = latest.filter(|latest| *latest != release.version);
     let extra = html! {
         <>
-            if let Some(latest) = older {
-                <p class="run-note">{ format!("No run of {latest} yet.") }</p>
+            if let Some(latest_version) = older {
+                <p class="run-note">{ format!("No run of {latest_version} yet.") }</p>
             }
             <p class="overview-card-run">{ release.run_title.as_str() }</p>
             <p class="overview-card-conditions">{ release.conditions.as_str() }</p>

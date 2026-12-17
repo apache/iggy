@@ -19,7 +19,9 @@ use super::*;
 
 /// A coordinator that planned no move yet, with `partitions` observed
 /// partitions that `SOURCE` leads.
-fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiver<ShardFrame>) {
+pub(super) fn coordinator_with_primaries_on_source(
+    partitions: usize,
+) -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = owner();
     arm(&shard, MovePhase::Capture);
     shard.primary_rebalance.borrow_mut().pending.clear();
@@ -33,6 +35,7 @@ fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiv
             PartitionPlacementView {
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
                 view: PARTITION_VIEW,
             }
         })
@@ -49,6 +52,30 @@ fn planned_to(shard: &TestShard, target: u8) -> usize {
         .values()
         .filter(|pending| pending.plan.target == target)
         .count()
+}
+
+/// Grant every planned move, and return the plans.
+fn grant_planned_moves(shard: &TestShard) -> Vec<PartitionPrimaryTransfer> {
+    let mut state = shard.primary_rebalance.borrow_mut();
+    for pending in state.pending.values_mut() {
+        pending.phase = MovePhase::Transfer;
+    }
+    state.pending.values().map(|pending| pending.plan).collect()
+}
+
+/// Report each partition of `plans` in the first view that its target leads.
+fn report_moves_done(shard: &TestShard, plans: &[PartitionPrimaryTransfer]) {
+    let nodes = u32::from(REPLICAS);
+    let views: Vec<_> = plans
+        .iter()
+        .map(|plan| PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: 0,
+            view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
+        })
+        .collect();
+    shard.plane.metadata().observe_partition_views(&views);
 }
 
 fn source_probes_sent(shard: &TestShard) -> usize {
@@ -119,6 +146,7 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
         .map(|plan| PartitionPlacementView {
             namespace: plan.namespace,
             created_revision: plan.created_revision,
+            configuration_epoch: 0,
             view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
         })
         .collect();
@@ -177,10 +205,10 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
             .get(&plan.namespace)
             .map(|pending| pending.phase)
     };
-    assert!(phase(ready.0) == Some(MovePhase::Probe));
+    assert_eq!(phase(ready.0), Some(MovePhase::Probe));
     assert!(phase(refused.0).is_none());
-    assert!(phase(stale.0) == Some(MovePhase::Capture));
-    assert!(phase(untouched.0) == Some(MovePhase::Capture));
+    assert_eq!(phase(stale.0), Some(MovePhase::Capture));
+    assert_eq!(phase(untouched.0), Some(MovePhase::Capture));
     let sent = shard.bus.sent.borrow();
     assert_eq!(sent.len(), 1, "only the ready move probes its target");
     assert_eq!(
@@ -193,6 +221,45 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
     );
 }
 
+/// Every move of a round can end in the same tick. Each partition keeps one
+/// watch, the one of its latest move.
+#[compio::test]
+async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_partition_once() {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    tick_with_ready_peers(&shard, planned_at).await;
+    let plans = grant_planned_moves(&shard);
+    let earlier = PartitionPrimaryTransfer {
+        target: SOURCE,
+        ..plans[0]
+    };
+    shard.primary_rebalance.borrow_mut().moves.insert(
+        earlier.namespace,
+        MovedPrimary {
+            plan: earlier,
+            granted_at: planned_at,
+            since: planned_at,
+        },
+    );
+    report_moves_done(&shard, &plans);
+
+    tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert_eq!(state.moves.len(), plans.len());
+    for plan in &plans {
+        assert_eq!(
+            state
+                .moves
+                .get(&plan.namespace)
+                .map(|moved| moved.plan.target),
+            Some(plan.target)
+        );
+    }
+}
+
 /// A target whose wait after a failed move ran out is on probation: it gets
 /// one move, and no second one before the first holds.
 #[compio::test]
@@ -203,6 +270,7 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
         until: Some(shard.bus.monotonic_now()),
         wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
     };
 
     tick_with_ready_peers(&shard, planned_at).await;
@@ -219,6 +287,108 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
         (planned_to(&shard, TARGET), planned_to(&shard, 0)),
         (1, to_other)
     );
+}
+
+/// A backed-off target that holds what it got proves more with each move, so
+/// its moves double. One that loses a moved primary starts over with one.
+#[compio::test]
+async fn given_a_backed_off_target_that_holds_its_moves_when_planning_rounds_should_double_them() {
+    const PARTITIONS: usize = 90;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let mut planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    let mut moved_to_target = Vec::new();
+    for moves in [1, 2, 4, 8] {
+        tick_with_ready_peers(&shard, planned_at).await;
+        assert_eq!(planned_to(&shard, TARGET), moves);
+
+        let plans = grant_planned_moves(&shard);
+        report_moves_done(&shard, &plans);
+        moved_to_target.extend(plans.into_iter().filter(|plan| plan.target == TARGET));
+        let done_at = planned_at + PROBE_INTERVAL;
+        tick_with_ready_peers(&shard, done_at).await;
+        assert_eq!(
+            planned_to(&shard, TARGET),
+            0,
+            "{moves} moves have not held yet"
+        );
+        planned_at = done_at + MOVE_HOLD_INTERVAL;
+    }
+
+    let lost = moved_to_target[0];
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace: lost.namespace,
+            created_revision: lost.created_revision,
+            configuration_epoch: 0,
+            view: lost.view + u32::from(REPLICAS) * 2,
+        }]);
+    tick_with_ready_peers(&shard, planned_at).await;
+    assert_eq!(planned_to(&shard, TARGET), 0, "the target waits first");
+
+    tick_with_ready_peers(&shard, planned_at + MOVE_HOLD_INTERVAL * 2).await;
+    assert_eq!(planned_to(&shard, TARGET), 1);
+}
+
+/// A grant cannot be called back, so the readiness of another node does not
+/// end the move it belongs to.
+#[compio::test]
+async fn given_a_granted_move_to_a_backed_off_target_when_another_node_turns_unready_should_plan_no_second_one()
+ {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    tick_with_ready_peers(&shard, planned_at).await;
+    let granted = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let (namespace, pending) = state
+            .pending
+            .iter_mut()
+            .find(|(_, pending)| pending.plan.target == TARGET)
+            .unwrap();
+        pending.phase = MovePhase::Transfer;
+        *namespace
+    };
+
+    let unready_at = planned_at + PROBE_INTERVAL;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        state.peers[usize::from(SOURCE)].ready_at = None;
+        state.peers[usize::from(TARGET)].ready_at = Some(unready_at);
+    }
+    shard.bus.now.set(Some(unready_at));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        shard
+            .primary_rebalance
+            .borrow()
+            .pending
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [granted],
+        "only the granted move stays"
+    );
+
+    let ready_at = unready_at + PROBE_INTERVAL;
+    tick_with_ready_peers(&shard, ready_at).await;
+    let replanned_at = ready_at + STABLE_INTERVAL * 2;
+    assert!(replanned_at < planned_at + TRANSFER_TIMEOUT);
+    tick_with_ready_peers(&shard, replanned_at).await;
+
+    assert!(planned_to(&shard, 0) > 0, "the coordinator plans again");
+    assert_eq!(planned_to(&shard, TARGET), 1);
 }
 
 #[compio::test]
@@ -245,7 +415,6 @@ struct HeldSuperblock {
     entered: Cell<bool>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for HeldSuperblock {
     async fn write(&self, _payload: &[u8]) -> std::io::Result<()> {
         self.entered.set(true);
@@ -258,6 +427,10 @@ impl SuperblockStore for HeldSuperblock {
 }
 
 #[test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test loops over three commands, and the catch-all arm builds the `Commit` frame"
+)]
 fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_authority() {
     let partition_group = IggyNamespace::new(1, 1, 0).inner();
     let cases = [
@@ -301,6 +474,7 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
                             0,
                             HeartbeatState::Busy,
                             1,
+                            0,
                         )],
                     )
                     .unwrap(),
@@ -424,7 +598,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             _ => unreachable!(),
         }
         invalid.tiered_storage_ready = 1;
-        state.observe_peer(consensus.members(), &invalid, Instant::now());
+        state.observe_peer(&consensus.members(), &invalid, Instant::now());
         assert_eq!(
             state.peers[usize::from(TARGET)].ready_at,
             Some(previous),
@@ -441,12 +615,12 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             "{changed}"
         );
         state.peers[usize::from(TARGET)].sent_at = Some(Instant::now());
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         let accepted_at = state.peers[usize::from(TARGET)].ready_at;
         assert!(accepted_at.is_some_and(|ready| ready > previous));
         assert_eq!(state.peers[usize::from(TARGET)].nonce, None);
         reply.ready = 0;
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         assert_eq!(state.peers[usize::from(TARGET)].ready_at, accepted_at);
         reply.ready = 1;
     }

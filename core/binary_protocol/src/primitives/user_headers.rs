@@ -60,9 +60,13 @@ impl WireHeaderKind {
 /// A single key-value header entry borrowing the underlying buffer.
 #[derive(Debug)]
 pub struct WireUserHeaderEntry<'a> {
+    /// Kind code of the key. Options accept only the string kind.
     pub key_kind: WireHeaderKind,
+    /// Key bytes, 1 to 255.
     pub key: &'a [u8],
+    /// Kind code of the value, not checked against the known range.
     pub value_kind: WireHeaderKind,
+    /// Value bytes, 1 to 255.
     pub value: &'a [u8],
 }
 
@@ -159,6 +163,10 @@ impl<'a> WireUserHeaderIterator<'a> {
 impl<'a> Iterator for WireUserHeaderIterator<'a> {
     type Item = WireUserHeaderEntry<'a>;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the buffer passed `validate_user_headers`, so every length field holds 4 bytes"
+    )]
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos >= self.buf.len() {
             return None;
@@ -219,11 +227,17 @@ pub fn user_headers_encoded_size(entries: &[(u8, &[u8], u8, &[u8])]) -> usize {
 pub fn encode_user_headers(entries: &[(u8, &[u8], u8, &[u8])], buf: &mut BytesMut) {
     for &(key_kind, key_data, value_kind, value_data) in entries {
         buf.put_u8(key_kind);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers pass keys of 1 to `MAX_FIELD_LENGTH` (255) bytes, the bound that `validate_user_headers` enforces"
+        )]
         buf.put_u32_le(key_data.len() as u32);
         buf.put_slice(key_data);
         buf.put_u8(value_kind);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers pass values of 1 to `MAX_FIELD_LENGTH` (255) bytes, the bound that `validate_user_headers` enforces"
+        )]
         buf.put_u32_le(value_data.len() as u32);
         buf.put_slice(value_data);
     }
@@ -246,7 +260,7 @@ impl WireUserHeaders {
     /// # Errors
     /// Returns `WireError` if the buffer is not structurally valid TLV.
     pub fn from_slice(buf: &[u8]) -> Result<Self, WireError> {
-        validate_user_headers(buf)?;
+        let _: u32 = validate_user_headers(buf)?;
         Ok(Self(Bytes::copy_from_slice(buf)))
     }
 
@@ -255,7 +269,7 @@ impl WireUserHeaders {
     /// # Errors
     /// Returns `WireError` if the buffer is not structurally valid TLV.
     pub fn from_bytes(buf: Bytes) -> Result<Self, WireError> {
-        validate_user_headers(&buf)?;
+        let _: u32 = validate_user_headers(&buf)?;
         Ok(Self(buf))
     }
 
@@ -274,6 +288,7 @@ impl WireUserHeaders {
         Self(Bytes::new())
     }
 
+    /// Whether the buffer holds no headers.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()

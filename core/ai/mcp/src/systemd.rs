@@ -25,7 +25,9 @@ pub fn notify_ready() {
 }
 
 pub fn notify_stopping() {
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Stopping]) {
+        warn!("Failed to send systemd STOPPING=1 notification: {e}");
+    }
 }
 
 /// Spawn the watchdog keep-alive task. It stops cooperatively when `cancel`
@@ -42,16 +44,16 @@ pub fn spawn_watchdog(cancel: CancellationToken) {
         timeout.as_secs()
     );
 
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(interval) => {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(interval) => {
                     if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]) {
                         warn!("Failed to send systemd watchdog ping: {e}");
                     }
                 }
             }
         }
-    });
+    }));
 }

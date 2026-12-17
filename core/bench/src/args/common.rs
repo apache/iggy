@@ -27,11 +27,13 @@ use super::{
 };
 use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::numeric_parameter::BenchmarkNumericParameter;
+use bench_report::options::BenchmarkOffsets;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use iggy::prelude::{
     DEFAULT_POLL_MAX_BYTES, DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, IggyByteSize,
-    IggyDuration, IggyError, IggyExpiry, MaxTopicSize, PollOptions, TransportProtocol,
+    IggyDuration, IggyError, IggyExpiry, MAX_PAYLOAD_SIZE, MaxTopicSize, PollOptions,
+    TransportProtocol,
 };
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE};
 use iggy_binary_protocol::requests::messages::{
@@ -44,7 +46,10 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag, not a state"
+)]
 pub struct IggyBenchArgs {
     /// Benchmark kind
     #[command(subcommand)]
@@ -87,8 +92,7 @@ pub struct IggyBenchArgs {
     pub rate_limit: Option<IggyByteSize>,
 
     /// Warmup time in human readable format, e.g. "1s", "2m", "3h".
-    /// After the warmup, consumer-only runs read the topic again from offset zero,
-    /// including consumer group members.
+    /// Consumer-only runs restart the configured offset sequence after warmup.
     #[arg(long, short = 'w', verbatim_doc_comment, default_value_t = IggyDuration::from_str(DEFAULT_WARMUP_TIME).unwrap())]
     pub warmup_time: IggyDuration,
 
@@ -175,6 +179,10 @@ impl IggyBenchArgs {
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only three of the many `IggyError` variants get a message that names the flag"
+    )]
     fn poll_options_error(&self, error: &IggyError) -> String {
         let duration = |micros| IggyDuration::from(Duration::from_micros(micros));
         match error {
@@ -204,6 +212,13 @@ impl IggyBenchArgs {
         )
     }
 
+    pub fn offsets(&self) -> Option<BenchmarkOffsets> {
+        if let BenchmarkKindCommand::PinnedConsumer(consumer) = &self.benchmark_kind {
+            return consumer.offsets();
+        }
+        None
+    }
+
     /// The request timeout that the SDK derives from `--max-wait`. Result names keep it, so
     /// they stay comparable with older results.
     fn request_timeout(&self) -> IggyDuration {
@@ -218,10 +233,6 @@ impl IggyBenchArgs {
         self.benchmark_kind.transport_command().transport()
     }
 
-    pub fn nodelay(&self) -> bool {
-        self.benchmark_kind.transport_command().nodelay()
-    }
-
     pub fn server_address(&self) -> &str {
         self.benchmark_kind
             .inner()
@@ -230,6 +241,13 @@ impl IggyBenchArgs {
     }
 
     pub fn validate(&mut self) {
+        if let BenchmarkKindCommand::PinnedConsumer(consumer) = &self.benchmark_kind
+            && let Err(error) = consumer.validate_offsets(self.high_level_api)
+        {
+            Self::command()
+                .error(ErrorKind::ArgumentConflict, error)
+                .exit();
+        }
         if let Err(error) = self.poll_options().validate() {
             Self::command()
                 .error(ErrorKind::ValueValidation, self.poll_options_error(&error))
@@ -283,6 +301,15 @@ impl IggyBenchArgs {
             }
         }
 
+        if self.producers() > 0 && self.message_size.max() > MAX_PAYLOAD_SIZE {
+            Self::command()
+                .error(
+                    ErrorKind::ValueValidation,
+                    format!("--message-size must be at most {MAX_PAYLOAD_SIZE} bytes"),
+                )
+                .exit();
+        }
+
         if self.high_level_api && !self.messages_per_batch.is_fixed() {
             Self::command()
                 .error(
@@ -312,6 +339,10 @@ impl IggyBenchArgs {
     }
 
     // Used only for generation of unique directory name
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`IggyBenchArgs::validate` sets `message_batches` when `total_data` is unset"
+    )]
     pub fn data_volume_identifier(&self) -> String {
         self.total_data().map_or_else(
             || self.message_batches().unwrap().to_string(),
@@ -636,6 +667,9 @@ impl IggyBenchArgs {
             );
         }
 
+        if let Some(offsets) = self.offsets() {
+            name = format!("{name}, {offsets}");
+        }
         if let Some(remark) = &self.remark() {
             name = format!("{name} ({remark})");
         }
@@ -663,6 +697,29 @@ mod tests {
         let args = parse(arguments);
         let error = args.poll_options().validate().unwrap_err();
         args.poll_options_error(&error)
+    }
+
+    #[test]
+    fn offset_flags_require_a_low_level_pinned_consumer_and_seed_requires_random() {
+        for command in [
+            "iggy-bench ppc --start-offset 1 tcp",
+            "iggy-bench balanced-consumer-group --offset-pattern random tcp",
+            "iggy-bench pc --offset-pattern invalid tcp",
+        ] {
+            assert!(IggyBenchArgs::try_parse_from(command.split_ascii_whitespace()).is_err());
+        }
+        for command in [
+            "iggy-bench -H pc --start-offset 0 tcp",
+            "iggy-bench -H pc --offset-pattern random tcp",
+            "iggy-bench pc --seed 1 tcp",
+            "iggy-bench pc --offset-pattern sequential --seed 1 tcp",
+        ] {
+            let args = IggyBenchArgs::try_parse_from(command.split_ascii_whitespace()).unwrap();
+            let BenchmarkKindCommand::PinnedConsumer(consumer) = args.benchmark_kind else {
+                unreachable!()
+            };
+            assert!(consumer.validate_offsets(args.high_level_api).is_err());
+        }
     }
 
     #[test]

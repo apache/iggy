@@ -22,6 +22,11 @@
 //! A backup that already applied an op must refuse a `StartView` naming a
 //! different prepare there: adopting it would hide the loss.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::test_bus::{NoopBus, make_start_view};
 use crate::view_change_quorum::{
@@ -213,7 +218,11 @@ fn merged_head(consensus: &VsrConsensus<NoopBus>, senders: [StoredDvc; 2]) -> u6
     }
     match merge_dvc_quorum(&quorum, consensus.merge_quorums()) {
         MergeOutcome::Ready(merged) => merged.op_head,
-        outcome => panic!("the quorum holds every body it needs, got {outcome:?}"),
+        outcome @ (MergeOutcome::AwaitingQuorum
+        | MergeOutcome::AwaitingRepair { .. }
+        | MergeOutcome::Deadlocked { .. }) => {
+            panic!("the quorum holds every body it needs, got {outcome:?}")
+        }
     }
 }
 
@@ -777,8 +786,8 @@ fn given_a_decided_merge_when_a_late_do_view_change_arrives_should_keep_the_park
     let history = history();
     let elect = proven_merge_elect(&history);
     let parked = elect.pending_view_log();
-    let recorded_commit = |elect: &VsrConsensus<NoopBus>| {
-        dvc_iter(&elect.dvc_quorum())
+    let recorded_commit = |replica: &VsrConsensus<NoopBus>| {
+        dvc_iter(&replica.dvc_quorum())
             .find(|dvc| dvc.replica == ADOPTED_VIEW_PRIMARY)
             .map(|dvc| dvc.commit)
     };
@@ -828,7 +837,7 @@ fn given_a_starting_view_when_its_merged_log_is_applied_should_arm_no_retransmis
             elect.advance_commit_min(elect.commit_min() + 1);
         }
 
-        let _ = elect.start_pending_view(PlaneKind::Metadata);
+        let _: Vec<VsrAction> = elect.start_pending_view(PlaneKind::Metadata);
 
         assert_eq!(elect.status(), Status::Normal, "applied {applied}");
         assert_eq!(
@@ -909,7 +918,18 @@ fn given_an_uncertified_partition_merge_when_a_start_view_change_supersedes_it_s
             suffix,
             ..
         } => Some((*log_view, suffix.headers().to_vec())),
-        _ => None,
+        VsrAction::SendStartViewChange { .. }
+        | VsrAction::SendDoViewChange { .. }
+        | VsrAction::SendRequestStartView { .. }
+        | VsrAction::SendStartView { .. }
+        | VsrAction::SendPrepareOk { .. }
+        | VsrAction::RetransmitPrepares { .. }
+        | VsrAction::RetryLocalWrite { .. }
+        | VsrAction::RebuildPipeline { .. }
+        | VsrAction::CommitJournal
+        | VsrAction::SendCommit { .. }
+        | VsrAction::SendCommitReply { .. }
+        | VsrAction::SendRecoveryChallenge { .. } => None,
     });
     assert_eq!(
         vote,
@@ -1056,7 +1076,17 @@ fn given_an_adopted_start_view_when_it_holds_uncommitted_ops_should_ack_exactly_
                     target,
                     ..
                 } => Some((*view, *from_op, *to_op, *target)),
-                _ => None,
+                VsrAction::SendStartViewChange { .. }
+                | VsrAction::SendDoViewChange { .. }
+                | VsrAction::SendRequestStartView { .. }
+                | VsrAction::SendStartView { .. }
+                | VsrAction::RetransmitPrepares { .. }
+                | VsrAction::RetryLocalWrite { .. }
+                | VsrAction::RebuildPipeline { .. }
+                | VsrAction::CommitJournal
+                | VsrAction::SendCommit { .. }
+                | VsrAction::SendCommitReply { .. }
+                | VsrAction::SendRecoveryChallenge { .. } => None,
             })
             .collect();
         assert_eq!(

@@ -63,13 +63,14 @@ pub enum ClientAuth {
 }
 
 impl ClientAuth {
+    /// Whether an `SSL` listener asks for a client certificate.
     #[must_use]
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::None)
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Requested => "requested",
@@ -111,6 +112,7 @@ pub struct TlsConfig {
     pub cert_file: PathBuf,
     /// PEM private key, PKCS#8, PKCS#1 or SEC1.
     pub key_file: PathBuf,
+    /// Whether an `SSL` listener asks for a client certificate, and whether it must have one.
     pub client_auth: ClientAuth,
     /// PEM roots client certificates must chain to. Required unless `client_auth` is `none`.
     pub client_ca_file: Option<PathBuf>,
@@ -121,6 +123,8 @@ pub struct TlsConfig {
 }
 
 impl TlsConfig {
+    /// Serves `cert_file` and `key_file`, asks no client certificate, maps a subject by the `DEFAULT`
+    /// rule, and re-reads the files every [`DEFAULT_RELOAD_INTERVAL`].
     #[must_use]
     pub fn new(cert_file: impl Into<PathBuf>, key_file: impl Into<PathBuf>) -> Self {
         Self {
@@ -133,6 +137,7 @@ impl TlsConfig {
         }
     }
 
+    /// Asks client certificates as `mode` says, and verifies them against the roots in `ca_file`.
     #[must_use]
     pub fn with_client_auth(mut self, mode: ClientAuth, ca_file: impl Into<PathBuf>) -> Self {
         self.client_auth = mode;
@@ -140,12 +145,14 @@ impl TlsConfig {
         self
     }
 
+    /// Maps a client certificate's subject to a username by `rules`.
     #[must_use]
     pub fn with_principal_mapping(mut self, rules: PrincipalMappingRules) -> Self {
         self.principal_mapping = rules;
         self
     }
 
+    /// Re-reads the files every `interval`. Zero never re-reads them.
     #[must_use]
     pub const fn with_reload_interval(mut self, interval: Duration) -> Self {
         self.reload_interval = interval;
@@ -266,7 +273,7 @@ impl TlsState {
     }
 
     #[must_use]
-    pub const fn config(&self) -> &TlsConfig {
+    pub(crate) const fn config(&self) -> &TlsConfig {
         &self.config
     }
 
@@ -444,6 +451,10 @@ fn pem_certificates(pem: &[u8], path: &Path) -> Result<Vec<CertificateDer<'stati
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use rcgen::{CertificateParams, DnType, KeyPair};
 

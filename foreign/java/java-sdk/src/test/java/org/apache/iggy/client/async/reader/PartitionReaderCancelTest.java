@@ -271,7 +271,7 @@ class PartitionReaderCancelTest {
                         .isEqualTo(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()));
     }
 
-    private static ExecutorService loop(PartitionReader reader) throws ReflectiveOperationException {
+    static ExecutorService loop(PartitionReader reader) throws ReflectiveOperationException {
         Field field = PartitionReader.class.getDeclaredField("loop");
         field.setAccessible(true);
         return (ExecutorService) field.get(reader);

@@ -18,24 +18,26 @@
 //! Shared TLS plumbing for the in-process TCP-TLS and WSS transports.
 //!
 //! Hosts the credentials newtypes, PEM loaders, and the idempotent
-//! rustls/ring crypto provider initializer. The hand-rolled
+//! rustls/aws-lc-rs crypto provider initializer. The hand-rolled
 //! `UnbufferedConnection` driver was retired in favour of `compio-tls`;
 //! the per-transport handshake + steady-state pump now lives directly
 //! in `transports/tcp_tls.rs` and `transports/wss.rs`.
 //!
 //! # Why an explicit `install_default_crypto_provider`
 //!
-//! `rustls` 0.23 requires a crypto provider to be installed before any
-//! `ServerConfig::builder()` / `ClientConfig::builder()` call. The
-//! workspace pins `rustls = { features = ["ring"] }`, so the
-//! provider is `rustls::crypto::ring::default_provider()`. Multiple
-//! call sites (transports, tests, the server bootstrap) may attempt to
-//! install it; the wrapper here is idempotent and safe under races
-//! between concurrent first-use sites.
+//! The rustls configs of the workspace use the process-wide crypto
+//! provider. The workspace uses `aws-lc-rs`, so the provider is
+//! `rustls::crypto::aws_lc_rs::default_provider()`.
+//! [`server_config_builder`] and [`client_config_builder`] give that
+//! provider to rustls explicitly. Multiple call sites (transports,
+//! tests, the server bootstrap) may attempt to install it; the wrapper
+//! here is idempotent and safe under races between concurrent
+//! first-use sites.
 
-use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ConfigBuilder, DigitallySignedStruct, WantsVerifier};
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::Arc;
@@ -162,6 +164,11 @@ pub fn load_pem(cert_path: &Path, key_path: &Path) -> io::Result<TlsServerCreden
 /// platform-level RNG failure and would not be a recoverable error
 /// in any caller this helper is intended for (tests, dev loops).
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "rcgen fails only when the platform RNG fails; the callers are tests and the boot \
+              of a `self_signed` listener, where the panic stops the node before any traffic"
+)]
 pub fn self_signed_for_loopback() -> TlsServerCredentials {
     let (cert_chain, key_der) = server_common::generate_self_signed_certificate("localhost")
         .expect("rcgen self-signed certificate generation must not fail in test/dev paths");
@@ -204,7 +211,7 @@ pub fn load_ca_pem(ca_path: &Path) -> io::Result<rustls::RootCertStore> {
 /// `cluster.auth.enabled`; never wire it anywhere a certificate is the
 /// only authentication.
 ///
-/// Verifies against the workspace's ring provider: handshake signatures
+/// Verifies against the workspace's aws-lc-rs provider: handshake signatures
 /// are still validated (so the peer must hold the private key for
 /// whatever certificate it presents), only chain / name verification is
 /// skipped.
@@ -233,7 +240,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -247,37 +254,78 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-/// Install the rustls/ring crypto provider as the process-wide
+/// Install the rustls/aws-lc-rs crypto provider as the process-wide
 /// default. Idempotent and safe to call from multiple sites.
 ///
-/// rustls 0.23 requires a default provider before any
-/// `ServerConfig::builder()` or `ClientConfig::builder()` call. This
-/// helper centralises the install so transports, tests, and
-/// the server bootstrap converge on the same provider without
+/// Dependencies that build their own rustls configs read the process
+/// default. This helper centralises the install so transports, tests,
+/// and the server bootstrap converge on the same provider without
 /// per-call-site `let _ = ...install_default()`.
 pub fn install_default_crypto_provider() {
     // Race-safe: rustls's `install_default` returns Err if a provider
     // is already installed (either by us on a prior call or by another
     // crate in the workspace). Either outcome is a successful no-op
     // for the caller.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
+}
+
+/// The process-wide crypto provider. Installs the rustls/aws-lc-rs
+/// provider first when no provider is set.
+#[must_use]
+pub fn default_crypto_provider() -> Arc<CryptoProvider> {
+    install_default_crypto_provider();
+    // The install above always leaves a default, so the fallback only
+    // spares callers a panic path.
+    CryptoProvider::get_default().map_or_else(
+        || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::clone,
+    )
+}
+
+/// Starts a [`rustls::ServerConfig`] with [`default_crypto_provider`] and
+/// the safe default protocol versions of rustls.
+///
+/// # Errors
+///
+/// Returns [`rustls::Error`] when the provider supports none of the safe
+/// default protocol versions.
+pub fn server_config_builder()
+-> Result<ConfigBuilder<rustls::ServerConfig, WantsVerifier>, rustls::Error> {
+    rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()
+}
+
+/// Starts a [`rustls::ClientConfig`] with [`default_crypto_provider`] and
+/// the safe default protocol versions of rustls.
+///
+/// # Errors
+///
+/// Returns [`rustls::Error`] when the provider supports none of the safe
+/// default protocol versions.
+pub fn client_config_builder()
+-> Result<ConfigBuilder<rustls::ClientConfig, WantsVerifier>, rustls::Error> {
+    rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustls::RootCertStore;
+    use rustls::crypto::CryptoProvider;
     use std::io::Write;
     use std::sync::Arc;
 
@@ -306,7 +354,8 @@ mod tests {
         let loaded = load_pem(cert_file.path(), key_file.path()).expect("load_pem");
         assert_eq!(loaded.cert_chain.len(), 1);
 
-        let _server_cfg = rustls::ServerConfig::builder()
+        let _server_cfg = server_config_builder()
+            .expect("server config builder")
             .with_no_client_auth()
             .with_single_cert(loaded.cert_chain, loaded.key_der)
             .expect("ServerConfig::with_single_cert");
@@ -317,7 +366,8 @@ mod tests {
         install_default_crypto_provider();
 
         let creds = self_signed_for_loopback();
-        let _server_cfg = rustls::ServerConfig::builder()
+        let _server_cfg = server_config_builder()
+            .expect("server config builder")
             .with_no_client_auth()
             .with_single_cert(creds.cert_chain.clone(), creds.key_der)
             .expect("ServerConfig builds from self-signed cert");
@@ -328,22 +378,19 @@ mod tests {
         roots
             .add(creds.cert_chain[0].clone())
             .expect("RootCertStore::add");
-        let _client_cfg = rustls::ClientConfig::builder()
+        let _client_cfg = client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth();
     }
 
     #[test]
     fn crypto_provider_install_is_idempotent() {
-        // Multiple calls must not panic. First call may install, all
-        // subsequent calls are no-ops.
         install_default_crypto_provider();
+        let first = CryptoProvider::get_default().expect("the installer sets the default provider");
         install_default_crypto_provider();
-        install_default_crypto_provider();
-
-        // Sanity: a builder call after install must succeed (proves
-        // the provider is actually present).
-        let _ = rustls::ServerConfig::builder().with_no_client_auth();
+        let second = CryptoProvider::get_default().expect("the default provider stays installed");
+        assert!(Arc::ptr_eq(first, second));
     }
 
     #[test]

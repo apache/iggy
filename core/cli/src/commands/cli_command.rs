@@ -23,19 +23,25 @@ use iggy::clients::client::IggyClient;
 use iggy_common::Client;
 use serde::Serialize;
 
+/// Tracing target of the command's result. The `iggy` binary prints the
+/// events of this target as plain text, without a log prefix.
 pub static PRINT_TARGET: &str = "iggy::cli::output";
 
-/// Diagnostics that must not land on [`PRINT_TARGET`]: that channel is the
-/// command's result, and callers pipe it. Routed to stderr instead, so a
-/// degraded-but-working run (no keyring, for one) stays visible without
-/// corrupting parseable output.
+/// Diagnostics that must not land on [`PRINT_TARGET`].
+///
+/// That channel is the command's result, and callers pipe it. Routed to
+/// stderr instead, so a degraded-but-working run (no keyring, for one) stays
+/// visible without corrupting parseable output.
 pub static DIAGNOSTIC_TARGET: &str = "iggy::cli::diagnostic";
 
 #[async_trait]
 /// `main` awaits `execute_with_iggy_client` through `Box<dyn CliCommand>`, and the
 /// `async_trait` future of that default method needs `Self: Send`.
 pub trait CliCommand: Send {
+    /// One line that says what the command does, printed before it runs.
     fn explain(&self) -> String;
+    /// Whether the `Executing` banner goes through tracing. With `false`, the
+    /// binary prints it with `println!`.
     fn use_tracing(&self) -> bool {
         true
     }
@@ -43,9 +49,12 @@ pub trait CliCommand: Send {
     fn stdout_is_data(&self) -> bool {
         false
     }
+    /// Whether the command needs a signed-in client.
     fn login_required(&self) -> bool {
         true
     }
+    /// Whether the command needs a connection to the server. Commands that
+    /// work only on local files return `false`.
     fn connection_required(&self) -> bool {
         true
     }
@@ -62,7 +71,19 @@ pub trait CliCommand: Send {
     fn deleted_token(&self) -> Option<String> {
         None
     }
+    /// Runs the command against `client` and prints its result.
+    ///
+    /// # Errors
+    ///
+    /// The error of the server call, of the input the command reads or of
+    /// the output it writes, with the context of the failed step.
     async fn execute_cmd(&mut self, client: &dyn Client) -> Result<(), Error>;
+    /// Runs the command with the concrete client. Commands that need more
+    /// than the [`Client`] trait, such as a consumer group, override it.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::execute_cmd`].
     async fn execute_with_iggy_client(&mut self, client: &IggyClient) -> Result<(), Error> {
         self.execute_cmd(client).await
     }

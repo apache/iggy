@@ -133,7 +133,9 @@ fn given_a_rolled_back_disk_holding_an_older_view_prepare_when_the_holder_restar
         ];
         let head = match merged(&model, &votes, 0b111) {
             MergeOutcome::Ready(history) => Some(history.op_head),
-            _ => None,
+            MergeOutcome::AwaitingQuorum
+            | MergeOutcome::AwaitingRepair { .. }
+            | MergeOutcome::Deadlocked { .. } => None,
         };
         println!(
             "older view rollback with a {third_voter:?} bodyless third voter and the restarted holder: merged head {head:?}, acknowledged op {}",

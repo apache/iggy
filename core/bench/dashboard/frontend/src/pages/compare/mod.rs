@@ -87,7 +87,7 @@ static SECTIONS: [NavSection; 3] = [LATENCY, THROUGHPUT, CONFIGURATION];
 /// Runs without a rate limit measure throughput only, so the page has no latency to show.
 static THROUGHPUT_SECTIONS: [NavSection; 2] = [THROUGHPUT, CONFIGURATION];
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct ComparePageProps {
     /// The runs of an old link, `/compare/:left/:right`, instead of the query.
     #[prop_or_default]
@@ -103,8 +103,7 @@ pub fn compare_page(props: &ComparePageProps) -> Html {
         location
             .and_then(|location| location.query::<Vec<(String, String)>>().ok())
             .and_then(|pairs| pairs.into_iter().find(|(key, _)| key == RUNS_PARAM))
-            .map(|(_, runs)| RunList::from(runs.as_str()))
-            .unwrap_or_default()
+            .map_or_default(|(_, runs)| RunList::from(runs.as_str()))
     });
     let lookup = use_memo(
         (data.summaries.clone(), data.config.clone(), list),
@@ -120,11 +119,11 @@ pub fn compare_page(props: &ComparePageProps) -> Html {
         Callback::from(move |()| {
             let uuids = fetched.clone();
             fetch_into(reports.clone(), async move {
-                let mut fetched = Vec::with_capacity(uuids.len());
+                let mut loaded = Vec::with_capacity(uuids.len());
                 for uuid in uuids {
-                    fetched.push(fetch_benchmark_by_uuid(&uuid.to_string()).await?);
+                    loaded.push(fetch_benchmark_by_uuid(&uuid.to_string()).await?);
                 }
-                Ok(fetched)
+                Ok(loaded)
             });
         })
     };
@@ -280,31 +279,12 @@ fn compare_view(
         ),
         _ => "Two or three runs side by side, each against the first run, the baseline.".to_owned(),
     };
-    let notes = html! {
-        <>
-            { for view.missing.iter().map(|entry| html! {
-                <p class="data-status data-failed" role="alert">
-                    { format!("Run not found: {entry}.") }
-                </p>
-            }) }
-            if view.dropped > 0 {
-                <p class="data-status">
-                    { format!(
-                        "The link names {} more {}. The page compares at most {MAX_COMPARED_RUNS} \
-                         runs, so anything past that is left out.",
-                        view.dropped,
-                        if view.dropped == 1 { "run" } else { "runs" }
-                    ) }
-                </p>
-            }
-        </>
-    };
     if view.runs.len() < 2 {
         return html! {
             <>
                 { head(&lead) }
                 <section class="page-container compare-head">
-                    { notes }
+                    { notes(view) }
                     { run_cards(view) }
                     { ask_view(view) }
                 </section>
@@ -332,7 +312,7 @@ fn compare_view(
         <>
             { head(&lead) }
             <section class="page-container compare-head">
-                { notes }
+                { notes(view) }
                 { summary_card(view) }
                 { run_cards(view) }
             </section>
@@ -388,6 +368,29 @@ fn compare_view(
     }
 }
 
+/// The runs of the link that are not found, and the runs past the most that the page compares.
+fn notes(view: &CompareView) -> Html {
+    html! {
+        <>
+            { for view.missing.iter().map(|entry| html! {
+                <p class="data-status data-failed" role="alert">
+                    { format!("Run not found: {entry}.") }
+                </p>
+            }) }
+            if view.dropped > 0 {
+                <p class="data-status">
+                    { format!(
+                        "The link names {} more {}. The page compares at most {MAX_COMPARED_RUNS} \
+                         runs, so anything past that is left out.",
+                        view.dropped,
+                        if view.dropped == 1 { "run" } else { "runs" }
+                    ) }
+                </p>
+            }
+        </>
+    }
+}
+
 /// What changed against the baseline, under the runs' furthest level, which limits what the page
 /// can say. Each run keeps the judgment of its own level, as in the matrix.
 fn summary_card(view: &CompareView) -> Html {
@@ -424,7 +427,9 @@ fn summary_line(
 ) -> Html {
     let no_change = match level {
         Comparability::DifferentWorkloads => level.to_string(),
-        _ => NO_VALUE.to_owned(),
+        Comparability::LikeForLike
+        | Comparability::EnvironmentDiffers
+        | Comparability::ParametersDiffer => NO_VALUE.to_owned(),
     };
     html! {
         <li class="compare-summary-run" style={series_color(color)}>
@@ -614,13 +619,13 @@ fn columns(view: &CompareView) -> Vec<Column> {
         .enumerate()
         .map(|(position, (run, color))| {
             let name = run_name(run);
-            let run = if position == 0 {
+            let heading = if position == 0 {
                 format!("{name} ({BASELINE})")
             } else {
                 name
             };
             Column {
-                run: run.into(),
+                run: heading.into(),
                 style: series_color(color).into(),
             }
         })
@@ -777,8 +782,8 @@ fn settings_view(view: &CompareView, reports: Option<&[BenchmarkReportLight]>) -
         rows.iter().partition(|row| row.differs());
     let columns = columns(view);
     let colspan = (view.runs.len() + 1).to_string();
-    let part = |title: &'static str, rows: &[&SettingRow]| {
-        if rows.is_empty() {
+    let part = |title: &'static str, part_rows: &[&SettingRow]| {
+        if part_rows.is_empty() {
             return Html::default();
         }
         html! {
@@ -786,7 +791,7 @@ fn settings_view(view: &CompareView, reports: Option<&[BenchmarkReportLight]>) -
                 <tr class="compare-part">
                     <th scope="colgroup" colspan={colspan.clone()}>{ title }</th>
                 </tr>
-                { for rows.iter().map(|row| setting_row(row, &columns)) }
+                { for part_rows.iter().map(|row| setting_row(row, &columns)) }
             </tbody>
         }
     };

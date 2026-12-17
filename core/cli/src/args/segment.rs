@@ -19,7 +19,7 @@ use clap::{Args, Subcommand};
 use iggy::prelude::Identifier;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum SegmentAction {
+pub enum SegmentAction {
     /// Delete segments for the specified topic ID,
     /// stream ID and partition ID based on the given count.
     ///
@@ -37,7 +37,7 @@ pub(crate) enum SegmentAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct SegmentDeleteArgs {
+pub struct SegmentDeleteArgs {
     /// Stream ID to delete segments
     ///
     /// Stream ID can be specified as a stream name or ID

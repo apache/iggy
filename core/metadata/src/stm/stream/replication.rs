@@ -17,6 +17,7 @@
 
 use super::{Partition, PartitionReplication, PartitionReplicationPass, find_partition};
 use crate::stm::shadow::ShadowRetention;
+use crate::stm::stream::PlacementRoute;
 use crate::stm::stream::Streams;
 use ahash::AHashMap;
 use consensus::ReplicaSet;
@@ -24,11 +25,22 @@ use server_common::sharding::IggyNamespace;
 use std::time::Instant;
 
 impl Streams {
-    /// A committed partition naming a member outside a cluster of `nodes`
-    /// nodes, with that member: state the cluster cannot serve.
+    /// A committed partition naming a member that is neither one of the
+    /// `nodes` static nodes, a bound node nor a metadata voter, with that
+    /// member: state the cluster cannot serve.
     #[must_use]
     pub fn member_outside_cluster(&self, nodes: u8) -> Option<(IggyNamespace, u8)> {
         self.inner.read(|inner| {
+            let cluster = &inner.cluster;
+            let known = |node: u8| {
+                node < nodes
+                    || cluster
+                        .metadata_configuration()
+                        .is_some_and(|voters| voters.members.contains(&node))
+                    || cluster
+                        .bound_nodes()
+                        .any(|admission| admission.slot.get() == node)
+            };
             inner.items.iter().find_map(|(stream_id, stream)| {
                 stream.topics.iter().find_map(|(topic_id, topic)| {
                     topic.partitions.iter().find_map(|partition| {
@@ -37,7 +49,7 @@ impl Streams {
                             .nodes()
                             .iter()
                             .copied()
-                            .find(|node| *node >= nodes)?;
+                            .find(|node| !known(*node))?;
                         Some((IggyNamespace::new(stream_id, topic_id, partition.id), node))
                     })
                 })
@@ -45,13 +57,12 @@ impl Streams {
         })
     }
 
-    /// The committed partition's member list and created view, with the view
-    /// its primary last reported for that incarnation, from one read.
+    /// The committed partition's members and epoch, with the view its primary
+    /// last reported for that incarnation and epoch, from one read. A report
+    /// of another epoch names a view of another voter set, so the view the
+    /// epoch started in stands in for it.
     #[must_use]
-    pub fn partition_route_inputs(
-        &self,
-        namespace: IggyNamespace,
-    ) -> Option<(Option<ReplicaSet>, u32, Option<u32>)> {
+    pub fn partition_route_inputs(&self, namespace: IggyNamespace) -> Option<PlacementRoute> {
         self.inner.read(|inner| {
             let partition = find_partition(
                 &inner
@@ -66,8 +77,13 @@ impl Streams {
                 .stats_registry
                 .directory()
                 .get(namespace, partition.created_revision)
+                .filter(|status| status.configuration_epoch == partition.configuration_epoch)
                 .map(|status| status.view);
-            Some((partition.members, partition.created_view, reported))
+            Some(PlacementRoute {
+                members: partition.members,
+                configuration_epoch: partition.configuration_epoch,
+                view: reported.unwrap_or_else(|| partition.view_floor()),
+            })
         })
     }
 
@@ -133,7 +149,7 @@ impl Streams {
                         let unreported_long = report.is_none() && {
                             let key = (namespace.inner(), partition.created_revision);
                             let since = pass.unreported.previous.remove(&key).unwrap_or(now);
-                            pass.unreported.since.insert(key, since);
+                            let _: Option<Instant> = pass.unreported.since.insert(key, since);
                             stale_before.is_some_and(|before| since < before)
                         };
                         let view = report.map_or(partition.created_view, |status| status.view);
@@ -215,7 +231,9 @@ impl Streams {
                 .get(namespace.stream_id())?
                 .topics
                 .get(namespace.topic_id())?;
-            let shadow = topic.shadow?;
+            // A linked shadow keeps its own log, which the retention of its
+            // topic trims as any other tiered topic's.
+            let shadow = topic.shadow.filter(|shadow| !shadow.is_linked())?;
             let partition = find_partition(&topic.partitions, namespace.partition_id())?;
             Some((
                 partition.created_revision,

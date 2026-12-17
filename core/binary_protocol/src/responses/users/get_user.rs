@@ -31,7 +31,9 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserDetailsResponse {
+    /// The user.
     pub user: UserResponse,
+    /// Permission set of the user, `None` when it has none.
     pub permissions: Option<WirePermissions>,
 }
 
@@ -50,7 +52,11 @@ impl WireEncode for UserDetailsResponse {
             Some(perms) => {
                 buf.put_u8(1);
                 let perm_bytes = perms.to_bytes();
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a permission set holds a few bytes per granted stream and topic, far \
+                              below `u32::MAX`"
+                )]
                 buf.put_u32_le(perm_bytes.len() as u32);
                 buf.put_slice(&perm_bytes);
             }
@@ -70,7 +76,7 @@ impl WireDecode for UserDetailsResponse {
         let permissions = if flag == 0 {
             // No-permissions encoding: first byte of u32_le(0) was 0x00,
             // validate and skip remaining 3 padding bytes.
-            let _ = read_bytes(buf, pos, 3)?;
+            let _: &[u8] = read_bytes(buf, pos, 3)?;
             pos += 3;
             None
         } else {

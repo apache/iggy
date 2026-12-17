@@ -24,6 +24,27 @@ ARG ALPINE_VERSION=3.23
 # ignores this.
 ARG LICENSE_STAGE=license-gen
 
+# ── web UI bundle ────────────────────────────────────────────────────────────
+# The server embeds the web UI. The bundle is WebAssembly, the same on every
+# platform, and dx only ships glibc Linux builds, so it is built once on a
+# Debian stage and copied into the Alpine builder. The tools are installed
+# before the source is copied, so a source change does not download them
+# again. The paths and cache ids match core/web_ui/Dockerfile, so both
+# images share one warm cache. build-web-ui.sh clears the dx staging
+# directory in that cache, so the target mount is locked.
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-trixie AS web-ui
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY Cargo.lock ./
+COPY scripts/ci/install-dx.sh scripts/ci/
+RUN ./scripts/ci/install-dx.sh /usr/local/bin
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=web-ui-cargo-git \
+    --mount=type=cache,target=/build/target,id=web-ui-cargo-target,sharing=locked \
+    NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
+
 # ── from-source path ─────────────────────────────────────────────────────────
 FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
 WORKDIR /app
@@ -40,7 +61,7 @@ ARG LIBC=musl
 ARG IGGY_CI_BUILD
 ENV IGGY_CI_BUILD=${IGGY_CI_BUILD}
 
-RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static nodejs npm && \
+RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
     cargo install cargo-zigbuild --version '=0.23.2' --locked
 
 COPY rust-toolchain.toml rust-toolchain.toml
@@ -76,8 +97,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 
 COPY . .
 
-# Build Web UI static files for embedding
-RUN npm --prefix web ci && npm --prefix web run build:static
+COPY --from=web-ui /build/core/web_ui/dist core/web_ui/dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
@@ -108,7 +128,7 @@ RUN TARGET="$(uname -m)-unknown-linux-musl" && \
     ./scripts/ci/third-party-licenses.sh --generate \
       --manifest core/server/Cargo.toml \
       --manifest core/cli/Cargo.toml \
-      --manifest web \
+      --manifest core/web_ui/Cargo.toml \
       --output /app/LICENSE-binary
 
 # ── prebuilt path (FAST) ──────────────────────────────────────────────────────
@@ -124,18 +144,17 @@ RUN chmod +x /out/iggy-server /out/iggy
 # built externally from this same Cargo.lock, so the manifest accurately
 # reflects what is statically linked into the image. iggy-server embeds
 # the compiled web UI (see core/server/build.rs), so the manifest must
-# also enumerate the web npm production dependencies.
+# also enumerate the web UI crates.
 FROM --platform=$BUILDPLATFORM chef AS license-gen
-RUN apk add --no-cache bash curl tar nodejs npm
+RUN apk add --no-cache bash curl tar
 COPY . .
-RUN cd web && npm ci --omit=dev --prefer-offline --no-audit
 RUN TARGET="$(uname -m)-unknown-linux-musl" && \
     curl -sSfL "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/cargo-about-0.9.0-${TARGET}.tar.gz" \
       | tar -xz -C /usr/local/bin --strip-components=1 "cargo-about-0.9.0-${TARGET}/cargo-about" && \
     ./scripts/ci/third-party-licenses.sh --generate \
       --manifest core/server/Cargo.toml \
       --manifest core/cli/Cargo.toml \
-      --manifest web \
+      --manifest core/web_ui/Cargo.toml \
       --output /app/LICENSE-binary
 
 FROM debian:trixie-slim AS license-skip
@@ -151,6 +170,7 @@ ARG PREBUILT_IGGY_SERVER
 ARG PREBUILT_IGGY_CLI
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc-dev \
     libudev-dev \
     pkg-config \
@@ -181,6 +201,7 @@ ARG PROFILE=release
 ARG LIBC=musl
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc15 \
     libudev1 \
     pkg-config \

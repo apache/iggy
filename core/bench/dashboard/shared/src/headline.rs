@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The runs behind each headline workload of the configuration file. The Overview cards and the
-//! head tags of the Overview read the same runs, so the description of the page states the numbers
-//! that its cards show.
+//! The runs behind each headline workload of the configuration file.
+//!
+//! The Overview cards and the head tags of the Overview read the same runs, so the description of
+//! the page states the numbers that its cards show.
 
 use crate::config::{DashboardConfig, HeadlineConfig};
 use crate::history::{HistoryLine, LineVersion};
@@ -26,14 +27,17 @@ use crate::summary::BenchmarkSummary;
 /// The official runs of one headline workload, on the history line of its newest release run. Runs
 /// with the same labels on another line ran a different workload, so they're never compared.
 pub struct HeadlineLine<'a> {
+    /// The headline workload as the configuration file names it.
     pub config: &'a HeadlineConfig,
     /// Releases and builds.
     pub all: HistoryLine<'a>,
+    /// Release runs only, without builds and release candidates.
     pub releases: HistoryLine<'a>,
 }
 
 impl<'a> HeadlineLine<'a> {
     /// One line per headline workload, in configuration file order.
+    #[must_use]
     pub fn all_of(summaries: &'a [BenchmarkSummary], config: &'a DashboardConfig) -> Vec<Self> {
         let official = official_runs(summaries, config);
         config
@@ -43,7 +47,7 @@ impl<'a> HeadlineLine<'a> {
             .collect()
     }
 
-    pub fn new(config: &'a HeadlineConfig, official: &[&'a BenchmarkSummary]) -> Self {
+    pub(crate) fn new(config: &'a HeadlineConfig, official: &[&'a BenchmarkSummary]) -> Self {
         let runs: Vec<_> = official
             .iter()
             .copied()
@@ -65,6 +69,7 @@ impl<'a> HeadlineLine<'a> {
     }
 
     /// The line's newest release version and that version's newest run.
+    #[must_use]
     pub fn newest_release(&self) -> Option<(&LineVersion<'a>, &'a BenchmarkSummary)> {
         let version = self.releases.versions.last()?;
         Some((version, *version.runs.last()?))
@@ -72,6 +77,7 @@ impl<'a> HeadlineLine<'a> {
 }
 
 /// The runs of the official suites of the configuration file.
+#[must_use]
 pub fn official_runs<'a>(
     summaries: &'a [BenchmarkSummary],
     config: &DashboardConfig,

@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::metadata_transfer::TransferTargetReply;
 
 /// Frames the shard sent to peer nodes, as `(peer, frame)`.
 type SentFrames = Rc<RefCell<Vec<(u8, Message<GenericHeader>)>>>;
@@ -73,6 +74,7 @@ fn metadata_commit(view: u32, timestamp: u64, state: u8, replica: u8) -> CommitE
         timestamp,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     entry.heartbeat_state = state;
     entry
@@ -188,7 +190,7 @@ async fn given_a_corrupt_or_revision_one_batch_when_routed_should_drop_the_whole
     let reply = crate::commit_batch::encode_commit_reply_batch(
         1,
         1,
-        &[CommitReplyEntry::new(METADATA_GROUP, 0, 1, 1, 1)],
+        &[CommitReplyEntry::new(METADATA_GROUP, 0, 1, 1, 1, 0)],
     )
     .unwrap();
     let flip_body = |message: Message<GenericHeader>| {
@@ -310,7 +312,6 @@ async fn given_manual_ticks_when_a_group_starts_should_send_heartbeats_on_the_gr
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn shard_tick(owner: &IoTestShard, scratch: &mut Vec<IggyNamespace>) {
     owner.tick_metadata().await;
     let _ = owner.tick_partitions(scratch).await;
@@ -394,7 +395,7 @@ async fn given_a_commit_replayed_between_ticks_when_the_shard_ticks_should_send_
     sent.borrow_mut().clear();
 
     // The pump replays a deferred Commit between two shard ticks.
-    let replayed = CommitEntry::new(REPLAYED_GROUP, 0, 0, 0, 0, HeartbeatState::Busy, 0);
+    let replayed = CommitEntry::new(REPLAYED_GROUP, 0, 0, 0, 0, HeartbeatState::Busy, 0, 0);
     for peer in [1, 2] {
         owner.commit_outbox.push(
             consensus.cluster(),
@@ -440,7 +441,7 @@ async fn given_a_bus_cap_of_two_commits_when_five_are_queued_for_one_peer_should
             consensus.node_id(),
             PEER,
             QueuedCommit {
-                entry: CommitEntry::new(group, 0, 0, 0, 0, HeartbeatState::Busy, 0),
+                entry: CommitEntry::new(group, 0, 0, 0, 0, HeartbeatState::Busy, 0, 0),
                 member: PEER,
             },
         );
@@ -485,7 +486,7 @@ async fn given_a_bus_cap_of_two_replies_when_five_are_queued_for_one_peer_should
             consensus.cluster(),
             consensus.node_id(),
             PEER,
-            CommitReplyEntry::new(group, 0, 0, 0, 0),
+            CommitReplyEntry::new(group, 0, 0, 0, 0, 0),
         );
     }
 
@@ -541,13 +542,16 @@ async fn given_a_transfer_descriptor_above_the_bus_cap_when_answering_a_request_
 
         owner
             .send_state_transfer_target(
-                consensus.cluster(),
-                consensus.replica(),
-                *consensus.members(),
-                TransferPeer::Member(REQUESTER),
-                NONCE,
-                METADATA_GROUP,
-                consensus.partition_incarnation(),
+                TransferTargetReply {
+                    cluster: consensus.cluster(),
+                    self_id: consensus.replica(),
+                    members: consensus.members(),
+                    target: TransferPeer::Member(REQUESTER),
+                    nonce: NONCE,
+                    namespace: METADATA_GROUP,
+                    partition_incarnation: consensus.partition_incarnation(),
+                    configuration_epoch: consensus.configuration_epoch(),
+                },
                 crate::TransferDescriptor::available(&manifest, COMMIT_OP, VIEW, COMMIT_MAX),
             )
             .await;
@@ -711,6 +715,7 @@ fn given_a_shadow_topic_when_its_peer_changes_the_read_cache_should_read_with_it
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     apply_shadow_topic(
         &owner,

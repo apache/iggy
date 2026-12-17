@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! OpenMessaging Benchmark (OMB) results. OMB measures differently from iggy-bench, so its runs
+//! `OpenMessaging` Benchmark (OMB) results. OMB measures differently from iggy-bench, so its runs
 //! have their own model, and no iggy-bench type takes an OMB run.
 
 pub mod chart;
@@ -39,6 +39,11 @@ pub const OMB_WINDOW_SECONDS: u64 = 10;
 pub const OMB_BYTES_PER_MEBIBYTE: f64 = 1_048_576.0;
 
 /// The throughput of `messages_per_second` messages of `message_size` bytes, in MiB/s.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a message size in bytes is far below 2^53, so `f64` holds it exactly"
+)]
 pub fn mebibytes_per_second(messages_per_second: f64, message_size: u64) -> f64 {
     messages_per_second * message_size as f64 / OMB_BYTES_PER_MEBIBYTE
 }

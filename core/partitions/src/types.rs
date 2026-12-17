@@ -19,8 +19,10 @@ use iggy_binary_protocol::Operation;
 use iggy_common::{
     ConsumerGroupId, ConsumerOffset, IggyByteSize, PollingKind, PollingStrategy, ServerKeyContext,
 };
+use server_common::disk_io::{BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -44,33 +46,41 @@ pub type ConsumerGroupOffsets = BTreeMap<ConsumerGroupId, ConsumerOffset>;
 /// healthy.
 #[derive(Debug, Clone)]
 pub struct FatalCommit {
+    /// The raw `IggyNamespace` of the fenced partition.
     pub namespace_raw: u64,
+    /// The op whose local commit failed.
     pub op: u64,
     /// None for a checkpoint failure covering multiple operation kinds.
     pub operation: Option<Operation>,
 }
 
+/// A byte range of one frozen buffer: the bytes of a message batch that a
+/// poll serves. It keeps the whole buffer alive, not only its range.
 #[derive(Debug, Clone)]
 pub struct Fragment<const ALIGN: usize = 4096> {
     source: Frozen<ALIGN>,
-    start: usize,
-    end: usize,
 }
 
 impl<const ALIGN: usize> Fragment<ALIGN> {
+    pub(crate) fn hold_permit(&mut self, permit: Arc<BytePermit>) {
+        self.source.hold_permit(permit);
+    }
+
+    /// Keep a poll's byte charge when the transport rewrites its records.
     #[must_use]
-    pub fn allocation_bytes(&self) -> usize {
-        self.source.allocation_bytes()
+    pub const fn permit(&self) -> Option<&Arc<BytePermit>> {
+        self.source.permit()
     }
 
     #[must_use]
-    pub fn whole(source: Frozen<ALIGN>) -> Self {
-        let end = source.len();
-        Self {
-            source,
-            start: 0,
-            end,
-        }
+    pub(crate) const fn allocation_bytes(&self) -> usize {
+        self.source.allocation_bytes()
+    }
+
+    /// A fragment of every byte of `source`.
+    #[must_use]
+    pub const fn whole(source: Frozen<ALIGN>) -> Self {
+        Self { source }
     }
 
     #[must_use]
@@ -78,33 +88,31 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
     ///
     /// Panics if `start > end` or if `end` is past the end of `source`.
     pub fn slice(source: Frozen<ALIGN>, start: usize, end: usize) -> Self {
-        assert!(start <= end);
-        assert!(end <= source.len());
-        Self { source, start, end }
+        Self::whole(source.into_slice(start..end))
     }
 
+    /// The selected range, sharing the original allocation.
     #[must_use]
     pub fn into_frozen(self) -> Frozen<ALIGN> {
-        if self.start == 0 && self.end == self.source.len() {
-            self.source
-        } else {
-            self.source.slice(self.start..self.end)
-        }
+        self.source
     }
 
+    /// The bytes of the range.
     #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.source[self.start..self.end]
+    pub const fn as_slice(&self) -> &[u8] {
+        self.source.as_slice()
     }
 
+    /// Bytes in the range.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.end - self.start
+        self.source.len()
     }
 
+    /// Whether the range holds no byte.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.start == self.end
+        self.source.is_empty()
     }
 
     /// Whether this fragment refcounts `source`'s allocation (and thus keeps
@@ -125,16 +133,23 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
 /// Arguments for polling messages from a partition.
 #[derive(Debug, Clone)]
 pub struct PollingArgs {
+    /// Where the poll starts: an offset, a timestamp, the first, the last or
+    /// the next message.
     pub kind: PollingKind,
+    /// The offset or the timestamp of `kind`. Unused by the other kinds.
     pub value: u64,
+    /// The most messages the poll returns.
     pub count: u32,
+    /// Whether the poll stores the consumer offset of what it returns.
     pub auto_commit: bool,
 }
 
+/// The fragments of one poll reply, in offset order.
 pub type PollFragments<const ALIGN: usize = 4096> = SmallVec<[Fragment<ALIGN>; 4]>;
 pub type PollQueryResult<const ALIGN: usize = 4096> = (PollFragments<ALIGN>, Option<u64>, u32);
 
 impl PollingArgs {
+    /// The arguments of a poll from `strategy` for up to `count` messages.
     #[must_use]
     pub const fn new(strategy: PollingStrategy, count: u32, auto_commit: bool) -> Self {
         Self {
@@ -144,12 +159,6 @@ impl PollingArgs {
             auto_commit,
         }
     }
-}
-
-/// Result of sending messages.
-#[derive(Debug)]
-pub struct SendMessagesResult {
-    pub messages_count: u32,
 }
 
 /// Consumer identification for offset operations.
@@ -176,19 +185,12 @@ pub struct AppendResult {
 
 impl AppendResult {
     #[must_use]
-    pub const fn new(start_offset: u64, end_offset: u64, messages_count: u32) -> Self {
+    pub(crate) const fn new(start_offset: u64, end_offset: u64, messages_count: u32) -> Self {
         Self {
             start_offset,
             end_offset,
             messages_count,
         }
-    }
-
-    /// Returns the number of offsets in the range.
-    #[inline]
-    #[must_use]
-    pub const fn offset_count(&self) -> u64 {
-        self.end_offset - self.start_offset + 1
     }
 }
 
@@ -223,7 +225,7 @@ pub struct PartitionOffsets {
 
 impl PartitionOffsets {
     #[must_use]
-    pub fn new(commit_offset: u64, write_offset: u64) -> Self {
+    pub(crate) fn new(commit_offset: u64, write_offset: u64) -> Self {
         debug_assert!(
             write_offset >= commit_offset,
             "write_offset ({write_offset}) must be >= commit_offset ({commit_offset})",
@@ -241,24 +243,6 @@ impl PartitionOffsets {
             commit_offset: 0,
             write_offset: 0,
         }
-    }
-
-    /// Returns true if there are uncommitted (prepared) messages.
-    #[must_use]
-    pub const fn has_uncommitted(&self) -> bool {
-        self.write_offset > self.commit_offset
-    }
-
-    /// Returns the number of uncommitted messages.
-    #[must_use]
-    pub const fn uncommitted_count(&self) -> u64 {
-        self.write_offset - self.commit_offset
-    }
-
-    /// Returns true if commit and write offsets are equal.
-    #[must_use]
-    pub const fn is_fully_committed(&self) -> bool {
-        self.write_offset == self.commit_offset
     }
 }
 
@@ -287,6 +271,12 @@ pub const REPAIR_RETRY_TICKS: u32 = 100;
 /// dropped frame is re-requested rather than re-targeted, short enough that a
 /// dead peer costs one debounce interval, not a view change.
 pub const REPAIR_MAX_STALL_RETRIES: u32 = 3;
+
+/// Doublings of the stall retry interval that silent retries in a row reach.
+///
+/// A peer that served and is up but slow gets fewer requests for the same
+/// window, while a dead peer is rotated away at the undoubled pace.
+pub const REPAIR_RETRY_BACKOFF_SHIFT_MAX: u32 = 3;
 
 /// Committed ops one journal-driven commit walk applies before returning to the
 /// pump.
@@ -350,6 +340,16 @@ pub struct RepairSession {
     pub requested_from: Option<u64>,
 }
 
+/// What the commits of a shard's partitions leave for its next tick.
+#[derive(Debug, Default)]
+pub struct CommitSignals {
+    /// A fence published, so the pump wakes the reconciler that reports it to
+    /// metadata.
+    pub fence_published: Cell<bool>,
+    /// Session retirement debts that partitions here paid as primaries.
+    pub retirement_debts_paid: Cell<u64>,
+}
+
 /// How a repair-window commit walk concluded, decided by
 /// `IggyPartition::complete_repair`.
 ///
@@ -370,7 +370,13 @@ pub enum RepairConclusion {
     /// outgrew its byte budget also ends here, with `floor` at `commit_min`.
     /// The session was dropped here -- state transfer supersedes repair -- and
     /// the caller arms the transfer.
-    FloorRefused { floor: u64, to_op: u64 },
+    FloorRefused {
+        /// The op the window could not connect to: the session's floor, or
+        /// `commit_min` for a walk over its memory budget.
+        floor: u64,
+        /// The op the session was to commit up to.
+        to_op: u64,
+    },
 }
 
 /// How `IggyPartition::apply_repaired_prepare` disposed of a repaired prepare.
@@ -409,12 +415,13 @@ impl Default for PartitionPathLayout {
 /// Mirrors the relevant fields from the server's `PartitionConfig` and
 /// the server partition configuration and resolved topic options.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct PartitionsConfig {
     /// Flush journal to disk when it accumulates this many messages.
     pub messages_required_to_save: u32,
     /// Flush journal to disk when it accumulates this many bytes.
     pub size_of_messages_required_to_save: IggyByteSize,
+    /// One policy for every shard's segment bodies and partition WAL data files.
+    pub disk_io: DiskIo,
     /// Whether a disk poll verifies each batch's `batch_checksum` against the bytes
     /// it just read.
     ///
@@ -443,6 +450,7 @@ const CONSUMER_GROUP_OFFSETS_DIR: &str = "groups";
 const EXTERNAL_GROUP_OFFSETS_DIR: &str = "external_groups";
 
 impl PartitionsConfig {
+    /// Constructs the path of a partition's directory.
     #[must_use]
     pub fn get_partition_path(
         &self,

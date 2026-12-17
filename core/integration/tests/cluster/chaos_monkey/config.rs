@@ -110,7 +110,7 @@ impl ChaosConfig {
         self.scenario.plan(self)
     }
 
-    pub(super) fn durability_name(&self) -> &'static str {
+    pub(super) const fn durability_name(&self) -> &'static str {
         match self.durability {
             Durability::Replicated => "replicated",
             Durability::Persisted => "persisted",
@@ -194,7 +194,7 @@ impl Scenario {
         Self::SplitPrimaries,
     ];
 
-    pub(super) fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::RandomKill => "random-kill",
             Self::Baseline => "baseline",
@@ -214,7 +214,7 @@ impl Scenario {
     /// The settings each scenario starts from. They follow the schedules the
     /// faults were first reproduced with, so the documented runs need only the
     /// scenario name.
-    fn defaults(self) -> ScenarioDefaults {
+    const fn defaults(self) -> ScenarioDefaults {
         let base = ScenarioDefaults {
             nodes: 3,
             durability: Durability::Replicated,
@@ -378,7 +378,7 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub(super) fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Kill(_) => "kill",
             Self::Restart(_) => "restart",
@@ -393,7 +393,7 @@ impl Action {
         }
     }
 
-    pub(super) fn node(self) -> Option<usize> {
+    pub(super) const fn node(self) -> Option<usize> {
         match self {
             Self::Kill(node)
             | Self::Restart(node)

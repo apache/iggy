@@ -17,8 +17,9 @@
 
 [package]
 name = "iggy-php"
-version = "0.2.3"
+version = "0.2.4-edge.1"
 edition = "2024"
+rust-version = "1.95"
 authors = ["Iggy Committers <dev@iggy.apache.org>"]
 license = "Apache-2.0"
 description = "PHP extension bindings for Apache Iggy."
@@ -42,3 +43,28 @@ tokio = "1.54.1"
 [profile.release]
 strip = "debuginfo"
 lto = "thin"
+
+# Keep in sync with workspace.lints in the root Cargo.toml.
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+mutex_atomic = "deny"
+panic = "deny"
+rc_buffer = "deny"
+shadow_unrelated = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
+warnings = "deny"

@@ -18,8 +18,12 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
+    /// Checks that `user_id` may read a consumer offset in the topic. It takes
+    /// the poll gate, [`Self::poll_messages`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` poll messages from the topic.
     pub fn get_consumer_offset(
         &self,
         user_id: u32,
@@ -29,6 +33,11 @@ impl Permissioner {
         self.poll_messages(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may store a consumer offset in the topic. It
+    /// takes the poll gate, [`Self::poll_messages`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` poll messages from the topic.
     pub fn store_consumer_offset(
         &self,
         user_id: u32,
@@ -38,6 +47,11 @@ impl Permissioner {
         self.poll_messages(user_id, stream_id, topic_id)
     }
 
+    /// Checks that `user_id` may delete a consumer offset in the topic. It
+    /// takes the poll gate, [`Self::poll_messages`].
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` poll messages from the topic.
     pub fn delete_consumer_offset(
         &self,
         user_id: u32,

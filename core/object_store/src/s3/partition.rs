@@ -25,10 +25,15 @@ use url::Url;
 /// `amazonaws.com` would not answer for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AwsPartition {
+    /// The commercial regions, `aws`, under `amazonaws.com`.
     Aws,
+    /// The regions in China, `aws-cn`, under `amazonaws.com.cn`.
     China,
+    /// The `us-gov` regions, `aws-us-gov`, under `amazonaws.com`.
     GovCloud,
+    /// The `us-iso` regions, `aws-iso`, under `c2s.ic.gov`.
     Iso,
+    /// The `us-isob` regions, `aws-iso-b`, under `sc2s.sgov.gov`.
     IsoB,
 }
 

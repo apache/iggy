@@ -15,9 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use super::*;
 use crate::RepairMemoryBudget;
+use crate::placed_read::REWRITE_YIELD_BYTES;
 use bytes::Bytes;
+use iggy_binary_protocol::batch::{BatchIntegrity, decode_batch_slice_with};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
 use journal::Journal;
 use server_common::Message;
@@ -467,6 +475,11 @@ async fn given_released_headers_when_bodies_pass_the_byte_cap_should_keep_both_w
 /// Each release makes room in the header window first, so a full window
 /// never grows its allocation past its cap.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_more_releases_than_the_header_cap_when_trimming_should_keep_the_deque_within_it() {
     const BATCH: u64 = 1024;
     let headers_max = EVICTED_HEADERS_MAX;
@@ -517,7 +530,9 @@ async fn charged_ring(
 ) {
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
     for op in 1..=ops {
         journal
             .append(build_message_prepare(op, op - 1, 1, RING_PAYLOAD_LEN))
@@ -546,6 +561,11 @@ fn ring_body_bytes() -> usize {
 /// The budget counts the heap a ring holds. A body counts for its whole
 /// allocation, and a released body for one header slot.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_ring_when_charged_should_count_allocations_and_header_slots() {
     const OPS: u64 = 4;
     let (journal, budget) = charged_ring(OPS).await;
@@ -565,6 +585,11 @@ async fn given_a_ring_when_charged_should_count_allocations_and_header_slots() {
 /// A ring that drops its headers returns their slots, so the heap it
 /// holds falls with its charge.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_released_headers_when_dropped_should_return_their_slots() {
     const OPS: u64 = 64;
     let (journal, budget) = charged_ring(OPS).await;
@@ -586,7 +611,9 @@ async fn given_released_headers_when_dropped_should_return_their_slots() {
 async fn given_resident_entries_and_commands_when_charged_should_count_each_holder() {
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
     let message = build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN);
     let resident = JournalBuffer::allocation_size(message.backing_capacity()).unwrap()
         + RESIDENT_ENTRY_INDEX_BYTES;
@@ -652,10 +679,14 @@ fn assert_charge_synced(journal: &PartitionJournal<PartitionJournalMemStorage>) 
 async fn given_each_journal_mutator_when_it_returns_should_leave_the_charge_synced() {
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
     let message = |op| build_message_prepare(op, op, 1, RING_PAYLOAD_LEN);
 
-    journal.restore_checkpoint_prepare(1, build_command_prepare(1), None);
+    journal
+        .restore_checkpoint_prepare(1, build_command_prepare(1), None)
+        .unwrap();
     assert!(assert_charge_synced(&journal).commands > 0);
 
     journal.append(message(3)).await.unwrap();
@@ -722,6 +753,11 @@ async fn given_marks_appends_and_copies_when_counting_relief_should_match_the_co
 /// A drop takes exactly the entries its target needs, because the deque
 /// returns the slots of the headers that leave.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_drop_target_when_dropping_headers_should_take_no_more_than_it_needs() {
     const OPS: u64 = 64;
     const HEADERS_TO_DROP: usize = 3;
@@ -782,9 +818,13 @@ async fn given_a_charged_ring_when_repair_retention_ends_should_return_its_charg
 async fn given_a_restored_checkpoint_prepare_when_charged_should_count_it_as_the_floor() {
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
 
-    journal.restore_checkpoint_prepare(1, build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN), None);
+    journal
+        .restore_checkpoint_prepare(1, build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN), None)
+        .unwrap();
 
     let body = ring_body_bytes();
     assert_eq!(budget.usage().charged_bytes, body);
@@ -798,9 +838,13 @@ async fn given_a_restored_checkpoint_prepare_when_charged_should_count_it_as_the
 async fn given_a_command_at_the_commit_point_when_the_commit_point_moves_should_move_the_floor() {
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
 
-    journal.restore_checkpoint_prepare(1, build_command_prepare(1), None);
+    journal
+        .restore_checkpoint_prepare(1, build_command_prepare(1), None)
+        .unwrap();
     let command = budget.usage().command_bytes;
     assert_eq!(budget.usage().floor_bytes, command);
 
@@ -818,6 +862,11 @@ async fn given_a_command_at_the_commit_point_when_the_commit_point_moves_should_
 /// body. Once a newer op enters the ring, the shed can release that body.
 /// Without the record, the body stays until the entry drops.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_restored_checkpoint_prepare_when_a_newer_op_arrives_should_release_its_body_only_with_its_record()
  {
     for (body, released) in [
@@ -832,12 +881,12 @@ async fn given_a_restored_checkpoint_prepare_when_a_newer_op_arrives_should_rele
     ] {
         let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
         let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-        journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
-        journal.restore_checkpoint_prepare(
-            1,
-            build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN),
-            body,
-        );
+        journal
+            .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+            .unwrap();
+        journal
+            .restore_checkpoint_prepare(1, build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN), body)
+            .unwrap();
         journal.release_ring_bodies(usize::MAX, None);
         assert_eq!(
             budget.usage().charged_bytes,
@@ -869,6 +918,11 @@ async fn given_a_restored_checkpoint_prepare_when_a_newer_op_arrives_should_rele
 
 /// Retention deletes a segment, and the ring forgets the entries in it.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_released_entries_when_their_segment_goes_should_return_their_charge() {
     const OPS: u64 = 64;
     const DELETED_THROUGH: u64 = 60;
@@ -925,7 +979,9 @@ async fn given_a_pinned_ring_when_retention_ends_its_lease_should_queue_it_for_t
     let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
     journal.set_ring_caps(usize::try_from(RING_CAPACITY).unwrap(), u64::MAX);
     let budget = Rc::new(RepairRingBudget::new(usize::MAX));
-    journal.attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0));
+    journal
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
     let memory = Arc::new(RepairMemoryBudget::new(usize::MAX));
     let lease = journal.retain_repair_from(1, memory.reservation());
     for op in 1..=OPS {
@@ -1329,6 +1385,37 @@ fn build_message_prepare(
     prepare.into_frozen()
 }
 
+#[compio::test]
+async fn given_a_large_direct_repair_when_copying_and_verifying_should_yield_and_reject_corruption()
+{
+    let entry = RingEntry {
+        prepare: build_resident_prepare(1, 2 * REWRITE_YIELD_BYTES),
+        body: Some(BodyPosition {
+            segment_start: 0,
+            position: 0,
+        }),
+    };
+    let evicted = entry.evicted_header().unwrap();
+    let mut share = RewriteShare::unpaced();
+    let bytes = entry.prepare.as_slice();
+    let mut copied = Owned::with_capacity(bytes.len());
+    let mut copy = Box::pin(share.copy_in_strides(bytes, |piece| copied.extend_from_slice(piece)));
+    assert!(futures::poll!(copy.as_mut()).is_pending());
+    copy.await;
+    let mut repair = Box::pin(evicted.verified(copied, Some(&mut share)));
+    assert!(futures::poll!(repair.as_mut()).is_pending());
+    assert_eq!(repair.await.unwrap().as_slice(), entry.prepare.as_slice());
+
+    let mut corrupt = Owned::with_capacity(bytes.len());
+    corrupt.extend_from_slice(bytes);
+    *corrupt.as_mut_slice().last_mut().unwrap() ^= 1;
+    let error = evicted
+        .verified(corrupt, Some(&mut share))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
 /// A header-only consumer offset prepare: the shape every auto-commit
 /// journals, carrying no batch.
 fn build_control_prepare(op: u64) -> Frozen<4096> {
@@ -1361,6 +1448,24 @@ async fn interleaved_journal() -> PartitionJournal<PartitionJournalMemStorage> {
         build_command_prepare(5),
     ])
     .await
+}
+
+#[compio::test]
+async fn given_ops_past_a_gap_in_both_logs_when_looking_up_the_next_held_op_should_find_the_lowest()
+{
+    let journal = journal_with(&[
+        build_message_prepare(1, 0, 1, 8),
+        build_command_prepare(4),
+        build_message_prepare(6, 1, 1, 8),
+        build_command_prepare(7),
+    ])
+    .await;
+
+    assert_eq!(journal.held_from(1), Some(1));
+    assert_eq!(journal.held_from(2), Some(4), "a command past the gap");
+    assert_eq!(journal.held_from(5), Some(6), "an entry past the gap");
+    assert_eq!(journal.held_from(7), Some(7));
+    assert_eq!(journal.held_from(8), None);
 }
 
 #[compio::test]
@@ -1439,7 +1544,9 @@ async fn given_committed_commands_when_releasing_should_raise_the_repair_floor()
     assert_eq!(journal.repair_retained_from(), Some(1));
     journal.retain_commands_from(2);
     assert_eq!(journal.repair_retained_from(), Some(2));
-    journal.restore_checkpoint_prepare(3, build_command_prepare(3), None);
+    journal
+        .restore_checkpoint_prepare(3, build_command_prepare(3), None)
+        .unwrap();
     assert_eq!(journal.commands_in(3..=3), 1);
     assert_eq!(journal.repair_retained_from(), Some(3));
 }
@@ -1468,7 +1575,10 @@ async fn given_no_repair_retention_when_releasing_should_drop_every_checkpointed
 /// A completed suffix repair asks about the window above its target,
 /// which is empty, while commands are still held.
 #[compio::test]
-#[allow(clippy::reversed_empty_ranges)]
+#[expect(
+    clippy::reversed_empty_ranges,
+    reason = "the test passes a reversed range on purpose: it must find no op"
+)]
 async fn given_held_commands_when_the_repair_window_is_empty_should_report_it_complete() {
     let journal =
         journal_with(&[build_message_prepare(1, 0, 1, 8), build_command_prepare(2)]).await;
@@ -1563,6 +1673,11 @@ struct ResidentView {
     out_of_order: bool,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the view reads private cells of the journal and calls only journal methods that read \
+              them while the references live"
+)]
 fn resident_view(
     journal: &PartitionJournal<PartitionJournalMemStorage>,
     top_op: u64,
@@ -1756,6 +1871,7 @@ fn timestamp_poll_at_exact_broker_timestamp_includes_the_batch() {
         &batch,
         MessageLookup::Timestamp {
             timestamp: 1_000,
+            first_offset: 0,
             count: 10,
             ceiling: u64::MAX,
         },
@@ -1772,6 +1888,7 @@ fn timestamp_poll_at_exact_broker_timestamp_includes_the_batch() {
             &batch,
             MessageLookup::Timestamp {
                 timestamp: 1_001,
+                first_offset: 0,
                 count: 10,
                 ceiling: u64::MAX,
             },
@@ -1815,6 +1932,68 @@ fn resident_partial_selection_copies_out_of_a_large_prepare() {
     );
     let rewritten = BatchHeader::decode(header.as_slice()).expect("rewritten header decodes");
     assert_eq!(rewritten.message_count, 1);
+}
+
+/// The fragments that serve all of `record`, a linked batch, as one batch.
+fn served_linked(record: &[u8]) -> Vec<u8> {
+    let mut owned = Owned::<4096>::with_capacity(record.len());
+    owned.extend_from_slice(record);
+    let source = Frozen::from(owned);
+    let batch = decode_batch_slice_with(&source, BatchIntegrity::LayoutOnly).unwrap();
+    let selection = select_batch_slice(&batch, offset_lookup(0, u32::MAX), 0).unwrap();
+    let mut fragments = PollFragments::<4096>::new();
+    let (mut last, mut matched) = (None, 0);
+    push_selected_batch_fragments(
+        &mut fragments,
+        &mut last,
+        &mut matched,
+        &source,
+        0,
+        &batch,
+        selection,
+    );
+    fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().to_vec())
+        .collect()
+}
+
+fn linked_record() -> Vec<u8> {
+    let mut messages = IggyMessages::with_capacity(3);
+    for _ in 0..3 {
+        messages.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: 4,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"data"),
+            user_headers: None,
+        });
+    }
+    let owned = SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages).unwrap();
+    let mut record = stamped_batch_record(owned);
+    linked::mark_linked(&mut record, LinkedStart::Next).unwrap();
+    record
+}
+
+#[test]
+fn given_a_whole_linked_batch_when_served_should_send_it_unlinked_and_signed() {
+    let served = served_linked(&linked_record());
+
+    let batch = decode_batch_slice(&served).unwrap();
+    assert_eq!(batch.header.linked, None);
+    assert!(!linked::carries_linked_flags(&served));
+}
+
+#[test]
+fn given_a_whole_linked_batch_with_a_damaged_header_when_served_should_fail_its_checksum() {
+    let mut record = linked_record();
+    record[24] ^= 0xff;
+
+    let served = served_linked(&record);
+
+    assert!(!linked::carries_linked_flags(&served));
+    assert!(decode_batch_slice(&served).is_err());
 }
 
 #[test]
@@ -1922,4 +2101,250 @@ fn selected_message_count_does_not_include_offset_holes() {
     assert!(!fragments.is_empty());
     assert_eq!(last, Some(100));
     assert_eq!(count, 2);
+}
+
+fn body_position(op: u64) -> BodyPosition {
+    BodyPosition {
+        segment_start: 0,
+        position: op * 4096,
+    }
+}
+
+#[compio::test]
+async fn direct_window_spans_flush_and_resident_batches_up_to_the_commit_frontier() {
+    let entries = [
+        build_message_prepare(1, 0, 3, RING_PAYLOAD_LEN),
+        build_control_prepare(2),
+        build_message_prepare(3, 3, 3, RING_PAYLOAD_LEN),
+        build_message_prepare(4, 6, 3, RING_PAYLOAD_LEN),
+    ];
+    let journal = journal_with(&entries).await;
+    journal.set_disk_io(DiskIo::Direct);
+    journal.evict_prefix_located(3, |op| Some(body_position(op)));
+    assert_eq!(journal.window_floor(), Some(0));
+    assert_eq!(journal.oldest_resident_offset(), Some(6));
+    for ceiling in [1, 3, 5, 6, 8] {
+        let query = MessageLookup::Offset {
+            offset: 1,
+            count: 10,
+            ceiling,
+        };
+        let ((actual, last, count), limited) = journal.get_sync(&query, usize::MAX).unwrap();
+        let (expected, _, _) = select_resident(&entries, query).unwrap();
+        assert_eq!(last, Some(ceiling));
+        assert_eq!(u64::from(count), ceiling);
+        assert!(!limited);
+        let bytes = |fragments: &PollFragments<4096>| {
+            fragments
+                .iter()
+                .flat_map(|fragment| fragment.as_slice().iter().copied())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bytes(&actual), bytes(&expected));
+    }
+    let ((_, last, count), limited) = journal.get_sync(&offset_lookup(1, 10), 1).unwrap();
+    assert_eq!((last, count, limited), (Some(2), 2, true));
+    let metrics = journal.take_window_metrics().unwrap();
+    let (offsets, window_bytes) = journal.window_occupancy();
+    assert_eq!(offsets, 9);
+    assert_eq!(
+        window_bytes,
+        3 * (entries[0].len() - PREPARE_HEADER_SIZE) as u64
+    );
+    assert!(metrics.served_bytes > 0);
+    assert_eq!(journal.take_window_metrics().unwrap().served_bytes, 0);
+    journal.clear_all();
+    assert_eq!(journal.window_floor(), None);
+    assert_eq!(
+        journal.take_window_metrics().unwrap(),
+        PollWindowMetrics::default()
+    );
+}
+
+#[compio::test]
+async fn direct_window_ignores_bodies_below_a_released_op_and_limits_off_pump_pins() {
+    let entries = (1..=6)
+        .map(|op| build_message_prepare(op, op - 1, 1, RING_PAYLOAD_LEN))
+        .collect::<Vec<_>>();
+    let journal = journal_with(&entries).await;
+    journal.set_disk_io(DiskIo::Direct);
+    journal.set_ring_caps(EVICTED_RING_CAPACITY, 4 * entries[0].len() as u64);
+    journal.evict_prefix_located(5, |op| (op > 1).then_some(body_position(op)));
+    assert!(journal.repair_entry(1).is_some());
+    assert!(journal.evicted_header(2).is_some());
+    assert_eq!(journal.window_floor(), Some(2));
+    assert_eq!(journal.window_position(), Some(body_position(3)));
+    let snapshot = journal.window_snapshot(
+        offset_lookup(0, 6),
+        journal.window_position(),
+        4,
+        entries[2].allocation_bytes() + size_of::<JournalBuffer>(),
+    );
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries.capacity(), 1);
+    assert!(snapshot.entries[0].shares_allocation(&entries[2]));
+    assert!(snapshot.limited);
+    assert_eq!(
+        journal
+            .window_snapshot(
+                offset_lookup(0, 4),
+                journal.window_position(),
+                2,
+                usize::MAX
+            )
+            .entries
+            .len(),
+        2
+    );
+    journal.forget_released_through(2);
+    assert_eq!(journal.window_floor(), Some(2));
+    journal.release_ring_bodies(usize::MAX, None);
+    assert_eq!(journal.window_floor(), Some(4));
+    assert_eq!(
+        select_resident(&snapshot.entries, offset_lookup(2, 1))
+            .unwrap()
+            .1,
+        Some(2)
+    );
+}
+
+#[compio::test]
+async fn direct_window_on_one_copy_never_changes_the_donor_repair_view() {
+    let buffered = PartitionJournal::<PartitionJournalMemStorage>::default();
+    let direct = PartitionJournal::<PartitionJournalMemStorage>::default();
+    direct.set_disk_io(DiskIo::Direct);
+    let budget = Rc::new(RepairRingBudget::new(usize::MAX));
+    direct
+        .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, 0))
+        .unwrap();
+    let checkpoint = build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN);
+    let tail = [
+        build_message_prepare(2, 1, 1, RING_PAYLOAD_LEN),
+        build_control_prepare(3),
+        build_command_prepare(4),
+        build_message_prepare(5, 2, 1, RING_PAYLOAD_LEN),
+        build_message_prepare(6, 3, 1, RING_PAYLOAD_LEN),
+    ];
+    for journal in [&buffered, &direct] {
+        journal.set_repair_retention(false);
+        journal.set_ring_caps(2, u64::MAX);
+        journal
+            .restore_checkpoint_prepare(1, checkpoint.clone(), Some(body_position(1)))
+            .unwrap();
+        for prepare in &tail {
+            journal.append(prepare.clone()).await.unwrap();
+            journal.evict_prefix_located(1, |op| Some(body_position(op)));
+        }
+        assert!(!journal.release_checkpointed_commands(6));
+    }
+    assert_eq!(direct.window_floor(), Some(2));
+    assert_eq!(buffered.window_floor(), None);
+    assert_eq!(
+        direct.repair_retained_from(),
+        buffered.repair_retained_from()
+    );
+    assert_eq!(
+        direct.memory_retained_from(),
+        buffered.memory_retained_from()
+    );
+    for op in 1..=6 {
+        assert_eq!(
+            direct.repair_entry(op).as_deref(),
+            buffered.repair_entry(op).as_deref()
+        );
+        assert_eq!(direct.repair_header(op), buffered.repair_header(op));
+        assert!(direct.evicted_header(op).is_none());
+    }
+    assert_eq!(direct.release_ring_bodies(usize::MAX, Some(1)).dropped, 2);
+    assert_eq!(direct.window_floor(), None);
+    assert!(direct.repair_entry(1).is_some());
+    assert_eq!(budget.usage().charged_bytes, budget.usage().floor_bytes);
+}
+
+#[compio::test]
+async fn direct_window_one_copy_discards_a_discontinuous_prefix_and_even_the_newest_over_cap() {
+    let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
+    journal.set_disk_io(DiskIo::Direct);
+    journal.set_repair_retention(false);
+    for (op, offset) in [(1, 0), (2, 1), (3, 4)] {
+        journal
+            .append(build_message_prepare(op, offset, 1, RING_PAYLOAD_LEN))
+            .await
+            .unwrap();
+    }
+    journal.evict_prefix_located(3, |op| Some(body_position(op)));
+    assert_eq!(journal.window_floor(), Some(4));
+    journal.set_ring_caps(1, 1);
+    journal
+        .append(build_message_prepare(4, 5, 1, RING_PAYLOAD_LEN))
+        .await
+        .unwrap();
+    journal.evict_prefix_located(1, |op| Some(body_position(op)));
+    assert_eq!(journal.window_floor(), None);
+    assert_eq!(journal.evicted_ring_occupancy(), (0, 0));
+}
+
+#[compio::test]
+async fn direct_floor_reserves_before_append_recovery_and_transfer_and_returns_room_on_clear() {
+    let capacity = ring_body_bytes() + window::INDEX_BYTES;
+    let budget = Rc::new(RepairRingBudget::new(capacity));
+    let build = |partition| {
+        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
+        journal.set_disk_io(DiskIo::Direct);
+        journal
+            .attach_ring_budget(Rc::clone(&budget), IggyNamespace::new(1, 1, partition))
+            .unwrap();
+        journal
+    };
+    let first = build(0);
+    let second = build(1);
+    let message = build_message_prepare(1, 0, 1, RING_PAYLOAD_LEN);
+    let command = build_command_prepare(2);
+    let installing = first
+        .reserve_install_floor(Operation::SendMessages, message.len())
+        .unwrap();
+    assert!(second.append(message.clone()).await.is_err());
+    drop(installing);
+    first.append(message.clone()).await.unwrap();
+    assert!(second.append(message.clone()).await.is_err());
+    assert!(
+        second
+            .reserve_install_floor(Operation::SendMessages, message.len())
+            .is_err()
+    );
+    assert!(
+        second
+            .restore_checkpoint_prepare(1, message.clone(), None)
+            .is_err()
+    );
+    assert_eq!(second.resident_count(), 0);
+    assert!(second.repair_entry(1).is_none());
+    first.evict_prefix_located(1, |op| Some(body_position(op)));
+    assert_eq!(budget.usage().floor_bytes, capacity);
+    assert!(first.append(command.clone()).await.is_err());
+    assert!(first.repair_entry(1).is_some());
+    let recovered = PartitionJournal::<PartitionJournalMemStorage>::default();
+    recovered.set_disk_io(DiskIo::Direct);
+    recovered
+        .restore_checkpoint_prepare(1, message, None)
+        .unwrap();
+    let namespace = IggyNamespace::new(1, 1, 2);
+    assert!(
+        recovered
+            .attach_ring_budget(Rc::clone(&budget), namespace)
+            .is_err()
+    );
+    first.clear_all();
+    recovered
+        .attach_ring_budget(Rc::clone(&budget), namespace)
+        .unwrap();
+    assert_eq!(budget.usage().floor_bytes, capacity);
+    drop(recovered);
+    second.append(command).await.unwrap();
+    second.mark_committed(2);
+    assert!(budget.usage().floor_bytes > 0);
+    assert!(budget.usage().floor_bytes <= capacity);
+    second.mark_committed(3);
+    assert_eq!(budget.usage().floor_bytes, 0);
+    first.append(build_control_prepare(1)).await.unwrap();
 }

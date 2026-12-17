@@ -33,8 +33,8 @@ pub async fn run(harness: &TestHarness) {
     // 1. Send messages with the included headers
     let mut messages = Vec::new();
     for offset in 0..MESSAGES_COUNT {
-        let id = (offset + 1) as u128;
-        let payload = create_message_payload(offset as u64);
+        let id = u128::from(offset + 1);
+        let payload = create_message_payload(u64::from(offset));
         let headers = create_message_headers();
         messages.push(
             IggyMessage::builder()
@@ -73,7 +73,10 @@ pub async fn run(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, MESSAGES_COUNT);
+    assert_eq!(
+        u32::try_from(polled_messages.messages.len()).unwrap(),
+        MESSAGES_COUNT
+    );
     for i in 0..MESSAGES_COUNT {
         let message = polled_messages.messages.get(i as usize).unwrap();
         assert!(message.user_headers.is_some());
@@ -100,7 +103,7 @@ pub async fn run(harness: &TestHarness) {
                 .unwrap()
                 .as_uint64()
                 .unwrap(),
-            123456
+            123_456
         );
     }
     cleanup(&client, false).await;
@@ -140,6 +143,6 @@ fn create_message_headers() -> BTreeMap<HeaderKey, HeaderValue> {
         HeaderValue::try_from("Value 1").unwrap(),
     );
     headers.insert(HeaderKey::try_from("key 2").unwrap(), true.into());
-    headers.insert(HeaderKey::try_from("key-3").unwrap(), 123456u64.into());
+    headers.insert(HeaderKey::try_from("key-3").unwrap(), 123_456_u64.into());
     headers
 }

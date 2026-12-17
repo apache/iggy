@@ -29,7 +29,8 @@ pub struct IggyIndexView<'a> {
 
 impl<'a> IggyIndexView<'a> {
     /// Creates a new index view from a byte slice
-    /// Slice must be exactly INDEX_SIZE (16 bytes) long
+    /// Slice must be exactly `INDEX_SIZE` (16 bytes) long
+    #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
         debug_assert!(
             data.len() == INDEX_SIZE,
@@ -39,24 +40,28 @@ impl<'a> IggyIndexView<'a> {
     }
 
     /// Gets the offset value from the view
+    #[must_use]
     pub fn offset(&self) -> u32 {
         let mut buf = &self.data[0..4];
         buf.get_u32_le()
     }
 
     /// Gets the position value from the view
+    #[must_use]
     pub fn position(&self) -> u32 {
         let mut buf = &self.data[4..8];
         buf.get_u32_le()
     }
 
     /// Gets the timestamp value from the view
+    #[must_use]
     pub fn timestamp(&self) -> u64 {
         let mut buf = &self.data[8..16];
         buf.get_u64_le()
     }
 
     /// Converts the view into an `IggyIndex`
+    #[must_use]
     pub fn to_index(&self) -> IggyIndex {
         IggyIndex {
             offset: self.offset(),

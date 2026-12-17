@@ -18,15 +18,17 @@
 use crate::iggy_index::IggyIndexCache;
 use crate::iggy_index_writer::IggyIndexWriter;
 use crate::messages_writer::MessagesWriter;
-use crate::poll_plan::SealedSegmentHandle;
-use crate::segment::Segment;
+use crate::poll_plan::{SealedSegmentHandle, SealedSegmentReadState};
+use crate::segment::{Segment, SegmentLocation};
 use iggy_common::IggyByteSize;
 use journal::Journal;
 use server_common::SegmentStorage;
+use std::array;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::rc::Rc;
+use std::vec::Splice;
 
 /// Max sealed segments per partition that keep a resident read handle (fd +
 /// sparse index). Without a cap every sealed segment a reader ever touched pins
@@ -153,11 +155,19 @@ where
     // cloned into the off-borrow poll plan. Maintained in lockstep with
     // `segments` (push/remove together).
     sealed_read_state: Vec<SealedSegmentHandle>,
+    read_cache: Option<Rc<crate::ReadCache>>,
     // LRU of sealed-segment `start_offset`s (most-recently-used at the front)
     // bounding how many `sealed_read_state` handles stay resident, capped at
     // `SEALED_READ_STATE_CAP`. Keyed by offset (stable), not slot index (which
     // shifts on retire). See `touch_sealed_read_state`.
     sealed_lru: VecDeque<u64>,
+    /// One past the last offset of the newest placed batch a segment held
+    /// when it joined the log, zero when none did. A segment that fills
+    /// later takes its batches through the journal, which keeps its own.
+    newest_placed_end: u64,
+    /// The newest `max_timestamp` of a segment that held a placed batch when
+    /// it joined the log, kept as [`Self::newest_placed_end`] is.
+    newest_placed_timestamp: u64,
 }
 
 impl<J> Default for SegmentedLog<J>
@@ -173,7 +183,10 @@ where
             messages_writers: Vec::new(),
             index_writers: Vec::new(),
             sealed_read_state: Vec::new(),
+            read_cache: None,
             sealed_lru: VecDeque::with_capacity(SEALED_READ_STATE_CAP + 1),
+            newest_placed_end: 0,
+            newest_placed_timestamp: 0,
         }
     }
 }
@@ -188,6 +201,58 @@ where
 
     pub const fn segments(&self) -> &Vec<Segment> {
         &self.segments
+    }
+
+    pub(crate) fn set_read_cache(&mut self, cache: Rc<crate::ReadCache>) {
+        self.read_cache = Some(cache);
+    }
+
+    pub(crate) fn read_cache(&self) -> Option<Rc<crate::ReadCache>> {
+        self.read_cache.clone()
+    }
+
+    fn forget_local(&self, handle: &SealedSegmentHandle) {
+        if let Some(cache) = &self.read_cache {
+            cache.forget_local(handle.identity.get());
+        }
+    }
+
+    // Rotation and LRU eviction drop the descriptor but preserve the file's
+    // identity. A reader still holding the old handle can fill only its slots.
+    fn detach_descriptor(&mut self, slot: usize) {
+        let handle = &mut self.sealed_read_state[slot];
+        handle.tracked.set(false);
+        *handle = Rc::new(SealedSegmentReadState {
+            identity: handle.identity.clone(),
+            ..SealedSegmentReadState::default()
+        });
+    }
+
+    /// The last offset of the newest placed batch a segment held when it
+    /// joined the log, `None` when none held one. It never falls when a
+    /// segment leaves.
+    pub const fn newest_placed_offset(&self) -> Option<u64> {
+        self.newest_placed_end.checked_sub(1)
+    }
+
+    /// The broker timestamp of the newest placed batch a segment held when
+    /// it joined the log, `None` when none held one. It never falls when a
+    /// segment leaves.
+    pub const fn newest_placed_timestamp(&self) -> Option<u64> {
+        if self.newest_placed_end == 0 {
+            None
+        } else {
+            Some(self.newest_placed_timestamp)
+        }
+    }
+
+    fn note_placed(&mut self, segment: &Segment) {
+        if segment.holds_placed && segment.size.as_bytes_u64() > 0 {
+            self.newest_placed_end = self
+                .newest_placed_end
+                .max(segment.end_offset.saturating_add(1));
+            self.newest_placed_timestamp = self.newest_placed_timestamp.max(segment.max_timestamp);
+        }
     }
 
     /// Mutable segment views. Length mutation lives in
@@ -233,7 +298,7 @@ where
             .iter()
             .position(|&offset| offset == start_offset)
         {
-            self.sealed_lru.remove(pos);
+            let _: Option<u64> = self.sealed_lru.remove(pos);
         }
         self.sealed_lru.push_front(start_offset);
         if self.sealed_lru.len() > SEALED_READ_STATE_CAP {
@@ -245,10 +310,7 @@ where
                 .iter()
                 .position(|segment| segment.start_offset == evicted)
             {
-                // Untrack before orphaning so an in-flight poll holding the old
-                // handle stops caching fds into it.
-                self.sealed_read_state[evicted_slot].tracked.set(false);
-                self.sealed_read_state[evicted_slot] = SealedSegmentHandle::default();
+                self.detach_descriptor(evicted_slot);
             }
         }
     }
@@ -267,8 +329,10 @@ where
             return;
         };
         let start_offset = segment.start_offset;
-        self.sealed_read_state[slot].tracked.set(false);
-        self.sealed_read_state[slot] = SealedSegmentHandle::default();
+        if segment.location == SegmentLocation::Remote {
+            self.forget_local(&self.sealed_read_state[slot]);
+        }
+        self.detach_descriptor(slot);
         self.sealed_lru.retain(|&offset| offset != start_offset);
     }
 
@@ -284,10 +348,16 @@ where
     /// unlinked inode stays consistent (see [`Self::retire_front`]).
     pub fn invalidate_sealed_read_state(&mut self) {
         for handle in &self.sealed_read_state {
+            self.forget_local(handle);
             handle.tracked.set(false);
             *handle.fd.borrow_mut() = None;
             *handle.index.borrow_mut() = None;
-            handle.offset_cursor.set(None);
+            handle.index_interval.set(None);
+            handle.continuation.set(None);
+            // A read already waiting on I/O can populate only the old identity.
+            handle
+                .identity
+                .set(crate::remote_blocks::LocalSegmentId::next());
         }
         self.sealed_lru.clear();
     }
@@ -305,10 +375,11 @@ where
         self.debug_assert_lockstep();
         let segment = self.segments.remove(0);
         let storage = self.storage.remove(0);
-        self.indexes.remove(0);
-        self.messages_writers.remove(0);
-        self.index_writers.remove(0);
-        self.sealed_read_state.remove(0);
+        let _: Option<IggyIndexCache> = self.indexes.remove(0);
+        let _: Option<Rc<MessagesWriter>> = self.messages_writers.remove(0);
+        let _: Option<Rc<IggyIndexWriter>> = self.index_writers.remove(0);
+        let handle = self.sealed_read_state.remove(0);
+        self.forget_local(&handle);
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
@@ -327,35 +398,44 @@ where
         self.debug_assert_lockstep();
         let segment = self.segments.pop()?;
         let storage = self.storage.pop()?;
-        self.indexes.pop();
-        self.messages_writers.pop();
-        self.index_writers.pop();
-        self.sealed_read_state.pop();
+        let _: Option<Option<IggyIndexCache>> = self.indexes.pop();
+        let _: Option<Option<Rc<MessagesWriter>>> = self.messages_writers.pop();
+        let _: Option<Option<Rc<IggyIndexWriter>>> = self.index_writers.pop();
+        if let Some(handle) = self.sealed_read_state.pop() {
+            self.forget_local(&handle);
+        }
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
     }
 
-    /// Put `segment` in the place of the segments at `slots`, whose offsets
-    /// it holds, and return those. It starts with a read state of its own:
+    /// Put `replacement` in the place of the segments at `slots`, whose
+    /// offsets it holds, and return those. It starts with a read state of its own:
     /// what a poll cached for one of the replaced segments describes other
     /// files.
     pub fn replace_segments(
         &mut self,
         slots: Range<usize>,
-        segment: Segment,
+        replacement: Segment,
         storage: SegmentStorage,
     ) -> Vec<Segment> {
         self.debug_assert_lockstep();
-        let replaced: Vec<Segment> = self.segments.splice(slots.clone(), [segment]).collect();
-        self.storage.splice(slots.clone(), [storage]);
-        self.indexes.splice(slots.clone(), [None]);
-        self.messages_writers.splice(slots.clone(), [None]);
-        self.index_writers.splice(slots.clone(), [None]);
+        self.note_placed(&replacement);
+        let replaced: Vec<Segment> = self.segments.splice(slots.clone(), [replacement]).collect();
+        let _: Splice<'_, array::IntoIter<SegmentStorage, 1>> =
+            self.storage.splice(slots.clone(), [storage]);
+        let _: Splice<'_, array::IntoIter<Option<IggyIndexCache>, 1>> =
+            self.indexes.splice(slots.clone(), [None]);
+        let _: Splice<'_, array::IntoIter<Option<Rc<MessagesWriter>>, 1>> =
+            self.messages_writers.splice(slots.clone(), [None]);
+        let _: Splice<'_, array::IntoIter<Option<Rc<IggyIndexWriter>>, 1>> =
+            self.index_writers.splice(slots.clone(), [None]);
         for handle in &self.sealed_read_state[slots.clone()] {
+            self.forget_local(handle);
             handle.tracked.set(false);
         }
-        self.sealed_read_state
+        let _: Splice<'_, array::IntoIter<SealedSegmentHandle, 1>> = self
+            .sealed_read_state
             .splice(slots, [SealedSegmentHandle::default()]);
         self.sealed_lru.retain(|offset| {
             replaced
@@ -411,28 +491,34 @@ where
         &mut self.index_writers
     }
 
+    /// The newest segment, the one appends go to.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_segment(&self) -> &Segment {
         self.segments
             .last()
             .expect("active segment called on empty log")
     }
 
+    /// [`Self::active_segment`], to change it.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_segment_mut(&mut self) -> &mut Segment {
         self.segments
             .last_mut()
             .expect("active segment called on empty log")
-    }
-
-    pub fn active_storage(&self) -> &SegmentStorage {
-        self.storage
-            .last()
-            .expect("active storage called on empty log")
-    }
-
-    pub fn active_storage_mut(&mut self) -> &mut SegmentStorage {
-        self.storage
-            .last_mut()
-            .expect("active storage called on empty log")
     }
 
     pub const fn indexes(&self) -> &Vec<Option<IggyIndexCache>> {
@@ -448,13 +534,15 @@ where
         self.indexes.get(index).and_then(Option::as_ref)
     }
 
-    pub fn active_indexes(&self) -> Option<&IggyIndexCache> {
-        self.indexes
-            .last()
-            .expect("active indexes called on empty log")
-            .as_ref()
-    }
-
+    /// The index cache of the active segment, if resident.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_indexes_mut(&mut self) -> Option<&mut IggyIndexCache> {
         self.indexes
             .last_mut()
@@ -462,14 +550,15 @@ where
             .as_mut()
     }
 
-    pub fn clear_active_indexes(&mut self) {
-        let indexes = self
-            .indexes
-            .last_mut()
-            .expect("active indexes called on empty log");
-        *indexes = None;
-    }
-
+    /// Give the active segment an empty index cache unless it has one.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn ensure_indexes(&mut self) {
         let indexes = self
             .indexes
@@ -487,6 +576,7 @@ where
         messages_writer: Option<Rc<MessagesWriter>>,
         index_writer: Option<Rc<IggyIndexWriter>>,
     ) {
+        self.note_placed(&segment);
         self.segments.push(segment);
         self.storage.push(storage);
         self.indexes.push(None);
@@ -494,12 +584,6 @@ where
         self.index_writers.push(index_writer);
         self.sealed_read_state.push(SealedSegmentHandle::default());
         self.debug_assert_lockstep();
-    }
-
-    pub fn set_segment_indexes(&mut self, segment_index: usize, indexes: IggyIndexCache) {
-        if let Some(segment_indexes) = self.indexes.get_mut(segment_index) {
-            *segment_indexes = Some(indexes);
-        }
     }
 }
 
@@ -517,6 +601,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::journal::{PartitionJournal, PartitionJournalMemStorage};

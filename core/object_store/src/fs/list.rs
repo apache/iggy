@@ -273,7 +273,9 @@ impl Walk {
                 })
         });
         if stale {
-            let _ = fs::remove_file(entry.path());
+            // A scratch file is never listed, so one left behind is only
+            // wasted space until the next listing tries again.
+            let _: Option<()> = fs::remove_file(entry.path()).ok();
         }
     }
 
@@ -290,7 +292,8 @@ impl Walk {
             .metadata()
             .map_err(|error| io_error(key, "reading", &error))?;
         let mut start = Vec::with_capacity(MAX_HEADER_LEN);
-        file.by_ref()
+        let _: usize = file
+            .by_ref()
             .take(MAX_HEADER_LEN as u64)
             .read_to_end(&mut start)
             .map_err(|error| io_error(key, "reading", &error))?;

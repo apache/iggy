@@ -70,7 +70,6 @@ pub fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
 /// Each accepted [`compio::net::TcpStream`] is handed verbatim to
 /// `on_accepted` (no upgrade attempted here). The callback owns the
 /// stream from that point on.
-#[allow(clippy::future_not_send)]
 pub async fn run(listener: TcpListener, token: ShutdownToken, on_accepted: AcceptedWsClientFn) {
     info!(
         "Client listener (WS, pre-upgrade) accepting on {:?}",

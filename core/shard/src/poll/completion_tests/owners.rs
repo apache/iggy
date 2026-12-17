@@ -109,7 +109,6 @@ async fn given_deleted_history_when_retirement_read_names_old_incarnation_should
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_affected_reads() {
     const CLIENT: u128 = 41;
     const OTHER_CLIENT: u128 = 42;
@@ -314,7 +313,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 Change::Delete | Change::RevokePermissions | Change::Rotation
             ) || (matches!(change, Change::Logout) && !unbound)
                 || (matches!(change, Change::Leave) && group.is_some());
-            completion.complete(result);
+            completion.complete(result).await;
             assert!(futures::poll!(pump.as_mut()).is_pending());
             let reply = replies
                 .try_recv()
@@ -323,7 +322,13 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 let expected = match change {
                     Change::RevokePermissions => IggyError::Unauthorized,
                     Change::Rotation if unbound => IggyError::Unauthenticated,
-                    _ => IggyError::TransientNotAccepted,
+                    Change::Logout
+                    | Change::Leave
+                    | Change::OtherLeave
+                    | Change::MissingLeave
+                    | Change::Rejoin
+                    | Change::Delete
+                    | Change::Rotation => IggyError::TransientNotAccepted,
                 };
                 assert!(
                     matches!(
@@ -632,6 +637,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
         matches!(
             reply,
             PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0
             }
@@ -916,7 +922,6 @@ struct BoundPoll {
     served: Option<(CompletionTestShard, TaggedSender, ClientTable)>,
 }
 
-#[allow(clippy::future_not_send)]
 impl BoundPoll {
     /// Metadata and the partition both name `BOUND_CLIENT`.
     async fn activated() -> (Self, InstallConsumerGroupOwnerRequest) {

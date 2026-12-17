@@ -583,7 +583,7 @@ async fn given_converged_shard_when_a_frame_parks_should_age_it_without_a_commit
         "the frame must be parked for this test to mean anything"
     );
     for _ in 0..=PARK_MAX_PASSES {
-        reconcile_once(&ctx).await;
+        Box::pin(reconcile_once(&ctx)).await;
     }
     assert!(
         shard.parked_namespaces().is_empty(),
@@ -618,7 +618,7 @@ async fn given_more_builds_than_the_admission_window_when_reconciling_should_ser
     assert_eq!(shard.parked_frame_count(parked), 1);
 
     let mut capped_passes = 0;
-    while reconcile_once(&ctx).await {
+    while Box::pin(reconcile_once(&ctx)).await {
         shard.apply_reconcile_ops();
         capped_passes += 1;
     }

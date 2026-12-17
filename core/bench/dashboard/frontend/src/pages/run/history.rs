@@ -38,7 +38,7 @@ const RATE_LIMITED_CHARTS: [Metric; 2] = [Metric::Throughput, Metric::P99];
 const UNCAPPED_CHARTS: [Metric; 1] = [Metric::Throughput];
 const LATENCY_COLUMNS: [Metric; 3] = [Metric::P50, Metric::P99, Metric::P999];
 const ONLY_RUN_NOTE: &str = "This is the only run of this workload on this machine and topology.";
-pub(crate) const NO_VALUE: &str = "-";
+pub const NO_VALUE: &str = "-";
 pub(super) const CURRENT_LABEL: &str = "This run";
 pub(super) const VERSION_HEADER: &str = "Version";
 const COMMIT_HEADER: &str = "Commit";
@@ -124,7 +124,7 @@ impl History {
     }
 
     /// A line with one run has nothing to compare.
-    pub fn is_single_run(&self) -> bool {
+    pub const fn is_single_run(&self) -> bool {
         self.rows.len() == 1
     }
 }

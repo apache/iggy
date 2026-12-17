@@ -24,7 +24,11 @@
 //! `#![allow(dead_code)]` is load-bearing, not vestigial: each test binary `#[path]`-includes
 //! this whole file but only calls a subset of it, so per-binary dead-code analysis would flag
 //! every function some *other* binary uses as unused here.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::protocol::{Decodable, Encodable};

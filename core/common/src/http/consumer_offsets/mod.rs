@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that deletes a stored consumer offset.
 pub mod delete_consumer_offset;
+/// The command that reads a stored consumer offset.
 pub mod get_consumer_offset;
+/// The command that stores a consumer offset.
 pub mod store_consumer_offset;

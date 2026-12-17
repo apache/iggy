@@ -32,7 +32,7 @@ under the License.
 
     <ItemGroup>
         <PackageReference Include="Microsoft.NET.Test.Sdk" />
-        <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
+        <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" Condition="'$(TargetFramework)' == 'net10.0'" />
         <PackageReference Include="Moq" />
         <PackageReference Include="Testcontainers" />
         <PackageReference Include="xunit.runner.visualstudio">
@@ -49,6 +49,9 @@ under the License.
     </ItemGroup>
 
     <ItemGroup>
+        <None Include="../../../core/common/fixtures/cluster_scaling.json" Link="Fixtures/cluster_scaling.json">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </None>
         <None Include="Fixtures/resource_options.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>

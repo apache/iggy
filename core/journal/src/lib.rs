@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Write-ahead journals of the Iggy server.
+//!
+//! [`prepare_journal::PrepareJournal`] is the metadata WAL of a replica, in
+//! one file. [`PartitionPrepareJournal`] is the prepare WAL of one partition
+//! log, on a [`durable_storage::DurableStorage`]. [`superblock`] keeps one
+//! small record durable across crashes. Each journal belongs to one shard.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every journal lives on one compio shard thread, and its futures borrow `Cell`, \
+              `RefCell` and `Rc` state that never crosses threads"
+)]
+
 use std::io;
 use std::ops::{Deref, RangeInclusive};
 use std::rc::Rc;
@@ -33,17 +46,31 @@ pub mod superblock;
 mod test_process;
 mod write_back;
 
+/// The log of prepares a consensus replica appends to and repairs from.
 pub trait Journal {
+    /// Header of an entry, which carries its op, checksum and parent.
     type Header;
+    /// A whole entry: its header and body.
     type Entry;
+    /// Borrow of a header the journal holds. An implementation may block
+    /// changes to its index while one is alive.
     type HeaderRef<'a>: Deref<Target = Self::Header>
     where
         Self: 'a;
 
+    /// The header stored under `idx`, or `None` if there is none.
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>>;
+    /// The header of the op just below `header`, or `None` at op 0 or when the
+    /// journal does not hold that op.
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>>;
 
+    /// Store `entry`.
+    ///
+    /// # Errors
+    /// I/O error if the entry cannot be stored.
     fn append(&self, entry: Self::Entry) -> impl Future<Output = io::Result<()>>;
+    /// Read back the entry that `header` names, or `None` when the journal
+    /// does not hold it or cannot read it.
     fn entry(&self, header: &Self::Header) -> impl Future<Output = Option<Self::Entry>>;
 
     /// Number of entries that can be appended before the journal would need
@@ -112,9 +139,12 @@ pub trait Journal {
     fn set_snapshot_op(&self, op: u64);
 }
 
+/// Access to the [`Journal`] of a replica through whatever owns it.
 pub trait JournalHandle {
+    /// The journal behind the handle.
     type Target: Journal;
 
+    /// Borrow the journal.
     fn handle(&self) -> &Self::Target;
 }
 

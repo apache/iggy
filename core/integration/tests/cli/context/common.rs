@@ -36,10 +36,10 @@ impl TestIggyContext {
         let context_manager = ContextReaderWriter::new(Some(iggy_home.path().to_path_buf()));
 
         Self {
-            iggy_home,
-            context_manager,
             maybe_contexts,
             maybe_active_context_key,
+            iggy_home,
+            context_manager,
         }
     }
 

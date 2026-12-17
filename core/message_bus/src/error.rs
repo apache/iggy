@@ -41,30 +41,43 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SendError {
+    /// No connection of this client id is registered on this shard, or the
+    /// reply belongs to an installation that has since closed.
     #[error("client {0} not found in local registry")]
     ClientNotFound(u128),
 
+    /// This node has no complete bundle of links to the replica.
     #[error("replica {0} not reachable from this node")]
     ReplicaNotConnected(u8),
 
+    /// The frame belongs to another shard, but no forward fn is installed
+    /// (a bootstrap ordering bug).
     #[error("replica {0}: no inter-shard forward fn installed")]
     ReplicaRouteMissing(u8),
 
+    /// The forward fn refused the frame for the owning shard, for example
+    /// on a full inter-shard queue.
     #[error("replica {0}: inter-shard forward failed")]
     ReplicaForwardFailed(u8),
 
+    /// The outbound queue of the connection is closed.
     #[error("connection closed")]
     ConnectionClosed,
 
+    /// The bus started its shutdown and accepts no more frames.
     #[error("bus is shutting down")]
     BusShuttingDown,
 
+    /// The outbound queue of the connection is full, so the frame was dropped.
     #[error("queue full, message dropped")]
     Backpressure,
 
+    /// The shard coordinator could not hand a delegated connection to the
+    /// named target shard.
     #[error("inter-shard routing to shard {0} failed")]
     RoutingFailed(u16),
 
+    /// Duplicating the socket fd for its transfer to another shard failed.
     #[error("fd duplication failed: {0}")]
     DupFailed(#[source] io::Error),
 }

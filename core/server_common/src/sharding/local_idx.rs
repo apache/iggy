@@ -20,17 +20,21 @@ use std::ops::Deref;
 /// Index of a partition within a shard's local partition collection: its
 /// slot, stable from insert to removal and reused by a later insert.
 ///
-/// This is NOT the same as partition_id. A shard may have partitions with
+/// This is NOT the same as `partition_id`. A shard may have partitions with
 /// IDs [0, 2, 4] but their local indices would be [0, 1, 2].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalIdx(usize);
 
 impl LocalIdx {
-    pub fn new(idx: usize) -> Self {
+    /// Wraps a slot index of the local partition collection.
+    #[must_use]
+    pub const fn new(idx: usize) -> Self {
         Self(idx)
     }
 
-    pub fn idx(&self) -> usize {
+    /// The slot index.
+    #[must_use]
+    pub const fn idx(&self) -> usize {
         self.0
     }
 }

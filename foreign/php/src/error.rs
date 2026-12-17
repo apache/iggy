@@ -85,12 +85,16 @@ impl PendingOperationException {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> Option<u32> {
+    pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
     }
 }
 
 impl PendingOperationException {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     fn from_error(error: &IggyError) -> Option<Self> {
         let (operation_id, kind, partition_id) = match error {
             IggyError::OperationUncertain(operation_id) => (*operation_id, "uncertain", None),
@@ -112,11 +116,11 @@ impl PendingOperationException {
     }
 }
 
-/// A failed read of a PartitionReader or a Consumer. The reader stays usable and retries by
+/// A failed read of a `PartitionReader` or a Consumer. The reader stays usable and retries by
 /// itself.
 ///
 /// The code is the code of the error, and the previous exception is the error itself, typed as
-/// any other call would throw it, for example a PendingOperationException.
+/// any other call would throw it, for example a `PendingOperationException`.
 #[php_class]
 #[php(name = "Iggy\\Exception\\ReadException")]
 #[php(extends(IggyException))]
@@ -132,7 +136,7 @@ pub struct ReadException {
 impl ReadException {
     /// The partition of the error, or null for an error of the whole reader.
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> Option<u32> {
+    pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
     }
 
@@ -145,15 +149,15 @@ impl ReadException {
     }
 
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
-    /// not change, such as Unauthorized (41), or after one TieredReadFailed (96). A seek of the
+    /// not change, such as Unauthorized (41), or after one `TieredReadFailed` (96). A seek of the
     /// partition reads it again.
     #[php(getter, change_case = "snake_case")]
-    pub fn is_lasting_refusal(&self) -> bool {
+    pub const fn is_lasting_refusal(&self) -> bool {
         self.lasting_refusal
     }
 
     /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as [first, last]. The code is then FetchProgressUncertain
+    /// first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
     /// (14010). Null for every other error. This error stops nothing and needs no seek. A
     /// batch that the reader holds after the range comes next, and a seek before the
     /// application takes it drops it. If the reader stopped the partition, the error that
@@ -175,11 +179,11 @@ impl From<&ReadError> for ReadException {
     }
 }
 
-pub(crate) trait IntoPhpException {
+pub trait IntoPhpException {
     fn into_php_exception(self) -> PhpException;
 }
 
-pub(crate) fn to_php_exception(error: impl IntoPhpException) -> PhpException {
+pub fn to_php_exception(error: impl IntoPhpException) -> PhpException {
     error.into_php_exception()
 }
 
@@ -189,7 +193,7 @@ impl IntoPhpException for IggyError {
             return refusal.into_php_exception();
         }
         let message = self.to_string();
-        let code = self.as_code() as i32;
+        let code = self.as_code().cast_signed();
 
         match PendingOperationException::from_error(&self) {
             Some(exception) => thrown(exception_object(exception, &message, code, None)),
@@ -201,7 +205,7 @@ impl IntoPhpException for IggyError {
 impl IntoPhpException for ReadError {
     fn into_php_exception(self) -> PhpException {
         let message = self.to_string();
-        let code = self.error.as_code() as i32;
+        let code = self.error.as_code().cast_signed();
         let exception = ReadException::from(&self);
 
         thrown(
@@ -272,7 +276,7 @@ impl HttpOptionRefusal {
 
 impl IntoPhpException for HttpOptionRefusal {
     fn into_php_exception(self) -> PhpException {
-        let code = self.error.as_code() as i32;
+        let code = self.error.as_code().cast_signed();
         PhpException::new(self.reason, code, exception_class(&self.error))
     }
 }
@@ -286,6 +290,10 @@ fn thrown(object: Result<Zval, Error>) -> PhpException {
 
 /// An exception object that carries Rust fields or a previous exception, which the generated
 /// constructor of its class cannot set.
+#[expect(
+    unsafe_code,
+    reason = "Zend receives a live exception object and arguments for the duration of the call"
+)]
 fn exception_object(
     exception: impl IntoZval,
     message: &str,
@@ -321,17 +329,19 @@ fn exception_object(
 /// The exception object that a call failing with `error` throws.
 fn error_object(error: &IggyError) -> Result<Zval, Error> {
     let message = error.to_string();
-    let code = error.as_code() as i32;
+    let code = error.as_code().cast_signed();
 
-    match PendingOperationException::from_error(error) {
-        Some(exception) => exception_object(exception, &message, code, None),
-        None => exception_object(
-            ZendObject::new(exception_class(error)),
-            &message,
-            code,
-            None,
-        ),
-    }
+    PendingOperationException::from_error(error).map_or_else(
+        || {
+            exception_object(
+                ZendObject::new(exception_class(error)),
+                &message,
+                code,
+                None,
+            )
+        },
+        |exception| exception_object(exception, &message, code, None),
+    )
 }
 
 fn exception_class(error: &IggyError) -> &'static ClassEntry {
@@ -353,6 +363,10 @@ enum PhpExceptionKind {
 }
 
 impl From<&IggyError> for PhpExceptionKind {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     fn from(error: &IggyError) -> Self {
         match error {
             IggyError::Disconnected

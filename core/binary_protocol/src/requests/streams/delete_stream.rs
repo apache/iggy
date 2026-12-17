@@ -23,6 +23,7 @@ use bytes::BytesMut;
 /// `DeleteStream` request. Wire format: `[identifier]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStreamRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
 }
 

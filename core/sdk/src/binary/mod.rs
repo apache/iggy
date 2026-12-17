@@ -174,8 +174,21 @@ macro_rules! impl_binary_client {
                 &self,
                 stream_id: &iggy_common::Identifier,
                 topic_id: &iggy_common::Identifier,
-            ) -> Option<u32> {
-                self.driver.partition_count(stream_id, topic_id)
+                partitioning: &iggy_common::Partitioning,
+            ) -> iggy_common::RoutedCount {
+                self.driver.routed_count(stream_id, topic_id, partitioning)
+            }
+
+            async fn partition_count_by_route(
+                &self,
+                stream_id: &iggy_common::Identifier,
+                topic_id: &iggy_common::Identifier,
+                partition_id: u32,
+            ) -> Result<u32, iggy_common::IggyError> {
+                let deadline = iggy_common::binary_operation_deadline();
+                self.driver
+                    .count_by_route(stream_id, topic_id, partition_id, deadline)
+                    .await
             }
 
             fn get_heartbeat_interval(&self) -> iggy_common::NonZeroIggyDuration {
@@ -201,7 +214,9 @@ macro_rules! impl_binary_client {
                 let result = iggy_common::with_binary_lineage(Some(attempt.lineage()), async {
                     tokio::time::timeout_at(
                         iggy_common::binary_operation_deadline(),
-                        iggy_common::binary_sign_in(self, credentials),
+                        self.driver.links().sign_in_on_each_endpoint(|| {
+                            iggy_common::binary_sign_in(self, credentials.clone())
+                        }),
                     )
                     .await
                     .map_err(|_| iggy_common::IggyError::TransientNotAccepted)?
@@ -286,6 +301,12 @@ macro_rules! impl_binary_client {
 
             async fn forget_session_credentials(&self) {
                 self.driver.session().forget_in_operation();
+            }
+
+            fn sdk_version_info(
+                &self,
+            ) -> Result<iggy_binary_protocol::ClientVersionInfo, iggy_common::IggyError> {
+                self.driver.session().sdk_version_info(self.sdk_version())
             }
 
             fn sdk_version(&self) -> &'static str {

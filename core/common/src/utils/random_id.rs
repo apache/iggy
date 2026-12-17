@@ -18,10 +18,14 @@
 use ulid::Ulid;
 use uuid::Uuid;
 
+/// A random UUID v4 as a `u128`, from its bytes in little-endian order.
+#[must_use]
 pub fn get_uuid() -> u128 {
     Uuid::new_v4().to_u128_le()
 }
 
+/// A new ULID from the current time and random bits.
+#[must_use]
 pub fn get_ulid() -> Ulid {
     Ulid::generate()
 }

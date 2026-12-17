@@ -15,12 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 mod builds;
 mod chain_waits;
 mod cleaner;
 mod geo_topics;
+
 mod groups;
 mod incarnation_deletes;
+mod move_duties;
 mod orphan_sweep;
 mod parking;
 mod repair;
@@ -28,7 +39,7 @@ mod tombstones;
 
 use super::{
     CommittedTarget, Convergence, DISK_VISITS_PER_PASS, FailureCause, FailureRecord,
-    FullRoundTrigger, LIFECYCLE_FENCE_RETRY_MICROS, PassCounters, REPAIR_INTERVAL,
+    FreshPartition, FullRoundTrigger, LIFECYCLE_FENCE_RETRY_MICROS, PassCounters, REPAIR_INTERVAL,
     REPAIR_SLICE_INTERVAL, ReconcilerCtx, RepairCycle, RepairWalk, StorageDates, TreePosition,
     VISITS_PER_YIELD, build_partition_fresh, delete_partitions_from_disk,
     fetch_partition_build_inputs, fill_pending, fold_changes, read_committed_targets,
@@ -254,6 +265,7 @@ fn seed_topic(
         },
         derived_options: WireOptions::empty(),
         partitions: assignments,
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         op,
@@ -407,6 +419,7 @@ fn build_test_shard_with_metadata_replica(
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
             preallocate_segments: false,
@@ -516,7 +529,10 @@ fn drain_lifecycle_reports(
             shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
                 shard::MetadataSubmit::CompleteLifecycle { request, reply, .. },
             )) => batches.push((request, reply)),
-            _ => {}
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => {}
         }
     }
     (fences, batches)

@@ -35,6 +35,8 @@ use std::borrow::Cow;
 /// A page is a whole reply body, so a decode refuses bytes after the last item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageResponse<T> {
+    /// The items of the page. A server sends at most
+    /// [`MAX_PAGE_LIMIT`].
     pub items: Vec<T>,
     /// The position to continue after, `None` on the last page. A page can be
     /// short or empty and still carry it.
@@ -52,18 +54,30 @@ impl<T: WireEncode> WireEncode for PageResponse<T> {
                 .sum::<usize>()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn encode(&self, buf: &mut BytesMut) {
-        put_optional_cursor(buf, self.next.as_ref());
-        buf.put_u32_le(self.items.len() as u32);
-        for item in &self.items {
-            item.encode(buf);
-        }
+        self.encode_with(buf, T::encode);
     }
 }
 
 impl<T: WireDecode> WireDecode for PageResponse<T> {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        Self::decode_with(buf, T::decode)
+    }
+}
+
+impl<T> PageResponse<T> {
+    pub(crate) fn encode_with(&self, buf: &mut BytesMut, encode_item: impl Fn(&T, &mut BytesMut)) {
+        put_optional_cursor(buf, self.next.as_ref());
+        buf.put_u32_le(u32::try_from(self.items.len()).unwrap_or(u32::MAX));
+        for item in &self.items {
+            encode_item(item, buf);
+        }
+    }
+
+    pub(crate) fn decode_with(
+        buf: &[u8],
+        decode_item: impl Fn(&[u8]) -> Result<(T, usize), WireError>,
+    ) -> Result<(Self, usize), WireError> {
         let (next, mut position) = read_optional_cursor(buf, 0)?;
         let count = read_u32_le(buf, position)? as usize;
         position += 4;
@@ -71,7 +85,7 @@ impl<T: WireDecode> WireDecode for PageResponse<T> {
         // count cannot make the decoder reserve more than that.
         let mut items = Vec::with_capacity(count.min(MAX_PAGE_LIMIT as usize));
         for _ in 0..count {
-            let (item, consumed) = T::decode(&buf[position..])?;
+            let (item, consumed) = decode_item(&buf[position..])?;
             position += consumed;
             items.push(item);
         }

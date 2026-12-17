@@ -33,6 +33,7 @@ use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use server_common::{Message, SegmentStorage};
 use std::collections::BTreeSet;
@@ -49,9 +50,14 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// The VSR consensus that orders this partition's operations.
     #[must_use]
     pub const fn consensus(&self) -> &VsrConsensus<B> {
         &self.consensus
+    }
+
+    pub(crate) const fn consensus_mut(&mut self) -> &mut VsrConsensus<B> {
+        &mut self.consensus
     }
 
     /// Whether this replica left storage recovery since a previous call found
@@ -103,6 +109,8 @@ where
         }
     }
 
+    /// A partition with no persistence and one empty in-memory segment of
+    /// `segment_size` bytes that starts at offset 0.
     #[must_use]
     pub fn with_in_memory_storage(
         stats: Arc<PartitionStats>,
@@ -125,12 +133,14 @@ where
         partition
     }
 
-    pub fn set_persistence_notifier(&self, notifier: PersistenceNotifier) {
+    pub(crate) fn set_persistence_notifier(&self, notifier: PersistenceNotifier) {
         if let Some(persistence) = &self.persistence {
             persistence.set_notifier(notifier);
         }
     }
 
+    /// Marks the I/O of this partition as deleting and returns the handle
+    /// that drains it.
     pub fn capture_teardown(&self) -> crate::PartitionTeardown {
         let teardown = self.teardown_handle();
         teardown.delete();
@@ -145,6 +155,9 @@ where
         }
     }
 
+    /// Starts to quarantine this partition at `frontier`, unless a quarantine
+    /// already runs, drops a superblock write that is not final, and retires
+    /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
         self.cancel_primary_transfer();
         if self
@@ -168,6 +181,10 @@ where
         self.notify_io();
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the branch above stores a drain when the quarantine has none"
+    )]
     pub(super) async fn drive_quarantine_io(&mut self) -> crate::PartitionIoStep {
         let Some(PendingPartitionTransition::Quarantine {
             frontier,
@@ -205,7 +222,8 @@ where
                 .await
             {
                 crate::PartitionIoVerdict::Pending => step = crate::PartitionIoStep::Pending,
-                verdict => {
+                verdict
+                @ (crate::PartitionIoVerdict::Ready | crate::PartitionIoVerdict::Failed) => {
                     if verdict == crate::PartitionIoVerdict::Failed {
                         error!(
                             target: "partitions::iggy_partition",
@@ -267,8 +285,8 @@ where
     ///
     /// `prepares-{created_revision}/` holds `prepares-{generation}.wal`, the
     /// published `frontier`, and `segment-{generation}-{start_offset}.log` hard
-    /// links retaining message bodies. Replicated sends still incur buffered WAL
-    /// writes and link bookkeeping, but do not require an fsync before acknowledgement.
+    /// links retaining message bodies. In both I/O modes a replicated send
+    /// can be acknowledged while its WAL write is queued.
     /// Persisted messages, persisted consumer offsets and session retirement request
     /// sync barriers; checkpoints also sync before reclaiming history.
     ///
@@ -277,7 +295,6 @@ where
     ///
     /// # Errors
     /// Returns an error if durable history cannot be opened, migrated, or replayed.
-    #[allow(clippy::too_many_lines)]
     pub async fn open_persistence_with_recovered(
         &mut self,
         capacity: u64,
@@ -319,7 +336,7 @@ where
                 &directory,
                 self.namespace().inner(),
                 self.created_revision(),
-                crate::WalStorage::default(),
+                crate::WalStorage::new(self.disk_io()),
                 capacity,
                 self.runtime_options
                     .preallocate_segments
@@ -340,43 +357,15 @@ where
                     IggyError::StateFileCorrupted
                 })?;
         }
-        if !self.materialization_missing {
-            let segment = self.log.active_segment();
-            let length = segment.size.as_bytes_u64();
-            let initial = journal::partition_journal::SegmentPosition {
-                start_offset: segment.start_offset,
-                length,
-                next_offset: if length == 0 {
-                    segment.start_offset
-                } else {
-                    segment
-                        .end_offset
-                        .checked_add(1)
-                        .ok_or(IggyError::CannotReadFile)?
-                },
-                first_timestamp: segment.start_timestamp,
-            };
-            let (max_size, max_age) = (
-                segment.max_size.as_bytes_u64(),
-                self.effective_segment_max_age(),
-            );
-            if self.places_batches() {
-                persistence.enable_placed_segment_storage(initial, max_size, max_age);
-            } else {
-                persistence.enable_segment_storage(initial, max_size, max_age);
-            }
-            if persistence.start() {
-                self.consensus
-                    .message_bus()
-                    .spawn(Rc::clone(&persistence).run());
-            }
-            persistence
-                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
-                .await
-                .map_err(|error| {
-                    warn!(target: "partitions::iggy_partition", %error, "cannot enable partition segment persistence");
-                    IggyError::CannotSyncFile
-                })?;
+        // An empty roster can clear the fence without installing a transfer.
+        // Its first direct append still needs a WAL-owned segment. Never adopt
+        // existing bodies while their history is unproven.
+        let empty_direct = self.disk_io() == DiskIo::Direct
+            && persistence.head() == 0
+            && matches!(self.log.segments().as_slice(), [segment]
+                if segment.start_offset == 0 && segment.size.as_bytes_u64() == 0);
+        if !self.materialization_missing || empty_direct {
+            self.enable_segment_persistence(&persistence).await?;
         }
         self.restore_certified_log_view(&persistence).await?;
         if !self.materialization_missing && persistence.recovered_frontier() {
@@ -385,7 +374,7 @@ where
         self.workerless_offset_files.clear();
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
-        let mut commit = prepares
+        let commit = prepares
             .iter()
             .filter(|message| message.header().op != checkpoint)
             .fold(checkpoint, |commit, message| {
@@ -393,11 +382,70 @@ where
             });
         if self.materialization_missing {
             self.unreplayed_commit = commit;
+            self.log
+                .journal_mut()
+                .inner
+                .track_replay(&persistence, &prepares);
             self.persistence = Some(persistence);
             self.report_wal_backlog_to_reserve();
             self.consensus.resume_adopted_view();
             return Ok(());
         }
+        self.replay_recovered_prepares(persistence, prepares, checkpoint, head, commit)
+            .await
+    }
+
+    /// Opens segment storage at the active segment, so sends write their bodies
+    /// there, and waits until the persistence worker drains.
+    async fn enable_segment_persistence(
+        &self,
+        persistence: &Rc<PartitionPersistence>,
+    ) -> Result<(), IggyError> {
+        let segment = self.log.active_segment();
+        let length = segment.size.as_bytes_u64();
+        let initial = journal::partition_journal::SegmentPosition {
+            start_offset: segment.start_offset,
+            length,
+            next_offset: if length == 0 {
+                segment.start_offset
+            } else {
+                segment
+                    .end_offset
+                    .checked_add(1)
+                    .ok_or(IggyError::CannotReadFile)?
+            },
+            first_timestamp: segment.start_timestamp,
+        };
+        let (max_size, max_age) = (
+            segment.max_size.as_bytes_u64(),
+            self.effective_segment_max_age(),
+        );
+        persistence.enable_segment_storage_of(initial, max_size, max_age, self.segment_bodies());
+        if persistence.start() {
+            self.consensus
+                .message_bus()
+                .spawn(Rc::clone(persistence).run());
+        }
+        persistence
+            .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+            .await
+            .map_err(|error| {
+                warn!(target: "partitions::iggy_partition", %error, "cannot enable partition segment persistence");
+                IggyError::CannotSyncFile
+            })
+    }
+
+    /// Replays the recovered `prepares` into the journal and the partition
+    /// state, restores the commit state through `head`, and installs
+    /// `persistence`.
+    async fn replay_recovered_prepares(
+        &mut self,
+        persistence: Rc<PartitionPersistence>,
+        prepares: Vec<Message<PrepareHeader>>,
+        checkpoint: u64,
+        head: u64,
+        mut commit: u64,
+    ) -> Result<(), IggyError> {
         for message in prepares {
             let header = *message.header();
             if header.op == checkpoint {
@@ -407,18 +455,19 @@ where
                     persistence
                         .segment_reference(checkpoint)
                         .map(BodyPosition::from),
-                );
+                )?;
                 continue;
             }
             if header.operation == Operation::SendMessages {
                 self.append_repaired_send_messages(message).await?;
             } else {
-                self.apply_replicated_operation(message).await?;
+                let _: Frozen<4096> = self.apply_replicated_operation(message).await?;
             }
         }
         if persistence.holds_commands() {
             self.log.journal().inner.retain_commands_from(checkpoint);
         }
+        self.forget_whole_end();
         if head > 0 {
             if self.consensus.replica_count() == 1 {
                 commit = head;
@@ -442,6 +491,7 @@ where
                 }
             });
         }
+        self.log.journal_mut().inner.track_replay(&persistence, &[]);
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.consensus.resume_adopted_view();
@@ -458,7 +508,7 @@ where
             && persistence.head() == 0
             && matches!(persistence.certified_log_view(), None | Some(0))
         {
-            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+            let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
             if persistence.start() {
                 self.consensus
                     .message_bus()
@@ -495,6 +545,8 @@ where
         self.recovered_unproven = persistence.head() > 0;
     }
 
+    /// Whether the materialized history is missing, so only a state transfer
+    /// can restore this partition.
     pub const fn requires_state_transfer(&self) -> bool {
         self.materialization_missing
     }
@@ -511,6 +563,10 @@ where
         }
     }
 
+    /// Refreshes whether the recovered log is complete. While materialized
+    /// history is missing and no state transfer runs, or a view change runs,
+    /// it also stops recovery elections, probes the view, and waits for a
+    /// state transfer when none started.
     pub fn ensure_materialization_recovery(&self) {
         self.refresh_recovered_log_complete();
         if self.materialization_missing
@@ -528,6 +584,9 @@ where
         }
     }
 
+    /// Applies a completion of the persistence worker: sends the acks it
+    /// allows, reclaims the receipt checkpoints that the WAL checkpoint passed,
+    /// resumes commits and wakes the I/O lane.
     pub async fn on_persistence_completed(
         &mut self,
         completion: PersistenceCompletion,
@@ -561,6 +620,7 @@ where
         self.notify_io();
     }
 
+    /// Whether a persistence checkpoint is due now.
     pub fn needs_persistence_checkpoint(&self) -> bool {
         self.persistence_checkpoint_through().is_some()
     }
@@ -823,6 +883,7 @@ where
                 if checkpoint_op < through {
                     return Ok(None);
                 }
+                self.log.journal().inner.checkpoint_durable(checkpoint_op);
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Reclaim(checkpoint_op));
                 Ok(Some(crate::PartitionIoStep::Progress))
             }
@@ -933,6 +994,8 @@ where
         }
     }
 
+    /// The persistence gauges now and its counters since the previous call,
+    /// `None` without persistence.
     pub fn take_persistence_metrics(&self) -> Option<crate::persistence::PersistenceMetrics> {
         self.persistence
             .as_ref()
@@ -975,6 +1038,9 @@ where
         matches!(plan.action, ConsumerOffsetAction::Delete) && self.persistence_checkpoint_pending()
     }
 
+    /// Fences the partition after a persistence failure. Otherwise sends the
+    /// held prepare acks that the WAL now covers, in op order, until one
+    /// cannot leave.
     pub async fn drive_persistence(&mut self) {
         self.refresh_proof_walk_memory();
         if self.fatal.is_some() {
@@ -997,6 +1063,15 @@ where
         if self.materialization_missing || !self.ensure_wal_view() {
             return;
         }
+        if self
+            .pending_retry_checkpoint
+            .is_some_and(|through| persistence.checkpoint_op() >= through)
+        {
+            self.log
+                .journal()
+                .inner
+                .checkpoint_durable(persistence.checkpoint_op());
+        }
         // The file lane must persist the superblock before WAL acks can advance.
         if self.superblock.is_some() && self.consensus.needs_superblock_persist() {
             return;
@@ -1018,7 +1093,8 @@ where
             {
                 break;
             }
-            self.pending_persisted_acks.borrow_mut().remove(&header.op);
+            let _: Option<PrepareHeader> =
+                self.pending_persisted_acks.borrow_mut().remove(&header.op);
         }
     }
 
@@ -1036,6 +1112,8 @@ where
         self.acknowledge_prepare(op).await;
     }
 
+    /// Submits the journaled WAL tail and sends the prepare ack of `op`. A
+    /// missing or malformed journal entry sends nothing.
     pub async fn acknowledge_prepare(&self, op: u64) {
         let Some(prepare) = self.log.journal().inner.repair_entry(op) else {
             return;
@@ -1047,9 +1125,14 @@ where
         };
         let header = *header;
         self.persist_repaired_prefix();
-        self.send_prepare_ok(&header).await;
+        let _: bool = self.send_prepare_ok(&header).await;
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the `Operation`s named here have a fixed answer, and every other operation of \
+                  the protocol needs persistence only when it is a partition lifecycle operation"
+    )]
     const fn requires_persistence(&self, operation: Operation) -> bool {
         match operation {
             Operation::RetireSession | Operation::StateMachineCommand | Operation::RollSegment => {
@@ -1142,12 +1225,15 @@ where
         ready
     }
 
+    /// Records `header` as acknowledged when its ack may leave now, or holds
+    /// it until persistence covers it. Returns whether the ack may leave now.
     pub fn register_rebuilt_ack(&self, header: &PrepareHeader) -> bool {
         let ready = self.prepare_ack_ready(header);
         if ready {
             self.record_acknowledged_op(header.op);
         } else {
-            self.pending_persisted_acks
+            let _: Option<PrepareHeader> = self
+                .pending_persisted_acks
                 .borrow_mut()
                 .insert(header.op, *header);
         }
@@ -1265,6 +1351,8 @@ where
         }
     }
 
+    /// Sets the directory that holds the files of this partition, and marks
+    /// its segment file names as not yet synced to that directory.
     pub fn set_partition_dir(&mut self, partition_dir: String) {
         self.partition_dir = Some(partition_dir);
         self.segment_names_dirty.set(true);
@@ -1311,7 +1399,6 @@ where
     /// in-memory / simulated partitions -- or an unchanged view). `false`
     /// while a write is queued, in progress, or failed. Callers retain wire
     /// actions with [`Self::defer_wire_actions`] until persistence completes.
-    #[allow(clippy::future_not_send)]
     #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]
     pub async fn persist_superblock_if_needed(&self) -> bool {
         if !self.materialization_missing
@@ -1353,6 +1440,9 @@ where
                 || self.superblock_write_is_backed_off())
     }
 
+    /// Holds `actions` until the I/O lane persists the superblock of the
+    /// current view. A held batch of an older view is dropped, and a timer
+    /// action replaces its held copy.
     pub fn defer_wire_actions(&self, actions: Vec<consensus::VsrAction>) {
         if actions.is_empty() || !self.has_io_dispatcher() {
             return;
@@ -1391,7 +1481,13 @@ where
                         std::mem::discriminant(*pending) == std::mem::discriminant(&action)
                     })
                 }
-                _ => None,
+                consensus::VsrAction::SendStartView { .. }
+                | consensus::VsrAction::SendPrepareOk { .. }
+                | consensus::VsrAction::RetryLocalWrite { .. }
+                | consensus::VsrAction::RebuildPipeline { .. }
+                | consensus::VsrAction::CommitJournal
+                | consensus::VsrAction::SendCommitReply { .. }
+                | consensus::VsrAction::SendRecoveryChallenge { .. } => None,
             };
             if let Some(previous) = previous {
                 *previous = action;

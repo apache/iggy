@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that requests a system snapshot.
 pub mod get_snapshot;

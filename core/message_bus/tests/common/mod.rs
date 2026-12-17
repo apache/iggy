@@ -21,10 +21,10 @@
 //! `mod common;` and uses the helpers to keep the tests compact.
 //!
 //! Note: integration tests live in separate binaries, so each binary that
-//! does not consume every helper triggers `dead_code`. The crate-level
-//! `#![allow(dead_code)]` below is intentional.
+//! does not consume every helper triggers `dead_code`. The module-level
+//! `#![expect(dead_code)]` below is intentional.
 
-#![allow(dead_code)] // each test binary uses a subset
+#![expect(dead_code, reason = "each test binary uses a subset of the helpers")]
 
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
@@ -40,7 +40,8 @@ use message_bus::replica::handshake::{
 use message_bus::replica::listener::{self, MessageHandler};
 use message_bus::replica::preamble::{Preamble, read_preamble};
 use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, install_default_crypto_provider, self_signed_for_loopback,
+    AcceptAnyServerCert, REPLICA_ALPN, default_crypto_provider, install_default_crypto_provider,
+    self_signed_for_loopback,
 };
 use message_bus::{
     AcceptedClientFn, AcceptedQuicClientFn, AcceptedQuicConn, AcceptedReplicaFn,
@@ -79,7 +80,7 @@ pub fn loopback() -> SocketAddr {
 ///
 /// Used by tests to fabricate `Request`, `Reply`, `Ping`, etc. directly.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
 pub fn header_only(command: Command, cluster: u128, replica: u8) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
         h.command = command;
@@ -206,17 +207,19 @@ pub fn set_replica_ctx_with_tls(
 pub fn self_signed_replica_tls_ctx(replica_count: u8) -> Rc<ReplicaTlsCtx> {
     install_default_crypto_provider();
     let creds = self_signed_for_loopback();
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(creds.cert_chain, creds.key_der)
-            .expect("server config from self-signed credentials");
+    let mut server = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_no_client_auth()
+        .with_single_cert(creds.cert_chain, creds.key_der)
+        .expect("server config from self-signed credentials");
     server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-    let mut client =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth();
+    let mut client = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+        .with_no_client_auth();
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     let peer_names = (0..replica_count)
         .map(|replica_id| {
@@ -290,7 +293,6 @@ pub fn install_dialed_replicas_locally(
 /// back up in the kernel buffers of both ends. The cluster, the build
 /// identity and the link layout come from `template`, a bus of the same
 /// cluster. Dropping the returned task closes the held links.
-#[allow(clippy::future_not_send)]
 pub async fn spawn_stalled_replica(
     template: &IggyMessageBus,
     self_id: u8,
@@ -310,7 +312,10 @@ pub async fn spawn_stalled_replica(
     let grace = template.config().handshake_grace;
     let accept = compio::runtime::spawn(async move {
         // Held only to keep the links open; the stalled replica never reads.
-        #[allow(clippy::collection_is_never_read)]
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "the vector only keeps the accepted sockets open"
+        )]
         let mut held = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
             let bytes = read_preamble(&mut stream, grace)
@@ -453,7 +458,6 @@ pub fn install_wss_clients_locally(
     })
 }
 
-#[allow(clippy::future_not_send)]
 pub async fn wait_for_client_count(bus: &IggyMessageBus, count: usize) {
     compio::time::timeout(CLIENT_CLEANUP_TIMEOUT, async {
         while bus.clients().len() != count {
@@ -464,7 +468,6 @@ pub async fn wait_for_client_count(bus: &IggyMessageBus, count: usize) {
     .unwrap_or_else(|_| panic!("expected {count} clients, got {}", bus.clients().len()));
 }
 
-#[allow(clippy::future_not_send)]
 pub async fn assert_failed_tls_installs_are_removed(transport: ClientTransportKind) {
     const OWNER: u16 = 1;
     const FIRST_CLIENT_ID: u128 = (OWNER as u128) << 112 | 1;
@@ -495,7 +498,9 @@ pub async fn assert_failed_tls_installs_are_removed(transport: ClientTransportKi
                 install_wss_clients_locally(Rc::clone(&bus), on_request),
             )
         }
-        _ => panic!("expected encrypted TCP transport"),
+        ClientTransportKind::Tcp | ClientTransportKind::Ws | ClientTransportKind::Quic | _ => {
+            panic!("expected encrypted TCP transport")
+        }
     };
 
     let mut invalid = TcpStream::connect(address).await.unwrap();

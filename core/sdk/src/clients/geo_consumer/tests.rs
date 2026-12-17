@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
+
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::pin::Pin;
@@ -118,18 +124,18 @@ async fn given_idle_logs_when_polled_should_stay_pending_until_a_log_has_a_messa
     let catalog = FakeCatalog::default();
     let shadow = catalog.add_shadow(DC_B);
     let mut consumer = catalog.initialized(GeoSources::Both).await;
-    let wakes = Arc::new(WakeCounter::default());
-    let waker = waker(Arc::clone(&wakes));
+    let wake_counter = Arc::new(WakeCounter::default());
+    let waker = waker(Arc::clone(&wake_counter));
     let mut cx = Context::from_waker(&waker);
 
     assert!(Pin::new(&mut consumer).poll_next(&mut cx).is_pending());
     sleep(INTERVAL / 2).await;
 
-    assert_eq!(wakes.count(), 0, "an idle consumer woke itself");
+    assert_eq!(wake_counter.count(), 0, "an idle consumer woke itself");
     assert_eq!(catalog.log(STREAM).polls(), 1);
     assert_eq!(catalog.log(&shadow).polls(), 1);
     catalog.log(&shadow).send(0, 0..1);
-    assert_eq!(wakes.count(), 1, "a message wakes the consumer");
+    assert_eq!(wake_counter.count(), 1, "a message wakes the consumer");
     assert!(matches!(
         Pin::new(&mut consumer).poll_next(&mut cx),
         Poll::Ready(Some(Ok(_)))
@@ -226,15 +232,18 @@ async fn given_a_shadow_that_reports_itself_missing_without_waiting_when_polled_
             IggyError::StreamNameNotFound(shadow.clone()),
         ));
     }
-    let wakes = Arc::new(WakeCounter::default());
-    let waker = waker(Arc::clone(&wakes));
+    let wake_counter = Arc::new(WakeCounter::default());
+    let waker = waker(Arc::clone(&wake_counter));
     let mut cx = Context::from_waker(&waker);
-    let wakes_before = wakes.count();
+    let wakes_before = wake_counter.count();
 
     assert!(Pin::new(&mut consumer).poll_next(&mut cx).is_pending());
 
     assert_eq!(log.polls() - polls_before, 2, "one poll, and one more");
-    assert!(wakes.count() > wakes_before, "it asks to be polled again");
+    assert!(
+        wake_counter.count() > wakes_before,
+        "it asks to be polled again"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1154,8 +1163,10 @@ impl FakeCatalog {
             .iter()
             .rev()
             .find(|(opened, _)| opened == stream)
-            .map(|(_, handle)| Arc::clone(handle))
-            .unwrap_or_else(|| panic!("no consumer of {stream} opened"))
+            .map_or_else(
+                || panic!("no consumer of {stream} opened"),
+                |(_, handle)| Arc::clone(handle),
+            )
     }
 
     fn opens_of(&self, stream: &str) -> usize {
@@ -1180,9 +1191,9 @@ impl FakeCatalog {
             *world.attempts.entry(stream.to_owned()).or_default() += 1;
             world.open_gates.get(stream).cloned()
         };
-        match gate {
-            None => ready(self.opened(stream)).boxed(),
-            Some(gate) => {
+        gate.map_or_else(
+            || ready(self.opened(stream)).boxed(),
+            |gate| {
                 let catalog = self.clone();
                 let stream = stream.to_owned();
                 async move {
@@ -1190,8 +1201,8 @@ impl FakeCatalog {
                     catalog.opened(&stream)
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
     fn opened(&self, stream: &str) -> Result<Box<dyn LogConsumer>, IggyError> {
@@ -1221,14 +1232,14 @@ impl FakeCatalog {
 
     fn listing(&self) -> Result<Arc<[ShadowStream]>, IggyError> {
         let world = self.world();
-        match &world.listing_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(Arc::from(world.shadows.clone())),
-        }
+        world.listing_error.as_ref().map_or_else(
+            || Ok(Arc::from(world.shadows.clone())),
+            |error| Err(error.clone()),
+        )
     }
 
-    fn holds(&self, stream: &str, topic: &str) -> Result<bool, IggyError> {
-        Ok(topic == TOPIC && self.world().holding.contains(stream))
+    fn holds(&self, stream: &str, topic: &str) -> bool {
+        topic == TOPIC && self.world().holding.contains(stream)
     }
 }
 
@@ -1257,7 +1268,7 @@ impl LogCatalog for FakeCatalog {
     }
 
     fn names(&self) -> BoxFuture<'static, Result<TopicNames, IggyError>> {
-        ready(Ok(FakeCatalog::names(self))).boxed()
+        ready(Ok(Self::names(self))).boxed()
     }
 
     fn shadow_streams(&self) -> BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>> {
@@ -1266,17 +1277,17 @@ impl LogCatalog for FakeCatalog {
             world.listings += 1;
             world.listing_gate.clone()
         };
-        match gate {
-            None => ready(self.listing()).boxed(),
-            Some(gate) => {
+        gate.map_or_else(
+            || ready(self.listing()).boxed(),
+            |gate| {
                 let catalog = self.clone();
                 async move {
                     gate.pass().await;
                     catalog.listing()
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
     fn holds_topic(
@@ -1285,18 +1296,18 @@ impl LogCatalog for FakeCatalog {
         topic: &str,
     ) -> BoxFuture<'static, Result<bool, IggyError>> {
         let gate = self.world().holds_gates.get(stream).cloned();
-        match gate {
-            None => ready(self.holds(stream, topic)).boxed(),
-            Some(gate) => {
+        gate.map_or_else(
+            || ready(Ok(self.holds(stream, topic))).boxed(),
+            |gate| {
                 let catalog = self.clone();
                 let (stream, topic) = (stream.to_owned(), topic.to_owned());
                 async move {
                     gate.pass().await;
-                    catalog.holds(&stream, &topic)
+                    Ok(catalog.holds(&stream, &topic))
                 }
                 .boxed()
-            }
-        }
+            },
+        )
     }
 
     fn open_shadow(

@@ -141,6 +141,10 @@ pub fn print_examples() {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::EXAMPLES;
     use crate::args::common::IggyBenchArgs;

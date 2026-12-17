@@ -21,7 +21,11 @@ use iggy::prelude::{Identifier, StreamUpdateOptions};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum StreamAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum StreamAction {
     /// Create stream with given name
     ///
     /// The server assigns the stream ID. The legacy --stream-id flag is ignored.
@@ -73,7 +77,7 @@ pub(crate) enum StreamAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StreamCreateArgs {
+pub struct StreamCreateArgs {
     /// Legacy stream ID flag (ignored)
     #[clap(short, long)]
     pub(crate) stream_id: Option<u32>,
@@ -91,7 +95,7 @@ pub(crate) struct StreamCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StreamDeleteArgs {
+pub struct StreamDeleteArgs {
     /// Stream ID to delete
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -99,7 +103,7 @@ pub(crate) struct StreamDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StreamUpdateArgs {
+pub struct StreamUpdateArgs {
     /// Stream ID to update
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -123,7 +127,7 @@ pub(crate) struct StreamUpdateArgs {
 impl From<&StreamUpdateArgs> for StreamUpdateOptions {
     fn from(args: &StreamUpdateArgs) -> Self {
         let (reset, raw_reset) = split_reset(&args.reset);
-        StreamUpdateOptions {
+        Self {
             name: args.name.clone(),
             reset,
             raw_reset,
@@ -133,7 +137,7 @@ impl From<&StreamUpdateArgs> for StreamUpdateOptions {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StreamGetArgs {
+pub struct StreamGetArgs {
     /// Stream ID to get
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -145,7 +149,7 @@ pub(crate) struct StreamGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StreamListArgs {
+pub struct StreamListArgs {
     #[command(flatten)]
     pub(crate) list_output: ListOutputArgs,
 

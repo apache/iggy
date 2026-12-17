@@ -24,7 +24,11 @@ use iggy::prelude::Identifier;
 use super::permissions::global::GlobalPermissionsArg;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum UserAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum UserAction {
     /// Create user with given username and password
     ///
     /// Examples
@@ -107,7 +111,11 @@ pub(crate) enum UserAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserCreateArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct UserCreateArgs {
     /// Username
     ///
     /// Unique identifier for the user account on iggy server,
@@ -178,7 +186,7 @@ pub(crate) struct UserCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserDeleteArgs {
+pub struct UserDeleteArgs {
     /// User ID to delete
     ///
     /// The user ID can be specified as either a username or an ID
@@ -186,7 +194,7 @@ pub(crate) struct UserDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserGetArgs {
+pub struct UserGetArgs {
     /// User ID to get
     ///
     /// The user ID can be specified as either a username or an ID
@@ -194,7 +202,7 @@ pub(crate) struct UserGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserListArgs {
+pub struct UserListArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
@@ -204,7 +212,7 @@ pub(crate) struct UserListArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserNameArgs {
+pub struct UserNameArgs {
     /// User ID to update
     ///
     /// The user ID can be specified as either a username or an ID
@@ -218,7 +226,7 @@ pub(crate) struct UserNameArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserStatusArgs {
+pub struct UserStatusArgs {
     /// User ID to update
     ///
     /// The user ID can be specified as either a username or an ID
@@ -228,7 +236,7 @@ pub(crate) struct UserStatusArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserPasswordArgs {
+pub struct UserPasswordArgs {
     /// User ID to update
     ///
     /// The user ID can be specified as either a username or an ID
@@ -252,7 +260,11 @@ pub(crate) struct UserPasswordArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct UserPermissionsArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct UserPermissionsArgs {
     /// User ID to update
     ///
     /// The user ID can be specified as either a username or an ID

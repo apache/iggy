@@ -27,6 +27,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 const REPOSITORY_API_URL: &str = "https://api.github.com/repos/apache/iggy";
@@ -34,7 +35,7 @@ const GITHUB_JSON: &str = "application/vnd.github+json";
 /// GitHub refuses an API request without a user agent.
 const USER_AGENT: &str = concat!("iggy-bench-dashboard/", env!("CARGO_PKG_VERSION"));
 /// 24 requests a day. GitHub allows 60 an hour to an address without a token.
-const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const REFRESH_INTERVAL: Duration = Duration::from_hours(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The last count from GitHub. A failed request keeps it, so a short GitHub outage never takes
@@ -53,7 +54,8 @@ impl StarCount {
 
     /// Asks GitHub now and then every hour, for as long as the server runs.
     pub fn refresh_hourly(self: Arc<Self>) {
-        actix_web::rt::spawn(async move {
+        // The task runs as long as the server, so nothing joins it.
+        drop(actix_web::rt::spawn(async move {
             let client = match Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(REQUEST_TIMEOUT)
@@ -67,10 +69,10 @@ impl StarCount {
             };
             let mut interval = actix_web::rt::time::interval(REFRESH_INTERVAL);
             loop {
-                interval.tick().await;
+                let _: Instant = interval.tick().await;
                 self.record(fetch_stars(&client).await);
             }
-        });
+        }));
     }
 
     /// Keeps the count of an answer, and the previous count after a failed request.
@@ -80,10 +82,13 @@ impl StarCount {
                 debug!("GitHub stars: {stars}");
                 self.stars.store(stars, Ordering::Relaxed);
             }
-            Err(e) => match self.get() {
-                Some(previous) => warn!("GitHub stars: request failed, keeping {previous}: {e}"),
-                None => warn!("GitHub stars: request failed, so the top bar shows no count: {e}"),
-            },
+            Err(e) => {
+                if let Some(previous) = self.get() {
+                    warn!("GitHub stars: request failed, keeping {previous}: {e}");
+                } else {
+                    warn!("GitHub stars: request failed, so the top bar shows no count: {e}");
+                }
+            }
         }
     }
 }

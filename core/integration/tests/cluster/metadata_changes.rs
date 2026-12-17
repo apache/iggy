@@ -487,7 +487,7 @@ async fn assert_expires(
             .await
             .expect("change page");
         if page.status == MetadataChangeStatus::Expired {
-            assert!(page.records.is_empty());
+            assert_eq!(page.records, [] as [MetadataChangeRecord; 0]);
             assert_eq!(page.next, None);
             return;
         }
@@ -525,9 +525,12 @@ async fn current_streams(client: &IggyClient) -> (BTreeMap<u32, String>, Metadat
 fn stream_names(items: &[MetadataCurrentItem]) -> BTreeMap<u32, String> {
     items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::Stream(stream) => Some((stream.stream_id, stream.name.clone())),
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::Stream(stream) = item {
+                Some((stream.stream_id, stream.name.clone()))
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -556,7 +559,26 @@ fn mirror(
             MetadataChange::StreamDeleted(stream) => {
                 streams.remove(&stream.stream_id);
             }
-            _ => {}
+            MetadataChange::TopicCreated(_)
+            | MetadataChange::TopicUpdated(_)
+            | MetadataChange::TopicDeleted(_)
+            | MetadataChange::PartitionsChanged(_)
+            | MetadataChange::ConsumerGroupCreated(_)
+            | MetadataChange::ConsumerGroupDeleted(_)
+            | MetadataChange::ConsumerGroupMemberJoined(_)
+            | MetadataChange::ConsumerGroupMemberLeft(_)
+            | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+            | MetadataChange::UserCreated(_)
+            | MetadataChange::UserUpdated(_)
+            | MetadataChange::UserDeleted(_)
+            | MetadataChange::UserPasswordChanged(_)
+            | MetadataChange::UserPermissionsUpdated(_)
+            | MetadataChange::PersonalAccessTokenCreated(_)
+            | MetadataChange::PersonalAccessTokenDeleted(_)
+            | MetadataChange::SessionRegistered(_)
+            | MetadataChange::SessionClosed(_)
+            | MetadataChange::Unknown { .. }
+            | MetadataChange::UnknownJson { .. } => {}
         }
     }
     streams

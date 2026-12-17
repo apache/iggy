@@ -659,6 +659,15 @@ class TestLogoutUser:
         await iggy_client.delete_user(created.id)
 
     @pytest.mark.asyncio
+    async def test_get_stream_after_logout_fails_as_unauthenticated(self):
+        """Test a stream read after logout fails as unauthenticated."""
+        client = await login_fresh_client("iggy", "iggy")
+        await client.logout_user()
+
+        with pytest.raises(RuntimeError, match="Unauthenticated"):
+            await client.get_stream(1)
+
+    @pytest.mark.asyncio
     async def test_logout_twice_fails(self, iggy_client: IggyClient, unique_name):
         """Test a second logout on the same session raises."""
         username, password = unique_credentials(unique_name)

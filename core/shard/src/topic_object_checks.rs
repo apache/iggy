@@ -73,9 +73,12 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
-            now,
-        }));
+        // The timer's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
+                now,
+            }))
+            .ok();
     }
 
     /// Run a pass over the partitions of geo topics on the pump. Does
@@ -86,8 +89,9 @@ where
         };
         // Every pass settles all of them, whatever partition they are for, so
         // a result is not left waiting for a partition that is gone.
-        let undelivered = std::mem::take(&mut *self.topic_object_checks.undelivered.borrow_mut());
-        for finished in &undelivered {
+        let undelivered_results =
+            std::mem::take(&mut *self.topic_object_checks.undelivered.borrow_mut());
+        for finished in &undelivered_results {
             self.on_topic_object_check_finished(finished);
         }
 
@@ -111,14 +115,14 @@ where
             // Through the bus, not the runtime directly: the simulator
             // supplies its own executor.
             self.bus.spawn(async move {
-                let finished = Box::new(FinishedTopicObjectCheck {
+                let finished_check = Box::new(FinishedTopicObjectCheck {
                     namespace,
                     created_revision,
                     id,
                     outcome: read.await,
                 });
                 let frame =
-                    ShardFrame::lifecycle(LifecycleFrame::TopicObjectCheckFinished(finished));
+                    ShardFrame::lifecycle(LifecycleFrame::TopicObjectCheckFinished(finished_check));
                 // The partition starts no other read until it sees this
                 // result, so a refused frame must not lose it.
                 if let Err(

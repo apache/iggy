@@ -91,7 +91,10 @@ async fn execute_auto_commit_reconnection_scenario(client: &IggyClient) {
     assert!(committed_offset_after_half.is_some());
     let offset_info = committed_offset_after_half.unwrap();
     // The offset should be around half of the messages (offset is 0-based)
-    assert_eq!(offset_info.stored_offset, (HALF_MESSAGES_COUNT - 1) as u64);
+    assert_eq!(
+        offset_info.stored_offset,
+        u64::from(HALF_MESSAGES_COUNT - 1)
+    );
 
     // Step 6: Reconnect the consumer
     let mut consumer = create_auto_commit_consumer(client).await;
@@ -110,7 +113,7 @@ async fn execute_auto_commit_reconnection_scenario(client: &IggyClient) {
     // The offset should be at the last message (offset is 0-based)
     assert_eq!(
         final_offset_info.stored_offset,
-        (TEST_MESSAGES_COUNT - 1) as u64
+        u64::from(TEST_MESSAGES_COUNT - 1)
     );
 
     drop(consumer);
@@ -119,7 +122,7 @@ async fn execute_auto_commit_reconnection_scenario(client: &IggyClient) {
 async fn produce_messages_to_partition(client: &IggyClient) {
     let mut messages = Vec::new();
     for message_id in 1..=TEST_MESSAGES_COUNT {
-        let payload = format!("test_message_{}", message_id);
+        let payload = format!("test_message_{message_id}");
         let message = IggyMessage::from_str(&payload).unwrap();
         messages.push(message);
     }
@@ -166,7 +169,7 @@ async fn consume_half_messages(consumer: &mut IggyConsumer) -> Vec<IggyMessage> 
                     consumed_messages.push(polled_message.message);
                     count += 1;
                 }
-                Err(e) => panic!("Error while consuming messages: {}", e),
+                Err(e) => panic!("Error while consuming messages: {e}"),
             }
         }
     }
@@ -185,7 +188,7 @@ async fn consume_remaining_messages(consumer: &mut IggyConsumer) -> Vec<IggyMess
                     consumed_messages.push(polled_message.message);
                     count += 1;
                 }
-                Err(e) => panic!("Error while consuming remaining messages: {}", e),
+                Err(e) => panic!("Error while consuming remaining messages: {e}"),
             }
         }
     }

@@ -168,6 +168,7 @@ fn populated_streams_snapshot_reencode_is_byte_stable() {
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             };
             let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
         }
@@ -220,7 +221,7 @@ fn populated_streams_snapshot_reencode_is_byte_stable() {
 }
 
 #[test]
-fn current_partition_count_scans_existing_topic_state() {
+fn partition_count_context_scans_existing_topic_state() {
     let mut inner = StreamsInner::new();
     create_stream(&mut inner, "stream");
     let create_topic = CreateTopicWithAssignmentsRequest {
@@ -240,12 +241,15 @@ fn current_partition_count_scans_existing_topic_state() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
     let streams: Streams = inner.into();
 
     assert_eq!(
-        streams.current_partition_count(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0)),
+        streams
+            .partition_count_context(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0))
+            .map(|(_, next_partition_id)| next_partition_id),
         Some(2)
     );
 }
@@ -271,6 +275,7 @@ fn applying_enriched_create_commands_stores_consensus_group_ids() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
 
@@ -334,6 +339,7 @@ fn create_topic_apply_returns_get_topic_response_compatible_bytes() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
 
     let apply = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
@@ -346,6 +352,14 @@ fn create_topic_apply_returns_get_topic_response_compatible_bytes() {
     assert_eq!(reply.partitions.len(), 2);
     assert_eq!(reply.partitions[0].id, 0);
     assert_eq!(reply.partitions[1].id, 1);
+    // A committed partition reports the same initial shape an immediate
+    // `GetTopic` does; a zero here would read as "no storage".
+    for partition in &reply.partitions {
+        assert_eq!(partition.segments_count, MATERIALIZED_SEGMENTS_FLOOR);
+        assert_eq!(partition.current_offset, 0);
+        assert_eq!(partition.size_bytes, 0);
+        assert_eq!(partition.messages_count, 0);
+    }
 }
 
 #[test]
@@ -372,6 +386,7 @@ fn create_partitions_apply_resolves_ids_and_returns_empty_reply() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
 
@@ -471,6 +486,7 @@ fn given_delete_partitions_counts_when_applied_should_reject_over_count() {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         };
         let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
             &create_topic,
@@ -519,6 +535,7 @@ fn given_mismatched_created_revision_when_apply_truncate_should_return_history_c
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,

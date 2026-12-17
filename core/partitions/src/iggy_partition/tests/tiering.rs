@@ -75,7 +75,15 @@ async fn next_tiering_plan(
             }
             crate::PartitionIoStep::Progress => {}
             crate::PartitionIoStep::Pending => return None,
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
 }
@@ -101,9 +109,13 @@ async fn recorded(directory: &Path) -> Vec<(u64, HashSource)> {
             continue;
         };
         let log = directory.join(format!("{:020}.log", segment.start_offset));
-        let on_disk = hash_segment_file(&log.to_string_lossy(), segment.size)
-            .await
-            .unwrap();
+        let on_disk = hash_segment_file(
+            &log.to_string_lossy(),
+            segment.size,
+            server_common::disk_io::DiskIo::Buffered,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (segment.hash, segment.crc32c),
             (on_disk.blake3, on_disk.crc32c),

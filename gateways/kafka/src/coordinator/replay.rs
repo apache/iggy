@@ -36,7 +36,9 @@ pub type TopicPartition = (String, i32);
 /// What a checkpoint rewrites of one group: its state, or its offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointUnit {
+    /// The state of the group with this id.
     Group(String),
+    /// The offsets of the group with this id.
     Offsets(String),
 }
 
@@ -84,7 +86,12 @@ pub enum Applied {
     /// A newer claim came before it, so it does not count.
     Void,
     /// The record is a winning claim: `node_id` owns the partition from here on.
-    Claimed { claim: u64, node_id: u16 },
+    Claimed {
+        /// The claim number of the record.
+        claim: u64,
+        /// The node id of the gateway that made the claim.
+        node_id: u16,
+    },
 }
 
 /// The state of one coordinator log partition after the records read so far.
@@ -102,8 +109,8 @@ pub struct PartitionState {
     pub checkpointed_at: Option<u64>,
     /// Valid records since that checkpoint completed.
     pub since_checkpoint: u64,
-    pub groups: HashMap<String, GroupSnapshot>,
-    pub offsets: HashMap<String, GroupOffsets>,
+    pub(crate) groups: HashMap<String, GroupSnapshot>,
+    pub(crate) offsets: HashMap<String, GroupOffsets>,
 }
 
 impl Default for PartitionState {
@@ -130,7 +137,7 @@ impl PartitionState {
     /// Applies `record`, read at `offset` of the partition, which Iggy stored at `stored_at`
     /// microseconds since the Unix epoch.
     pub fn apply(&mut self, offset: u64, stored_at: u64, record: Record) -> Applied {
-        self.checkpointed_at.get_or_insert(stored_at);
+        let _: &mut u64 = self.checkpointed_at.get_or_insert(stored_at);
         let highest = self.highest;
         if let Body::Claim { node_id } = record.body {
             if record.claim <= highest {
@@ -170,7 +177,7 @@ impl PartitionState {
             }
             Body::Group { group_id, snapshot } => match snapshot {
                 Some(snapshot) => {
-                    self.groups.insert(group_id, snapshot);
+                    let _: Option<GroupSnapshot> = self.groups.insert(group_id, snapshot);
                 }
                 None => {
                     if self.groups.remove(&group_id).is_some()
@@ -186,14 +193,15 @@ impl PartitionState {
                 partition,
                 committed,
             } => {
-                self.offsets
+                let _: Option<Option<CommittedOffset>> = self
+                    .offsets
                     .entry(group_id)
                     .or_default()
                     .entries
                     .insert((topic, partition), committed);
             }
             Body::GroupOffsetsDeleted { group_id } => {
-                self.offsets.insert(
+                let _: Option<GroupOffsets> = self.offsets.insert(
                     group_id,
                     GroupOffsets {
                         complete: true,
@@ -213,7 +221,7 @@ impl PartitionState {
                     .retain(|_, offsets| offsets.complete || !offsets.entries.is_empty());
             }
             Body::GroupOffsetsExpired { group_id } => {
-                self.offsets.remove(&group_id);
+                let _: Option<GroupOffsets> = self.offsets.remove(&group_id);
             }
             Body::GroupOffsetsComplete { group_id } => {
                 self.offsets.entry(group_id).or_default().complete = true;
@@ -333,7 +341,7 @@ impl PartitionState {
                     .map(|committed| committed.topic_incarnation)
                 {
                     Some(Some(incarnation)) => {
-                        held.known.insert(incarnation);
+                        let _: bool = held.known.insert(incarnation);
                     }
                     Some(None) => held.unknown = true,
                     None => {}
@@ -426,7 +434,7 @@ impl PartitionState {
                         group_id: group_id.clone(),
                         snapshot: Some(snapshot.clone()),
                     };
-                    write(body, None);
+                    let _: bool = write(body, None);
                 }
                 return;
             }
@@ -501,6 +509,10 @@ fn millis_of(micros: u64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use bytes::Bytes;
 
@@ -1094,7 +1106,14 @@ mod tests {
             state.rewrite_unit(&unit, after, |body, _| {
                 written.push(match body {
                     Body::Offset { partition, .. } => partition,
-                    _ => -1,
+                    Body::Claim { .. }
+                    | Body::CheckpointBegin { .. }
+                    | Body::CheckpointEnd { .. }
+                    | Body::Group { .. }
+                    | Body::GroupOffsetsDeleted { .. }
+                    | Body::TopicOffsetsDeleted { .. }
+                    | Body::GroupOffsetsExpired { .. }
+                    | Body::GroupOffsetsComplete { .. } => -1,
                 });
                 true
             });

@@ -15,62 +15,41 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Builds an [`IggyClient`] from the example arguments.
+
 use crate::shared::args::Args;
 use iggy::client_provider;
 use iggy::client_provider::ClientProviderConfig;
 use iggy::clients::client::IggyClient;
-use iggy::prelude::IggyError;
+use std::error::Error;
 use std::sync::Arc;
 
-/// Builds an Iggy client using the provided stream and topic identifiers.
+/// Builds an Iggy client with the default [`Args`] for the given stream and
+/// topic, and connects it to the server when `connect` is `true`.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `stream_id` - The identifier of the stream.
-/// * `topic_id` - The identifier of the topic.
-///
-/// # Returns
-///
-/// A `Result` wrapping the `IggyClient` instance or an `IggyError`.
-///
+/// Returns an error when the arguments do not make a valid client
+/// configuration, or when the client cannot be built or cannot connect.
 pub async fn build_client(
     stream_id: &str,
     topic_id: &str,
     connect: bool,
-) -> Result<IggyClient, IggyError> {
+) -> Result<IggyClient, Box<dyn Error>> {
     let args = Args::new(stream_id.to_string(), topic_id.to_string());
     build_client_from_args(args.to_sdk_args(), connect).await
 }
 
-/// Builds an Iggy client using the provided `Args`.
-///
-/// # Arguments
-///
-/// * `args` - The `Args` to use to build the client.
-///
-/// # Returns
-///
-/// A `Result` wrapping the `IggyClient` instance or an `IggyError`.
-///
-pub async fn build_client_from_args(
+async fn build_client_from_args(
     args: iggy::prelude::Args,
     connect: bool,
-) -> Result<IggyClient, IggyError> {
-    // Build client provider configuration
+) -> Result<IggyClient, Box<dyn Error>> {
     let client_provider_config = Arc::new(
-        ClientProviderConfig::from_args(args).expect("Failed to create client provider config"),
+        ClientProviderConfig::from_args(args)
+            .map_err(|error| format!("Failed to create client provider config: {error}"))?,
     );
-
-    // Build client_provider
     let client = client_provider::get_raw_client(client_provider_config, connect)
         .await
-        .expect("Failed to build client provider");
-
-    // Build client
-    let client = match IggyClient::builder().with_client(client).build() {
-        Ok(client) => client,
-        Err(e) => return Err(e),
-    };
-
-    Ok(client)
+        .map_err(|error| format!("Failed to build client provider: {error}"))?;
+    Ok(IggyClient::builder().with_client(client).build()?)
 }

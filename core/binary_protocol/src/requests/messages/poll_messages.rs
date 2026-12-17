@@ -35,12 +35,20 @@ use bytes::{BufMut, BytesMut};
 /// for the u32 value (0 when None).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollMessagesRequest {
+    /// Consumer or group, see [`WireConsumer`].
     pub consumer: WireConsumer,
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition id, `Some` only when the flag byte is 1. A consumer group poll requires it, and
+    /// the server reads `None` of a single consumer as partition 0.
     pub partition_id: Option<u32>,
+    /// Where the poll starts.
     pub strategy: WirePollingStrategy,
+    /// Most messages to return.
     pub count: u32,
+    /// Store the offset of the last returned message. Wire byte 0 for false, any other for true.
     pub auto_commit: bool,
 }
 
@@ -94,13 +102,13 @@ impl PollMessagesRequest {
         let mut pos = WireConsumer::skip(buf)?;
         pos += WireIdentifier::skip(&buf[pos..])?;
         pos += WireIdentifier::skip(&buf[pos..])?;
-        read_u8(buf, pos)?;
+        let _: u8 = read_u8(buf, pos)?;
         pos += PARTITION_FLAG_SIZE;
-        read_u32_le(buf, pos)?;
+        let _: u32 = read_u32_le(buf, pos)?;
         pos += PARTITION_VALUE_SIZE;
         let (strategy, consumed) = WirePollingStrategy::decode(&buf[pos..])?;
         pos += consumed;
-        read_u32_le(buf, pos)?;
+        let _: u32 = read_u32_le(buf, pos)?;
         pos += COUNT_SIZE;
         let auto_commit = read_u8(buf, pos)? != 0;
         Ok((strategy, auto_commit))
@@ -139,12 +147,12 @@ impl WireEncode for PollMessagesRequest {
 impl WireDecode for PollMessagesRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let mut pos = 0;
-        let (consumer, n) = WireConsumer::decode(&buf[pos..])?;
-        pos += n;
-        let (stream_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
+        let (consumer, consumer_size) = WireConsumer::decode(&buf[pos..])?;
+        pos += consumer_size;
+        let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += stream_id_size;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
 
         let partition_flag = read_u8(buf, pos)?;
         pos += 1;
@@ -156,8 +164,8 @@ impl WireDecode for PollMessagesRequest {
             None
         };
 
-        let (strategy, n) = WirePollingStrategy::decode(&buf[pos..])?;
-        pos += n;
+        let (strategy, strategy_size) = WirePollingStrategy::decode(&buf[pos..])?;
+        pos += strategy_size;
         let count = read_u32_le(buf, pos)?;
         pos += 4;
         let auto_commit = read_u8(buf, pos)? != 0;
@@ -182,10 +190,17 @@ impl WireDecode for PollMessagesRequest {
 /// New command codes prevent older servers from silently ignoring the wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredPollMessagesRequest {
+    /// The poll: consumer, partition, start, `count` and `auto_commit`.
     pub poll: PollMessagesRequest,
+    /// Longest wait for `min_count` messages in microseconds, at most
+    /// [`MAX_DEFERRED_POLL_WAIT_US`]. Zero answers at once.
     pub wait_us: u64,
+    /// The wait ends once the partition holds this many messages, 1 to `poll.count`.
     pub min_count: u32,
+    /// Caps the reply in bytes, at least [`MIN_DEFERRED_POLL_MAX_BYTES`].
     pub max_bytes: u32,
+    /// Request deadline in microseconds, nonzero and at most [`MAX_DEFERRED_POLL_TIMEOUT_US`]. A
+    /// nonzero wait needs [`MIN_DEFERRED_POLL_REPLY_MARGIN_US`] between its end and the deadline.
     pub request_timeout_us: u64,
 }
 

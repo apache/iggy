@@ -21,9 +21,10 @@ use super::{
     keyed_by_group,
 };
 use crate::consumer_offset_capacity::DurableOffsetState;
+use crate::offset_storage::OffsetOpenHint;
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets};
 use iggy_binary_protocol::Operation;
-use iggy_common::{ConsumerGroupId, ConsumerKind, IggyError};
+use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 
@@ -55,7 +56,7 @@ where
         committed_offset: u64,
         persisted_high_water: u64,
     ) {
-        self.durable_consumer_offsets.record_explicit(
+        let _: bool = self.durable_consumer_offsets.record_explicit(
             kind,
             consumer_id,
             committed_offset,
@@ -67,21 +68,26 @@ where
     pub(crate) fn forget_recovered_consumer_offset(&self, kind: ConsumerKind, consumer_id: u32) {
         match kind {
             ConsumerKind::Consumer => {
-                self.consumer_offsets
+                let _: Option<ConsumerOffset> = self
+                    .consumer_offsets
                     .borrow_mut()
                     .remove(&(consumer_id as usize));
             }
             ConsumerKind::ConsumerGroup => {
-                self.consumer_group_offsets
+                let _: Option<ConsumerOffset> = self
+                    .consumer_group_offsets
                     .borrow_mut()
                     .remove(&ConsumerGroupId(consumer_id as usize));
             }
             // The durable table below is the only store of an external offset.
             ConsumerKind::ExternalGroup => {}
         }
-        self.durable_consumer_offsets.remove(kind, consumer_id);
+        let _: bool = self.durable_consumer_offsets.remove(kind, consumer_id);
     }
 
+    /// Count `consumer_id` against the capacity of `kind` as a stranded key,
+    /// one whose offset file boot could not load. Returns whether it was
+    /// recorded: a key the durable offsets hold is not stranded.
     pub fn seed_stranded_consumer_offset(&self, kind: ConsumerKind, consumer_id: u32) -> bool {
         if !self.durable_consumer_offsets.contains(kind, consumer_id) {
             self.consumer_offset_capacity_for(kind)
@@ -96,17 +102,22 @@ where
         self.durable_consumer_offsets.set_emptied_at(op);
     }
 
+    /// The number of `kind` keys in the durable offset table.
     #[must_use]
     pub fn durable_consumer_offset_count(&self, kind: ConsumerKind) -> usize {
         self.durable_consumer_offsets.count(kind)
     }
 
+    /// The number of `kind` keys that count against its capacity: the durable
+    /// keys plus every pending, provisional or stranded key they do not hold.
     #[must_use]
     pub fn occupied_consumer_offset_count(&self, kind: ConsumerKind) -> usize {
         self.consumer_offset_capacity_for(kind)
             .occupied(&self.durable_consumer_offsets)
     }
 
+    /// The number of `kind` offsets held in memory. An external group keeps
+    /// no in-memory map, so its count is the durable one.
     #[must_use]
     pub fn consumer_offset_map_count(&self, kind: ConsumerKind) -> usize {
         match kind {
@@ -196,7 +207,8 @@ where
         // A covered store also depends on an earlier dirty directory entry.
         self.consumer_offset_dirs_touched[pending.kind.index()].set(Some((op, operation)));
         self.apply_consumer_offset_commit(pending);
-        self.pending_consumer_offset_commits.remove(&op);
+        let _: Option<PendingConsumerOffsetCommit> =
+            self.pending_consumer_offset_commits.remove(&op);
         self.refresh_consumer_offset_reservation(pending.kind, pending.consumer_id);
         Ok(())
     }
@@ -208,7 +220,13 @@ where
         offset: u64,
         persisted: bool,
     ) -> Result<(), IggyError> {
-        let job = self.prepare_consumer_offset_write(path, offset, persisted, false);
+        let job = self.prepare_consumer_offset_write(
+            path,
+            offset,
+            persisted,
+            false,
+            OffsetOpenHint::OpenFirst,
+        );
         let result = job.execute().await;
         self.accept_consumer_offset_write(result).map(|_| ())
     }
@@ -220,7 +238,13 @@ where
         offset: u64,
         persisted: bool,
     ) -> Result<(u64, bool), IggyError> {
-        let job = self.prepare_consumer_offset_write(path, offset, persisted, true);
+        let job = self.prepare_consumer_offset_write(
+            path,
+            offset,
+            persisted,
+            true,
+            OffsetOpenHint::OpenFirst,
+        );
         let result = job.execute().await;
         self.accept_consumer_offset_write(result)
             .map(|value| (value.offset, value.written))
@@ -232,6 +256,7 @@ where
         offset: u64,
         persisted: bool,
         fold_max: bool,
+        open_hint: OffsetOpenHint,
     ) -> crate::io::OffsetIoJob {
         let (owner, checked_out) = match (&self.persistence, persisted) {
             (Some(persistence), _) => (
@@ -255,6 +280,7 @@ where
             offset,
             fold_max,
             persisted,
+            open_hint,
             owner,
             file,
             permit,
@@ -420,8 +446,18 @@ where
             .and_then(|emptied_at| Some((self.emptied_marker_path()?, emptied_at)));
         match plan.action {
             ConsumerOffsetAction::Write { offset, fold_max } => {
-                let mut job =
-                    self.prepare_consumer_offset_write(&path, offset, plan.persisted, fold_max);
+                let open_hint = if plan.tracked.is_none() {
+                    OffsetOpenHint::CreateFirst
+                } else {
+                    OffsetOpenHint::OpenFirst
+                };
+                let mut job = self.prepare_consumer_offset_write(
+                    &path,
+                    offset,
+                    plan.persisted,
+                    fold_max,
+                    open_hint,
+                );
                 job.retired_marker = marker.map(|(marker, _)| marker);
                 Ok(crate::io::PartitionIoJob::OffsetWrite(job))
             }
@@ -497,7 +533,7 @@ where
                     state.persisted_high_water,
                 );
             } else {
-                self.durable_consumer_offsets.record_explicit(
+                let _: bool = self.durable_consumer_offsets.record_explicit(
                     pending.kind,
                     pending.consumer_id,
                     state.committed_offset,
@@ -508,7 +544,8 @@ where
                 self.mark_consumer_group_offsets_dirty();
             }
         } else {
-            self.durable_consumer_offsets
+            let _: bool = self
+                .durable_consumer_offsets
                 .remove(pending.kind, pending.consumer_id);
             capacity.forget_inactive_provisional(pending.consumer_id);
             capacity.rearm_if_below_limit(&self.durable_consumer_offsets);

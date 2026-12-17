@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The browser binary of the dashboard. Trunk builds it for wasm32 and loads it from `index.html`.
+
 fn main() {
     bench_dashboard_frontend::start();
 }

@@ -44,6 +44,8 @@ pub const MAX_IDENTITY_LEN: u64 = 1024;
 /// of the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreIdentity {
+    /// The id of the cluster lifetime that claimed the root, which the
+    /// object holds as 32 hex digits.
     pub cluster_uid: u128,
 }
 
@@ -57,6 +59,7 @@ pub struct InvalidStoreIdentity;
 pub enum IdentityRead {
     /// No object is under the key, so no cluster claimed the root.
     Missing,
+    /// The identity of the cluster that claimed the root.
     Found(StoreIdentity),
     /// An object that [`StoreIdentity`] did not write. No cluster that this
     /// build knows owns the root, so nothing under it is safe to use.
@@ -87,37 +90,10 @@ impl StoreIdentity {
             .put(&layout.identity_key(), PutBody::from_bytes(body), &options)
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(ObjectStoreError::PreconditionFailed { .. }) => Ok(false),
             Err(error) => Err(error),
         }
-    }
-
-    /// Check that `store` honors [`PutMode::IfAbsent`], by putting this
-    /// identity under the identity key of `layout` once more as a
-    /// conditional create. Call it only once the object there holds this
-    /// identity: a store that decides conditional creates refuses the put,
-    /// and one that ignores the condition writes the same bytes again.
-    ///
-    /// Every object that two writers can race on is created this way, so a
-    /// store that ignores the condition lets both of them win.
-    ///
-    /// # Errors
-    /// [`ObjectStoreError::Unsupported`] when the store took the put, and any
-    /// other error of the put but [`ObjectStoreError::PreconditionFailed`].
-    pub async fn check_conditional_create<S: ObjectStore>(
-        self,
-        store: &S,
-        layout: &KeyLayout,
-    ) -> Result<(), ObjectStoreError> {
-        if self.claim(store, layout).await? {
-            return Err(ObjectStoreError::Unsupported(format!(
-                "conditional creates: a create-only put over the existing object {:?} \
-                 succeeded, so the store ignores the condition",
-                layout.identity_key()
-            )));
-        }
-        Ok(())
     }
 
     /// Write this identity under the identity key of `layout`, over the
@@ -147,6 +123,7 @@ impl StoreIdentity {
         store
             .put(&layout.identity_key(), PutBody::from_bytes(body), &options)
             .await
+            .map(drop)
     }
 
     /// Read the identity object under the identity key of `layout`.
@@ -220,56 +197,16 @@ impl FromStr for StoreIdentity {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
-    use std::ops::Range;
-
     use bytes::Bytes;
     use futures::executor::block_on;
 
     use super::*;
-    use crate::fs::FsStore;
     use crate::memory::MemoryStore;
-    use crate::mock_s3::{MockS3Latency, MockS3Store};
-    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
-
-    /// A store that takes every put as an overwrite, as a store does that
-    /// ignores `If-None-Match`.
-    struct IgnoresCondition(MemoryStore);
-
-    impl ObjectStore for IgnoresCondition {
-        async fn put(
-            &self,
-            key: &str,
-            body: PutBody,
-            options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
-            let overwrite = PutOptions {
-                mode: PutMode::Overwrite,
-                ..options.clone()
-            };
-            self.0.put(key, body, &overwrite).await
-        }
-
-        async fn get_range(
-            &self,
-            key: &str,
-            range: Range<u64>,
-        ) -> Result<ObjectRange, ObjectStoreError> {
-            self.0.get_range(key, range).await
-        }
-
-        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
-            self.0.head(key).await
-        }
-
-        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
-            self.0.delete(keys).await
-        }
-
-        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
-            self.0.list(request).await
-        }
-    }
 
     const OURS: StoreIdentity = StoreIdentity {
         cluster_uid: 0x0123_4567_89ab_cdef_0011_2233_4455_6677,
@@ -365,54 +302,6 @@ mod tests {
         );
         assert!(!block_on(THEIRS.claim(&store, &layout())).unwrap());
         assert_eq!(store.len(), 1);
-    }
-
-    #[test]
-    fn given_stores_that_decide_conditional_creates_when_checking_should_pass_and_keep_the_object()
-    {
-        let directory = tempfile::tempdir().unwrap();
-        let memory = MemoryStore::new();
-        let mock_s3 = MockS3Store::new(MockS3Latency::default());
-        let fs = FsStore::new(directory.path());
-
-        crate::contract::shard_runtime().block_on(async {
-            assert!(OURS.claim(&memory, &layout()).await.unwrap());
-            assert!(OURS.claim(&mock_s3, &layout()).await.unwrap());
-            assert!(OURS.claim(&fs, &layout()).await.unwrap());
-
-            OURS.check_conditional_create(&memory, &layout())
-                .await
-                .unwrap();
-            OURS.check_conditional_create(&mock_s3, &layout())
-                .await
-                .unwrap();
-            OURS.check_conditional_create(&fs, &layout()).await.unwrap();
-
-            assert_eq!(
-                StoreIdentity::read(&fs, &layout()).await.unwrap(),
-                IdentityRead::Found(OURS)
-            );
-        });
-        assert_eq!(memory.len(), 1);
-        assert_eq!(mock_s3.keys(), vec![layout().identity_key()]);
-    }
-
-    #[test]
-    fn given_store_that_ignores_the_condition_when_checking_should_refuse_as_unsupported() {
-        let store = IgnoresCondition(MemoryStore::new());
-        assert!(block_on(OURS.claim(&store, &layout())).unwrap());
-
-        let result = block_on(OURS.check_conditional_create(&store, &layout()));
-
-        assert!(
-            matches!(&result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("ignores the condition")),
-            "{result:?}"
-        );
-        assert_eq!(
-            block_on(StoreIdentity::read(&store, &layout())).unwrap(),
-            IdentityRead::Found(OURS),
-            "the put wrote the same bytes again"
-        );
     }
 
     #[test]

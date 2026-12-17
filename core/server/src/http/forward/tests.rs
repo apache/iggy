@@ -15,20 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 
 use std::io::{Read, Write};
 use std::pin::pin;
 
 use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};
+use futures::channel::oneshot;
 use futures::poll;
 use hyper::service::Service as _;
 use hyper_util::service::TowerToHyperService;
 use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
-use iggy_common::IggyDuration;
-use metadata::impls::metadata::StreamsFrontend;
+use iggy_common::{IggyDuration, ReplicaEndpoint};
+use message_bus::transports::tls::install_default_crypto_provider;
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use shard::{LifecycleFrame, ShardFrame, shard_channel};
@@ -73,9 +80,10 @@ fn partition_route_header_round_trips() {
             owner_generation: 0,
             metadata_op: 41,
         },
+        configuration_epoch: 2,
         budget: Duration::from_millis(9_900),
     };
-    assert_eq!(route.to_string(), "3,7,0,41,9900");
+    assert_eq!(route.to_string(), "3,7,0,41,2,9900");
     assert_eq!(route.to_string().parse::<PartitionRoute>(), Ok(route));
 }
 
@@ -83,16 +91,18 @@ fn partition_route_header_round_trips() {
 fn partition_route_header_refuses_malformed_values() {
     for malformed in [
         "",
-        "3,7,0,41",
-        "3,7,0,41,9900,1",
-        "3,7,0,41,soon",
-        "-3,7,0,41,9900",
-        "3,,0,41,9900",
-        "4294967296,7,0,41,9900",
-        "+3,7,0,41,9900",
-        "3,7,0,+41,9900",
-        "03,7,0,41,9900",
-        "3,7,0,41,09900",
+        "3,7,0,41,9900",
+        "3,7,0,41,2,9900,1",
+        "3,7,0,41,2,soon",
+        "-3,7,0,41,2,9900",
+        "3,,0,41,2,9900",
+        "4294967296,7,0,41,2,9900",
+        "+3,7,0,41,2,9900",
+        "3,7,0,+41,2,9900",
+        "3,7,0,41,+2,9900",
+        "03,7,0,41,2,9900",
+        "3,7,0,41,02,9900",
+        "3,7,0,41,2,09900",
     ] {
         assert_eq!(
             malformed.parse::<PartitionRoute>(),
@@ -185,6 +195,7 @@ async fn given_expired_metadata_when_contacted_or_relayed_partition_requests_arr
                 owner_generation: 0,
                 metadata_op: 0,
             },
+            configuration_epoch: 0,
             budget: PARTITION_REQUEST_DEADLINE,
         }
         .to_string(),
@@ -267,7 +278,7 @@ fn only_a_marked_and_proven_request_reads_its_partition_route() {
             now,
         )
     };
-    let route = HeaderValue::from_static("3,7,0,41,9900");
+    let route = HeaderValue::from_static("3,7,0,41,0,9900");
     let mut headers = marked(&route, Some(&send_proof(&key, &route, now)));
     headers.remove(FORWARDED_HEADER);
     assert_eq!(hop(&headers), Ok(PartitionHop::Contacted));
@@ -292,8 +303,8 @@ fn given_relay_fields_without_a_valid_proof_when_reading_the_hop_should_refuse_t
     let key = RelayKey::derive(KEY_MATERIAL);
     let now = IggyTimestamp::now();
     let later = now + IggyDuration::from(RELAY_PROOF_LIFETIME + Duration::from_secs(1));
-    let genuine = HeaderValue::from_static("3,7,0,41,9900");
-    let unreachable_frontier = HeaderValue::from_static("3,7,0,18446744073709551615,9900");
+    let genuine = HeaderValue::from_static("3,7,0,41,0,9900");
+    let unreachable_frontier = HeaderValue::from_static("3,7,0,18446744073709551615,0,9900");
     let proof = send_proof(&key, &genuine, now);
     let early = send_proof(&key, &genuine, later);
     for (case, method, headers, relay_key, at, refusal) in [
@@ -373,6 +384,7 @@ fn given_relay_headers_of_an_attempt_when_the_hop_target_reads_them_should_prove
             owner_generation: 0,
             metadata_op: 41,
         },
+        configuration_epoch: 0,
         budget: Duration::from_millis(9_900),
     };
     let url = format!("http://127.0.0.1:3000{}", request.path_and_query);
@@ -409,7 +421,7 @@ async fn given_relay_fields_without_a_valid_proof_when_answering_should_name_the
         None,
         false,
     ));
-    let route = HeaderValue::from_static("3,7,0,41,9900");
+    let route = HeaderValue::from_static("3,7,0,41,0,9900");
     for request in [
         received(Method::POST, SEND_PATH, marked(&route, None)),
         received(Method::GET, METADATA_FLOOR_PATH, HeaderMap::new()),
@@ -461,7 +473,7 @@ async fn given_expired_partition_admission_when_answering_the_metadata_floor_sho
 
 #[compio::test]
 async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answer_it_as_no_403() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let (address, server) = answer_with(vec![
@@ -477,12 +489,8 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
             .send()
             .await
             .expect("the target answers");
-        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(
-            response,
-            &Method::GET,
-            RelayKind::Partition(PartitionEffect::Read),
-        )
-        .await
+        let AttemptOutcome::Relay(answer) =
+            classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
         else {
             panic!("a 403 is never retried")
         };
@@ -508,11 +516,45 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
     server.join().expect("HTTP server finished");
 }
 
+/// The primary already acknowledged a successful partition reply, and a
+/// committing poll may already have stored its offset, so its size is not
+/// refused: a reply that declares more than the body bound still streams,
+/// whatever the method. A metadata reply of that size is still refused.
+#[compio::test]
+async fn given_a_successful_partition_reply_above_the_body_bound_when_classifying_should_stream_it()
+{
+    install_default_crypto_provider();
+    let forward =
+        build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
+    let oversized = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![oversized.clone(), oversized]);
+    let mut statuses = Vec::new();
+    for kind in [
+        RelayKind::Partition(PartitionEffect::Write),
+        RelayKind::Metadata,
+    ] {
+        let response = forward
+            .client
+            .post(format!("http://{address}/messages/deferred"))
+            .expect("poll request")
+            .send()
+            .await
+            .expect("the target answers");
+        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(response, kind).await else {
+            panic!("a 200 is never retried")
+        };
+        statuses.push(answer.status());
+    }
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_GATEWAY]);
+    server.join().expect("HTTP server finished");
+}
+
 #[compio::test]
 async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_should_stop() {
     const FLOOR: u64 = 41;
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
     let (address, server) = answer_with(vec![
         refused_proof_reply(UnprovenRelay::Invalid),
         plain_reply(StatusCode::SERVICE_UNAVAILABLE),
@@ -520,12 +562,15 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
             "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {FLOOR}\r\nconnection: close\r\n\r\n"
         ),
     ]);
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
+    let peer = state.node_http_authority(0).unwrap();
     for read in [
         ControlFlow::Break(None),
         ControlFlow::Continue(()),
         ControlFlow::Break(Some(FLOOR)),
     ] {
-        assert_eq!(read_metadata_floor(&state, relay_key, address).await, read);
+        assert_eq!(read_metadata_floor(&state, relay_key, &peer).await, read);
     }
     server.join().expect("HTTP server finished");
 }
@@ -533,7 +578,7 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
 #[compio::test]
 async fn given_a_rejected_proof_when_awaiting_the_metadata_floor_should_report_relay_refused() {
     let (address, server) = answer_with(vec![refused_proof_reply(UnprovenRelay::Invalid)]);
-    let state = state_with_metadata_primary_at(address);
+    let state = state_with_metadata_primary_at(address, None);
     let refusal = crate::http::reads::await_metadata_floor(
         &state,
         Instant::now() + PARTITION_REQUEST_DEADLINE,
@@ -552,15 +597,16 @@ async fn given_a_rejected_proof_when_awaiting_the_metadata_floor_should_report_r
 
 #[compio::test]
 async fn given_noncanonical_applied_op_when_reading_metadata_floor_should_retry() {
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().unwrap();
     let floors = ["+41", "041", "41"];
     let (address, server) = answer_with(floors.iter().map(|floor| format!(
         "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {floor}\r\nconnection: close\r\n\r\n"
     )).collect());
     let mut outcomes = Vec::new();
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().unwrap();
+    let peer = state.node_http_authority(0).unwrap();
     for _ in floors {
-        outcomes.push(read_metadata_floor(&state, relay_key, address).await);
+        outcomes.push(read_metadata_floor(&state, relay_key, &peer).await);
     }
     server.join().unwrap();
     assert_eq!(
@@ -594,14 +640,14 @@ fn answer_with(replies: Vec<String>) -> (SocketAddr, std::thread::JoinHandle<()>
     let server = std::thread::spawn(move || {
         for reply in replies {
             let (mut socket, _) = listener.accept().expect("client connection");
-            read_request_head(&mut socket);
+            drop(read_request_head(&mut socket));
             socket.write_all(reply.as_bytes()).expect("reply");
         }
     });
     (address, server)
 }
 
-fn read_request_head(socket: &mut std::net::TcpStream) {
+fn read_request_head(socket: &mut std::net::TcpStream) -> String {
     const READ_TIMEOUT: Duration = Duration::from_secs(10);
     socket
         .set_read_timeout(Some(READ_TIMEOUT))
@@ -613,10 +659,11 @@ fn read_request_head(socket: &mut std::net::TcpStream) {
         assert_ne!(read, 0);
         request.extend_from_slice(&bytes[..read]);
     }
+    String::from_utf8(request).expect("ASCII HTTP request")
 }
 
 /// A state whose metadata primary, replica 0, serves HTTP at `address`.
-fn state_with_metadata_primary_at(address: SocketAddr) -> HttpState {
+fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -> HttpState {
     let mut state = read_state_on(None, Some(KEY_MATERIAL));
     let roster = Rc::get_mut(&mut Rc::get_mut(&mut state).expect("one state owner").roster)
         .expect("one roster owner");
@@ -625,7 +672,8 @@ fn state_with_metadata_primary_at(address: SocketAddr) -> HttpState {
         ResolvedClusterNode::try_from(ClusterNodeConfig {
             rack: None,
             name: "primary".to_owned(),
-            ip: address.ip().to_string(),
+            ip: hostname.is_none().then(|| address.ip().to_string()),
+            hostname: hostname.map(str::to_owned),
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,
@@ -684,6 +732,7 @@ async fn given_a_relay_from_an_account_its_op_created_when_the_hop_target_lags_s
             .poll_metadata(namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
             .expect("the partition resolves")
             .context(READER_CREATED_AT),
+        configuration_epoch: 0,
         budget: PARTITION_REQUEST_DEADLINE,
     };
     let route = HeaderValue::try_from(route.to_string()).expect("a route is a header value");
@@ -740,6 +789,7 @@ async fn given_a_relay_from_an_account_its_op_created_when_the_hop_target_lags_s
     reply
         .try_send(PartitionReadReply::Poll {
             context: metadata.context(READER_CREATED_AT),
+            empty_permit: None,
             fragments: Vec::new().into(),
             current_offset: 0,
             encryptor: None,
@@ -828,6 +878,7 @@ async fn refused_relayed_poll(
             .poll_metadata(namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
             .expect("the partition resolves")
             .context(READER_CREATED_AT),
+        configuration_epoch: 0,
         budget: PARTITION_REQUEST_DEADLINE,
     };
     let route = HeaderValue::try_from(route.to_string()).expect("a route is a header value");
@@ -938,7 +989,7 @@ fn each_relay_kind_retries_only_its_proof_of_non_admission() {
 
 #[compio::test]
 async fn only_a_partition_read_retries_a_failure_after_its_send() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let kinds = [
@@ -954,7 +1005,7 @@ async fn only_a_partition_read_retries_a_failure_after_its_send() {
     let server = std::thread::spawn(move || {
         for _ in 0..connections {
             let (mut socket, _) = listener.accept().expect("client connection");
-            read_request_head(&mut socket);
+            drop(read_request_head(&mut socket));
         }
     });
     for (kind, retries) in kinds {
@@ -1029,7 +1080,7 @@ async fn given_concurrent_floor_waiters_when_a_read_is_in_flight_should_share_th
     const FIRST_FLOOR: u64 = 41;
     const NEXT_FLOOR: u64 = 42;
     let (address, server) = answer_with(vec![floor_reply(FIRST_FLOOR), floor_reply(NEXT_FLOOR)]);
-    let state = state_with_metadata_primary_at(address);
+    let state = state_with_metadata_primary_at(address, None);
     let deadline = Instant::now() + Duration::from_secs(2);
     let floors = futures::join!(
         metadata_floor(&state, deadline),
@@ -1055,7 +1106,7 @@ async fn forwarded_poll_streams_large_body_and_retains_admission() {
         Ok::<_, cyper::Error>(chunk.clone())
     }));
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(stream)),
+        Response::new(stream_partition_body(stream)),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1076,7 +1127,7 @@ async fn dropping_forwarded_poll_body_releases_admission() {
     let in_flight = Rc::new(Cell::new(0));
     let guard = ForwardGuard::admit(&in_flight).expect("forward admitted");
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(futures::stream::pending())),
+        Response::new(stream_partition_body(futures::stream::pending())),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1097,8 +1148,11 @@ async fn a_progressing_forwarded_poll_outlives_the_idle_timeout() {
         compio::time::sleep(CHUNK_DELAY).await;
         Ok::<_, cyper::Error>(Bytes::from_static(b"chunk"))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, IDLE_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        IDLE_TIMEOUT,
+    );
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("progressing body must not expire");
@@ -1116,8 +1170,11 @@ async fn an_unread_forwarded_poll_expires_and_releases_upstream() {
     let stream = futures::stream::unfold(held, |held| async move {
         Some((Ok::<_, cyper::Error>(Bytes::from_static(b"chunk")), held))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, BODY_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        BODY_TIMEOUT,
+    );
     compio::time::sleep(BODY_TIMEOUT * 3).await;
     assert_eq!(in_flight.get(), 0, "unread bodies must release admission");
     assert_eq!(Rc::strong_count(&upstream), 1, "upstream must be dropped");
@@ -1126,7 +1183,7 @@ async fn an_unread_forwarded_poll_expires_and_releases_upstream() {
 
 #[compio::test]
 async fn forwarded_poll_accepts_large_http_content_length() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("HTTP listener");
@@ -1136,7 +1193,7 @@ async fn forwarded_poll_accepts_large_http_content_length() {
         socket
             .set_write_timeout(Some(Duration::from_secs(10)))
             .expect("write timeout");
-        read_request_head(&mut socket);
+        drop(read_request_head(&mut socket));
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", 65 * 1024 * 1024)
             .expect("response headers");
         let chunk = vec![0; 1024 * 1024];
@@ -1152,12 +1209,8 @@ async fn forwarded_poll_accepts_large_http_content_length() {
         .await
         .expect("poll response");
     assert_eq!(response.content_length(), Some(65 * 1024 * 1024));
-    let AttemptOutcome::Relay(response) = classify_forwarded_reply(
-        response,
-        &Method::GET,
-        RelayKind::Partition(PartitionEffect::Read),
-    )
-    .await
+    let AttemptOutcome::Relay(response) =
+        classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
     else {
         panic!("successful poll must not be retried")
     };
@@ -1196,6 +1249,7 @@ fn target() -> PartitionHop {
     PartitionHop::Target(PartitionRoute {
         partition_id: 0,
         context: NO_CONTEXT,
+        configuration_epoch: 0,
         budget: BUDGET,
     })
 }
@@ -1241,6 +1295,64 @@ async fn given_a_request_its_owner_serves_when_routing_should_take_no_primary_lo
             "{hop:?}"
         );
         assert_eq!((attempts, probes), (1, 0), "{hop:?}");
+    }
+}
+
+/// A hop target that lags a move still sees itself as a primary of the
+/// sealed source, so it must not serve a route chosen for the new voters.
+#[compio::test]
+async fn given_a_route_of_another_epoch_when_a_hop_target_serves_should_refuse_with_its_own_primary()
+ {
+    for (local_epoch, served) in [(0, false), (1, true)] {
+        let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+        let state = read_state_on(Some(sender), None);
+        let request = partition_request(
+            PartitionHop::Target(PartitionRoute {
+                partition_id: 0,
+                context: NO_CONTEXT,
+                configuration_epoch: 1,
+                budget: BUDGET,
+            }),
+            BUDGET,
+        );
+        let attempts = Cell::new(0);
+        let mut answer = pin!(serve_partition(
+            &state,
+            &request,
+            IggyNamespace::new(1, 1, 0),
+            NO_CONTEXT,
+            PartitionEffect::Write,
+            FirstAttempt::Local,
+            async || -> Result<Response, PartitionWriteError> {
+                attempts.set(attempts.get() + 1);
+                Ok(StatusCode::CREATED.into_response())
+            },
+        ));
+        assert!(poll!(answer.as_mut()).is_pending());
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+            owner_inbox.try_recv()
+        else {
+            panic!("a hop target of a moved partition looks its own epoch up");
+        };
+        reply
+            .try_send(PartitionReadReply::Primary {
+                configuration_epoch: local_epoch,
+                view: 9,
+                primary: 0,
+            })
+            .unwrap();
+        let response = answer.await.expect("the hop target answers");
+        if served {
+            assert_eq!(response.status(), StatusCode::CREATED);
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers().get(PARTITION_PRIMARY_HEADER),
+                Some(&HeaderValue::from_static("0,9,0")),
+                "the refusal names the primary of its own epoch"
+            );
+        }
+        assert_eq!(attempts.get(), u32::from(served), "epoch {local_epoch}");
     }
 }
 
@@ -1297,9 +1409,117 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
     );
 }
 
+#[compio::test]
+async fn given_an_idle_relay_connection_when_dns_fails_should_reuse_the_socket() {
+    const HOST: &str = "pooled.invalid";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = state_with_metadata_primary_at(address, Some(HOST));
+    let target = ReplicaEndpoint::new(HOST, address.port()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for _ in 0..2 {
+            let head = read_request_head(&mut socket);
+            assert!(head.contains(HOST));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let primary = PartitionPrimary {
+        configuration_epoch: 0,
+        view: 0,
+        replica: 0,
+    };
+    for answer in [Ok(address.ip()), Err(std::io::ErrorKind::NotFound.into())] {
+        let selection = state.forward.peers.share(&target, || async move { answer });
+        let outcome = relay_to_primary(
+            &state,
+            &partition_request(PartitionHop::Contacted, BUDGET),
+            IggyNamespace::new(1, 1, 0),
+            primary,
+            NO_CONTEXT,
+            PartitionEffect::Write,
+            &mut None,
+        )
+        .await;
+        let AttemptOutcome::Relay(response) = outcome else {
+            panic!("a healthy pooled connection must survive a DNS outage")
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(selection);
+    }
+    server.join().unwrap();
+}
+
+#[compio::test]
+async fn given_slow_shared_address_selection_when_relaying_should_sign_only_the_remaining_time() {
+    const HOST: &str = "primary.invalid";
+    const SELECTION_DELAY: Duration = Duration::from_millis(50);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = state_with_metadata_primary_at(address, Some(HOST));
+    let target = ReplicaEndpoint::new(HOST, address.port()).unwrap();
+    let peers = &state.forward.peers;
+    let (release, stalled) = oneshot::channel();
+    let lookup = peers.share(&target, || async move { Ok(stalled.await.unwrap()) });
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let head = read_request_head(&mut socket);
+        socket
+            .write_all(plain_reply(StatusCode::OK).as_bytes())
+            .unwrap();
+        head
+    });
+
+    let primary = PartitionPrimary {
+        configuration_epoch: 0,
+        view: 0,
+        replica: 0,
+    };
+    let request = partition_request(PartitionHop::Contacted, BUDGET);
+    let mut guard = None;
+    let relay = relay_to_primary(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        primary,
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        &mut guard,
+    );
+    let early = async {
+        assert!(
+            compio::time::timeout(SELECTION_DELAY, lookup)
+                .await
+                .is_err()
+        );
+        release.send(address.ip()).unwrap();
+    };
+    let (answer, ()) = futures::join!(relay, early);
+    let AttemptOutcome::Relay(response) = answer else {
+        panic!("the remaining waiter must use the selected peer")
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let head = server.join().unwrap();
+    assert!(head.contains(&target.to_string()));
+    let route = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| PARTITION_ROUTE_HEADER == *name)
+        .expect("partition route")
+        .1
+        .trim()
+        .parse::<PartitionRoute>()
+        .unwrap();
+    assert!(route.budget <= BUDGET.saturating_sub(RELAY_MARGIN + SELECTION_DELAY));
+    assert!(!route.budget.is_zero());
+}
+
 #[test]
 fn partition_primary_header_round_trips_and_refuses_malformed_values() {
     let primary = PartitionPrimary {
+        configuration_epoch: 1,
         view: 7,
         replica: 2,
     };
@@ -1308,7 +1528,7 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
         .headers()
         .get(PARTITION_PRIMARY_HEADER)
         .expect("the refusal names its primary");
-    assert_eq!(header, "7,2");
+    assert_eq!(header, "1,7,2");
     assert_eq!(header.to_str().unwrap().parse(), Ok(primary));
     assert!(
         !not_primary(None)
@@ -1316,7 +1536,8 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
             .contains_key(PARTITION_PRIMARY_HEADER)
     );
     for malformed in [
-        "", "7", "7,", ",2", "7,2,1", "7,256", "-1,2", "x,2", "+7,2", "7,+2", "07,2",
+        "", "7,2", "1,7,", "1,,2", "1,7,2,1", "1,7,256", "1,-1,2", "1,x,2", "1,+7,2", "1,7,+2",
+        "1,07,2", "+1,7,2", "01,7,2",
     ] {
         assert_eq!(
             malformed.parse::<PartitionPrimary>(),
@@ -1329,19 +1550,45 @@ fn partition_primary_header_round_trips_and_refuses_malformed_values() {
 #[test]
 fn given_a_refusal_hint_when_choosing_the_next_hop_should_follow_only_a_newer_view() {
     let relayed_by = PartitionPrimary {
+        configuration_epoch: 0,
         view: 5,
         replica: 1,
     };
-    let at = |view| PartitionPrimary { view, replica: 2 };
+    let at = |view| PartitionPrimary {
+        configuration_epoch: 0,
+        view,
+        replica: 2,
+    };
     assert_eq!(relayed_by.newer(Some(at(6))), Some(at(6)));
     assert_eq!(relayed_by.newer(Some(at(5))), None);
     assert_eq!(relayed_by.newer(Some(at(4))), None);
     assert_eq!(relayed_by.newer(None), None);
 }
 
+/// A sealed source keeps running view changes after its cut, so its views
+/// can pass those of the voters that replaced it.
+#[test]
+fn given_a_refusal_hint_across_a_move_when_choosing_the_next_hop_should_follow_only_a_newer_epoch()
+{
+    let at = |configuration_epoch, view| PartitionPrimary {
+        configuration_epoch,
+        view,
+        replica: 2,
+    };
+    let target = at(1, 3);
+    assert_eq!(at(0, 9).newer(Some(target)), Some(target));
+    assert_eq!(
+        target.newer(Some(at(0, 9))),
+        None,
+        "a higher view of the sealed source"
+    );
+    assert_eq!(target.newer(Some(at(1, 4))), Some(at(1, 4)));
+}
+
 #[test]
 fn given_a_not_primary_refusal_with_a_hint_when_classifying_should_retry_by_it() {
     let hint = PartitionPrimary {
+        configuration_epoch: 0,
         view: 9,
         replica: 0,
     };

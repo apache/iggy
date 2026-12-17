@@ -19,24 +19,25 @@ use compio::fs::File;
 use std::ops::Range;
 
 #[cfg(target_os = "linux")]
-pub use linux::{drop_cached, read_ahead, start_write_back};
+pub use linux::{drop_cached, evict_all, read_ahead, start_write_back};
 
 /// Most bytes of one write-back. A longer one holds a core for too long.
 pub const WRITE_BACK_BYTES_MAX: u64 = 1024 * 1024;
 
 /// Only Linux can start the write-back of a range, so this does nothing.
 #[cfg(not(target_os = "linux"))]
-pub fn start_write_back(_file: &File, _range: Range<u64>) -> bool {
+#[must_use]
+pub const fn start_write_back(_file: &File, _range: Range<u64>) -> bool {
     false
 }
 
 /// Only Linux can drop the cached pages of a range, so this does nothing.
 #[cfg(not(target_os = "linux"))]
-pub fn drop_cached(_file: &File, _range: Range<u64>) {}
+pub const fn drop_cached(_file: &File, _range: Range<u64>) {}
 
 /// Only Linux can read a range ahead, so this does nothing.
 #[cfg(not(target_os = "linux"))]
-pub fn read_ahead(_file: &File, _range: Range<u64>) {}
+pub const fn read_ahead(_file: &File, _range: Range<u64>) {}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -101,7 +102,7 @@ mod linux {
         compio::runtime::spawn(async move {
             let started = Instant::now();
             // A failed write shows at the next sync, so only the time counts.
-            let _ = compio::runtime::submit(operation).await;
+            let _: Option<usize> = compio::runtime::submit(operation).await.0.ok();
             let rest = (started.elapsed() * REST_FACTOR).min(REST_MAX);
             REST_UNTIL.set(Some(Instant::now() + rest));
             drop(running);
@@ -118,15 +119,28 @@ mod linux {
         let Ok(length) = libc::off_t::try_from(range.end - range.start) else {
             return;
         };
-        let operation = FileOperation::new(file.to_shared_fd(), |fd| {
-            opcode::Fadvise::new(fd, length, libc::POSIX_FADV_DONTNEED)
-                .offset(range.start)
-                .build()
-        });
+        let operation = eviction(file, range.start, length);
         compio::runtime::spawn(async move {
-            let _ = compio::runtime::submit(operation).await;
+            // A hint that fails leaves the pages cached, and nothing depends on it.
+            let _: Option<usize> = compio::runtime::submit(operation).await.0.ok();
         })
         .detach();
+    }
+
+    /// A handoff to direct I/O must wait for eviction before it checks residency.
+    pub async fn evict_all(file: &File) -> std::io::Result<()> {
+        compio::runtime::submit(eviction(file, 0, 0))
+            .await
+            .0
+            .map(drop)
+    }
+
+    fn eviction(file: &File, start: u64, length: libc::off_t) -> FileOperation {
+        FileOperation::new(file.to_shared_fd(), |fd| {
+            opcode::Fadvise::new(fd, length, libc::POSIX_FADV_DONTNEED)
+                .offset(start)
+                .build()
+        })
     }
 
     /// Starts reading `range` into the page cache, without waiting for it.
@@ -147,7 +161,8 @@ mod linux {
                         .offset(start)
                         .build()
                 });
-                let _ = compio::runtime::submit(operation).await;
+                // A hint that fails only sends a later read to the disk.
+                let _: Option<usize> = compio::runtime::submit(operation).await.0.ok();
                 start = end;
             }
         })
@@ -178,6 +193,11 @@ mod linux {
 
     // SAFETY: the entry points to no memory, and `_file` keeps the descriptor
     // open until the operation completes.
+    #[expect(
+        unsafe_code,
+        reason = "the entry points to no memory, and `_file` keeps the descriptor open until \
+                  the operation completes"
+    )]
     unsafe impl OpCode for FileOperation {
         type Control = ();
 
@@ -187,6 +207,10 @@ mod linux {
     }
 
     #[cfg(test)]
+    #[expect(
+        unused_results,
+        reason = "test code stops at the first broken assumption"
+    )]
     mod tests {
         use super::*;
         use crate::executor::create_shard_executor;
@@ -310,6 +334,11 @@ mod linux {
             true
         }
 
+        #[expect(
+            unsafe_code,
+            reason = "a read-only map of an open file, unmapped before return, and `cached` \
+                      holds a byte for each of its pages"
+        )]
         fn cached_pages(file: &File, length: usize) -> usize {
             let mut cached = vec![0_u8; length.div_ceil(page_size())];
             // SAFETY: a read-only map of an open file, unmapped before return,
@@ -330,6 +359,7 @@ mod linux {
             cached.iter().filter(|page| **page & 1 == 1).count()
         }
 
+        #[expect(unsafe_code, reason = "`sysconf` only reads a constant of the system")]
         fn page_size() -> usize {
             // SAFETY: reads a constant of the system.
             usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap()

@@ -24,20 +24,24 @@ use iggy_common::{Client, Identifier, Partition};
 use std::fmt::{self, Display, Formatter};
 use tracing::{Level, event};
 
+/// How `iggy partition list` prints the partitions.
 pub enum GetPartitionsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per partition, its fields separated by `|`.
     List,
 }
 
 impl Display for GetPartitionsOutput {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            GetPartitionsOutput::Table => write!(f, "table"),
-            GetPartitionsOutput::List => write!(f, "list"),
+            Self::Table => write!(f, "table"),
+            Self::List => write!(f, "list"),
         }
     }
 }
 
+/// Lists the partitions of a topic.
 pub struct GetPartitionsCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -46,7 +50,10 @@ pub struct GetPartitionsCmd {
 }
 
 impl GetPartitionsCmd {
-    pub fn new(
+    /// Creates the command for topic `topic_id` of stream `stream_id`, which
+    /// prints `rows` in the `output` format.
+    #[must_use]
+    pub const fn new(
         stream_id: Identifier,
         topic_id: Identifier,
         output: GetPartitionsOutput,
@@ -108,7 +115,7 @@ impl CliCommand for GetPartitionsCmd {
 /// The partition table of `partition list`, and the nested one of `topic get`.
 pub(crate) fn partitions_table(partitions: &[Partition]) -> Table {
     let mut table = Table::new();
-    table.set_header(vec![
+    let _: &mut Table = table.set_header(vec![
         "Partition id",
         "Created",
         "Segments count",
@@ -119,7 +126,7 @@ pub(crate) fn partitions_table(partitions: &[Partition]) -> Table {
         "In sync",
     ]);
     for partition in partitions {
-        table.add_row(partition_row(partition));
+        let _: &mut Table = table.add_row(partition_row(partition));
     }
     table
 }

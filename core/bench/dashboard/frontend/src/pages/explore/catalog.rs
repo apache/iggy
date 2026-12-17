@@ -581,9 +581,9 @@ mod tests {
         consumer.consumer_groups = 1;
         consumer.rate_limit = Some("62.50 MB".to_owned());
         consumer.data_volume = Some(BenchmarkDataVolume::MessageBatchesPerActor(1));
-        let mut options = BenchmarkOptions::legacy(BenchmarkKind::BalancedConsumerGroup);
-        options.topic.durability = BenchmarkDurability::Persisted;
-        consumer.options = Some(options);
+        let mut consumer_options = BenchmarkOptions::legacy(BenchmarkKind::BalancedConsumerGroup);
+        consumer_options.topic.durability = BenchmarkDurability::Persisted;
+        consumer.options = Some(consumer_options);
 
         let mut mixed = params(BenchmarkKind::PinnedProducerAndConsumer, 8, 8);
         mixed.message_size = BenchmarkNumericParameter::Range {
@@ -869,7 +869,7 @@ mod tests {
         let mut with_tie = runs.clone();
         with_tie.push(same_start);
         let sorted =
-            |runs: &[BenchmarkSummary], sort: &str| ids(&view(runs, &link(&[("sort", sort)])));
+            |listed: &[BenchmarkSummary], sort: &str| ids(&view(listed, &link(&[("sort", sort)])));
 
         assert_eq!(sorted(&runs, "recent"), [id(5), id(4), id(3), id(2), id(1)]);
         assert_eq!(

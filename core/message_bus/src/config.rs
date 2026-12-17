@@ -219,6 +219,10 @@ pub struct MessageBusConfig {
 }
 
 impl From<&ServerConfig> for MessageBusConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "`usize` is 64 bits on every supported target, so a `u64` byte count fits"
+    )]
     fn from(cfg: &ServerConfig) -> Self {
         let bus = &cfg.message_bus;
         // Production load goes through `ServerConfig::validate()`, which
@@ -341,7 +345,6 @@ fn build_ws_config(websocket: &configs::websocket::WebSocketConfig) -> WebSocket
     ws.accept_unmasked_frames(websocket.accept_unmasked_frames)
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn byte_size_to_usize(sz: iggy_common::IggyByteSize) -> usize {
     let bytes = sz.as_bytes_u64();
     usize::try_from(bytes).unwrap_or(usize::MAX)

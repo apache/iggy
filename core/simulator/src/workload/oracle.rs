@@ -45,8 +45,8 @@ use crate::workload::change_log_oracle::{assert_change_log_projection, assert_ch
 use crate::workload::invariants::Invariants;
 use crate::workload::shadow::Shadow;
 use crate::workload::{
-    Workload, apply_sim_commands, bind_recovered_client, follow_leader_redirect,
-    recover_evicted_clients, resubmit_due, resubmit_due_handshakes, state_checker,
+    Workload, bind_recovered_client, follow_leader_redirect, recover_evicted_clients, resubmit_due,
+    resubmit_due_handshakes, state_checker,
 };
 use crate::{Simulator, rebalancing_timeout_micros};
 use consensus::{Consensus, MetadataHandle, PartitionsHandle, Status};
@@ -170,8 +170,7 @@ pub fn drive_to_quiesce(
             {
                 continue;
             }
-            let cmds = workload.on_reply(&reply);
-            apply_sim_commands(sim, &cmds);
+            workload.on_reply(&reply);
         }
         workload.readback.check_served(sim, workload.options.seed);
         recover_evicted_clients(sim, workload, clients);
@@ -186,8 +185,7 @@ pub fn drive_to_quiesce(
     }
     for _ in 0..QUIESCE_SETTLE_TICKS {
         for reply in sim.step() {
-            let cmds = workload.on_reply(&reply);
-            apply_sim_commands(sim, &cmds);
+            workload.on_reply(&reply);
         }
         invariants.check(sim, workload);
     }
@@ -201,7 +199,6 @@ pub fn drive_to_quiesce(
 /// packet loss in play that distinction is the whole diagnosis, so name what is
 /// outstanding and what every live replica believes.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
     let mut report = format!(
         "did not drain: {} request(s) still outstanding (seed={:#x})\n",
@@ -271,41 +268,7 @@ pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
             );
         }
         report.push('\n');
-        let replica = &sim.replicas[usize::from(replica_idx)];
-        for intent in replica.shards[0]
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .pending_lifecycles()
-        {
-            let _ = writeln!(report, "    pending lifecycle: {intent:?}");
-            for target in intent.partitions {
-                let namespace = server_common::sharding::IggyNamespace::new(
-                    intent.stream_id as usize,
-                    target.topic_id as usize,
-                    target.partition_id as usize,
-                );
-                let partition = replica
-                    .partition_shard(namespace)
-                    .plane
-                    .partitions()
-                    .peek_by_ns(&namespace);
-                let _ = writeln!(
-                    report,
-                    "      {namespace:?}: {:?}",
-                    partition.map(|partition| (
-                        partition.created_revision(),
-                        partition.history_deleted(),
-                        partition.fatal(),
-                        partition.consensus().status(),
-                        partition.consensus().view(),
-                        partition.consensus().commit_min(),
-                        partition.consensus().commit_max(),
-                    ))
-                );
-            }
-        }
+        write_pending_lifecycles(&mut report, sim, replica_idx);
         // Per-client table state. `check_request` admits anything above the
         // watermark, so the watermark says whether an outstanding request is still
         // expected (above it) or already answered and owed a cached-reply replay (at
@@ -328,6 +291,46 @@ pub fn quiesce_failure_report(sim: &Simulator, workload: &Workload) -> String {
         }
     }
     report
+}
+
+/// Write each lifecycle intent that is pending on shard 0 of `replica_idx`, with
+/// the state of every partition that it targets.
+fn write_pending_lifecycles(report: &mut String, sim: &Simulator, replica_idx: u8) {
+    let replica = &sim.replicas[usize::from(replica_idx)];
+    for intent in replica.shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .pending_lifecycles()
+    {
+        let _ = writeln!(report, "    pending lifecycle: {intent:?}");
+        for target in intent.partitions {
+            let namespace = server_common::sharding::IggyNamespace::new(
+                intent.stream_id as usize,
+                target.topic_id as usize,
+                target.partition_id as usize,
+            );
+            let partition = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .peek_by_ns(&namespace);
+            let _ = writeln!(
+                report,
+                "      {namespace:?}: {:?}",
+                partition.map(|partition| (
+                    partition.created_revision(),
+                    partition.history_deleted(),
+                    partition.fatal(),
+                    partition.consensus().status(),
+                    partition.consensus().view(),
+                    partition.consensus().commit_min(),
+                    partition.consensus().commit_max(),
+                ))
+            );
+        }
+    }
 }
 
 /// Step until every live replica's metadata plane is `Normal` in one shared
@@ -363,8 +366,7 @@ pub fn settle_to_stable_view(
         workload.tick();
         resubmit_due(sim, workload);
         for reply in sim.step() {
-            let cmds = workload.on_reply(&reply);
-            apply_sim_commands(sim, &cmds);
+            workload.on_reply(&reply);
         }
         invariants.check(sim, workload);
     }
@@ -521,7 +523,6 @@ fn partition_view_is_settled(sim: &Simulator, ns: server_common::sharding::IggyN
 /// If a replica is ahead of the leader, two replicas disagree on a committed op or
 /// on the message data it applied, or the shadow mismatches the leader. The
 /// workload seed is in the message so the failing run replays deterministically.
-#[allow(clippy::too_many_lines)]
 pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> ConvergenceReport {
     let seed = workload.options.seed;
     let live: Vec<usize> = (0..sim.replica_count)
@@ -563,35 +564,7 @@ pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> Convergence
     // stayed invisible only while primaries were spared, a never-crashed primary
     // being always furthest ahead; with primary crashes it fires on a correct
     // cluster.
-    for &ns in &workload.options.namespaces {
-        let Some(partition_leader) = sim.primary_index(ns) else {
-            continue;
-        };
-        let Some(leader_committed) = sim
-            .partition_consensus_state(usize::from(partition_leader), ns)
-            .map(|state| state.commit_min)
-        else {
-            continue;
-        };
-        // Another incarnation of the namespace is another log.
-        let incarnation = sim.partition_incarnation(usize::from(partition_leader), ns);
-        for &replica_idx in &live {
-            if sim.partition_incarnation(replica_idx, ns) != incarnation {
-                continue;
-            }
-            if let Some(committed) = sim
-                .partition_consensus_state(replica_idx, ns)
-                .map(|state| state.commit_min)
-            {
-                assert!(
-                    committed <= leader_committed,
-                    "replica {replica_idx} committed {committed} ops exceeds leader \
-                     {partition_leader} ({leader_committed}) on ns {ns:?} at quiesce \
-                     (seed={seed:#x})",
-                );
-            }
-        }
-    }
+    assert_commits_within_leader(sim, workload, &live, seed);
 
     // Partition-plane twin of the walk above: that one bounds how much each
     // replica committed, this compares what they committed.
@@ -705,6 +678,40 @@ pub struct ConvergenceReport {
     /// Retired groups, counted per live replica, whose owner and offsets the
     /// replica was required to have removed.
     pub retirements_compared: usize,
+}
+
+/// Fail the run if a live replica committed more of a group than the primary
+/// of that group did, on the same incarnation.
+fn assert_commits_within_leader(sim: &Simulator, workload: &Workload, live: &[usize], seed: u64) {
+    for &ns in &workload.options.namespaces {
+        let Some(partition_leader) = sim.primary_index(ns) else {
+            continue;
+        };
+        let Some(leader_committed) = sim
+            .partition_consensus_state(usize::from(partition_leader), ns)
+            .map(|state| state.commit_min)
+        else {
+            continue;
+        };
+        // Another incarnation of the namespace is another log.
+        let incarnation = sim.partition_incarnation(usize::from(partition_leader), ns);
+        for &replica_idx in live {
+            if sim.partition_incarnation(replica_idx, ns) != incarnation {
+                continue;
+            }
+            if let Some(committed) = sim
+                .partition_consensus_state(replica_idx, ns)
+                .map(|state| state.commit_min)
+            {
+                assert!(
+                    committed <= leader_committed,
+                    "replica {replica_idx} committed {committed} ops exceeds leader \
+                     {partition_leader} ({leader_committed}) on ns {ns:?} at quiesce \
+                     (seed={seed:#x})",
+                );
+            }
+        }
+    }
 }
 
 /// Require a host and exactly one primary for every workload namespace committed
@@ -1187,6 +1194,10 @@ fn shadow_metadata(shadow: &Shadow) -> CommittedMetadata {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::packet::PacketSimulatorOptions;

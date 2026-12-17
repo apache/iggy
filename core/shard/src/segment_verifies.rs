@@ -75,19 +75,19 @@ impl VerifySlots {
             .front()
             .is_some_and(|front| *front != key && !still_due(front))
         {
-            self.waiting.pop_front();
+            let _: Option<(IggyNamespace, u64)> = self.waiting.pop_front();
         }
         let queued = self.waiting.iter().position(|waiting| *waiting == key);
         if !due {
             if let Some(at) = queued {
-                self.waiting.remove(at);
+                let _: Option<(IggyNamespace, u64)> = self.waiting.remove(at);
             }
             return false;
         }
         let first = queued.map_or(self.waiting.is_empty(), |at| at == 0);
         if self.running < SEGMENT_VERIFY_JOBS_MAX && first {
             if queued.is_some() {
-                self.waiting.pop_front();
+                let _: Option<(IggyNamespace, u64)> = self.waiting.pop_front();
             }
             return true;
         }
@@ -136,20 +136,21 @@ where
         self.segment_verifier.borrow().clone()
     }
 
-    /// Start the next job of the verify pass over `namespace` on the pump,
-    /// for the incarnation `created_revision`, when it is due and its turn
-    /// came. Run with each delete pass. Does nothing on a shard without a
-    /// verifier.
+    /// Start the next job of the verify pass over `partition_namespace` on
+    /// the pump, for the incarnation `partition_revision`, when it is due and
+    /// its turn came. Run with each delete pass. Does nothing on a shard
+    /// without a verifier.
     pub(crate) fn on_verify_segments(
         &self,
-        namespace: IggyNamespace,
-        created_revision: u64,
+        partition_namespace: IggyNamespace,
+        partition_revision: u64,
         now: IggyTimestamp,
     ) {
         // Every pass settles all of them, whatever partition it is for, so a
         // result is not left waiting for a pass over a deleted partition.
-        let undelivered = std::mem::take(&mut *self.undelivered_segment_verifies.borrow_mut());
-        for finished in &undelivered {
+        let undelivered_results =
+            std::mem::take(&mut *self.undelivered_segment_verifies.borrow_mut());
+        for finished in &undelivered_results {
             self.on_segment_verify_finished(finished);
         }
 
@@ -168,7 +169,7 @@ where
                     && partition.segment_verify_due(now, grant)
             })
         };
-        let key = (namespace, created_revision);
+        let key = (partition_namespace, partition_revision);
         let due_now = due(&key);
         let turn = self
             .segment_verify_slots
@@ -178,8 +179,8 @@ where
             return;
         }
         let Some(partition) = partitions
-            .get_mut_by_ns(&namespace)
-            .filter(|partition| partition.created_revision() == created_revision)
+            .get_mut_by_ns(&partition_namespace)
+            .filter(|partition| partition.created_revision() == partition_revision)
         else {
             return;
         };
@@ -198,14 +199,15 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedSegmentVerify {
-                namespace,
-                created_revision,
+            let finished_verify = Box::new(FinishedSegmentVerify {
+                namespace: partition_namespace,
+                created_revision: partition_revision,
                 grant,
                 id,
                 outcome: verifier.verify(job, scope).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::SegmentVerifyFinished(finished));
+            let frame =
+                ShardFrame::lifecycle(LifecycleFrame::SegmentVerifyFinished(finished_verify));
             // The partition starts no other job until it sees this result,
             // so a refused frame must not lose it.
             if let Err(
@@ -243,6 +245,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

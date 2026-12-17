@@ -15,11 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use chrono::TimeZone;
 
 use super::*;
 use crate::error::ErrorClass;
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::s3::sigv4::Credentials;
 use crate::s3::{S3Config, UrlStyle, encode_crc32c};
 
@@ -33,7 +39,7 @@ const TO: &str = "dc-b/peers/dc-a/00000000000000000009.log";
 const FROM: &str = "dc-a/x y+z.log";
 
 fn store(endpoint: &str, region: &str, bucket: &str, url_style: UrlStyle) -> S3Store {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     S3Store::new(S3Config {
         endpoint: endpoint.to_owned(),
         region: region.to_owned(),
@@ -58,10 +64,6 @@ fn source(endpoint: &str) -> CopySource {
         endpoint: endpoint.to_owned(),
         bucket: "dc-a".to_owned(),
     }
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 fn copied(_: &Recorded) -> Answer {
@@ -186,7 +188,7 @@ fn given_a_result_without_a_crc32c_when_copying_should_take_it_from_a_head_of_th
 /// another way, and an outage stays transient.
 #[test]
 fn given_answers_to_a_copy_when_classifying_should_tell_a_refusal_from_an_outage() {
-    let cases: [(Answers, Expected); 9] = [
+    let cases: [(Answers, Expected); 11] = [
         (
             |_| error_answer(403, "AccessDenied"),
             |error| matches!(error, ObjectStoreError::Auth(_)),
@@ -218,6 +220,14 @@ fn given_answers_to_a_copy_when_classifying_should_tell_a_refusal_from_an_outage
         (
             |_| error_answer(200, "AccessDenied"),
             |error| matches!(error, ObjectStoreError::Auth(_)),
+        ),
+        (
+            |_| error_answer(403, "InvalidObjectState"),
+            |error| matches!(error, ObjectStoreError::Archived { key } if key == FROM),
+        ),
+        (
+            |_| error_answer(200, "InvalidObjectState"),
+            |error| matches!(error, ObjectStoreError::Archived { key } if key == FROM),
         ),
         (
             |_| {

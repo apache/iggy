@@ -34,4 +34,13 @@ public sealed class InterfaceDefaultsTests
 
         await Assert.ThrowsAsync<FeatureUnavailableException>(() => client.Object.DisconnectAsync());
     }
+
+    [Fact]
+    public async Task GetClusterIdentityAsync_WithoutAnImplementation_ShouldReportItAsUnavailable()
+    {
+        var client = new Mock<IIggyClient> { CallBase = true };
+
+        await Assert.ThrowsAsync<FeatureUnavailableException>(() =>
+            client.Object.GetClusterIdentityAsync(TestContext.Current.CancellationToken));
+    }
 }

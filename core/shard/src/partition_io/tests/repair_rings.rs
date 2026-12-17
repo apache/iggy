@@ -864,6 +864,8 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         index_staging: PathBuf::new(),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let mut scanned = ReuseScanned::default();
     scanned.reused.push((0, adopted));
@@ -1033,7 +1035,6 @@ async fn given_more_spent_rings_than_transfer_slots_when_one_sweep_spends_them_s
 
 /// A lagging replica of a tiered topic, its node's store state set as
 /// given, armed for a transfer against the primary.
-#[allow(clippy::future_not_send)]
 async fn arm_transfer_with_store(
     tiered: bool,
     store_usable: bool,
@@ -1405,7 +1406,6 @@ fn scanning_receiver() -> ScanningReceiver {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn settle_transfer_spill(owner: &IoTestShard, namespace: IggyNamespace) {
     const TURNS_MAX: usize = 1024;
     for _ in 0..TURNS_MAX {

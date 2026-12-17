@@ -45,7 +45,6 @@ pub trait ReadRuntime {
 
 impl dyn ReadRuntime + '_ {
     /// The output of `future`, or `None` when `duration` passes first.
-    #[allow(clippy::future_not_send)]
     pub async fn timeout<T>(
         &self,
         duration: Duration,

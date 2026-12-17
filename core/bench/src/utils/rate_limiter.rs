@@ -60,8 +60,9 @@ impl BenchmarkRateLimiter {
 
         let rate_limiter = GovernorRateLimiter::direct(quota);
         // Spend the burst budget up front, so the first batches of a run are paced like every
-        // batch after them instead of going out on credit.
-        let _ = rate_limiter.check_n(burst_cells);
+        // batch after them instead of going out on credit. A new limiter holds the whole burst,
+        // so the outcome tells nothing.
+        let _: Option<_> = rate_limiter.check_n(burst_cells).ok();
 
         Self {
             rate_limiter,
@@ -79,6 +80,10 @@ impl BenchmarkRateLimiter {
     /// nanoseconds, and clamps every rate past 1e9 cells/s to one nanosecond per cell. Sizing
     /// the cell first keeps the period near a microsecond, where the same truncation costs a
     /// thousandth of the rate.
+    #[expect(
+        clippy::expect_used,
+        reason = "the period is at least one nanosecond, and `with_period` refuses only zero"
+    )]
     fn quota_for(bytes_per_second: u64) -> (Quota, u64, NonZeroU32) {
         let burst_window = Duration::from_millis(BURST_WINDOW_MILLIS);
         let bytes_per_second = bytes_per_second.max(1);
@@ -101,6 +106,10 @@ impl BenchmarkRateLimiter {
     /// The limiter refuses a charge larger than the burst, and a batch with more than one burst
     /// window of data asks for one. Such a charge is taken in successive calls, which together
     /// take the same time as one call would.
+    #[expect(
+        clippy::expect_used,
+        reason = "a chunk never exceeds the burst, and `until_n_ready` refuses only that"
+    )]
     pub async fn wait_until_necessary(&mut self, bytes: u64) {
         let bytes = bytes.saturating_add(self.take_start_phase_bytes(bytes));
         let credited_bytes = bytes.min(self.unused_cell_bytes);

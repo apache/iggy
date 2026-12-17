@@ -26,6 +26,17 @@
 //! `create_topics_real_bridge_tests.rs` hand-builds its own: this crate builds with
 //! `default-features = false, features = ["broker"]`, which gives request `Decodable` and
 //! response `Encodable` but not the reverse.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 
@@ -43,6 +54,7 @@ use iggy_gateway_kafka::protocol::api::{
     ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_POLICY_VIOLATION, ERROR_TOPIC_AUTHORIZATION_FAILED,
     ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
 };
+use iggy_gateway_kafka::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 use iggy_gateway_kafka::protocol::handlers::create_partitions;
 
 #[path = "common/codec.rs"]
@@ -203,6 +215,7 @@ fn principal(manage_topics: bool) -> AuthenticatedPrincipal {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     }
 }
 
@@ -494,6 +507,47 @@ async fn create_partitions_rejects_more_than_the_topic_cap() {
             "error_message must name the actual cap, got {error_message:?}"
         );
     }
+    assert_eq!(iggy_partition_ids(&server, "topic-0").await, vec![0]);
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through:
+    // topic-0 grows, and no other topic it names exists.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send(&raised, None, &topics, false).await;
+    assert_eq!(results.len(), topics.len());
+    assert_eq!(results[0].1, ERROR_NONE, "{:?}", results[0]);
+    assert!(
+        results[1..]
+            .iter()
+            .all(|(_, error_code, _)| *error_code == ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+        "{results:?}"
+    );
+    assert_eq!(iggy_partition_ids(&server, "topic-0").await, vec![0, 1]);
+}
+
+/// One request holds at most `MAX_REQUEST_ELEMENTS` array elements, counted before the gateway
+/// reads it, even under the largest topic cap. The response has no error code outside its
+/// results, so one topic more gets an empty result list, and nothing grows.
+#[tokio::test]
+#[serial]
+async fn create_partitions_over_the_element_budget_answers_an_empty_result_list() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(MAX_REQUEST_ELEMENTS);
+    create_topic(&state, "topic-0", 1).await;
+
+    let names: Vec<String> = (0..=MAX_REQUEST_ELEMENTS)
+        .map(|i| format!("topic-{i}"))
+        .collect();
+    let topics: Vec<TopicSpec> = names
+        .iter()
+        .map(|name| TopicSpec::new(name.as_str(), 2))
+        .collect();
+    let results = send(&state, None, &topics, false).await;
+    assert!(results.is_empty(), "{results:?}");
     assert_eq!(iggy_partition_ids(&server, "topic-0").await, vec![0]);
 }
 

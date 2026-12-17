@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy geo retire`: retire a geo peer whose datacenter never returns.
 pub mod retire_origin;

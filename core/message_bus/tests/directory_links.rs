@@ -19,21 +19,35 @@
 //! TCP. Voters 0 and 1 form the roster. Nodes above it are directory peers
 //! that a voter links to from committed directory facts.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::Receiver;
+use aws_lc_rs::digest::{SHA256, digest};
 use common::{
     header_only, install_dialed_replicas_locally, install_replicas_locally, loopback,
     set_replica_ctx, set_replica_ctx_with_tls,
 };
 use iggy_binary_protocol::Command;
-use iggy_common::StorageIncarnation;
+use iggy_common::{ReplicaEndpoint, StorageIncarnation};
 use message_bus::connector::start as start_connector;
 use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::listener::{MessageHandler, bind, run};
 use message_bus::transports::tls::{
-    REPLICA_ALPN, TlsServerCredentials, install_default_crypto_provider, self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, client_config_builder, default_crypto_provider,
+    install_default_crypto_provider, self_signed_for_loopback, server_config_builder,
 };
 use message_bus::{DirectoryPeer, IggyMessageBus, MessageBus};
 use rustls::RootCertStore;
@@ -41,7 +55,7 @@ use rustls::server::WebPkiClientVerifier;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 const CLUSTER: u128 = 0xD1EC;
@@ -81,7 +95,14 @@ async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_s
             Some(mutual_tls(&roots, &learner_key, pins.clone())),
         )
         .await;
-        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        if accepted {
+            // The learner's DNS-only certificate cannot authenticate its IP,
+            // even though the static slot name would match that certificate.
+            set_peer(&voter, LEARNER, &learner, INCARNATION);
+            compio::time::sleep(REFUSED_WINDOW).await;
+            assert!(!linked(&voter, LEARNER));
+        }
+        set_dns_learner(&voter, &learner, None);
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
             send(&voter, LEARNER, Command::Commit).await;
@@ -101,11 +122,15 @@ async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_s
 async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_should_be_refused_by_the_dialer()
  {
     install_default_crypto_provider();
-    let [voter_key, learner_key] = [(); 2].map(|()| self_signed_for_loopback());
-    let roots = trusted_roots([&voter_key, &learner_key]);
+    let [voter_key, learner_key, former_key] = [(); 3].map(|()| self_signed_for_loopback());
+    let roots = trusted_roots([&voter_key, &learner_key, &former_key]);
     let mut pins = vec![None; usize::from(VOTER) + 1];
     pins[usize::from(VOTER)] = Some(fingerprint(&voter_key));
-    for (acceptor_key, accepted) in [(&learner_key, true), (&voter_key, false)] {
+    for (acceptor_key, accepted) in [
+        (&learner_key, true),
+        (&voter_key, false),
+        (&former_key, false),
+    ] {
         let voter = spawn_node(
             VOTER,
             Some(cluster_auth()),
@@ -119,7 +144,7 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
             Some(mutual_tls(&roots, acceptor_key, Vec::new())),
         )
         .await;
-        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        set_dns_learner(&voter, &learner, Some(fingerprint(&learner_key)));
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
         } else {
@@ -170,15 +195,17 @@ async fn given_a_directory_peer_when_using_tls_should_deliver_frames_at_its_admi
     roots
         .add(certificates[0].clone())
         .expect("trust the test certificate");
-    let mut client =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)
-            .expect("server credentials");
+    let mut client = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut server = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol version")
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .expect("server credentials");
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     server.alpn_protocols.clone_from(&client.alpn_protocols);
     let tls = Rc::new(ReplicaTlsCtx {
@@ -302,7 +329,6 @@ struct Node {
 }
 
 /// A node of the roster `0..ROSTER` cluster with its listener and connector running.
-#[allow(clippy::future_not_send)]
 async fn spawn_node(
     self_id: u8,
     auth: Option<ReplicaAuth>,
@@ -316,7 +342,9 @@ async fn spawn_node(
     }
     let (sender, frames) = async_channel::unbounded();
     let on_message: MessageHandler = Rc::new(move |replica, message| {
-        sender.try_send((replica, message.header().command)).ok();
+        sender
+            .try_send((replica.replica, message.header().command))
+            .ok();
     });
     let (listener, addr) = bind(loopback()).await.expect("bind the replica port");
     let token = bus.token();
@@ -335,7 +363,6 @@ async fn spawn_node(
 }
 
 /// A node outside the roster whose disk has `incarnation`.
-#[allow(clippy::future_not_send)]
 async fn spawn_learner(
     slot: u8,
     incarnation: u128,
@@ -363,7 +390,7 @@ fn trusted_roots<const N: usize>(keys: [&TlsServerCredentials; N]) -> Arc<RootCe
 }
 
 fn fingerprint(key: &TlsServerCredentials) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, key.cert_chain[0].as_ref())
+    digest(&SHA256, key.cert_chain[0].as_ref())
         .as_ref()
         .try_into()
         .expect("a SHA-256 digest")
@@ -376,14 +403,17 @@ fn mutual_tls(
     key: &TlsServerCredentials,
     pins: Vec<Option<[u8; 32]>>,
 ) -> Rc<ReplicaTlsCtx> {
-    let verifier = WebPkiClientVerifier::builder(Arc::clone(roots))
-        .build()
-        .expect("client verifier");
-    let mut server = rustls::ServerConfig::builder()
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::clone(roots), default_crypto_provider())
+            .build()
+            .expect("client verifier");
+    let mut server = server_config_builder()
+        .expect("server config builder")
         .with_client_cert_verifier(verifier)
         .with_single_cert(key.cert_chain.clone(), key.key_der.clone_key())
         .expect("server credentials");
-    let mut client = rustls::ClientConfig::builder()
+    let mut client = client_config_builder()
+        .expect("client config builder")
         .with_root_certificates(Arc::clone(roots))
         .with_client_auth_cert(key.cert_chain.clone(), key.key_der.clone_key())
         .expect("client credentials");
@@ -397,11 +427,24 @@ fn mutual_tls(
     })
 }
 
+fn set_dns_learner(voter: &Node, learner: &Node, certificate: Option<[u8; 32]>) {
+    static DNS: LazyLock<message_bus::resolver::ResolverGuard> =
+        LazyLock::new(|| message_bus::resolver::start().unwrap());
+    LazyLock::force(&DNS);
+    voter.bus.set_directory_peers(vec![DirectoryPeer {
+        slot: LEARNER,
+        endpoint: ReplicaEndpoint::new("localhost", learner.addr.port()).unwrap(),
+        storage_incarnation: StorageIncarnation::from(INCARNATION),
+        certificate,
+    }]);
+}
+
 /// Make `peer`, at its own address, the only directory peer of `node`.
 fn set_peer(node: &Node, slot: u8, peer: &Node, incarnation: u128) {
     node.bus.set_directory_peers(vec![DirectoryPeer {
+        certificate: None,
         slot,
-        endpoint: peer.addr,
+        endpoint: peer.addr.try_into().unwrap(),
         storage_incarnation: StorageIncarnation::from(incarnation),
     }]);
 }
@@ -410,7 +453,6 @@ fn linked(node: &Node, peer: u8) -> bool {
     node.bus.owner_table().is_up(peer)
 }
 
-#[allow(clippy::future_not_send)]
 async fn send(node: &Node, peer: u8, command: Command) {
     node.bus
         .send_to_replica(
@@ -421,7 +463,6 @@ async fn send(node: &Node, peer: u8, command: Command) {
         .expect("queue the frame");
 }
 
-#[allow(clippy::future_not_send)]
 async fn receive(node: &Node) -> (u8, Command) {
     compio::time::timeout(LINK_TIMEOUT, node.frames.recv())
         .await
@@ -429,7 +470,6 @@ async fn receive(node: &Node) -> (u8, Command) {
         .expect("frame channel open")
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + LINK_TIMEOUT;
     while !condition() {
@@ -441,7 +481,6 @@ async fn wait_until(condition: impl Fn() -> bool) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn shutdown<const N: usize>(nodes: [Node; N]) {
     for node in nodes {
         node.bus.shutdown(Duration::from_secs(2)).await;

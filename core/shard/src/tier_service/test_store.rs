@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "tests check the resulting state at each step"
+)]
+
 //! A memory store for the tests of the tier service and of the jobs that run
 //! on it, which can fail, stall or slow down its calls.
 
@@ -26,7 +31,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use iggy_object_store::{
     CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta,
-    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
 };
 
 #[derive(Default)]
@@ -40,6 +45,8 @@ pub struct TestStore {
     pub failures: RefCell<VecDeque<ObjectStoreError>>,
     /// Calls that never answer.
     pub hangs: Cell<bool>,
+    /// A read of this key never answers.
+    pub hung_key: RefCell<Option<String>>,
     /// The wait before a put takes each piece of its body, and before it
     /// takes the end of the body.
     pub piece_delay: Cell<Duration>,
@@ -69,7 +76,7 @@ impl ObjectStore for TestStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.set(self.puts.get() + 1);
         self.enter().await?;
         let mut pieces = body.into_pieces();
@@ -93,7 +100,7 @@ impl ObjectStore for TestStore {
             std::future::pending::<()>().await;
         }
         if self.discard_bodies.get() {
-            return Ok(());
+            return Ok(PutOutcome::default());
         }
         self.inner
             .put(key, PutBody::from_bytes(bytes), options)
@@ -106,6 +113,9 @@ impl ObjectStore for TestStore {
         range: Range<u64>,
     ) -> Result<ObjectRange, ObjectStoreError> {
         self.enter().await?;
+        if self.hung_key.borrow().as_deref() == Some(key) {
+            std::future::pending::<()>().await;
+        }
         self.inner.get_range(key, range).await
     }
 

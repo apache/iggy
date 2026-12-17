@@ -89,9 +89,11 @@ pub struct DvcSuffix {
     present_bitset: u128,
 }
 
-// These all read through the `Vec`, and neither `Vec::len` nor `Deref` is const on
-// the pinned toolchain, so clippy's suggestion does not compile.
-#[allow(clippy::missing_const_for_fn)]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "these read through the `Vec`, and neither `Vec::len` nor `Deref` is const on the \
+              pinned toolchain, so the suggestion does not compile"
+)]
 impl DvcSuffix {
     /// # Panics
     /// When `headers` exceeds [`DVC_HEADERS_MAX`], or a bitset sets a bit past the
@@ -132,26 +134,31 @@ impl DvcSuffix {
         Self::default()
     }
 
+    /// Number of entries, at most [`DVC_HEADERS_MAX`].
     #[must_use]
     pub fn len(&self) -> usize {
         self.headers.len()
     }
 
+    /// Whether the suffix holds no entry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty()
     }
 
+    /// The entries, head first: index `i` is op `head - i`.
     #[must_use]
     pub fn headers(&self) -> &[PrepareHeader] {
         &self.headers
     }
 
+    /// Bit `i` set: the sender proves it never prepared entry `i`.
     #[must_use]
     pub const fn nack_bitset(&self) -> u128 {
         self.nack_bitset
     }
 
+    /// Bit `i` set: the sender holds the body of entry `i` and can serve it.
     #[must_use]
     pub const fn present_bitset(&self) -> u128 {
         self.present_bitset
@@ -203,10 +210,13 @@ impl DvcSuffix {
 /// Stored information from a `DoViewChange` message.
 #[derive(Debug, Clone)]
 pub struct StoredDvc {
+    /// Member index of the sender.
     pub replica: u8,
     /// The view when the replica's status was last normal.
     pub log_view: u32,
+    /// Head op of the sender's log.
     pub op: u64,
+    /// Commit point of the sender.
     pub commit: u64,
     /// The sender's uncommitted suffix. Empty from a silent sender, which counts
     /// toward the quorum and `max(commit)` but neither nacks nor offers bodies.
@@ -300,25 +310,50 @@ pub fn dvc_iter(array: &DvcQuorumArray) -> impl Iterator<Item = &StoredDvc> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DvcSuffixError {
     /// Body length is not a whole number of headers.
-    NotHeaderMultiple { body_len: usize },
+    NotHeaderMultiple {
+        /// Length of the body, in bytes.
+        body_len: usize,
+    },
     /// More entries than the bitsets can address.
-    TooManyEntries { count: usize },
+    TooManyEntries {
+        /// Entries in the body.
+        count: usize,
+    },
     /// An entry is not a valid `PrepareHeader` bit pattern.
-    MalformedHeader { index: usize },
+    MalformedHeader {
+        /// Position of the entry, 0 for the head.
+        index: usize,
+    },
     /// Entries are not consecutive descending from the head op.
     OpOutOfOrder {
+        /// Position of the entry, 0 for the head.
         index: usize,
+        /// The op the entry must carry.
         expected: u64,
+        /// The op the entry carries.
         found: u64,
     },
     /// A bitset addresses an entry the body does not contain.
-    BitsetBeyondSuffix { count: usize },
+    BitsetBeyondSuffix {
+        /// Entries in the body.
+        count: usize,
+    },
     /// An entry's identity checksum does not match its own contents.
-    ChecksumMismatch { index: usize },
+    ChecksumMismatch {
+        /// Position of the entry, 0 for the head.
+        index: usize,
+    },
     /// A lower entry claims a timestamp at or after the entry above it.
-    TimestampNotDecreasing { index: usize },
+    TimestampNotDecreasing {
+        /// Position of the lower entry, 0 for the head.
+        index: usize,
+    },
     /// Consecutive entries do not hash-chain.
-    ChainBreak { index: usize },
+    ChainBreak {
+        /// Position of the lower entry, whose checksum is not the parent that
+        /// the entry above it names.
+        index: usize,
+    },
 }
 
 impl std::fmt::Display for DvcSuffixError {
@@ -540,8 +575,8 @@ mod tests {
         assert!(!suffix.nacks(DVC_HEADERS_MAX));
         assert!(!suffix.offers_body(DVC_HEADERS_MAX));
 
-        let headers = blanks(full_width + 1);
-        let error = dvc_suffix_decode(bytemuck::cast_slice(&headers), HEAD_OP, 0, 0)
+        let too_many = blanks(full_width + 1);
+        let error = dvc_suffix_decode(bytemuck::cast_slice(&too_many), HEAD_OP, 0, 0)
             .expect_err("a 129th entry has no bit to address it");
         assert_eq!(error, DvcSuffixError::TooManyEntries { count: 129 });
         assert!(error.to_string().contains("129"), "{error}");

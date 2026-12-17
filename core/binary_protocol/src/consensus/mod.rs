@@ -36,6 +36,7 @@
 //! - [`DoViewChangeHeader`] - replica -> primary candidate (header-only)
 //! - [`StartViewHeader`] - new primary -> all replicas (header-only)
 
+mod activation_readiness;
 mod command;
 mod commit_batch;
 mod consumer_session;
@@ -47,6 +48,7 @@ mod reply_result;
 mod request;
 mod segment_delete;
 
+pub use activation_readiness::ActivationReadinessHeader;
 pub use command::Command;
 pub use commit_batch::{
     COMMIT_BATCH_ENTRIES_MAX, COMMIT_BATCH_FRAME_MAX, COMMIT_REPLY_BATCH_ENTRIES_MAX, CommitEntry,
@@ -57,11 +59,11 @@ pub use consumer_session::{
 };
 pub use error::ConsensusError;
 pub use header::{
-    CHECKSUM_UNSEALED, CommitHeader, CommitReplyHeader, ConsensusHeader, DVC_HEADERS_MAX,
-    DoViewChangeHeader, EvictionHeader, EvictionReason, ForwardCompletionHeader,
-    ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader, ForwardRegisterHeader,
-    ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE,
-    LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
+    CHECKSUM_UNSEALED, CONFIGURATION_EPOCH_OFFSET, CommitHeader, CommitReplyHeader,
+    ConsensusHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader, EvictionReason,
+    ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader,
+    ForwardRegisterHeader, ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader,
+    HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
     PrepareHeader, PrepareOkHeader, PrepareProgressHeader, RESERVED_COMMAND_LEN,
     RepairPrepareHeader, RepairRangeReplyHeader, ReplyHeader, RequestHeader, RequestPreparesHeader,
     RequestStartViewHeader, RequestStateChunkHeader, RequestStateTransferHeader,

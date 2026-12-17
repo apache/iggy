@@ -23,12 +23,16 @@ use iggy_common::Identifier;
 use iggy_common::delete_consumer_group::DeleteConsumerGroup;
 use tracing::{Level, event};
 
+/// Deletes a consumer group of a topic.
 pub struct DeleteConsumerGroupCmd {
     delete_consumer_group: DeleteConsumerGroup,
 }
 
 impl DeleteConsumerGroupCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, group_id: Identifier) -> Self {
+    /// Creates the command for the group `group_id` in topic `topic_id` of
+    /// stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier, group_id: Identifier) -> Self {
         Self {
             delete_consumer_group: DeleteConsumerGroup {
                 stream_id,

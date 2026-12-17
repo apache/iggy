@@ -15,13 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The longest username, in bytes.
 pub const MAX_USERNAME_LENGTH: usize = 50;
+/// The shortest username, in bytes.
 pub const MIN_USERNAME_LENGTH: usize = 3;
+/// The longest password, in bytes.
 pub const MAX_PASSWORD_LENGTH: usize = 100;
+/// The shortest password, in bytes.
 pub const MIN_PASSWORD_LENGTH: usize = 3;
+/// The longest personal access token, in bytes.
 pub const MAX_PAT_LENGTH: usize = 100;
+/// The longest personal access token name, in bytes.
 pub const MAX_PERSONAL_ACCESS_TOKEN_NAME_LENGTH: usize = 30;
+/// The shortest personal access token name, in bytes.
 pub const MIN_PERSONAL_ACCESS_TOKEN_NAME_LENGTH: usize = 3;
+/// The id of the root user.
 pub const DEFAULT_ROOT_USER_ID: u32 = 0;
+/// The root username that `--with-default-root-credentials` sets when none
+/// is configured.
 pub const DEFAULT_ROOT_USERNAME: &str = "iggy";
+/// The root password that `--with-default-root-credentials` sets when none
+/// is configured.
 pub const DEFAULT_ROOT_PASSWORD: &str = "iggy";

@@ -15,8 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy topic create`.
 pub mod create_topic;
+/// `iggy topic delete`.
 pub mod delete_topic;
+/// `iggy topic get`.
 pub mod get_topic;
+/// `iggy topic list`.
 pub mod get_topics;
+/// `iggy topic update`.
 pub mod update_topic;

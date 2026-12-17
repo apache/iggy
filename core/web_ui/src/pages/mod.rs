@@ -15,20 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod changes;
+mod inspector;
 mod layout;
 mod messages;
 mod not_found;
 mod overview;
+mod settings;
 mod sign_in;
+mod sign_out;
 mod streams;
 mod topic;
 mod users;
 
+pub use changes::Changes;
 pub use layout::DashboardLayout;
-pub use messages::Messages;
+pub use messages::{MessageOrder, Messages};
 pub use not_found::NotFound;
 pub use overview::Overview;
+pub use settings::WebUiSettings;
 pub use sign_in::SignIn;
+pub use sign_out::SignOut;
 pub use streams::{StreamPage, Streams};
 pub use topic::TopicPage;
 pub use users::Users;

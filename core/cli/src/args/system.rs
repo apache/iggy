@@ -21,14 +21,14 @@ use iggy::prelude::{OptionsScope, SnapshotCompression, SystemSnapshotType};
 use iggy_cli::commands::utils::login_session_expiry::LoginSessionExpiry;
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PingArgs {
+pub struct PingArgs {
     /// Stop after sending count Ping packets
     #[arg(short, long, default_value_t = 1)]
     pub(crate) count: u32,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct LoginArgs {
+pub struct LoginArgs {
     /// Login session expiry time in human-readable format
     ///
     /// Expiry time must be expressed in human-readable format like 1hour 15min 2s.
@@ -39,21 +39,21 @@ pub(crate) struct LoginArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct OptionsArgs {
+pub struct OptionsArgs {
     /// Resource whose option catalog to print (topic, stream, user)
     #[arg(value_parser = clap::value_parser!(OptionsScope))]
     pub(crate) scope: OptionsScope,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct StatsArgs {
+pub struct StatsArgs {
     /// List mode (table, list, JSON, TOML)
     #[clap(short, long, value_enum, default_value_t = ListModeExt::Table)]
     pub(crate) output: ListModeExt,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct SnapshotArgs {
+pub struct SnapshotArgs {
     /// Specify snapshot compression method.
     ///
     /// Available options:

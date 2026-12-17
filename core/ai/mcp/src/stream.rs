@@ -35,7 +35,7 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-pub(crate) fn resolve_token(token: &str) -> Result<String, McpRuntimeError> {
+pub fn resolve_token(token: &str) -> Result<String, McpRuntimeError> {
     if let Some(path) = token.strip_prefix(TOKEN_FILE_PREFIX) {
         let file_path = expand_home(path);
 

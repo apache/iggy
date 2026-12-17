@@ -16,10 +16,12 @@
 // under the License.
 
 use crate::{IggyDuration, NonZeroIggyDuration};
-use std::str::FromStr;
 
+/// Reconnection settings of the QUIC client.
 #[derive(Debug, Clone)]
 pub struct QuicClientReconnectionConfig {
+    /// Whether to retry failed bootstrap passes and maintain replica links.
+    /// The first bootstrap pass still tries every known endpoint when disabled.
     pub enabled: bool,
     /// Retry passes after the initial bootstrap pass, and consecutive background
     /// dial attempts per replica. `None` permits unlimited retries; `Some(0)`
@@ -36,7 +38,9 @@ pub struct QuicClientReconnectionConfig {
 }
 
 impl QuicClientReconnectionConfig {
-    pub fn new(
+    /// Settings with every field given.
+    #[must_use]
+    pub const fn new(
         enabled: bool,
         max_retries: Option<u32>,
         interval: NonZeroIggyDuration,
@@ -52,12 +56,12 @@ impl QuicClientReconnectionConfig {
 }
 
 impl Default for QuicClientReconnectionConfig {
-    fn default() -> QuicClientReconnectionConfig {
-        QuicClientReconnectionConfig {
+    fn default() -> Self {
+        Self {
             enabled: true,
             max_retries: None,
-            interval: NonZeroIggyDuration::from_str("1s").unwrap(),
-            reestablish_after: IggyDuration::from_str("5s").unwrap(),
+            interval: NonZeroIggyDuration::ONE_SECOND,
+            reestablish_after: IggyDuration::new_from_secs(5),
         }
     }
 }

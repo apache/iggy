@@ -19,15 +19,21 @@ use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::create_user::CreateUser;
-use iggy_common::{Client, OptionInputMap, Permissions, UserCreateOptions, UserStatus};
+use iggy_common::{
+    Client, OptionInputMap, Permissions, UserCreateOptions, UserInfoDetails, UserStatus,
+};
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{Level, event};
 
+/// Creates a user.
 pub struct CreateUserCmd {
     create_user: CreateUser,
 }
 
 impl CreateUserCmd {
+    /// Creates the command for the user `username` with `password`, `status`
+    /// and `permissions`.
+    #[must_use]
     pub fn new(
         username: String,
         password: String,
@@ -53,7 +59,7 @@ impl CliCommand for CreateUserCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        client
+        let _: UserInfoDetails = client
             .create_user(
                 &self.create_user.username,
                 self.create_user.password.expose_secret(),

@@ -33,7 +33,7 @@ use iggy_common::{
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, MissedTickBehavior, timeout_at};
+use tokio::time::{Instant, Interval, MissedTickBehavior, timeout_at};
 use tracing::{error, warn};
 
 use super::progress::{PendingCommit, same_incarnation_and_owner};
@@ -149,7 +149,7 @@ impl Active {
     /// stored.
     fn cancel(&self) {
         if let Some(cancel) = &self.cancel {
-            cancel.send_replace(true);
+            let _: bool = cancel.send_replace(true);
         }
     }
 
@@ -159,7 +159,7 @@ impl Active {
 
     /// Whether the read can commit. Checks and lookups commit nothing. A catch-up poll counts
     /// too, because it returns at once.
-    fn may_commit(&self) -> bool {
+    const fn may_commit(&self) -> bool {
         !matches!(self.kind, FetchKind::Check | FetchKind::Lookup)
     }
 }
@@ -397,41 +397,23 @@ impl Worker {
                 .copied()
                 .unwrap_or_else(|| Instant::now() + ASSIGNMENT_REFRESH_INTERVAL);
             tokio::select! {
-                _ = self.sender.closed() => return,
-                _ = self.shared.progress.wake.notified() => {},
-                _ = tokio::time::sleep_until(retry_at), if !self.retry_at.is_empty() => {
+                () = self.sender.closed() => return,
+                () = self.shared.progress.wake.notified() => {},
+                () = tokio::time::sleep_until(retry_at), if !self.retry_at.is_empty() => {
                     self.retry_at.retain(|_, deadline| *deadline > Instant::now());
                 },
                 _ = refresh.tick() => {
                     if enabled && self.refreshing.is_empty() {
                         let deadline = Instant::now() + self.request_timeout();
-                        self.refreshing.spawn(with_deadline(deadline, self.read_assignment()));
+                        let _: AbortHandle = self.refreshing.spawn(with_deadline(deadline, self.read_assignment()));
                     }
                 },
                 Some(refreshed) = self.refreshing.join_next(), if !self.refreshing.is_empty() => {
-                    match refreshed {
-                        Ok(Ok(refreshed)) => {
-                            self.refresh_refusals = 0;
-                            let changed = self.joining || self.partitions != refreshed.partitions;
-                            if self.apply(refreshed) {
-                                refresh.reset_after(self.next_refresh_pause(changed));
-                            } else {
-                                refresh.reset_immediately();
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            let delay = if lasting_refusal(&error) {
-                                self.refresh_refusals = self.refresh_refusals.saturating_add(1);
-                                backoff(self.config.retry_interval, self.refresh_refusals)
-                            } else {
-                                self.config.retry_interval
-                            };
-                            self.refuse_refresh(error);
-                            refresh.reset_after(delay);
-                        }
-                        // The handle sees the closed channel and starts a new worker.
-                        Err(_) => return,
-                    }
+                    // The handle sees the closed channel and starts a new worker.
+                    let Ok(refreshed) = refreshed else {
+                        return;
+                    };
+                    self.on_refreshed(refreshed, &mut refresh);
                 },
                 Some(completed) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     match completed {
@@ -456,6 +438,31 @@ impl Worker {
                     }
                 },
                 event = next_event(&mut self.events) => self.on_event(event).await,
+            }
+        }
+    }
+
+    /// Applies a finished refresh of the assignment and sets when the next one runs.
+    fn on_refreshed(&mut self, refreshed: Result<Refreshed, IggyError>, refresh: &mut Interval) {
+        match refreshed {
+            Ok(refreshed) => {
+                self.refresh_refusals = 0;
+                let changed = self.joining || self.partitions != refreshed.partitions;
+                if self.apply(refreshed) {
+                    refresh.reset_after(self.next_refresh_pause(changed));
+                } else {
+                    refresh.reset_immediately();
+                }
+            }
+            Err(error) => {
+                let delay = if lasting_refusal(&error) {
+                    self.refresh_refusals = self.refresh_refusals.saturating_add(1);
+                    backoff(self.config.retry_interval, self.refresh_refusals)
+                } else {
+                    self.config.retry_interval
+                };
+                self.refuse_refresh(error);
+                refresh.reset_after(delay);
             }
         }
     }
@@ -499,7 +506,7 @@ impl Worker {
                 warn!("Reader client has been shut down");
                 self.forget_membership();
                 self.shared.can_poll.store(false, ORDERING);
-                self.shared.epoch.fetch_add(1, ORDERING);
+                let _: u64 = self.shared.epoch.fetch_add(1, ORDERING);
                 self.events = None;
                 return;
             }
@@ -514,7 +521,7 @@ impl Worker {
         // later state. The state of the client decides instead.
         let authenticated = self.config.client.read().await.is_authenticated().await;
         self.shared.can_poll.store(authenticated, ORDERING);
-        self.shared.epoch.fetch_add(1, ORDERING);
+        let _: u64 = self.shared.epoch.fetch_add(1, ORDERING);
     }
 
     /// A new epoch discards every batch that the application did not take, so each partition
@@ -540,7 +547,7 @@ impl Worker {
                     let same_history = self
                         .positions
                         .get(&partition)
-                        .and_then(|position| position.context())
+                        .and_then(iggy_common::PollingStrategy::context)
                         .is_some_and(|context| {
                             same_incarnation_and_owner(context, delivered.context())
                         });
@@ -552,7 +559,7 @@ impl Worker {
                         self.set_position(partition, position);
                     }
                     None => {
-                        self.positions.remove(&partition);
+                        let _: Option<PollingStrategy> = self.positions.remove(&partition);
                     }
                 }
             }
@@ -583,20 +590,20 @@ impl Worker {
         for (partition, start, generation) in self.shared.progress.take_seeks() {
             let start = first_as_offset(start);
             self.set_position(partition, start);
-            self.seek_starts.insert(partition, start);
-            self.generations.insert(partition, generation);
-            self.retry_at.remove(&partition);
-            self.read_alone.remove(&partition);
-            self.read_alone_until.remove(&partition);
-            self.catch_up.remove(&partition);
-            self.retained_batches.remove(&partition);
-            self.lost_operations.remove(&partition);
-            self.read_by_offset_after_lost_write.remove(&partition);
-            self.lasting_refusals.remove(&partition);
-            self.probing.remove(&partition);
-            self.backlogged.remove(&partition);
-            self.stopped.remove(&partition);
-            self.pending_errors.remove(&Some(partition));
+            let _: Option<PollingStrategy> = self.seek_starts.insert(partition, start);
+            let _: Option<u64> = self.generations.insert(partition, generation);
+            let _: Option<Instant> = self.retry_at.remove(&partition);
+            let _: bool = self.read_alone.remove(&partition);
+            let _: Option<u64> = self.read_alone_until.remove(&partition);
+            let _: Option<u64> = self.catch_up.remove(&partition);
+            let _: Option<RetainedBatch> = self.retained_batches.remove(&partition);
+            let _: Option<u64> = self.lost_operations.remove(&partition);
+            let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
+            let _: Option<u32> = self.lasting_refusals.remove(&partition);
+            let _: bool = self.probing.remove(&partition);
+            let _: bool = self.backlogged.remove(&partition);
+            let _: bool = self.stopped.remove(&partition);
+            let _: Option<Refusal> = self.pending_errors.remove(&Some(partition));
             self.pending_losses
                 .retain(|refusal| refusal.error.partition_id != Some(partition));
             self.shared.progress.forget_undecoded(partition);
@@ -614,7 +621,7 @@ impl Worker {
             }
             // The write can have moved the stored offset that a `Next` read follows, so the
             // partition reads by offset until a batch arrives.
-            self.read_by_offset_after_lost_write.insert(partition);
+            let _: bool = self.read_by_offset_after_lost_write.insert(partition);
             if let Some(position) = self.positions.get_mut(&partition)
                 && position.kind == PollingKind::Next
                 && let Some(context) = position.context()
@@ -815,6 +822,10 @@ impl Worker {
         true
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and each one not named here that is not transient is reported"
+    )]
     fn refuse_refresh(&mut self, error: IggyError) {
         match error {
             // The next refresh joins again.
@@ -865,7 +876,8 @@ impl Worker {
         if refusal.error.lost.is_some() {
             self.pending_losses.push_back(refusal);
         } else {
-            self.pending_errors
+            let _: Option<Refusal> = self
+                .pending_errors
                 .insert(refusal.error.partition_id, refusal);
         }
     }
@@ -902,7 +914,8 @@ impl Worker {
         } else {
             reply
         };
-        let _ = self.sender.send(reply);
+        // The channel closes only when the reader drops, and the run loop then ends.
+        let _: Option<()> = self.sender.send(reply).ok();
     }
 
     fn schedule(&mut self) {
@@ -1091,7 +1104,7 @@ impl Worker {
                     .map(|(partition, _)| *partition)
                     .collect();
                 for partition in &restarted {
-                    self.active.remove(partition);
+                    let _: Option<Active> = self.active.remove(partition);
                 }
                 waiting.extend(restarted);
             }
@@ -1183,6 +1196,10 @@ impl Worker {
     /// polls that wait for a first message never hold every slot or request. With
     /// `OnRead`, a poll that commits or delivers waits for the application to ask,
     /// as the fetches do.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the reserved slot moves into the poll, which holds it until its reply leaves the reader"
+    )]
     fn schedule_alone(&mut self) {
         let by_group = !self.groups.is_empty();
         // Every partition is in a group fetch, so the walk below would find nothing.
@@ -1242,7 +1259,12 @@ impl Worker {
                 FetchKind::Check if on_read => self
                     .reserve()
                     .or_else(|| self.reserve_from(&self.recovery_capacity)),
-                _ => self.reserve(),
+                FetchKind::Alone
+                | FetchKind::Check
+                | FetchKind::Main
+                | FetchKind::Second
+                | FetchKind::Backlog
+                | FetchKind::Lookup => self.reserve(),
             };
             let Some(capacity) = capacity else {
                 break;
@@ -1341,8 +1363,8 @@ impl Worker {
         if let Some(context) = position.context() {
             self.shared.progress.see_owner(partition, context);
         }
-        self.checked_empty.remove(&partition);
-        self.positions.insert(partition, position);
+        let _: bool = self.checked_empty.remove(&partition);
+        let _: Option<PollingStrategy> = self.positions.insert(partition, position);
     }
 
     /// A partition without a generation reads nothing that counts.
@@ -1370,13 +1392,18 @@ impl Worker {
         self.config.options.request_timeout().get_duration()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard covers the request and the check of its reply, which does no I/O"
+    )]
     fn spawn_fetch(&mut self, partitions: Vec<u32>, kind: FetchKind, capacity: Arc<FetchCapacity>) {
         let targets = self.fetch_targets(partitions);
         let wire_targets: Vec<(u32, PollingStrategy)> = targets
             .iter()
             .map(|(partition, position, _)| (*partition, *position))
             .collect();
-        let partitions: Vec<u32> = targets.iter().map(|(partition, ..)| *partition).collect();
+        let target_partitions: Vec<u32> =
+            targets.iter().map(|(partition, ..)| *partition).collect();
         let config = Arc::clone(&self.config);
         let on_read = config.on_read();
         let count = config.options.count;
@@ -1384,8 +1411,9 @@ impl Worker {
             max_bytes: fetch_max_bytes(config.options.max_bytes, targets.len()),
             ..DeferredPollOptions::from(config.options)
         };
-        let commit = on_read
-            .then(|| PendingCommit::new(Arc::clone(&self.shared.progress), partitions.clone()));
+        let commit = on_read.then(|| {
+            PendingCommit::new(Arc::clone(&self.shared.progress), target_partitions.clone())
+        });
         let epoch = self.epoch;
         self.fetches += 1;
         let fetch = self.fetches;
@@ -1433,8 +1461,8 @@ impl Worker {
             }),
         ));
         let cancel = on_read.then_some(cancel);
-        for partition in partitions {
-            self.active.insert(
+        for partition in target_partitions {
+            let _: Option<Active> = self.active.insert(
                 partition,
                 Active {
                     task: task.clone(),
@@ -1462,41 +1490,16 @@ impl Worker {
             .collect()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard covers the request and the check of its reply, which does no I/O"
+    )]
     fn spawn_poll(&mut self, partition: u32, kind: FetchKind, capacity: Arc<FetchCapacity>) {
         let config = Arc::clone(&self.config);
         let strategy = self.position(partition);
         let generation = self.generation(partition);
         let catching_up = self.catching_up(partition);
-        let options = if self.probing.contains(&partition) {
-            // Only a refusal answers a probe, so it does not wait.
-            probe_options(config.options)
-        } else if self.needs_start(partition) && strategy.kind == PollingKind::Last {
-            // The check resolves to its first message, so the reads from there deliver the last
-            // `count` messages.
-            PollOptions {
-                min_count: SINGLE_RECORD,
-                ..config.options
-            }
-        } else if self.read_alone.contains(&partition) || self.needs_start(partition) {
-            PollOptions {
-                count: SINGLE_RECORD,
-                min_count: SINGLE_RECORD,
-                ..config.options
-            }
-        } else if let Some(until) = catching_up {
-            // The server committed these messages already, so the read takes them and no more.
-            let range = until.saturating_sub(strategy.value).saturating_add(1);
-            PollOptions {
-                count: u32::try_from(range)
-                    .unwrap_or(u32::MAX)
-                    .min(config.options.count),
-                min_count: SINGLE_RECORD,
-                max_wait: IggyDuration::from(Duration::ZERO),
-                ..config.options
-            }
-        } else {
-            config.options
-        };
+        let options = self.poll_options(partition, &strategy, catching_up);
         // A check delivers nothing, and a catch-up reads what is committed, so neither commits.
         let on_read = config.on_read() && kind == FetchKind::Alone && catching_up.is_none();
         let commit =
@@ -1561,7 +1564,7 @@ impl Worker {
                 })
             }),
         ));
-        self.active.insert(
+        let _: Option<Active> = self.active.insert(
             partition,
             Active {
                 task,
@@ -1571,6 +1574,45 @@ impl Worker {
             },
         );
         self.cursor = Some(partition);
+    }
+
+    /// The options of a poll of `partition` from `strategy`, which `catching_up` limits to the
+    /// end of a catch-up.
+    fn poll_options(
+        &self,
+        partition: u32,
+        strategy: &PollingStrategy,
+        catching_up: Option<u64>,
+    ) -> PollOptions {
+        let options = self.config.options;
+        if self.probing.contains(&partition) {
+            // Only a refusal answers a probe, so it does not wait.
+            probe_options(options)
+        } else if self.needs_start(partition) && strategy.kind == PollingKind::Last {
+            // The check resolves to its first message, so the reads from there deliver the last
+            // `count` messages.
+            PollOptions {
+                min_count: SINGLE_RECORD,
+                ..options
+            }
+        } else if self.read_alone.contains(&partition) || self.needs_start(partition) {
+            PollOptions {
+                count: SINGLE_RECORD,
+                min_count: SINGLE_RECORD,
+                ..options
+            }
+        } else if let Some(until) = catching_up {
+            // The server committed these messages already, so the read takes them and no more.
+            let range = until.saturating_sub(strategy.value).saturating_add(1);
+            PollOptions {
+                count: u32::try_from(range).unwrap_or(u32::MAX).min(options.count),
+                min_count: SINGLE_RECORD,
+                max_wait: IggyDuration::from(Duration::ZERO),
+                ..options
+            }
+        } else {
+            options
+        }
     }
 
     fn spawn_lookup(&mut self, partition: u32) {
@@ -1588,7 +1630,7 @@ impl Worker {
                 stored: stored.map(|stored| stored.is_some()),
             })
         });
-        self.active.insert(
+        let _: Option<Active> = self.active.insert(
             partition,
             Active {
                 task,
@@ -1622,246 +1664,9 @@ impl Worker {
         };
         let position = self.position(partition);
         if position.kind == PollingKind::Offset && position.value < until {
-            self.read_alone.insert(partition);
+            let _: bool = self.read_alone.insert(partition);
         } else {
-            self.read_alone_until.remove(&partition);
-        }
-    }
-
-    /// The section table moves the positions, so the next fetch of a group that
-    /// commits nothing starts before the worker decodes the records. With an
-    /// encryptor, a batch that does not decrypt keeps its position, so the
-    /// worker decrypts first.
-    fn complete_fetch(&mut self, completed: CompletedFetch) {
-        let CompletedFetch {
-            epoch,
-            fetch,
-            mut targets,
-            result,
-            capacity,
-            commit,
-        } = completed;
-        // Sorted, so each section of a reply finds its target and its hold by binary search.
-        targets.sort_unstable_by_key(|(partition, ..)| *partition);
-        let held: Vec<u32> = targets
-            .iter()
-            .map(|(partition, ..)| *partition)
-            .filter(|partition| {
-                self.active
-                    .get(partition)
-                    .is_some_and(|active| active.fetch == fetch)
-            })
-            .collect();
-        let cancelled = held
-            .first()
-            .and_then(|partition| self.active.get(partition))
-            .is_some_and(Active::cancelled);
-        let is_held = |partition: &u32| held.binary_search(partition).is_ok();
-        for partition in &held {
-            self.active.remove(partition);
-        }
-        let committing = commit.is_some();
-        let sections = match result {
-            Ok(sections) => sections,
-            Err(error) => {
-                if let Some(commit) = commit {
-                    if may_hide_commit(&error) {
-                        for (partition, sent, generation) in &targets {
-                            if self.is_current_generation(*partition, *generation) {
-                                self.lose(*partition, sent, &error);
-                            }
-                        }
-                    } else {
-                        commit.settle(Vec::new());
-                    }
-                }
-                // A seek aborts no read, so a target of this fetch can have a newer generation.
-                let current: Vec<u32> = targets
-                    .iter()
-                    .filter(|(partition, _, generation)| {
-                        is_held(partition) && self.keeps(*partition, *generation)
-                    })
-                    .map(|(partition, ..)| *partition)
-                    .collect();
-                if self.is_current(epoch) && !current.is_empty() {
-                    // A cancel that won stored nothing, so the targets read again at once.
-                    if !(cancelled && error == IggyError::TransientNotAccepted) {
-                        self.refuse_fetch(&current, held.len(), error);
-                    }
-                } else if committing {
-                    let partitions: Vec<u32> =
-                        targets.iter().map(|(partition, ..)| *partition).collect();
-                    self.abandon_stale(&partitions, &error);
-                }
-                return;
-            }
-        };
-        let mut served = Vec::with_capacity(sections.len());
-        let mut answered = Vec::with_capacity(sections.len());
-        for section in sections {
-            let partition = section.partition_id;
-            let Ok(target) = targets.binary_search_by_key(&partition, |(target, ..)| *target)
-            else {
-                continue;
-            };
-            if section.status.is_err() || section.messages_count > 0 {
-                answered.push(partition);
-            }
-            let (_, sent, generation) = targets[target];
-            match &section.status {
-                Err(error) => {
-                    if committing
-                        && may_hide_commit(error)
-                        && self.is_current_generation(partition, generation)
-                    {
-                        self.lose(partition, &sent, error);
-                    }
-                    if self.is_current(epoch)
-                        && is_held(&partition)
-                        && self.keeps(partition, generation)
-                    {
-                        self.refuse_partition(partition, error.clone());
-                    } else if committing {
-                        self.abandon_stale(&[partition], error);
-                    }
-                }
-                Ok(()) => served.push((sent, generation, section)),
-            }
-        }
-        let current = self.is_current(epoch);
-        if current {
-            answered.sort_unstable();
-            let idle: Vec<u32> = held
-                .iter()
-                .copied()
-                .filter(|partition| answered.binary_search(partition).is_err())
-                .collect();
-            self.pause_idle(&idle);
-        }
-        // The server committed the batches of a committing fetch, so they reach the
-        // application even after the fetch state was cleared, unless a seek replaced the
-        // generation of their partition. The close then moves the offset back over them.
-        let replaced: Vec<u32> = served
-            .iter()
-            .filter(|(_, generation, section)| {
-                committing
-                    && section.messages_count > 0
-                    && !self.keeps(section.partition_id, *generation)
-            })
-            .map(|(_, _, section)| section.partition_id)
-            .collect();
-        served.retain(|(sent, generation, section)| {
-            let partition = section.partition_id;
-            self.keeps(partition, *generation)
-                && (committing
-                    || (current && is_held(&partition) && *sent == self.position(partition)))
-        });
-        self.replies += 1;
-        let mut batches = Vec::with_capacity(served.len());
-        let mut lost = replaced;
-        let mut undecoded = Vec::with_capacity(served.len());
-        let mut kept = Vec::with_capacity(served.len());
-        for (sent, generation, section) in served {
-            let partition = section.partition_id;
-            let current = committing && sent == self.position(partition);
-            if current
-                && self.skipped_by_lost_read(
-                    partition,
-                    &sent,
-                    section_start(&section),
-                    section.context,
-                )
-            {
-                let until = section.next_offset.saturating_sub(1);
-                self.start_catch_up(partition, sent.value, until, section.context);
-                if section.messages_count > 0 {
-                    match section.decode_records() {
-                        Ok(mut batch) => {
-                            batch.set_stamp(self.shared.progress.stamp(generation));
-                            self.retained_batches.insert(
-                                partition,
-                                RetainedBatch {
-                                    batch,
-                                    capacity: Arc::clone(&capacity),
-                                },
-                            );
-                        }
-                        Err(error) => self.refuse_section(&section, false, true, &mut lost, error),
-                    }
-                }
-                lost.push(partition);
-                continue;
-            }
-            // A read from an offset reads on from there, whatever the stored offset, so only a
-            // `Next` read shows that a lost read or write stored nothing past it.
-            if current && section.messages_count > 0 && sent.kind == PollingKind::Next {
-                self.lost_operations.remove(&partition);
-            }
-            kept.push((sent, generation, section));
-        }
-        for (sent, generation, section) in kept {
-            let Some(encryptor) = self.config.encryptor.clone() else {
-                let moved = self.advance(sent, &section);
-                undecoded.push((moved, generation, section));
-                continue;
-            };
-            let partition = section.partition_id;
-            let mut polled = match section.decode_records() {
-                Ok(polled) => polled,
-                Err(error) => {
-                    let rewind = sent == self.position(partition);
-                    self.refuse_section(&section, rewind, committing, &mut lost, error);
-                    continue;
-                }
-            };
-            match decrypt_messages(&encryptor, &mut polled) {
-                Ok(()) => {
-                    self.advance(sent, &section);
-                }
-                Err((index, failed, error)) => {
-                    let rewind = sent == self.position(partition);
-                    let record = polled.undecoded_record(index).map(Box::new);
-                    self.refuse_undecoded(
-                        rewind,
-                        partition,
-                        failed,
-                        section.context,
-                        error,
-                        record,
-                    );
-                }
-            }
-            if !polled.messages.is_empty() {
-                polled.set_stamp(self.shared.progress.stamp(generation));
-                batches.push(polled);
-            }
-        }
-        if !committing && self.shared.can_poll.load(ORDERING) {
-            self.schedule();
-        }
-        for (moved, generation, section) in undecoded {
-            if section.messages_count == 0 {
-                continue;
-            }
-            match section.decode_records() {
-                Ok(mut polled) => {
-                    polled.set_stamp(self.shared.progress.stamp(generation));
-                    batches.push(polled);
-                }
-                // A committing fetch already moved the server offset past the
-                // records, so the worker reads them again from their start. A
-                // fetch sent from the moved position then reads stale.
-                Err(error) => self.refuse_section(&section, moved, committing, &mut lost, error),
-            }
-        }
-        if let Some(commit) = commit {
-            commit.settle(lost);
-        }
-        for batch in &batches {
-            self.shared.progress.forget_undecoded_covered(batch);
-        }
-        if !batches.is_empty() {
-            self.deliver(Ok(batches), capacity);
+            let _: Option<u64> = self.read_alone_until.remove(&partition);
         }
     }
 
@@ -1896,8 +1701,8 @@ impl Worker {
                 partition,
                 continuation_at(partition, start, section.context),
             );
-            self.read_alone.insert(partition);
-            self.read_alone_until.insert(partition, section.next_offset);
+            let _: bool = self.read_alone.insert(partition);
+            let _: Option<u64> = self.read_alone_until.insert(partition, section.next_offset);
             return;
         }
         self.refuse_undecoded(
@@ -1913,7 +1718,7 @@ impl Worker {
     /// The message at `start` does not decode. Its partition reads it alone again until a seek
     /// to the skip of the error.
     fn refuse_message(&mut self, partition: u32, start: &PollingStrategy, error: DecodeError) {
-        self.read_alone.insert(partition);
+        let _: bool = self.read_alone.insert(partition);
         let context = start.context().unwrap_or_default();
         self.refuse_undecoded(
             false,
@@ -1957,7 +1762,7 @@ impl Worker {
     /// `Next` target continues from an offset too, also without a read.
     fn advance(&mut self, sent: PollingStrategy, section: &FetchedSection) -> bool {
         let partition = section.partition_id;
-        self.lasting_refusals.remove(&partition);
+        let _: Option<u32> = self.lasting_refusals.remove(&partition);
         self.shared
             .progress
             .forget_undecoded_history(partition, section.context);
@@ -1974,13 +1779,13 @@ impl Worker {
         };
         self.set_position(partition, position);
         if ends_before_head(section) {
-            self.backlogged.insert(partition);
+            let _: bool = self.backlogged.insert(partition);
         } else {
-            self.backlogged.remove(&partition);
+            let _: bool = self.backlogged.remove(&partition);
         }
         if section.messages_count > 0 {
-            self.served.insert(partition, self.replies);
-            self.read_by_offset_after_lost_write.remove(&partition);
+            let _: Option<u64> = self.served.insert(partition, self.replies);
+            let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
         }
         true
     }
@@ -1996,7 +1801,7 @@ impl Worker {
             generation,
             stored,
         } = completed;
-        self.active.remove(&partition);
+        let _: Option<Active> = self.active.remove(&partition);
         // A seek owns the position of a held partition, and the pin of its lost write can set
         // one. Over HTTP no lane orders this lookup before the seek write, so its answer can
         // already show the write. A new lookup starts if no position follows.
@@ -2041,7 +1846,7 @@ impl Worker {
         match completed.result {
             // A probe that passes hands its partition back to the group fetch.
             Ok(polled) if polled.messages.is_empty() && !probe => {
-                self.checked_empty.insert(partition);
+                let _: bool = self.checked_empty.insert(partition);
                 self.pause_idle(&[partition]);
             }
             Ok(polled) => {
@@ -2119,7 +1924,7 @@ impl Worker {
         }
         let mut polled = match completed.result {
             Ok(polled) => {
-                self.lasting_refusals.remove(&partition);
+                let _: Option<u32> = self.lasting_refusals.remove(&partition);
                 polled
             }
             Err(error) if names_message(alone, &completed.strategy, &error.error) => {
@@ -2153,7 +1958,7 @@ impl Worker {
                 PollingKind::Offset | PollingKind::Next
             ) && let Some(first) = polled.messages.first()
             {
-                self.seek_starts.insert(
+                let _: Option<PollingStrategy> = self.seek_starts.insert(
                     partition,
                     continuation_at(partition, first.header.offset, context),
                 );
@@ -2179,7 +1984,7 @@ impl Worker {
             .get(&partition)
             .is_some_and(|active| active.fetch == fetch)
         {
-            self.active.remove(&partition);
+            let _: Option<Active> = self.active.remove(&partition);
         }
     }
 
@@ -2199,7 +2004,7 @@ impl Worker {
         let partition = completed.partition;
         let mut polled = match completed.result {
             Ok(polled) => {
-                self.lasting_refusals.remove(&partition);
+                let _: Option<u32> = self.lasting_refusals.remove(&partition);
                 polled
             }
             Err(DecodeError { error, record }) => {
@@ -2211,44 +2016,10 @@ impl Worker {
                 }
                 let strategy = completed.strategy;
                 if strategy.kind == PollingKind::Next && undeliverable(&error) {
-                    match strategy.context() {
-                        // The server stored the offset of a reply that the worker cannot hand
-                        // over. A continuation knows where that reply started, so the partition
-                        // reads it again one message at a time and the close rewinds before it.
-                        Some(context) if self.is_current(completed.epoch) => {
-                            let start = Checkpoint::new(partition, strategy.value, context);
-                            self.shared.progress.remember_undecoded(start);
-                            self.set_position(
-                                partition,
-                                continuation_at(partition, strategy.value, context),
-                            );
-                            self.read_alone.insert(partition);
-                            self.retry(&[partition]);
-                        }
-                        Some(_) => {}
-                        // A read from the stored offset has no known start.
-                        None => {
-                            self.stopped.insert(partition);
-                            self.report(ReadError::new(Some(partition), error));
-                        }
-                    }
+                    self.reread_undeliverable(partition, strategy, completed.epoch, error);
                 } else if self.is_current(completed.epoch) {
-                    if names_message(alone, &strategy, &error) {
-                        // The server stored the offset of the message, so the close rewinds
-                        // before it.
-                        self.shared.progress.remember_undecoded(Checkpoint::new(
-                            partition,
-                            strategy.value,
-                            strategy.context().unwrap_or_default(),
-                        ));
-                        self.refuse_message(partition, &strategy, DecodeError { error, record });
-                    } else if self.catching_up(partition).is_some() && undeliverable(&error) {
-                        // A reply without message boundaries names no message, so the range is
-                        // read one message at a time, and the read of a bad one names it.
-                        self.read_alone.insert(partition);
-                    } else if !(cancelled && error == IggyError::TransientNotAccepted) {
-                        self.refuse(&[partition], error);
-                    }
+                    let decode_error = DecodeError { error, record };
+                    self.refuse_current_read(partition, &strategy, decode_error, alone, cancelled);
                 } else if commits {
                     self.abandon_stale(&[partition], &error);
                 }
@@ -2264,32 +2035,7 @@ impl Worker {
             };
         }
         let Some(last) = polled.messages.last().map(|message| message.header.offset) else {
-            // The empty reply of a partition that could not serve the read has the zero context.
-            // It names no history, so it shows neither a skip nor the end of a range.
-            if let Some(context) = polled.context().non_zero()
-                && completed.strategy == self.position(partition)
-            {
-                if self.skipped_by_lost_read(
-                    partition,
-                    &completed.strategy,
-                    polled.current_offset.saturating_add(1),
-                    context,
-                ) {
-                    self.start_catch_up(
-                        partition,
-                        completed.strategy.value,
-                        polled.current_offset,
-                        context,
-                    );
-                    return vec![partition];
-                }
-                if let Some(until) = self.catching_up(partition) {
-                    self.end_catch_up(partition, until, context);
-                    return Vec::new();
-                }
-            }
-            self.pause_idle(&[partition]);
-            return Vec::new();
+            return self.complete_empty_read(partition, &completed.strategy, &polled);
         };
         let first = polled
             .messages
@@ -2301,7 +2047,7 @@ impl Worker {
         {
             self.start_catch_up(partition, completed.strategy.value, last, polled.context());
             polled.set_stamp(self.shared.progress.stamp(completed.generation));
-            self.retained_batches.insert(
+            let _: Option<RetainedBatch> = self.retained_batches.insert(
                 partition,
                 RetainedBatch {
                     batch: polled,
@@ -2312,7 +2058,7 @@ impl Worker {
         }
         // As in `complete_fetch`, only a `Next` read ends the lost read.
         if current && commits && completed.strategy.kind == PollingKind::Next {
-            self.lost_operations.remove(&partition);
+            let _: Option<u64> = self.lost_operations.remove(&partition);
         }
         // The server starts a read below the history it holds at its first message, as after
         // retention, so the offsets before that message are gone. The reply is not delivered:
@@ -2327,11 +2073,11 @@ impl Worker {
                 self.end_catch_up(partition, until, context);
                 return Vec::new();
             }
-            let lost = completed.strategy.value..=first - 1;
+            let lost_offsets = completed.strategy.value..=first - 1;
             error!(
                 "Partition: {partition} lost offsets from: {} to: {}, which its history no longer holds",
-                lost.start(),
-                lost.end()
+                lost_offsets.start(),
+                lost_offsets.end()
             );
             let operation = self
                 .lost_operations
@@ -2340,7 +2086,7 @@ impl Worker {
                 .unwrap_or_default();
             self.deliver(
                 Err(Refusal {
-                    error: lost_range(partition, operation, lost),
+                    error: lost_range(partition, operation, lost_offsets),
                     generation: Some(completed.generation),
                 }),
                 completed.capacity,
@@ -2348,9 +2094,118 @@ impl Worker {
             self.set_position(partition, continuation_at(partition, first, context));
             return Vec::new();
         }
+        self.deliver_read(
+            partition,
+            current.then_some(last),
+            completed.generation,
+            polled,
+            completed.capacity,
+        );
+        Vec::new()
+    }
+
+    /// A `Next` read of `partition` from `strategy` whose reply the worker cannot hand over.
+    fn reread_undeliverable(
+        &mut self,
+        partition: u32,
+        strategy: PollingStrategy,
+        epoch: u64,
+        error: IggyError,
+    ) {
+        match strategy.context() {
+            // The server stored the offset of a reply that the worker cannot hand over. A
+            // continuation knows where that reply started, so the partition reads it again one
+            // message at a time and the close rewinds before it.
+            Some(context) if self.is_current(epoch) => {
+                let start = Checkpoint::new(partition, strategy.value, context);
+                self.shared.progress.remember_undecoded(start);
+                self.set_position(
+                    partition,
+                    continuation_at(partition, strategy.value, context),
+                );
+                let _: bool = self.read_alone.insert(partition);
+                self.retry(&[partition]);
+            }
+            Some(_) => {}
+            // A read from the stored offset has no known start.
+            None => {
+                let _: bool = self.stopped.insert(partition);
+                self.report(ReadError::new(Some(partition), error));
+            }
+        }
+    }
+
+    /// A read of `partition` from `strategy` in the current fetch state that failed with
+    /// `error`.
+    fn refuse_current_read(
+        &mut self,
+        partition: u32,
+        strategy: &PollingStrategy,
+        error: DecodeError,
+        alone: bool,
+        cancelled: bool,
+    ) {
+        if names_message(alone, strategy, &error.error) {
+            // The server stored the offset of the message, so the close rewinds before it.
+            self.shared.progress.remember_undecoded(Checkpoint::new(
+                partition,
+                strategy.value,
+                strategy.context().unwrap_or_default(),
+            ));
+            self.refuse_message(partition, strategy, error);
+        } else if self.catching_up(partition).is_some() && undeliverable(&error.error) {
+            // A reply without message boundaries names no message, so the range is read one
+            // message at a time, and the read of a bad one names it.
+            let _: bool = self.read_alone.insert(partition);
+        } else if !(cancelled && error.error == IggyError::TransientNotAccepted) {
+            self.refuse(&[partition], error.error);
+        }
+    }
+
+    /// An empty reply to a read of `partition` from `strategy`. Returns the partition when a lost
+    /// read skipped messages that the server committed, as [`Self::complete_on_demand`] does.
+    fn complete_empty_read(
+        &mut self,
+        partition: u32,
+        strategy: &PollingStrategy,
+        polled: &PolledMessages,
+    ) -> Vec<u32> {
+        // The empty reply of a partition that could not serve the read has the zero context.
+        // It names no history, so it shows neither a skip nor the end of a range.
+        if let Some(context) = polled.context().non_zero()
+            && *strategy == self.position(partition)
+        {
+            if self.skipped_by_lost_read(
+                partition,
+                strategy,
+                polled.current_offset.saturating_add(1),
+                context,
+            ) {
+                self.start_catch_up(partition, strategy.value, polled.current_offset, context);
+                return vec![partition];
+            }
+            if let Some(until) = self.catching_up(partition) {
+                self.end_catch_up(partition, until, context);
+                return Vec::new();
+            }
+        }
+        self.pause_idle(&[partition]);
+        Vec::new()
+    }
+
+    /// Hands over the batch of a read of `partition`. For a read from the current position,
+    /// `last` is the offset of its last message, and the position moves after it.
+    fn deliver_read(
+        &mut self,
+        partition: u32,
+        last: Option<u64>,
+        generation: u64,
+        mut polled: PolledMessages,
+        capacity: Arc<FetchCapacity>,
+    ) {
         let mut overflow = None;
         // A new assignment replaces the position that the poll started from.
-        if current {
+        if let Some(last) = last {
             match last.checked_add(1) {
                 Some(next) => {
                     let position = self.after_delivery(partition, next, polled.context());
@@ -2359,12 +2214,11 @@ impl Worker {
                 None => overflow = Some(IggyError::InvalidOffset(last)),
             }
         }
-        polled.set_stamp(self.shared.progress.stamp(completed.generation));
-        self.deliver(Ok(vec![polled]), completed.capacity);
+        polled.set_stamp(self.shared.progress.stamp(generation));
+        self.deliver(Ok(vec![polled]), capacity);
         if let Some(error) = overflow {
             self.refuse(&[partition], error);
         }
-        Vec::new()
     }
 
     /// The position after a delivery that ends before `next`. With `OnRead` it reads `Next`, so
@@ -2386,7 +2240,7 @@ impl Worker {
         next: u64,
         context: PartitionContext,
     ) -> PollingStrategy {
-        self.read_by_offset_after_lost_write.remove(&partition);
+        let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
         if self
             .read_alone_until
             .get(&partition)
@@ -2397,9 +2251,9 @@ impl Worker {
         match self.catch_up.get(&partition) {
             Some(&until) if next <= until => continuation_at(partition, next, context),
             Some(_) => {
-                self.catch_up.remove(&partition);
-                self.retained_batches.remove(&partition);
-                self.lost_operations.remove(&partition);
+                let _: Option<u64> = self.catch_up.remove(&partition);
+                let _: Option<RetainedBatch> = self.retained_batches.remove(&partition);
+                let _: Option<u64> = self.lost_operations.remove(&partition);
                 self.continue_at(partition, next, context)
             }
             None => self.continue_at(partition, next, context),
@@ -2420,7 +2274,7 @@ impl Worker {
             "Partition: {partition} skipped offsets from: {from} to: {until}, which a lost read committed. They are read again without a commit."
         );
         self.set_position(partition, continuation_at(partition, from, context));
-        self.catch_up.insert(partition, until);
+        let _: Option<u64> = self.catch_up.insert(partition, until);
         self.shared
             .progress
             .remember_undecoded(Checkpoint::new(partition, from, context));
@@ -2454,11 +2308,12 @@ impl Worker {
     /// unless an earlier lost read is still held. The read can have stored its offset in any
     /// fetch state, so the close rewinds before `sent` until a delivery replaces that point.
     fn lose(&mut self, partition: u32, sent: &PollingStrategy, error: &IggyError) {
-        let operation = match error {
-            IggyError::FetchProgressUncertain(operation) => *operation,
-            _ => 0,
+        let operation = if let IggyError::FetchProgressUncertain(operation) = error {
+            *operation
+        } else {
+            0
         };
-        self.lost_operations.entry(partition).or_insert(operation);
+        let _: &mut u64 = self.lost_operations.entry(partition).or_insert(operation);
         // A read from an explicit offset learns the history only from its reply.
         let context = sent
             .context()
@@ -2541,6 +2396,10 @@ impl Worker {
 
     /// Abandons the operations of lost committing reads, so their progress blocks go. The next
     /// `Next` read of each partition finds what they committed.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lineage check and the abandons that depend on it go through one client guard"
+    )]
     async fn abandon_lost(&mut self) {
         if self.abandoning.is_empty() {
             return;
@@ -2564,7 +2423,7 @@ impl Worker {
         operations.dedup_by_key(|(operation, _)| *operation);
         for (operation, _) in operations {
             // An operation that the client no longer retains is already free.
-            let _ = client.abandon_operation(operation).await;
+            let _: Option<()> = client.abandon_operation(operation).await.ok();
         }
     }
 
@@ -2590,7 +2449,7 @@ impl Worker {
     /// Only a failure of that poll is reported.
     fn refuse_partition(&mut self, partition: u32, error: IggyError) {
         if error == IggyError::InvalidSizeBytes {
-            self.read_alone.insert(partition);
+            let _: bool = self.read_alone.insert(partition);
             return;
         }
         self.refuse(&[partition], error);
@@ -2598,9 +2457,13 @@ impl Worker {
 
     /// The one classifier of read refusals. A refusal of one partition affects only that
     /// partition, so the healthy sections of the same reply survive.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and each one not named here is classified by its guards or retried and reported"
+    )]
     fn refuse(&mut self, partitions: &[u32], error: IggyError) {
         for partition in partitions {
-            self.backlogged.remove(partition);
+            let _: bool = self.backlogged.remove(partition);
         }
         match error {
             IggyError::FetchProgressUncertain(operation) if self.config.on_read() => {
@@ -2608,7 +2471,7 @@ impl Worker {
                     "A read of partitions: {partitions:?} lost its reply. Operation: {operation} needs recovery."
                 );
                 for &partition in partitions {
-                    self.lost_operations.insert(partition, operation);
+                    let _: Option<u64> = self.lost_operations.insert(partition, operation);
                 }
                 self.abandoning.push((operation, partitions.to_vec()));
                 self.retry(partitions);
@@ -2667,9 +2530,9 @@ impl Worker {
                         self.retry(&[partition]);
                         continue;
                     }
-                    self.positions.remove(&partition);
-                    self.retry_at.remove(&partition);
-                    self.stopped.insert(partition);
+                    let _: Option<PollingStrategy> = self.positions.remove(&partition);
+                    let _: Option<Instant> = self.retry_at.remove(&partition);
+                    let _: bool = self.stopped.insert(partition);
                     self.shared.progress.lose_history(partition);
                     if !self.report_pending_loss(partition) {
                         self.report(ReadError::new(Some(partition), error.clone()));
@@ -2707,14 +2570,14 @@ impl Worker {
                     self.stop_refused(partition, error);
                     continue;
                 }
-                self.lasting_refusals.remove(&partition);
+                let _: Option<u32> = self.lasting_refusals.remove(&partition);
                 self.report(ReadError::new(Some(partition), error.clone()));
             }
             let delay = backoff(self.config.retry_interval, refusals);
             warn!(
                 "Partition: {partition} was refused: {error}. It is read again in {delay:?}, refusal {refusals} of {MAX_LASTING_REFUSALS}."
             );
-            self.retry_at.insert(partition, Instant::now() + delay);
+            let _: Option<Instant> = self.retry_at.insert(partition, Instant::now() + delay);
         }
     }
 
@@ -2722,9 +2585,9 @@ impl Worker {
     /// its retained batch first. The stop then reports `error`, or the lost read that a seek to
     /// `Next` would skip.
     fn stop_refused(&mut self, partition: u32, error: &IggyError) {
-        self.lasting_refusals.remove(&partition);
-        self.retry_at.remove(&partition);
-        self.stopped.insert(partition);
+        let _: Option<u32> = self.lasting_refusals.remove(&partition);
+        let _: Option<Instant> = self.retry_at.remove(&partition);
+        let _: bool = self.stopped.insert(partition);
         self.interrupt_catch_up(partition);
         if !self.report_pending_loss(partition) {
             self.report(ReadError::new(Some(partition), error.clone()));
@@ -2749,9 +2612,9 @@ impl Worker {
     /// also stops until a seek.
     fn block(&mut self, partition: u32, operation: u64) {
         self.shared.progress.block(partition, operation);
-        self.retry_at.remove(&partition);
+        let _: Option<Instant> = self.retry_at.remove(&partition);
         if self.config.on_read() {
-            self.stopped.insert(partition);
+            let _: bool = self.stopped.insert(partition);
         }
     }
 
@@ -2765,7 +2628,7 @@ impl Worker {
     fn retry(&mut self, partitions: &[u32]) {
         let retry_at = Instant::now() + self.config.retry_interval;
         for partition in partitions {
-            self.retry_at.insert(*partition, retry_at);
+            let _: Option<Instant> = self.retry_at.insert(*partition, retry_at);
         }
     }
 
@@ -2817,11 +2680,15 @@ async fn next_event(events: &mut Option<Receiver<DiagnosticEvent>>) -> Option<Di
 }
 
 /// A fetch of a group reads `Offset` and `Next` positions only.
-fn fetched_by_group_kind(kind: PollingKind) -> bool {
+const fn fetched_by_group_kind(kind: PollingKind) -> bool {
     matches!(kind, PollingKind::Offset | PollingKind::Next)
 }
 
-fn continuation_at(partition: u32, offset: u64, context: PartitionContext) -> PollingStrategy {
+const fn continuation_at(
+    partition: u32,
+    offset: u64,
+    context: PartitionContext,
+) -> PollingStrategy {
     PollingStrategy::continuation(partition, PollingKind::Offset, offset, context)
 }
 
@@ -2888,7 +2755,7 @@ fn fetch_max_bytes(max_bytes: u32, targets: usize) -> u32 {
 
 /// A section that ended before the head of its partition, so the next read of the partition
 /// returns at once. An empty partition also reports the head 0.
-fn ends_before_head(section: &FetchedSection) -> bool {
+const fn ends_before_head(section: &FetchedSection) -> bool {
     section.next_offset <= section.current_offset
         && (section.messages_count > 0 || section.current_offset > 0)
 }
@@ -2916,7 +2783,7 @@ fn skipped(sent: &PollingStrategy, start: u64, context: PartitionContext) -> boo
 /// A refusal that a retry soon after does not change: a missing permission, partition, topic
 /// or stream, or a request the server cannot serve. Its partition reads again later each time,
 /// and stops after [`MAX_LASTING_REFUSALS`] in a row.
-pub(crate) fn lasting_refusal(error: &IggyError) -> bool {
+pub const fn lasting_refusal(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::Unauthorized
@@ -2931,13 +2798,13 @@ pub(crate) fn lasting_refusal(error: &IggyError) -> bool {
 }
 
 /// A refusal that no retry changes, so its partition stops at the first one.
-pub(crate) fn permanent_refusal(error: &IggyError) -> bool {
+pub const fn permanent_refusal(error: &IggyError) -> bool {
     matches!(error, IggyError::TieredReadFailed)
 }
 
 /// A refusal that settles by itself: a partition that is not routable yet, a primary that is
 /// moving, or a server without room for a deferred poll now.
-pub(crate) fn transient_refusal(error: &IggyError) -> bool {
+pub const fn transient_refusal(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::TransientNotAccepted
@@ -2955,7 +2822,7 @@ fn backoff(retry_interval: Duration, refusals: u32) -> Duration {
 /// A reply that never arrived can commit batches that never reach the
 /// application. So can an undeliverable reply, and a fetch that loses its
 /// session or its permission after its first read.
-fn may_hide_commit(error: &IggyError) -> bool {
+const fn may_hide_commit(error: &IggyError) -> bool {
     undeliverable(error)
         || matches!(
             error,
@@ -2975,7 +2842,7 @@ fn names_message(alone: bool, start: &PollingStrategy, error: &IggyError) -> boo
 
 /// A reply that arrived but does not decode, or that the worker drops for
 /// holding more messages than it asked for.
-fn undeliverable(error: &IggyError) -> bool {
+const fn undeliverable(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidNumberEncoding
@@ -2983,6 +2850,8 @@ fn undeliverable(error: &IggyError) -> bool {
             | IggyError::InvalidMessagesCount
     )
 }
+
+mod fetch_completion;
 
 #[cfg(test)]
 mod tests;

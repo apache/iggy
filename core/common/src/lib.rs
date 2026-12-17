@@ -15,10 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Types that the Iggy server, the Rust SDK and the CLI share: errors,
+//! identifiers, messages, commands, and their conversions to the wire format.
+
 pub mod consumer_group_client_state;
 mod error;
+/// The HTTP bodies of the commands. The crate root re-exports their types.
 pub mod http;
 mod macros;
+#[doc(hidden)]
+pub mod partition_route;
 mod traits;
 mod types;
 mod utils;
@@ -28,27 +34,31 @@ pub use error::client_error::ClientError;
 pub use error::eviction::eviction_reason_to_error;
 pub use error::iggy_error::{IggyError, IggyErrorDiscriminants};
 // Locking is feature gated, thus only mod level re-export.
+/// The async read-write lock that the SDK uses.
 pub mod locking;
 pub use chrono::{DateTime, Duration as ChronoDuration, Utc};
 pub use consumer_group_client_state::{AssignmentVersion, ConsumerGroupClientState};
 
 /// Sentinel `partition_id` in an otherwise-empty poll reply that tells the
-/// client its cached consumer-group assignment is stale (a generation fence
-/// rejected the partition it polled) and it must re-sync before retrying. The
-/// VSR reply header carries no status field yet, so this rides the empty-poll
+/// client to re-sync its consumer-group assignment before retrying.
+///
+/// A generation fence rejected the partition that it polled, so its cached
+/// assignment is stale. The VSR reply header carries no status field yet, so this rides the empty-poll
 /// body -- an application payload, not a wire-format header. Never a real
 /// partition id (those are small, dense, zero-based), so it can't collide with
 /// a genuine end-of-partition empty poll, which echoes the real partition id.
 pub const RESYNC_REQUIRED_PARTITION_SENTINEL: u32 = u32::MAX;
 
 /// Client-side `partition_id` of an empty poll reply for a consumer-group
-/// member that currently holds no partitions, as the Go and Swift SDKs fill it
-/// in. The server never sends it, and the Rust SDK never fills it in, because
+/// member that currently holds no partitions.
+///
+/// The Go and Swift SDKs fill it in. The server never sends it, and the Rust SDK never fills it in, because
 /// its polls always name a partition. It stays as the source of the Swift
 /// golden vectors.
 pub const NO_ASSIGNED_PARTITION: u32 = u32::MAX - 1;
 
 /// Frozen ceiling on the widest batch record any admission path can persist.
+///
 /// Two knobs bound admission and both are validated against this at boot:
 /// `message_bus.max_message_size` caps every bus-framed wire message, and
 /// `http.max_request_size` caps the one path that is NOT bus-framed (the
@@ -89,8 +99,9 @@ pub use traits::binary_client::BinaryClient;
 pub use traits::binary_transport::BinaryTransport;
 #[doc(hidden)]
 pub use traits::binary_transport::{
-    BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, binary_deadline_in_force,
-    binary_operation_deadline, binary_operation_lineage, with_binary_deadline, with_binary_lineage,
+    BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, IdleRoute, RoutedCount,
+    binary_deadline_in_force, binary_operation_deadline, binary_operation_lineage,
+    with_binary_deadline, with_binary_lineage,
 };
 pub use traits::binary_transport::{VsrSessionControl, VsrSessionSealed, decode_session_binding};
 pub use traits::client::Client;
@@ -110,7 +121,8 @@ pub use traits::user_client::UserClient;
 pub use traits::validatable::Validatable;
 #[doc(hidden)]
 pub use traits::{
-    BinarySendPartitioning, fetch_binary_messages, select_send_partition, send_binary_messages,
+    BinarySendPartitioning, SendTransforms, fetch_binary_messages, look_up_partition_count,
+    select_counted_partition, select_send_partition, send_binary_messages,
 };
 pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};
@@ -173,7 +185,7 @@ pub use utils::duration::{IggyDuration, NonZeroDurationError, NonZeroIggyDuratio
 pub use utils::expiry::IggyExpiry;
 pub use utils::hash::*;
 pub use utils::net::validate_api_url;
-pub use utils::net::validate_server_address;
+pub use utils::net::{server_endpoints, validate_server_address, validate_server_addresses};
 pub use utils::personal_access_token_expiry::PersonalAccessTokenExpiry;
 pub use utils::random_id;
 pub use utils::serde_secret;
@@ -187,5 +199,8 @@ pub use utils::timestamp::*;
 pub use utils::topic_size::MaxTopicSize;
 pub use utils::versioning::SemanticVersion;
 
+/// The longest name of a stream, topic or consumer group, in bytes.
 pub const MAX_NAME_LENGTH: usize = 255;
+/// The most partitions that one HTTP create topic, create partitions or
+/// delete partitions request takes.
 pub const MAX_PARTITIONS_COUNT: u32 = 1000;

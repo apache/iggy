@@ -60,7 +60,7 @@ struct Runs {
     reports: HashMap<Uuid, LoadedReport>,
 
     /// Summaries of `reports`, newest first
-    summaries: Arc<Vec<BenchmarkSummary>>,
+    summaries: Arc<[BenchmarkSummary]>,
 }
 
 #[derive(Debug)]

@@ -23,19 +23,22 @@ use iggy_common::Client;
 
 use super::common::{ContextManager, DEFAULT_CONTEXT_NAME};
 
+/// Makes a context the active one.
 pub struct UseContextCmd {
     context_name: String,
 }
 
 impl UseContextCmd {
-    pub fn new(context_name: String) -> Self {
+    /// Creates the command for the context `context_name`.
+    #[must_use]
+    pub const fn new(context_name: String) -> Self {
         Self { context_name }
     }
 }
 
 impl Default for UseContextCmd {
     fn default() -> Self {
-        UseContextCmd {
+        Self {
             context_name: DEFAULT_CONTEXT_NAME.to_string(),
         }
     }

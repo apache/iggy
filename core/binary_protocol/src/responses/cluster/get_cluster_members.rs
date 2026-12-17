@@ -40,10 +40,15 @@ use bytes::{BufMut, BytesMut};
 /// `active_operation` is 0 without an operation in progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterMembersResponse {
+    /// Id of the cluster. A join grant verifier is derived from it.
     pub cluster_id: u128,
+    /// Expected revision of the next `ManageCluster` request.
     pub revision: u64,
+    /// Who observed the nodes, in which metadata view, and when.
     pub observation: WireClusterObservation,
+    /// Id of the cluster operation in progress, 0 without one.
     pub active_operation: u64,
+    /// One page of the nodes, in node id order.
     pub members: PageResponse<ClusterMemberResponse>,
 }
 
@@ -60,15 +65,26 @@ pub struct ClusterMembersResponse {
 /// metadata view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterMemberResponse {
+    /// Node id, below [`CLUSTER_NODE_SLOTS`](crate::primitives::cluster::CLUSTER_NODE_SLOTS).
+    /// Decode refuses a larger id. Ids can be sparse.
     pub node_id: u8,
+    /// Addresses of the node.
     pub endpoint: WireNodeEndpoint,
+    /// Rack of the node, `None` when it has none.
     pub rack: Option<WireName>,
+    /// The membership the node is meant to have.
     pub intent: WireMemberIntent,
+    /// The membership the metadata group committed for the node.
     pub committed_role: WireCommittedRole,
     /// 0 for a static slot no disk is bound to yet.
     pub storage_incarnation: u128,
+    /// Whether the observer heard from the node in the observed metadata view.
     pub reachability: WireReachability,
+    /// The node is reachable and answered a recent probe of the metadata primary as ready to
+    /// take partition primaries. Only the metadata primary reports `true`.
     pub ready: bool,
+    /// Microseconds since the node answered a probe of the observed metadata view,
+    /// [`NO_ANSWER_AGE`](crate::primitives::cluster::NO_ANSWER_AGE) without an answer.
     pub answer_age_us: u64,
 }
 

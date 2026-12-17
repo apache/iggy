@@ -19,27 +19,37 @@ use std::ops::{Deref, DerefMut};
 
 mod tokio_lock;
 
+/// The read-write lock that the SDK uses. Clones share one lock.
 pub type IggyRwLock<T> = tokio_lock::IggyTokioRwLock<T>;
 
-#[allow(async_fn_in_trait)]
+/// An async read-write lock over `T`.
+#[expect(
+    async_fn_in_trait,
+    reason = "callers use the concrete IggyRwLock, whose futures are Send"
+)]
 pub trait IggyRwLockFn<T> {
+    /// The guard of a shared read lock.
     type ReadGuard<'a>: Deref<Target = T>
     where
         T: 'a,
         Self: 'a;
+    /// The guard of an exclusive write lock.
     type WriteGuard<'a>: DerefMut<Target = T>
     where
         T: 'a,
         Self: 'a;
 
+    /// A lock that holds `data`.
     fn new(data: T) -> Self
     where
         Self: Sized;
 
+    /// Waits for shared read access.
     async fn read<'a>(&'a self) -> Self::ReadGuard<'a>
     where
         T: 'a;
 
+    /// Waits for exclusive write access.
     async fn write<'a>(&'a self) -> Self::WriteGuard<'a>
     where
         T: 'a;

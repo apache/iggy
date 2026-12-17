@@ -121,6 +121,7 @@ export {
 
 export * from "./client/index.js";
 export * from "./stream/index.js";
+export { formatClusterUid, type ClusterIdentity } from './wire/cluster/index.js';
 export {
   DeserializeError,
   ResponseError
@@ -128,3 +129,12 @@ export {
 export { ProtocolFrameError } from './client/client.frame.js';
 export { VsrEvictionError } from './wire/vsr/reply.js';
 export type { PartitionContext } from './wire/vsr/header.js';
+export {
+  JoinGrantSecret, deriveJoinGrantVerifier, generateJoinGrantSecret, generateClusterRequestId
+} from './wire/cluster/join-grant.js';
+export type {
+  ClusterMembers, ClusterMember, ClusterNodeEndpoint, ClusterOperation, ClusterMutation,
+  ClusterOperationSelector, GetClusterOperation, ClusterRequest, AdmitClusterNode,
+  CancelClusterOperation, MoveClusterPartition, EvacuateClusterNode, RedistributeClusterNodes,
+  ReplaceClusterNode, MaintainClusterNode, PromoteMetadataVoters, RemoveMetadataVoter, ActivateRelease
+} from './wire/cluster/index.js';

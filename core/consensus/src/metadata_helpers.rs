@@ -172,10 +172,12 @@ where
             );
             PreflightOutcome::Reject(IggyError::InvalidCommand.as_code())
         }
-        RequestStatus::OperationMismatch { request } => {
+        RequestStatus::OperationMismatch {
+            request: mismatched_request,
+        } => {
             tracing::error!(
                 client_id,
-                request,
+                request = mismatched_request,
                 "request_preflight: request id reused for a different operation (client bug)"
             );
             PreflightOutcome::Reject(IggyError::InvalidCommand.as_code())
@@ -186,10 +188,13 @@ where
         // rather than silence that costs the client a read timeout. A run of
         // these means the reply ring is too small for the client's retry
         // latency.
-        RequestStatus::AlreadyApplied { request, watermark } => {
+        RequestStatus::AlreadyApplied {
+            request: applied_request,
+            watermark,
+        } => {
             tracing::warn!(
                 client_id,
-                request,
+                request = applied_request,
                 watermark,
                 "request_preflight: duplicate whose reply aged out of the ring, refusing"
             );
@@ -210,7 +215,6 @@ where
 /// `send_to_client` may not reach the client. The in-process client path
 /// (`submit_request_in_process`) instead carries the outcome back to the home
 /// shard and resends by transport id.
-#[allow(clippy::future_not_send)]
 pub async fn apply_preflight_consensus_plane<B, P>(
     consensus: &VsrConsensus<B, P>,
     outcome: PreflightOutcome,
@@ -223,10 +227,12 @@ where
     match outcome {
         PreflightOutcome::Dispatch => true,
         PreflightOutcome::Replay(reply) => {
-            let _ = consensus
+            // Best effort, see above: a failed send leaves the client to retry.
+            let _: Option<()> = consensus
                 .message_bus()
                 .send_to_client(client_id, reply)
-                .await;
+                .await
+                .ok();
             false
         }
         PreflightOutcome::Evict(reason) => {
@@ -308,12 +314,16 @@ where
 /// `VsrConsensus`, passed down without growing helper signatures.
 #[derive(Debug, Clone, Copy)]
 pub struct EvictionContext {
+    /// Cluster of the evicting replica.
     pub cluster: u128,
+    /// View in which the replica evicts.
     pub view: u32,
+    /// Member index of the evicting replica.
     pub replica: u8,
 }
 
 impl EvictionContext {
+    /// The stamping context of `consensus` now.
     #[must_use]
     pub const fn from_consensus<B, P>(consensus: &VsrConsensus<B, P>) -> Self
     where
@@ -334,7 +344,6 @@ impl EvictionContext {
 /// # Panics
 /// Unreachable: zeroed `HEADER_SIZE` buffer is always a valid `EvictionHeader`.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
 pub fn build_eviction_message(
     ctx: EvictionContext,
     client_id: u128,
@@ -383,6 +392,11 @@ pub fn build_incompatible_protocol_eviction_message(
 
 /// # Panics
 /// Unreachable: zeroed `HEADER_SIZE` buffer is always a valid `EvictionHeader`.
+#[expect(
+    clippy::expect_used,
+    reason = "a fresh message is zeroed and aligned for its header, and all-zero bytes are a \
+              valid `EvictionHeader`"
+)]
 fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader> {
     let mut msg = Message::<EvictionHeader>::new(HEADER_SIZE);
     let slot = bytemuck::checked::try_from_bytes_mut::<EvictionHeader>(
@@ -469,7 +483,6 @@ where
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
 /// terminal one-way; gone connection has nothing to recover.
-#[allow(clippy::future_not_send)]
 pub async fn send_eviction_to_client<B, P>(
     consensus: &VsrConsensus<B, P>,
     client_id: u128,
@@ -480,13 +493,18 @@ pub async fn send_eviction_to_client<B, P>(
 {
     let ctx = EvictionContext::from_consensus(consensus);
     let msg = build_eviction_message(ctx, client_id, reason);
-    let _ = consensus
+    let _: Option<()> = consensus
         .message_bus()
         .send_to_client(client_id, msg.into_generic().into_frozen())
-        .await;
+        .await
+        .ok();
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use iggy_binary_protocol::WireEncode;
     use std::rc::Rc;
@@ -522,7 +540,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the spy records sends in memory and never waits"
+    )]
     impl MessageBus for ClientSpyBus {
         fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -1346,7 +1367,10 @@ mod tests {
     // Fixture: register reply mirroring `commit_register` storage.
     // `register_commit` stamps the reply's op/commit (recency for eviction
     // ordering); the entry's epoch is minted by the table, not read from it.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the size of a reply header fits in a `u32`"
+    )]
     fn synthesize_register_reply<B, P>(
         consensus: &VsrConsensus<B, P>,
         client_id: u128,
@@ -1379,7 +1403,10 @@ mod tests {
     }
 
     // SendMessages reply fixture: advances the cached watermark.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the size of a reply header fits in a `u32`"
+    )]
     fn synthesize_send_messages_reply<B, P>(
         consensus: &VsrConsensus<B, P>,
         client_id: u128,

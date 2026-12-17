@@ -22,6 +22,7 @@
 
 use bytes::Bytes;
 use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_binary_protocol::responses::clients::ClientResponse;
 use iggy_common::IggyError;
 use message_bus::installer::conn_info::ClientTransportKind;
 use server_common::Message;
@@ -31,14 +32,15 @@ pub fn request_body(request: &Message<RoutedRequestHeader>) -> &[u8] {
 }
 
 /// Map the transport kind to the legacy wire discriminant
-/// (`1=TCP, 2=QUIC, 4=WebSocket`); TLS variants report their base
+/// (`1=TCP, 2=QUIC, 4=WebSocket, 5=IPC`); TLS variants report their base
 /// transport. `ClientTransportKind` is `#[non_exhaustive]`, so any other
 /// (TCP, TCP-TLS, or a future) variant falls back to TCP.
 pub const fn transport_kind_to_wire(kind: ClientTransportKind) -> u8 {
     match kind {
         ClientTransportKind::Quic => 2,
         ClientTransportKind::Ws | ClientTransportKind::Wss => 4,
-        _ => 1,
+        ClientTransportKind::Ipc => ClientResponse::IPC_TRANSPORT,
+        ClientTransportKind::Tcp | ClientTransportKind::TcpTls | _ => 1,
     }
 }
 
@@ -59,6 +61,10 @@ pub fn rewrite_request_body(
         .ok_or(IggyError::InvalidConfiguration)?;
     let size = u32::try_from(total_size).map_err(|_| IggyError::InvalidConfiguration)?;
     let mut rewritten = Message::<RoutedRequestHeader>::new(total_size);
+    #[expect(
+        clippy::expect_used,
+        reason = "`Message::new` zeroes a buffer aligned to `MESSAGE_ALIGN`, the slice is exactly one `RoutedRequestHeader`, and zero is a valid value of each field, `Command::Reserved` and `Operation::Reserved` included"
+    )]
     let header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
         &mut rewritten.as_mut_slice()[..std::mem::size_of::<RoutedRequestHeader>()],
     )

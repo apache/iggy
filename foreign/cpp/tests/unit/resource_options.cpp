@@ -406,7 +406,11 @@ std::map<std::string, ScopeSurface> TypedSurface() {
               {"topic_type",
                [] { return TopicCreateOptions().SetTopicType(iggy::TopicType::Geo).TopicType().has_value(); }},
               {"geo_mode",
-               [] { return TopicCreateOptions().SetGeoMode(iggy::GeoMode::GeoTiered).GeoMode().has_value(); }},
+               [] {
+                   return TopicCreateOptions().SetGeoMode(iggy::GeoMode::GeoTiered).GeoMode() ==
+                              iggy::GeoMode::GeoTiered &&
+                          TopicCreateOptions().SetGeoMode(iggy::GeoMode::GeoLink).GeoMode() == iggy::GeoMode::GeoLink;
+               }},
               {"fresh_upload_interval", GeoDurationMember<TopicCreateOptions>("fresh_upload_interval")},
               {"consumer_offset_upload_interval",
                GeoDurationMember<TopicCreateOptions>("consumer_offset_upload_interval")},
@@ -449,6 +453,11 @@ std::map<std::string, ScopeSurface> TypedSurface() {
                        .SetLocalRetentionSize(iggy::MaxTopicSize::Unlimited())
                        .LocalRetentionSize()
                        .has_value();
+               }},
+              {"geo_mode",
+               [] {
+                   return TopicUpdateOptions().SetGeoMode(iggy::GeoMode::GeoTiered).GeoMode() ==
+                          iggy::GeoMode::GeoTiered;
                }},
               {"fresh_upload_interval", GeoDurationMember<TopicUpdateOptions>("fresh_upload_interval")},
               {"consumer_offset_upload_interval",

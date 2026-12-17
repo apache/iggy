@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! [`FileStorage`], the single file under the metadata WAL, with its append
+//! cursor.
+
 use crate::Storage;
 use compio::buf::IoBuf;
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
@@ -38,7 +41,6 @@ pub struct FileStorage {
     path: PathBuf,
 }
 
-#[allow(clippy::future_not_send)]
 impl FileStorage {
     /// Open or create the file at `path` in read-write mode, setting
     /// `write_offset` to current file length.
@@ -52,6 +54,18 @@ impl FileStorage {
             .create(true)
             .truncate(false)
             .open(path)
+            .await
+            .note_descriptor_exhaustion(|| format!("opening {}", path.display()))?;
+        let len = file.metadata().await?.len();
+        Ok(Self {
+            file: RefCell::new(file),
+            write_offset: Cell::new(len),
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) async fn open_read_only(path: &Path) -> io::Result<Self> {
+        let file = compio::fs::File::open(path)
             .await
             .note_descriptor_exhaustion(|| format!("opening {}", path.display()))?;
         let len = file.metadata().await?.len();
@@ -167,7 +181,6 @@ impl FileStorage {
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl Storage for FileStorage {
     type Buffer = Vec<u8>;
 
@@ -190,6 +203,10 @@ impl Storage for FileStorage {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards results it does not check"
+)]
 mod tests {
     use super::FileStorage;
     use crate::Storage;

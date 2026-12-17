@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Tests the request handlers in process, without an Iggy bridge: the answer to each API key
+//! at its supported versions, the stub answers, and the malformed requests that close the
+//! connection or answer `INVALID_REQUEST`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
+
 #[path = "common/codec.rs"]
 mod codec;
 #[path = "common/fixtures.rs"]

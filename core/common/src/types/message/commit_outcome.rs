@@ -30,7 +30,8 @@ impl CommitErrorScope {
     /// Whether `error`, reported in this scope, proves that the server stored no offset. Any
     /// other error, a lost reply and a transport failure after the send leave the outcome
     /// unknown.
-    pub fn proves_nothing_stored(self, error: &IggyError) -> bool {
+    #[must_use]
+    pub const fn proves_nothing_stored(self, error: &IggyError) -> bool {
         match self {
             Self::Request => matches!(
                 error,

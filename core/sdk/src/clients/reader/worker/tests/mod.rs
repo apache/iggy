@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 use super::*;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

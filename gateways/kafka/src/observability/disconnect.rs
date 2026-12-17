@@ -53,6 +53,11 @@ pub enum CloseCause {
     Shutdown,
     /// The Iggy user of the connection was deleted, deactivated or renamed.
     UserRevoked,
+    /// The SASL credential cache admitted the connection, and the gateway then did not follow
+    /// Iggy's metadata change log: no read reached the end of the log for 2 s, or the gateway
+    /// found a gap in it or stopped reading it. A password change can go unseen meanwhile, so the
+    /// client signs in again.
+    ReauthenticationRequired,
     /// A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS`.
     ReadTimeout,
     /// The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS`.
@@ -93,11 +98,12 @@ pub enum CloseCause {
 
 impl CloseCause {
     /// Every cause, in the order of [`Self::index`].
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::ClientClosed,
         Self::IdleTimeout,
         Self::Shutdown,
         Self::UserRevoked,
+        Self::ReauthenticationRequired,
         Self::ReadTimeout,
         Self::WriteTimeout,
         Self::FrameTooLarge,
@@ -124,6 +130,7 @@ impl CloseCause {
             Self::IdleTimeout => "idle_timeout",
             Self::Shutdown => "shutdown",
             Self::UserRevoked => "user_revoked",
+            Self::ReauthenticationRequired => "reauthentication_required",
             Self::ReadTimeout => "read_timeout",
             Self::WriteTimeout => "write_timeout",
             Self::FrameTooLarge => "frame_too_large",
@@ -151,6 +158,11 @@ impl CloseCause {
             Self::Shutdown => "Kafka connection closed by the gateway's shutdown",
             Self::UserRevoked => {
                 "Kafka connection closed: its Iggy user was deleted, deactivated or renamed"
+            }
+            Self::ReauthenticationRequired => {
+                "Kafka connection closed: the credential cache admitted it, and the gateway did \
+                 not follow Iggy's metadata change log since, which can hide a password change, \
+                 so the client signs in again"
             }
             Self::ReadTimeout => {
                 "Kafka connection closed: a request did not arrive in full within \
@@ -201,7 +213,7 @@ impl CloseCause {
     const fn level(self) -> Level {
         match self {
             Self::ClientClosed | Self::IdleTimeout | Self::Shutdown => Level::Debug,
-            Self::UserRevoked => Level::Info,
+            Self::UserRevoked | Self::ReauthenticationRequired => Level::Info,
             Self::InternalError => Level::Error,
             Self::ReadTimeout
             | Self::WriteTimeout
@@ -243,7 +255,7 @@ pub struct Disconnect {
 
 impl Disconnect {
     #[must_use]
-    pub const fn new(cause: CloseCause) -> Self {
+    pub(crate) const fn new(cause: CloseCause) -> Self {
         Self {
             cause,
             detail: None,
@@ -260,12 +272,13 @@ impl Disconnect {
     }
 
     #[must_use]
-    pub const fn cause(&self) -> CloseCause {
+    pub(crate) const fn cause(&self) -> CloseCause {
         self.cause
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn detail(&self) -> Option<&str> {
+    pub(crate) fn detail(&self) -> Option<&str> {
         self.detail.as_deref()
     }
 
@@ -287,6 +300,11 @@ impl Disconnect {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`io::ErrorKind` is `#[non_exhaustive]` with 44 variants, and every kind but the \
+                  four named ones is an I/O fault"
+    )]
     fn from_io(error: &io::Error) -> Self {
         if let Some(timeout) = FrameTimeout::of(error) {
             return Self::new(match timeout {
@@ -309,10 +327,14 @@ impl Disconnect {
 /// the read or the write, so the disconnect names the right setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FrameTimeout {
+    /// The connection sent no next frame within `idle_timeout`, or `pre_auth_timeout` before it
+    /// authenticated.
     #[error("idle timeout")]
     Idle,
+    /// A frame did not arrive whole within `read_timeout` after its length prefix.
     #[error("read timeout")]
     Read,
+    /// A response, or a write of the authentication exchange, did not go out within `write_timeout`.
     #[error("write timeout")]
     Write,
 }
@@ -498,9 +520,25 @@ mod tests {
                     CloseCause::ClientClosed | CloseCause::IdleTimeout | CloseCause::Shutdown => {
                         tracing::Level::DEBUG
                     }
-                    CloseCause::UserRevoked => tracing::Level::INFO,
+                    CloseCause::UserRevoked | CloseCause::ReauthenticationRequired => {
+                        tracing::Level::INFO
+                    }
                     CloseCause::InternalError => tracing::Level::ERROR,
-                    _ => tracing::Level::WARN,
+                    CloseCause::ReadTimeout
+                    | CloseCause::WriteTimeout
+                    | CloseCause::FrameTooLarge
+                    | CloseCause::InvalidFrame
+                    | CloseCause::InvalidRequest
+                    | CloseCause::RequestRefused
+                    | CloseCause::UnacknowledgedProduceFailed
+                    | CloseCause::IllegalSaslState
+                    | CloseCause::UnsupportedSaslMechanism
+                    | CloseCause::AuthenticationFailed
+                    | CloseCause::AuthenticationDropped
+                    | CloseCause::TlsHandshakeFailed
+                    | CloseCause::CertificateRejected
+                    | CloseCause::ConnectionLimit
+                    | CloseCause::IoError => tracing::Level::WARN,
                 };
                 (cause.label().to_string(), level)
             })

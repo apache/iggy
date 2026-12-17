@@ -41,7 +41,10 @@ impl Streams {
     /// does not resolve. The server's `resolve_partition_namespace` checks
     /// only for `None`, to tell a missing partition from a missing topic.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, which fits `u32`"
+    )]
     pub fn topic_partition_ids(
         &self,
         stream_id: &WireIdentifier,
@@ -88,8 +91,9 @@ impl Streams {
             .unwrap_or_default()
     }
 
+    /// Every pending revocation, blocked or not.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn consumer_group_pending_revocations(&self) -> Vec<ConsumerGroupOwnershipTransition> {
         self.inner
             .read(|inner| inner.pending_revocations.values().copied().collect())
@@ -140,7 +144,10 @@ impl Streams {
     /// owns `partition_id` in it -- the poll/commit fence. `None` for a stale
     /// client whose partition was reassigned, prompting a re-sync.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, which fits `u32`"
+    )]
     pub fn consumer_group_fence(
         &self,
         stream_id: &WireIdentifier,
@@ -179,7 +186,6 @@ impl Streams {
     /// consumer-offset read of a deleted group reports "no offset" and a write
     /// rewrite can substitute the numeric id the partition plane keys under.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn resolve_consumer_group_id(
         &self,
         stream_id: &WireIdentifier,
@@ -197,7 +203,12 @@ impl Streams {
     /// `(stream_id, topic_id, group_id)` of every group the client belongs to,
     /// for `get_me` membership reporting.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream and topic ids stay below `MAX_STREAMS` and `MAX_TOPICS`, and a group id \
+                  passes `u32::MAX` only after about 4 billion creates on one topic, which \
+                  `Topic::next_consumer_group_id` calls unreachable in practice"
+    )]
     pub fn consumer_group_memberships(&self, client_id: u128) -> Vec<(u32, u32, u32)> {
         self.inner.read(|inner| {
             let mut out = Vec::new();
@@ -327,6 +338,7 @@ impl Streams {
     }
 
     /// Total consumer-group count across all topics (for stats).
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn consumer_group_count(&self) -> usize {
         self.inner

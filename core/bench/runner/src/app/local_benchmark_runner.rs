@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use dircpy::*;
+use dircpy::copy_dir;
 use git2::{
     Branch, BranchType, Cred, FetchOptions, RemoteCallbacks, Repository, build::CheckoutBuilder,
 };
@@ -65,12 +65,14 @@ impl LocalBenchmarkRunner {
         let mut remote = self.repo.find_remote("origin")?;
 
         let mut cb = RemoteCallbacks::new();
-        cb.credentials(|_, username_from_url, _| {
-            Cred::ssh_key_from_agent(username_from_url.unwrap())
+        let _: &mut RemoteCallbacks<'_> = cb.credentials(|_, username_from_url, _| {
+            let username = username_from_url
+                .ok_or_else(|| git2::Error::from_str("URL of remote 'origin' has no user name"))?;
+            Cred::ssh_key_from_agent(username)
         });
 
         let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(cb);
+        let _: &mut FetchOptions<'_> = fetch_options.remote_callbacks(cb);
 
         let refspecs: Vec<&str> = Vec::new();
 
@@ -104,7 +106,11 @@ impl LocalBenchmarkRunner {
     }
 
     pub async fn copy_scripts_and_bench_to_temp_dir(&self) -> Result<()> {
-        let scripts_dir = self.repo.workdir().unwrap().join("scripts");
+        let workdir = self
+            .repo
+            .workdir()
+            .context("Repository has no working directory")?;
+        let scripts_dir = workdir.join("scripts");
         let temp_dir = self.temp_dir.path().join("scripts");
 
         info!(
@@ -115,11 +121,7 @@ impl LocalBenchmarkRunner {
 
         copy_dir(&scripts_dir, &temp_dir).with_context(|| "Failed to copy scripts")?;
 
-        let bench_bin = self
-            .repo
-            .workdir()
-            .unwrap()
-            .join("target/release/iggy-bench");
+        let bench_bin = workdir.join("target/release/iggy-bench");
 
         let temp_bench_bin = self.temp_dir.path().join("iggy-bench");
 
@@ -129,7 +131,7 @@ impl LocalBenchmarkRunner {
             temp_bench_bin.display()
         );
 
-        fs::copy(bench_bin, temp_bench_bin)
+        let _: u64 = fs::copy(bench_bin, temp_bench_bin)
             .await
             .with_context(|| "Failed to copy benchmark binary")?;
 
@@ -171,31 +173,28 @@ impl LocalBenchmarkRunner {
     }
 
     pub fn checkout_to_gitref(&self, gitref: &str) -> Result<()> {
-        match self.repo.find_branch(gitref, BranchType::Local) {
-            Ok(branch) => {
+        if let Ok(branch) = self.repo.find_branch(gitref, BranchType::Local) {
+            self.checkout_branch(&branch)?;
+        } else {
+            let remote_branch_ref = format!("refs/remotes/origin/{gitref}");
+            if let Ok(reference) = self.repo.find_reference(&remote_branch_ref) {
+                let commit = reference.peel_to_commit().with_context(|| {
+                    format!("Failed to peel remote branch '{remote_branch_ref}'")
+                })?;
+
+                let branch = self
+                    .repo
+                    .branch(gitref, &commit, false)
+                    .with_context(|| format!("Failed to create local branch '{gitref}'"))?;
+
                 self.checkout_branch(&branch)?;
-            }
-            Err(_) => {
-                let remote_branch_ref = format!("refs/remotes/origin/{gitref}");
-                if let Ok(reference) = self.repo.find_reference(&remote_branch_ref) {
-                    let commit = reference.peel_to_commit().with_context(|| {
-                        format!("Failed to peel remote branch '{remote_branch_ref}'")
-                    })?;
 
-                    let branch = self
-                        .repo
-                        .branch(gitref, &commit, false)
-                        .with_context(|| format!("Failed to create local branch '{gitref}'"))?;
-
-                    self.checkout_branch(&branch)?;
-
-                    info!(
-                        "Created and checked out to local branch '{}' tracking '{}'",
-                        gitref, remote_branch_ref
-                    );
-                } else {
-                    self.checkout_commit(gitref)?;
-                }
+                info!(
+                    "Created and checked out to local branch '{}' tracking '{}'",
+                    gitref, remote_branch_ref
+                );
+            } else {
+                self.checkout_commit(gitref)?;
             }
         }
 
@@ -203,7 +202,7 @@ impl LocalBenchmarkRunner {
     }
 
     /// Retrieves the last `n` commits up to `gitref`, inclusive.
-    pub fn get_last_n_commits(&self, gitref: &str, n: u64) -> Result<Vec<String>> {
+    pub fn get_last_n_commits(&self, gitref: &str, n: usize) -> Result<Vec<String>> {
         info!("Getting last {} commits starting from '{}'", n, gitref);
 
         // Resolve the gitref to a Git object (could be a commit, tag, or branch)
@@ -217,21 +216,19 @@ impl LocalBenchmarkRunner {
             .peel_to_commit()
             .with_context(|| format!("Reference '{gitref}' does not point to a commit"))?;
 
-        let oid = commit.id();
-
         // Initialize the revwalk starting from the resolved commit OID
         let mut revwalk = self.repo.revwalk()?;
-        revwalk.push(oid)?;
+        revwalk.push(commit.id())?;
         revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
 
         let mut commits = Vec::new();
-        for commit_result in revwalk.take(n as usize) {
+        for commit_result in revwalk.take(n) {
             let oid =
                 commit_result.with_context(|| "Failed to iterate over commits during revwalk")?;
             commits.push(oid.to_string());
         }
 
-        if commits.len() < n as usize {
+        if commits.len() < n {
             anyhow::bail!(
                 "Requested {} commits, but only found {} commits starting from '{}'",
                 n,
@@ -244,8 +241,8 @@ impl LocalBenchmarkRunner {
         commits.reverse();
 
         info!("Successfully retrieved the following commits for benchmarking:");
-        for commit in &commits {
-            info!(" - {}", commit);
+        for commit_id in &commits {
+            info!(" - {}", commit_id);
         }
 
         Ok(commits)
@@ -281,7 +278,7 @@ impl LocalBenchmarkRunner {
             ))?;
 
         if !status.success() {
-            anyhow::bail!("Benchmark script exited with status {}", status);
+            anyhow::bail!("Benchmark script exited with status {status}");
         }
 
         info!("Benchmark completed successfully.");

@@ -23,7 +23,7 @@ use super::{
 use crate::cluster::partition_shard_ownership::assert_serving_owner;
 use crate::server::http_client::HttpClient;
 use crate::server::raw_tcp;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use iggy::prelude::*;
 use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
 use std::collections::HashMap;
@@ -70,29 +70,7 @@ async fn given_different_placement_when_upgrading_and_rolling_back_should_recove
 
 async fn exercise_upgrade(harness: &mut TestHarness, baseline: &str, candidate: &str, skip: bool) {
     let client = harness.tcp_root_client().await.unwrap();
-    let stream = client
-        .create_stream(STREAM, &StreamCreateOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(stream.id, 0);
-    let stream = Identifier::numeric(stream.id).unwrap();
-    let topic = client
-        .create_topic(
-            &stream,
-            TOPIC,
-            &TopicCreateOptions {
-                partitions_count: Some(4),
-                messages_required_to_save: Some(1),
-                durability: Durability::Persisted,
-                consumer_offset_durability: Durability::Persisted,
-                replication_factor: Some(3),
-                ..TopicCreateOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(topic.id, 0);
-    let topic = Identifier::numeric(topic.id).unwrap();
+    let (stream, topic) = create_replicated_topic(&client).await;
     let node = primary(harness, 0, &stream, &topic).await;
     let http = node_http(harness, node).await;
     let (old_owner, new_owner) = if skip { (1, 3) } else { (3, 2) };
@@ -109,22 +87,7 @@ async fn exercise_upgrade(harness: &mut TestHarness, baseline: &str, candidate: 
     // Partition one changes its physical owner under both shard-zero policies.
     let context = raw_tcp::partition_context(&client, &stream, &topic, PARTITION).await;
     let (_, session) = register(harness.node(0).tcp_addr().unwrap()).await;
-    let messages = [RawMessage {
-        id: 1,
-        origin_timestamp: 0,
-        headers: None,
-        payload: &5u64.to_le_bytes(),
-    }];
-    let mut body = BytesMut::new();
-    SendMessagesEncoder::encode(
-        &mut body,
-        &WireIdentifier::named(STREAM).unwrap(),
-        &WireIdentifier::named(TOPIC).unwrap(),
-        &WirePartitioning::PartitionId(PARTITION),
-        &messages,
-    )
-    .unwrap();
-    let body = body.freeze();
+    let body = offline_send_body();
     let header = request_header(context, Operation::SendMessages, session, 1, body.len());
     let receipt = replay_on_nodes(harness, &[0, 1], session, &header, &body).await;
     for sequence in 6..=OFFLINE_SENDS {
@@ -173,27 +136,7 @@ async fn exercise_upgrade(harness: &mut TestHarness, baseline: &str, candidate: 
         harness.restart_node(node).unwrap();
     }
     harness.restart_cluster().await.unwrap();
-    let client = harness.tcp_root_client().await.unwrap();
-    send_sequence(&client, &stream, &topic, OFFLINE_SENDS + 2).await;
-    client
-        .store_consumer_offset(
-            &Consumer::default(),
-            &stream,
-            &topic,
-            Some(PARTITION),
-            OFFLINE_SENDS + 2,
-        )
-        .await
-        .unwrap();
-    assert_history(
-        &client,
-        &stream,
-        &topic,
-        OFFLINE_SENDS + 3,
-        OFFLINE_SENDS + 2,
-    )
-    .await;
-    drop(client);
+    assert_candidates_hold_sequence(harness, &stream, &topic).await;
     println!("All candidate nodes recovered the full sequence");
     for node in 0..3 {
         harness
@@ -214,6 +157,77 @@ async fn exercise_upgrade(harness: &mut TestHarness, baseline: &str, candidate: 
         OFFLINE_SENDS + 2,
     )
     .await;
+}
+
+/// Creates the first stream and its replicated topic, both with ID 0.
+async fn create_replicated_topic(client: &IggyClient) -> (Identifier, Identifier) {
+    let stream = client
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.id, 0);
+    let stream = Identifier::numeric(stream.id).unwrap();
+    let topic = client
+        .create_topic(
+            &stream,
+            TOPIC,
+            &TopicCreateOptions {
+                partitions_count: Some(4),
+                messages_required_to_save: Some(1),
+                durability: Durability::Persisted,
+                consumer_offset_durability: Durability::Persisted,
+                replication_factor: Some(3),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(topic.id, 0);
+    let topic = Identifier::numeric(topic.id).unwrap();
+    (stream, topic)
+}
+
+/// The encoded send of sequence 5, which the test replays on every node set.
+fn offline_send_body() -> Bytes {
+    let messages = [RawMessage {
+        id: 1,
+        origin_timestamp: 0,
+        headers: None,
+        payload: &5u64.to_le_bytes(),
+    }];
+    let mut body = BytesMut::new();
+    SendMessagesEncoder::encode(
+        &mut body,
+        &WireIdentifier::named(STREAM).unwrap(),
+        &WireIdentifier::named(TOPIC).unwrap(),
+        &WirePartitioning::PartitionId(PARTITION),
+        &messages,
+    )
+    .unwrap();
+    body.freeze()
+}
+
+/// After every node runs the candidate, the partition takes one more send and an offset, and holds
+/// the whole sequence.
+async fn assert_candidates_hold_sequence(
+    harness: &TestHarness,
+    stream: &Identifier,
+    topic: &Identifier,
+) {
+    let client = harness.tcp_root_client().await.unwrap();
+    send_sequence(&client, stream, topic, OFFLINE_SENDS + 2).await;
+    client
+        .store_consumer_offset(
+            &Consumer::default(),
+            stream,
+            topic,
+            Some(PARTITION),
+            OFFLINE_SENDS + 2,
+        )
+        .await
+        .unwrap();
+    assert_history(&client, stream, topic, OFFLINE_SENDS + 3, OFFLINE_SENDS + 2).await;
+    drop(client);
 }
 
 async fn primary(

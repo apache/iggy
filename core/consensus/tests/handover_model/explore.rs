@@ -131,10 +131,6 @@ impl<'a> Explorer<'a> {
 
     /// Breadth first, so the first violation found has a shortest trace.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the search loop keeps its stopping conditions together"
-    )]
     pub fn run(&self) -> Report {
         let spec = self.model.spec;
         let mut components = StateComponents::new();
@@ -227,6 +223,28 @@ impl<'a> Explorer<'a> {
         while graph.offsets.len() < graph.parents.len() + 1 {
             graph.offsets.push(graph.edges.len());
         }
+        self.report(
+            &graph,
+            merges,
+            reached,
+            history_violation,
+            promise_violation,
+            incomplete,
+        )
+    }
+
+    /// The report of a finished search, with the liveness pass unless the
+    /// search stopped early.
+    fn report(
+        &self,
+        graph: &Graph,
+        merges: MergeTally,
+        reached: HashMap<Situation, usize>,
+        history_violation: Option<(Violation, u32)>,
+        promise_violation: Option<(Violation, u32)>,
+        incomplete: bool,
+    ) -> Report {
+        let spec = self.model.spec;
         let mut situations: Vec<(Situation, usize)> = reached.into_iter().collect();
         situations.sort_by_key(|(situation, _)| *situation as u8);
         let stopped_early = self.stopped(history_violation.is_some(), promise_violation.is_some());
@@ -263,9 +281,9 @@ impl<'a> Explorer<'a> {
             merges,
             reached: situations,
             history_violation: history_violation
-                .map(|(violation, id)| (violation, self.replay(&graph, id))),
+                .map(|(violation, id)| (violation, self.replay(graph, id))),
             promise_violation: promise_violation
-                .map(|(violation, id)| (violation, self.replay(&graph, id))),
+                .map(|(violation, id)| (violation, self.replay(graph, id))),
             liveness: !stopped_early,
             finished: 0,
             dead_ends: 0,
@@ -276,7 +294,7 @@ impl<'a> Explorer<'a> {
             finish_trace: None,
         };
         if report.liveness {
-            self.liveness(&graph, &mut report);
+            self.liveness(graph, &mut report);
         }
         report
     }

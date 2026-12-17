@@ -176,6 +176,24 @@ An uncertain result is not proof that the operation failed. Keep the same MCP pr
 | `create_personal_access_token` | Create a PAT |
 | `delete_personal_access_token` | Delete a PAT |
 
+### Tool annotations
+
+Each tool carries MCP tool annotations, so a client can tell what a call does before it runs it. This server sets the open-world hint to false on every tool, because each call goes only to the configured Iggy server. That hint does not mean that the returned data is trusted. Message payloads come from any producer, so treat the output of `poll_messages` as untrusted input.
+
+- The `get_*` tools, `ping` and `snapshot` are read-only.
+- The create tools other than `create_partitions` are additive. All other write tools are destructive, so a client can ask for confirmation first.
+- `send_messages` is destructive because, on a topic with a max size, a send can seal a segment and push a partition over its share of that size. Retention then deletes the oldest messages of the partition, which would otherwise stay available.
+- `create_partitions` is destructive because it lowers the retention limit of each existing partition. The max size of a topic is split between its partitions, so each existing partition then keeps less, and retention can delete its oldest messages.
+- `poll_messages` is destructive because a committing poll moves the stored consumer offset. A client that blocks or confirms destructive tools does the same for a poll without commit.
+- `resolve_operation` is destructive because it can replay a retained delete.
+- `abandon_operation` is destructive because it drops the retained operation. After that, the MCP process can no longer resolve the operation or learn its outcome.
+- No write tool is idempotent, because a repeated call can have an effect beyond the first one.
+- `send_messages` and `create_partitions` are not idempotent, because each call adds more messages or partitions. `delete_partitions` and `delete_segments` are not idempotent, because each call deletes more partitions or segments. `poll_messages` is not idempotent, because a committing poll moves the stored offset.
+- The other delete tools, the update and store tools, `change_password`, `create_topic` and `create_consumer_group` are not idempotent, because a repeat can change a resource that another client created between the two calls. After a delete, another client can create a new resource with the same name, or with the same numeric id, because the server reuses the ids of deleted streams, topics and users. A repeated call then deletes or changes the new resource. For example, a repeated `update_permissions` replaces the permissions of the new user, and a repeated `create_topic` adds a topic to the new stream. A repeated `store_consumer_offset` also moves the offset of the shared MCP consumer back if a committing poll ran in between.
+- `create_stream` and `create_user` are not idempotent. A second call returns "already exists" only while the name is taken. A rename or a delete frees the name, so a repeated call then creates a second stream, or a second user with the given password and permissions.
+- `create_personal_access_token` is not idempotent. A second call with the same name returns "already exists" only while the first token exists. After the token expires and the server removes it, a repeated call mints a different token with a fresh lifetime.
+- `resolve_operation` and `abandon_operation` are not idempotent. An `operation_id` is valid only in the `iggy-mcp` process that returned it. After a restart, the process numbers its operations from 1 again, so an old `operation_id` can name a different write. A repeated resolve can then replay that write, and a repeated abandon can drop its recovery state.
+
 ## Resource options
 
 Create and update tools use the current resource option contract. Updates change only supplied fields and reset keys. Stream keys are create-only and never returned. Topic compression and storage policies cannot change after creation. Tool schemas describe the accepted fields.
@@ -192,7 +210,18 @@ update = false
 delete = false
 ```
 
-`poll_messages` requires `update` as well as `read` when `auto_commit` is true or the `next` strategy is used. The `next` strategy enables auto-commit automatically. Storing an offset requires `update`. Deleting an offset requires `delete`. PAT creation and deletion require `create` and `delete`, respectively.
+The permissions for consumer offsets and operation recovery depend on the version:
+
+| Operation | 0.6.0 | Edge |
+| --- | --- | --- |
+| `poll_messages` with `auto_commit` or the `next` strategy | `read` and `update` | `read` |
+| `store_consumer_offset` | `update` | `read` |
+| `delete_consumer_offset` | `delete` | `read` |
+| `resolve_operation`, `abandon_operation` | `create`, `update` or `delete` | `read`, `create`, `update` or `delete` |
+
+The `next` strategy enables auto-commit automatically. PAT creation and deletion require `create` and `delete`, respectively.
+
+The offset tools and auto-committing polls act on the consumer set in `iggy.consumer`. Give each MCP server a consumer that no application or other MCP server uses, because they would move each other's offsets. A numeric value is a consumer ID, so `7` and `007` share offsets.
 
 On top of this, the Iggy user account used by the MCP server has its own granular permissions. For production use, create a dedicated user with the minimum required permissions.
 

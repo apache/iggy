@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `FetchMessages`, code 109: wait on many partitions of one topic and read them into one reply.
 pub mod fetch_messages;
+/// `GetPartitionRoute`, code 105: the incarnation, view and primary of one partition.
 pub mod get_partition_route;
+/// `PollMessages`, code 100, and `PollMessagesDeferred`, code 106, which waits for messages.
 pub mod poll_messages;
 pub mod send_messages;
 

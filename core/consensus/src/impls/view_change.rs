@@ -32,6 +32,7 @@ use iggy_binary_protocol::{
 };
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
+use std::ops::ControlFlow;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Handle a received `StartViewChange` message.
@@ -90,7 +91,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             return Vec::new();
         }
-        self.start_view_change_from_all_replicas
+        let _: bool = self
+            .start_view_change_from_all_replicas
             .borrow_mut()
             .insert(from_replica as usize);
         self.send_do_view_change_on_votes(plane)
@@ -127,9 +129,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             actions.push(action);
 
             // If we are the primary candidate, record our own DVC
-            if primary_candidate == self.replica {
+            if primary_candidate == self.replica.get() {
                 let own_dvc = StoredDvc {
-                    replica: self.replica,
+                    replica: self.replica.get(),
                     log_view: self.log_view_claim(),
                     op: current_op,
                     commit,
@@ -137,7 +139,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     untrusted_log: self.advertises_untrusted_log(),
                     log_scanned: true,
                 };
-                self.record_dvc(own_dvc);
+                let _: bool = self.record_dvc(own_dvc);
 
                 // `complete_view_change_as_primary` latches only once the merge
                 // decides, so an undecidable quorum stays open to later DVCs.
@@ -254,7 +256,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Err(error) => {
                 tracing::warn!(
                     target: "consensus::impls",
-                    replica = self.replica,
+                    replica = self.replica.get(),
                     from_replica = header.replica,
                     view = header.view,
                     op = header.op,
@@ -372,7 +374,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.sent_own_do_view_change.set(true);
 
             let own_dvc = StoredDvc {
-                replica: self.replica,
+                replica: self.replica.get(),
                 log_view: self.log_view_claim(),
                 op: current_op,
                 commit,
@@ -380,7 +382,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 untrusted_log: self.advertises_untrusted_log(),
                 log_scanned: true,
             };
-            self.record_dvc(own_dvc);
+            let _: bool = self.record_dvc(own_dvc);
         }
 
         // A retransmit changes nothing the last merge did not already see.
@@ -426,7 +428,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             "beginning view probe"
         );
@@ -513,6 +515,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         (view == log_view).then(|| self.primary_index(view))
     }
 
+    /// Where this replica stands in a state transfer. See
+    /// [`StateTransferStage`].
     #[must_use]
     pub const fn state_transfer_stage(&self) -> StateTransferStage {
         self.state_transfer_stage.get()
@@ -529,7 +533,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         );
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             namespace_raw = self.group,
             ?from,
             ?to,
@@ -562,7 +566,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.is_learner() || self.status.get() != Status::Normal {
             return Vec::new();
         }
-        if header.replica == self.replica {
+        if header.replica == self.replica.get() {
             return Vec::new();
         }
         if self.primary_index(self.view.get()) == header.replica {
@@ -673,7 +677,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 .as_ref()
                 .is_some_and(|pending| pending.op_head < commit_op);
         if covers_adopted_log {
-            self.pending_view_log.borrow_mut().take();
+            *self.pending_view_log.borrow_mut() = None;
             self.settle_view_log_proof();
         }
     }
@@ -767,7 +771,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             target: "consensus::impls",
             plane = plane.as_str(),
             group = self.group,
-            replica = self.replica,
+            replica = self.replica.get(),
             view = self.view.get(),
             message_view = view,
             ?source,
@@ -852,10 +856,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Refuses a `StartView` that would be adopted, and nothing changed: its
     /// body is malformed or names another group, or its headers contradict a
     /// prepare `applied_at` reports (see [`Self::contradicts_applied_log`]).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep StartView validation and both commit paths together"
-    )]
     pub fn try_handle_start_view(
         &self,
         plane: PlaneKind,
@@ -864,111 +864,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         applied_at: impl Fn(u64) -> Option<PrepareHeader>,
     ) -> Result<Vec<VsrAction>, StartViewRefusal> {
         assert_eq!(header.group, self.group, "SV routed to wrong group");
-        let from_replica = header.replica;
+        if let ControlFlow::Break(actions) = self.filter_start_view(header) {
+            return Ok(actions);
+        }
         let msg_view = header.view;
         let msg_op = header.op;
         let msg_commit = header.commit;
-
-        if let Some(recovery) = self.recovery_view.get()
-            && (!recovery.established
-                || msg_view < recovery.highest
-                || (msg_view == recovery.highest && header.incarnation != self.incarnation()))
-        {
-            return Ok(Vec::new());
-        }
-        // Verify sender is the primary for this view
-        if self.primary_index(msg_view) != from_replica {
-            return Ok(Vec::new());
-        }
-
-        // Ignore old views
-        if msg_view < self.view.get() {
-            return Ok(Vec::new());
-        }
-
-        // Incarnation guard. While Recovering (probing after a restart), only adopt
-        // a StartView that is provably post-restart: a strictly newer view, a head
-        // at or past ours, or one echoing our current incarnation (a reply to our
-        // own probe). Otherwise it may be addressed to a previous incarnation still
-        // in flight, and adopting it could install a stale head and let this replica
-        // act in a view it will not remember after another crash. Inert when no
-        // incarnation is set, as in tests.
-        //
-        // A zero `header.incarnation` makes no claim either way: it is what an
-        // unsolicited StartView carries.
-        // Classifying it stale would have this replica reject a current StartView
-        // from a healthy primary purely because that primary is older, so it falls
-        // through to the view checks that governed before the field existed.
-        let self_incarnation = self.incarnation.get();
-        if self.status.get() == Status::Recovering
-            && self_incarnation != 0
-            && header.incarnation != 0
-            && msg_view <= self.view.get()
-            && msg_op < self.sequencer.current_sequence()
-            && header.incarnation != self_incarnation
-        {
-            tracing::debug!(
-                target: "consensus::impls",
-                replica = self.replica,
-                view = msg_view,
-                op = msg_op,
-                incarnation = header.incarnation,
-                self_incarnation,
-                "ignoring StartView while recovering: stale incarnation"
-            );
-            return Ok(Vec::new());
-        }
-
-        // Within one view the primary's log only grows. A Normal replica already
-        // in that log_view must keep its acknowledged head when a StartView arrives
-        // late or forwarded prepares overtake it. Only its commit watermark can advance.
-        // Normal only: a restarted replica re-derives its head from a journal that
-        // can still hold a suffix the view discarded. Skipping on that head would
-        // drop the answer to its own probe, and its election would push the
-        // discarded suffix back.
-        let head = self.sequencer.current_sequence();
-        if self.status.get() == Status::Normal
-            && !self.view_log_unproven()
-            && msg_view == self.log_view.get()
-            && msg_op <= head
-        {
-            if msg_commit > self.commit_max() {
-                self.advance_commit_max(msg_commit);
-                return Ok(vec![VsrAction::CommitJournal]);
-            }
-            return Ok(Vec::new());
-        }
-
-        // Adoption may discard an uncommitted WAL suffix, never a committed prefix. A
-        // newer view's head covers every op committed before that view, the skip
-        // above keeps what a Normal replica acked in its view, and this guard keeps
-        // what this replica knows is committed. A restarted replica relies on no
-        // StartView sent before its restart reaching it; the incarnation guard
-        // enforces that for probe answers when incarnations are set.
-        //
-        // Adoption can leave the WAL above the adopted head. Consensus is sans-io and
-        // cannot truncate it; the plane sweeps it on every adoption
-        // (`reconcile_{metadata,partition}_view_divergence`, above-head branch)
-        // before the primary's next prepare can land on a relic.
-        if msg_op < self.commit_max() {
-            tracing::warn!(
-                target: "consensus::impls",
-                group = self.group,
-                replica = self.replica,
-                current_view = self.view.get(),
-                view = msg_view,
-                op = msg_op,
-                commit_min = self.commit_min(),
-                commit_max = self.commit_max(),
-                "ignoring StartView that omits known committed entries"
-            );
-            return Ok(Vec::new());
-        }
-
-        // We shouldn't process our own StartView
-        if from_replica == self.replica {
-            return Ok(Vec::new());
-        }
 
         let suffix = match dvc_suffix_decode(suffix_body, msg_op, 0, 0) {
             Ok(suffix) => suffix,
@@ -1013,10 +914,140 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             ));
         }
 
+        Ok(self.adopt_start_view(plane, header, &suffix, adopted))
+    }
+
+    /// The checks that drop a `StartView` or take only its commit point, before
+    /// its evidence is read. Breaks with the actions to return; continues when
+    /// the `StartView` may be adopted.
+    fn filter_start_view(&self, header: &StartViewHeader) -> ControlFlow<Vec<VsrAction>> {
+        let from_replica = header.replica;
+        let msg_view = header.view;
+        let msg_op = header.op;
+        let msg_commit = header.commit;
+
+        if let Some(recovery) = self.recovery_view.get()
+            && (!recovery.established
+                || msg_view < recovery.highest
+                || (msg_view == recovery.highest && header.incarnation != self.incarnation()))
+        {
+            return ControlFlow::Break(Vec::new());
+        }
+        // Verify sender is the primary for this view
+        if self.primary_index(msg_view) != from_replica {
+            return ControlFlow::Break(Vec::new());
+        }
+
+        // Ignore old views
+        if msg_view < self.view.get() {
+            return ControlFlow::Break(Vec::new());
+        }
+
+        // Incarnation guard. While Recovering (probing after a restart), only adopt
+        // a StartView that is provably post-restart: a strictly newer view, a head
+        // at or past ours, or one echoing our current incarnation (a reply to our
+        // own probe). Otherwise it may be addressed to a previous incarnation still
+        // in flight, and adopting it could install a stale head and let this replica
+        // act in a view it will not remember after another crash. Inert when no
+        // incarnation is set, as in tests.
+        //
+        // A zero `header.incarnation` makes no claim either way: it is what an
+        // unsolicited StartView carries.
+        // Classifying it stale would have this replica reject a current StartView
+        // from a healthy primary purely because that primary is older, so it falls
+        // through to the view checks that governed before the field existed.
+        let self_incarnation = self.incarnation.get();
+        if self.status.get() == Status::Recovering
+            && self_incarnation != 0
+            && header.incarnation != 0
+            && msg_view <= self.view.get()
+            && msg_op < self.sequencer.current_sequence()
+            && header.incarnation != self_incarnation
+        {
+            tracing::debug!(
+                target: "consensus::impls",
+                replica = self.replica.get(),
+                view = msg_view,
+                op = msg_op,
+                incarnation = header.incarnation,
+                self_incarnation,
+                "ignoring StartView while recovering: stale incarnation"
+            );
+            return ControlFlow::Break(Vec::new());
+        }
+
+        // Within one view the primary's log only grows. A Normal replica already
+        // in that log_view must keep its acknowledged head when a StartView arrives
+        // late or forwarded prepares overtake it. Only its commit watermark can advance.
+        // Normal only: a restarted replica re-derives its head from a journal that
+        // can still hold a suffix the view discarded. Skipping on that head would
+        // drop the answer to its own probe, and its election would push the
+        // discarded suffix back.
+        let head = self.sequencer.current_sequence();
+        if self.status.get() == Status::Normal
+            && !self.view_log_unproven()
+            && msg_view == self.log_view.get()
+            && msg_op <= head
+        {
+            if msg_commit > self.commit_max() {
+                self.advance_commit_max(msg_commit);
+                return ControlFlow::Break(vec![VsrAction::CommitJournal]);
+            }
+            return ControlFlow::Break(Vec::new());
+        }
+
+        // Adoption may discard an uncommitted WAL suffix, never a committed prefix. A
+        // newer view's head covers every op committed before that view, the skip
+        // above keeps what a Normal replica acked in its view, and this guard keeps
+        // what this replica knows is committed. A restarted replica relies on no
+        // StartView sent before its restart reaching it; the incarnation guard
+        // enforces that for probe answers when incarnations are set.
+        //
+        // Adoption can leave the WAL above the adopted head. Consensus is sans-io and
+        // cannot truncate it; the plane sweeps it on every adoption
+        // (`reconcile_{metadata,partition}_view_divergence`, above-head branch)
+        // before the primary's next prepare can land on a relic.
+        if msg_op < self.commit_max() {
+            tracing::warn!(
+                target: "consensus::impls",
+                group = self.group,
+                replica = self.replica.get(),
+                current_view = self.view.get(),
+                view = msg_view,
+                op = msg_op,
+                commit_min = self.commit_min(),
+                commit_max = self.commit_max(),
+                "ignoring StartView that omits known committed entries"
+            );
+            return ControlFlow::Break(Vec::new());
+        }
+
+        // We shouldn't process our own StartView
+        if from_replica == self.replica.get() {
+            return ControlFlow::Break(Vec::new());
+        }
+
+        ControlFlow::Continue(())
+    }
+
+    /// Adopt the view of a `StartView` whose evidence passed: install its log,
+    /// go `Normal` as a backup, and ack the ops above its commit point.
+    fn adopt_start_view(
+        &self,
+        plane: PlaneKind,
+        header: &StartViewHeader,
+        suffix: &DvcSuffix,
+        adopted: crate::AdoptedView,
+    ) -> Vec<VsrAction> {
+        let from_replica = header.replica;
+        let msg_view = header.view;
+        let msg_op = header.op;
+        let msg_commit = header.commit;
+
         // Accept the StartView and transition to normal
         tracing::info!(
             target: "consensus::impls",
-            replica = self.replica,
+            replica = self.replica.get(),
             old_view = self.view.get(),
             new_view = msg_view,
             op = msg_op,
@@ -1058,7 +1089,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Cross-check the announced head against the headers published with it: a
         // suffix head disagreeing with `header.op` means an inconsistently built
         // frame, and either value leaves this replica chasing an unservable head.
-        let announced = self.adopt_start_view_suffix(header, &suffix);
+        let announced = self.adopt_start_view_suffix(header, suffix);
         *self.adopted_view.borrow_mut() = Some(adopted);
         self.adopted_view_dirty.set(true);
         self.sequencer.set_sequence(announced);
@@ -1108,6 +1139,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             );
             actions.push(send_prepare_ok);
         }
-        Ok(actions)
+        actions
     }
 }

@@ -28,7 +28,7 @@
 //! in [`io`].
 
 pub mod auth;
-pub mod bundle;
+pub(crate) mod bundle;
 pub mod directory;
 pub mod handshake;
 pub mod io;

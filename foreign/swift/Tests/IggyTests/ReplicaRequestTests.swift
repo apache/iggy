@@ -48,6 +48,22 @@ struct ReplicaRequestTests {
         await client.shutdown()
     }
 
+    /// Any node answers the identity read from its own state, so a raw one
+    /// may name the replica to ask.
+    @Test func theIdentityReadReachesTheChosenReplica() async throws {
+        let cluster = try await TwoReplicas.started { _ in .ok(backupReply) }
+        defer { cluster.stop() }
+        let client = try await cluster.signedInClient()
+        let code = CommandCode.getClusterIdentity.rawValue
+
+        let body = try await client.sendRawRequest(code: code, payload: [], replica: 1)
+
+        #expect(try Responses.clusterIdentity(body[...]) == ClusterIdentity(name: "fake-cluster", geoOrigin: nil, clusterUID: nil))
+        #expect(await cluster.backup.requests.filter { $0.code == code }.map(\.operation) == [.nonReplicated])
+        #expect(await cluster.leader.requests.filter { $0.code == code }.isEmpty)
+        await client.shutdown()
+    }
+
     @Test func notPrimaryFromTheChosenReplicaIsReturnedWithoutTryingAnother() async throws {
         let cluster = try await TwoReplicas.started { _ in .status(IggyErrorCode.notPrimary.rawValue) }
         defer { cluster.stop() }

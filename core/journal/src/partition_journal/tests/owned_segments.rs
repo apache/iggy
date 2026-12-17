@@ -20,9 +20,7 @@ use super::*;
 #[compio::test]
 async fn reducing_capacity_recovers_existing_history_and_backpressures_new_appends() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     let mut buffer = Owned::<4096>::zeroed(PREPARE_BYTES_MAX);
     let template = prepare(1, 0);
     buffer.as_mut_slice()[..size_of::<PrepareHeader>()]
@@ -46,7 +44,7 @@ async fn reducing_capacity_recovers_existing_history_and_backpressures_new_appen
         directory.path(),
         42,
         7,
-        DiskStorage,
+        test_storage(),
         WalOpenOptions {
             capacity: PARTITION_WAL_CAPACITY_MIN,
             preallocate_segments: false,
@@ -162,22 +160,32 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
     let cursor = SegmentCursor {
         generation: 0,
         position: SegmentPosition::default(),
+        placed: false,
     };
-    for (placed, max_age) in [
-        (false, None),
-        (false, Some(SEGMENT_AGE_MICROS)),
-        (true, None),
-        (true, Some(SEGMENT_AGE_MICROS)),
+    for (bodies, max_age) in [
+        (SegmentBodies::Whole, None),
+        (SegmentBodies::Whole, Some(SEGMENT_AGE_MICROS)),
+        (SegmentBodies::Placed, None),
+        (SegmentBodies::Placed, Some(SEGMENT_AGE_MICROS)),
+        (SegmentBodies::Either, None),
+        (SegmentBodies::Either, Some(SEGMENT_AGE_MICROS)),
     ] {
         let referenced = JournalState {
             segment_references: true,
             segment_storage: Some(SegmentState {
-                placed,
+                bodies,
                 max_size: PARTITION_WAL_BLOCK_SIZE as u64,
                 max_age,
                 next_generation: 1,
-                tail: cursor,
-                checkpoint: cursor,
+                // An either-shape layout keeps each cursor's shape.
+                tail: SegmentCursor {
+                    placed: bodies != SegmentBodies::Whole,
+                    ..cursor
+                },
+                checkpoint: SegmentCursor {
+                    placed: bodies == SegmentBodies::Placed,
+                    ..cursor
+                },
             }),
             ..JournalState::default()
         };
@@ -186,7 +194,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
                 .unwrap()
                 .0,
             referenced,
-            "placed {placed}, age {max_age:?}"
+            "bodies {bodies:?}, age {max_age:?}"
         );
         let unreferenced = JournalState {
             segment_references: false,
@@ -194,7 +202,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
         };
         assert!(
             JournalState::decode(unreferenced.encode(1).as_slice()).is_err(),
-            "placed {placed}, age {max_age:?}"
+            "bodies {bodies:?}, age {max_age:?}"
         );
     }
 }
@@ -236,11 +244,12 @@ fn given_an_aged_layout_when_encoding_a_frontier_should_place_the_sequence_and_a
             next_offset: 1,
             first_timestamp,
         },
+        placed: false,
     };
     let state = JournalState {
         segment_references: true,
         segment_storage: Some(SegmentState {
-            placed: false,
+            bodies: SegmentBodies::Whole,
             max_size: PARTITION_WAL_BLOCK_SIZE as u64,
             max_age: Some(11),
             next_generation: 3,
@@ -398,6 +407,7 @@ fn segment_cursor(
             next_offset,
             first_timestamp,
         },
+        placed: false,
     }
 }
 
@@ -407,7 +417,7 @@ fn segment_state(
     max_age: Option<u64>,
 ) -> SegmentState {
     SegmentState {
-        placed: false,
+        bodies: SegmentBodies::Whole,
         max_size: 1024 * 1024,
         max_age,
         next_generation: tail.generation.max(checkpoint.generation) + 1,
@@ -496,7 +506,7 @@ fn given_a_body_already_in_a_segment_when_replaying_it_should_extend_the_tail_or
     };
     let replay = |mut segments: SegmentState, reference| {
         segments
-            .replay_reference(reference, 13, 99)
+            .replay_reference(reference, 13, 99, false, false)
             .map(|()| segments.tail)
     };
 
@@ -589,7 +599,7 @@ async fn open_journal(directory: &Path, sparse: bool) -> io::Result<PartitionPre
         directory,
         42,
         7,
-        DiskStorage,
+        test_storage(),
         WalOpenOptions {
             sparse,
             ..WalOpenOptions::default()
@@ -603,16 +613,12 @@ async fn given_a_wal_when_opened_and_reopened_should_report_whether_a_frontier_w
     let directory = tempdir().unwrap();
     let has_frontier = || PartitionPrepareJournal::has_published_frontier(directory.path());
     assert!(!has_frontier().await.unwrap());
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
     assert!(!journal.recovered_frontier());
     drop(journal);
 
     assert!(has_frontier().await.unwrap());
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
     assert!(journal.recovered_frontier());
 }
 
@@ -622,17 +628,15 @@ async fn given_a_wal_when_opened_and_reopened_should_report_whether_a_frontier_w
 async fn given_checkpoints_when_reading_the_frontier_bytes_should_name_the_newest_data_file_and_its_length()
  {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
-    assert_eq!(journal.generation(), 0);
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
+    assert_eq!(journal.state.generation, 0);
     let first = prepare(1, 0);
     let second = prepare(2, first.header().checksum);
     journal.append(first.into_frozen()).await.unwrap();
     journal.checkpoint(1).await.unwrap();
     journal.append(second.into_frozen()).await.unwrap();
     journal.checkpoint(2).await.unwrap();
-    assert_eq!(journal.generation(), 2);
+    assert_eq!(journal.state.generation, 2);
 
     let frontier = std::fs::read(directory.path().join(FRONTIER_FILE_NAME)).unwrap();
     assert_eq!(
@@ -654,9 +658,7 @@ async fn given_segment_storage_when_reading_the_frontier_bytes_should_name_the_p
     const BODY_BYTES: usize = BATCH_HEADER_SIZE + 64;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -687,7 +689,7 @@ async fn given_a_storage_mode_when_measuring_an_append_should_move_only_message_
     // 32 + 8448 bytes round up to three blocks.
     const INLINE_BYTES: usize = 12_288;
     let partition = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     assert_eq!(
@@ -719,9 +721,7 @@ async fn given_a_storage_mode_when_measuring_an_append_should_move_only_message_
 #[compio::test]
 async fn given_a_tail_when_discarding_from_an_op_should_drop_exactly_the_ops_from_it() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     let mut parent = 0;
     for op in 1..=3 {
         let entry = prepare(op, parent);
@@ -730,7 +730,7 @@ async fn given_a_tail_when_discarding_from_an_op_should_drop_exactly_the_ops_fro
     }
 
     journal.discard_unacknowledged_tail(4).await.unwrap();
-    assert_eq!((journal.head(), journal.generation()), (3, 0));
+    assert_eq!((journal.head(), journal.state.generation), (3, 0));
     journal.discard_unacknowledged_tail(2).await.unwrap();
     assert_eq!(journal.head(), 1);
     assert_eq!(journal.prepares().await.unwrap().len(), 1);
@@ -740,7 +740,10 @@ async fn given_a_tail_when_discarding_from_an_op_should_drop_exactly_the_ops_fro
 /// holds. A zero checksum skips its check.
 #[compio::test]
 async fn given_one_broken_identity_rule_when_installing_a_checkpoint_prepare_should_refuse_it() {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let rows: [(&str, fn(&mut PrepareHeader), bool); 7] = [
         ("intact", |_| {}, true),
         ("zero checksum", |header| header.checksum = 0, true),
@@ -780,9 +783,7 @@ async fn given_one_broken_identity_rule_when_installing_a_checkpoint_prepare_sho
     ];
     for (label, edit, accepted) in rows {
         let directory = tempdir().unwrap();
-        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(directory.path()).await.unwrap();
         let mut bytes = Owned::<4096>::copy_from_slice(prepare(5, 0).as_slice());
         edit(bytemuck::checked::from_bytes_mut::<PrepareHeader>(
             &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
@@ -807,9 +808,7 @@ async fn given_a_prepare_for_a_held_op_when_appending_should_skip_an_exact_repea
     // Another parent gives the same op another checksum.
     let conflicting = prepare(1, 1);
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     journal
         .append_batch_buffered(&[first.clone().into_frozen(), first.clone().into_frozen()])
         .await
@@ -824,9 +823,7 @@ async fn given_a_prepare_for_a_held_op_when_appending_should_skip_an_exact_repea
     );
 
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     assert!(
         journal
             .append_batch_buffered(&[first.into_frozen(), conflicting.into_frozen()])
@@ -852,7 +849,7 @@ async fn given_the_smallest_capacity_when_appending_the_largest_prepares_should_
         directory.path(),
         42,
         7,
-        DiskStorage,
+        test_storage(),
         WalOpenOptions {
             capacity: PARTITION_WAL_CAPACITY_MIN,
             ..WalOpenOptions::default()
@@ -877,9 +874,7 @@ async fn given_the_smallest_capacity_when_appending_the_largest_prepares_should_
 #[compio::test]
 async fn given_a_queued_file_that_is_already_gone_when_cleaning_up_should_drop_it_from_the_queue() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     journal
         .obsolete
         .push_back(directory.path().join("prepares-3.wal"));
@@ -893,7 +888,10 @@ async fn given_a_queued_file_that_is_already_gone_when_cleaning_up_should_drop_i
 #[compio::test]
 async fn given_a_frontier_of_another_size_or_without_an_intact_slot_when_reopening_should_refuse_it()
  {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let edits: [(&str, fn(&mut Vec<u8>), &str); 3] = [
         (
             "a third slot",
@@ -913,9 +911,7 @@ async fn given_a_frontier_of_another_size_or_without_an_intact_slot_when_reopeni
     ];
     for (label, edit, refusal) in edits {
         let directory = tempdir().unwrap();
-        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(directory.path()).await.unwrap();
         journal.append(prepare(1, 0).into_frozen()).await.unwrap();
         drop(journal);
         let path = directory.path().join(FRONTIER_FILE_NAME);
@@ -923,7 +919,7 @@ async fn given_a_frontier_of_another_size_or_without_an_intact_slot_when_reopeni
         edit(&mut bytes);
         std::fs::write(&path, &bytes).unwrap();
 
-        let Err(error) = PartitionPrepareJournal::open(directory.path(), 42, 7).await else {
+        let Err(error) = open_test_wal(directory.path()).await else {
             panic!("{label}: reopened");
         };
         assert_eq!(error.to_string(), refusal, "{label}");
@@ -935,17 +931,13 @@ async fn given_a_frontier_of_another_size_or_without_an_intact_slot_when_reopeni
 #[compio::test]
 async fn given_a_frontier_of_one_slot_when_reopening_should_install_both_slots() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     journal.append(prepare(1, 0).into_frozen()).await.unwrap();
     drop(journal);
     let path = directory.path().join(FRONTIER_FILE_NAME);
     std::fs::write(&path, published_frontier(directory.path())).unwrap();
 
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
 
     assert_eq!(journal.head(), 1);
     assert_eq!(
@@ -963,9 +955,7 @@ async fn given_a_certificate_when_certifying_should_accept_only_one_that_matches
     // The first op names a parent, which anchors the checkpoint at op 0.
     const ANCHOR: u128 = 77;
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     let first = prepare(1, ANCHOR);
     let second = prepare(2, first.header().checksum);
     let (first_checksum, second_checksum) = (first.header().checksum, second.header().checksum);
@@ -1021,10 +1011,9 @@ async fn given_one_broken_bound_when_enabling_segment_storage_should_refuse_it_a
         ("offsets that run backwards", backwards, MAX_SIZE, None),
     ] {
         let partition = tempdir().unwrap();
-        let mut journal =
-            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
+        let mut journal = open_test_wal(&partition.path().join("prepares-7"))
+            .await
+            .unwrap();
         let Err(refused) = journal
             .enable_segment_storage(initial, max_size, max_age)
             .await
@@ -1044,7 +1033,7 @@ async fn given_one_broken_bound_when_enabling_segment_storage_should_refuse_it_a
 
     // An enabled layout takes only its own size again.
     let partition = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     for _ in 0..2 {
@@ -1067,7 +1056,7 @@ async fn given_one_broken_bound_when_enabling_segment_storage_should_refuse_it_a
 async fn given_a_size_only_layout_when_enabling_with_a_first_stamp_should_drop_it() {
     let partition = tempdir().unwrap();
     std::fs::write(partition.path().join("00000000000000000000.log"), [7; 64]).unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     let initial = SegmentPosition {
@@ -1094,7 +1083,7 @@ async fn given_a_size_only_layout_when_enabling_with_a_first_stamp_should_drop_i
 #[compio::test]
 async fn given_the_current_next_offset_when_reanchoring_should_change_nothing() {
     let partition = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     journal
@@ -1167,10 +1156,9 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
         ),
     ] {
         let partition = tempdir().unwrap();
-        let mut journal =
-            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
+        let mut journal = open_test_wal(&partition.path().join("prepares-7"))
+            .await
+            .unwrap();
         let Err(refused) = journal
             .reset_with_segment_checkpoint(
                 op,
@@ -1179,7 +1167,7 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
                 initial,
                 max_size,
                 max_age,
-                false,
+                SegmentBodies::Whole,
             )
             .await
         else {
@@ -1187,14 +1175,22 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
         };
         assert_eq!(refused.to_string(), refusal, "{label}");
         journal
-            .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, false)
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                empty,
+                MAX_SIZE,
+                None,
+                SegmentBodies::Whole,
+            )
             .await
             .unwrap();
     }
 
     // A boundary with bytes needs its segment file.
     let partition = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     let unwritten = SegmentPosition {
@@ -1204,14 +1200,22 @@ async fn given_one_broken_rule_when_installing_a_segment_checkpoint_should_refus
         first_timestamp: 0,
     };
     let Err(missing) = journal
-        .reset_with_segment_checkpoint(0, None, None, unwritten, MAX_SIZE, None, false)
+        .reset_with_segment_checkpoint(
+            0,
+            None,
+            None,
+            unwritten,
+            MAX_SIZE,
+            None,
+            SegmentBodies::Whole,
+        )
         .await
     else {
         panic!("installed a boundary without its segment");
     };
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     journal
-        .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, false)
+        .reset_with_segment_checkpoint(0, None, None, empty, MAX_SIZE, None, SegmentBodies::Whole)
         .await
         .unwrap();
 }
@@ -1223,9 +1227,7 @@ async fn given_a_tail_segment_without_its_file_when_rolling_back_should_refuse_o
 {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -1284,9 +1286,7 @@ async fn given_a_published_tail_without_its_public_name_when_reopening_should_re
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
         let public = partition.path().join("00000000000000000000.log");
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(&directory).await.unwrap();
         journal
             .enable_segment_storage(SegmentPosition::default(), MAX_SIZE, None)
             .await
@@ -1303,9 +1303,7 @@ async fn given_a_published_tail_without_its_public_name_when_reopening_should_re
         drop(journal);
         std::fs::remove_file(&public).unwrap();
 
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let journal = open_test_wal(&directory).await.unwrap();
 
         assert_eq!(public.exists(), restored, "{label}");
         assert_eq!(journal.head(), appended, "{label}");
@@ -1326,9 +1324,7 @@ async fn given_an_empty_public_segment_when_reanchoring_to_it_should_share_its_i
     std::fs::write(&public, []).unwrap();
     std::fs::hard_link(&public, &witness).unwrap();
     let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -1337,9 +1333,7 @@ async fn given_an_empty_public_segment_when_reanchoring_to_it_should_share_its_i
     journal.reanchor_segment_storage(10).await.unwrap();
     assert_eq!(inode(&public), inode(&witness));
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
 
     assert_eq!(inode(&public), inode(&witness));
     assert_eq!(
@@ -1356,7 +1350,7 @@ async fn given_an_empty_public_segment_when_reanchoring_to_it_should_share_its_i
 async fn given_a_published_roll_when_appending_should_keep_only_the_active_segment_open() {
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+    let mut journal = open_test_wal(&partition.path().join("prepares-7"))
         .await
         .unwrap();
     journal
@@ -1382,9 +1376,7 @@ async fn given_a_published_roll_when_appending_should_keep_only_the_active_segme
 async fn given_an_installed_checkpoint_prepare_when_resetting_without_one_should_reopen_at_the_new_checkpoint()
  {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     journal
         .reset_with_prepare(prepare(5, 0).into_frozen())
         .await
@@ -1392,9 +1384,7 @@ async fn given_an_installed_checkpoint_prepare_when_resetting_without_one_should
     journal.reset(9, Some(99)).await.unwrap();
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
 
     assert_eq!(
         (
@@ -1504,9 +1494,7 @@ async fn given_an_unpublished_record_whose_body_names_another_segment_when_reope
     const BODY_BYTES: usize = BATCH_HEADER_SIZE + 64;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -1536,9 +1524,7 @@ async fn given_an_unpublished_record_whose_body_names_another_segment_when_reope
         Some(foreign),
     );
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
 
     assert_eq!(journal.head(), 1);
 }
@@ -1550,9 +1536,7 @@ async fn given_an_unpublished_inline_record_after_referenced_ones_when_reopening
  {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -1563,9 +1547,7 @@ async fn given_an_unpublished_inline_record_after_referenced_ones_when_reopening
     journal.append_buffered(roll.into_frozen()).await.unwrap();
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
 
     assert_eq!(journal.head(), 2);
     assert_eq!(journal.prepares().await.unwrap().len(), 2);
@@ -1615,16 +1597,13 @@ async fn given_a_published_record_that_breaks_the_chain_when_reopening_should_re
     }
 }
 
-/// Without segment references in the frontier, a record that points into
-/// a segment is not one this WAL can have written.
+/// A clear flag rules out segment references only in the published prefix.
 #[compio::test]
 async fn given_a_frontier_without_segment_references_when_reopening_a_referenced_record_should_refuse_it()
  {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
         .await
@@ -1639,10 +1618,13 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
         state.segment_storage = None;
     });
 
-    let Err(refused) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
+    let Err(refused) = open_test_wal(&directory).await else {
         panic!("reopened");
     };
-    assert_eq!(refused.to_string(), "unknown partition WAL record kind");
+    assert_eq!(
+        refused.to_string(),
+        "partition WAL frontier forbids segment references in the published prefix"
+    );
 }
 
 /// A referenced prepare is read back from its segment, so its header
@@ -1661,9 +1643,7 @@ async fn given_a_referenced_prepare_when_reading_it_back_should_check_a_nonzero_
     ] {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(&directory).await.unwrap();
         journal
             .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
             .await
@@ -1705,9 +1685,7 @@ async fn given_a_referenced_prepare_when_reading_it_back_should_check_a_nonzero_
 #[compio::test]
 async fn given_a_lost_publication_when_reopening_should_repair_only_the_damaged_slot() {
     let directory = tempdir().unwrap();
-    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(directory.path()).await.unwrap();
     let first = prepare(1, 0);
     let second = prepare(2, first.header().checksum);
     journal.append(first.into_frozen()).await.unwrap();
@@ -1721,9 +1699,7 @@ async fn given_a_lost_publication_when_reopening_should_repair_only_the_damaged_
     std::fs::write(&path, &bytes).unwrap();
     let intact_slot = bytes[intact..intact + PARTITION_WAL_BLOCK_SIZE].to_vec();
 
-    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(directory.path()).await.unwrap();
 
     assert_eq!(journal.head(), 2);
     let repaired = std::fs::read(&path).unwrap();
@@ -1743,7 +1719,10 @@ async fn given_a_lost_publication_when_reopening_should_repair_only_the_damaged_
 #[compio::test]
 async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_sync_the_wal_directory_only_when_it_installs_or_repairs_a_slot()
  {
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
     let edits: [(&str, fn(&Path), usize, bool); 3] = [
         ("an intact frontier", |_| {}, 0, false),
         (
@@ -1777,9 +1756,7 @@ async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_
     ];
     for (label, edit, syncs, repairs) in edits {
         let directory = tempdir().unwrap();
-        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(directory.path()).await.unwrap();
         let first = prepare(1, 0);
         let second = prepare(2, first.header().checksum);
         journal.append(first.into_frozen()).await.unwrap();
@@ -1805,12 +1782,20 @@ async fn given_an_intact_a_one_slot_or_a_damaged_frontier_when_reopening_should_
                 .iter()
                 .position(|(done_file, done)| done_file == file && *done == step)
         };
-        let data_synced = position(&data_path(directory.path(), 0), FileStep::Sync);
+        let data_file = data_path(directory.path(), 0);
+        let data_synced = position(&data_file, FileStep::Sync);
         let slot_written = position(
             &directory.path().join(FRONTIER_FILE_NAME),
             FileStep::AlignedWrite,
         );
-        assert_eq!(data_synced.is_some(), syncs > 0, "{label}: {steps:?}");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|(file, step)| *file == data_file && *step == FileStep::Sync)
+                .count(),
+            usize::from(syncs > 0),
+            "{label}: {steps:?}"
+        );
         assert_eq!(slot_written.is_some(), repairs, "{label}: {steps:?}");
         if let Some(slot_written) = slot_written {
             assert!(
@@ -1838,9 +1823,7 @@ async fn given_a_lost_publication_when_the_data_file_reaches_the_largest_capacit
         ),
     ] {
         let directory = tempdir().unwrap();
-        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(directory.path()).await.unwrap();
         let first = prepare(1, 0);
         let second = prepare(2, first.header().checksum);
         journal.append(first.into_frozen()).await.unwrap();
@@ -1859,7 +1842,7 @@ async fn given_a_lost_publication_when_the_data_file_reaches_the_largest_capacit
             .set_len(length)
             .unwrap();
 
-        let Err(refused) = PartitionPrepareJournal::open(directory.path(), 42, 7).await else {
+        let Err(refused) = open_test_wal(directory.path()).await else {
             panic!("{length}: reopened");
         };
         assert_eq!(refused.to_string(), refusal, "{length}");
@@ -1871,9 +1854,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     let prepare = segment_prepare(1, 0, 0, BODY_BYTES);
     write_segment(partition.path(), 0, 0, &prepare).await;
     let public = partition.path().join("00000000000000000000.log");
@@ -1888,7 +1869,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
                 SegmentPosition::default(),
                 BODY_BYTES as u64,
                 None,
-                false,
+                SegmentBodies::Whole,
             )
             .await
             .is_err()
@@ -1911,7 +1892,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
             initial,
             BODY_BYTES as u64,
             None,
-            false,
+            SegmentBodies::Whole,
         )
         .await
         .unwrap();
@@ -1924,9 +1905,7 @@ async fn inline_migration_refuses_offset_gaps_before_modifying_history() {
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     let first = segment_prepare(1, 0, 0, BODY_BYTES);
     let second = segment_prepare(2, first.header().checksum, 2, BODY_BYTES);
     journal
@@ -1951,9 +1930,7 @@ async fn inline_migration_refuses_offset_gaps_before_modifying_history() {
     );
     assert!(!partition.path().join("00000000000000000000.log").exists());
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.prepares().await.unwrap().len(), 2);
 }
 
@@ -1961,9 +1938,7 @@ async fn inline_migration_refuses_offset_gaps_before_modifying_history() {
 async fn non_message_prepares_do_not_rewrite_the_owned_wal_on_reopen() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(
             SegmentPosition::default(),
@@ -1982,9 +1957,7 @@ async fn non_message_prepares_do_not_rewrite_the_owned_wal_on_reopen() {
     let frontier = std::fs::read(directory.join("frontier")).unwrap();
     for _ in 0..2 {
         drop(journal);
-        journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        journal = open_test_wal(&directory).await.unwrap();
         assert_eq!(journal.state.generation, generation);
         assert_eq!(std::fs::read(directory.join("frontier")).unwrap(), frontier);
         assert_eq!(
@@ -1999,9 +1972,7 @@ async fn owned_segments_refuse_invalid_boundaries_and_preserve_recoverable_histo
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), BODY_BYTES as u64, None)
         .await
@@ -2026,9 +1997,7 @@ async fn owned_segments_refuse_invalid_boundaries_and_preserve_recoverable_histo
     assert_eq!(std::fs::read(directory.join("frontier")).unwrap(), frontier);
     journal.checkpoint(2).await.unwrap();
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(
         journal.segment_checkpoint(),
         Some(SegmentPosition {
@@ -2057,9 +2026,7 @@ async fn malformed_durable_segment_boundaries_are_refused_on_reopen() {
     ] {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
+        let mut journal = open_test_wal(&directory).await.unwrap();
         journal
             .enable_segment_storage(
                 SegmentPosition::default(),
@@ -2098,10 +2065,7 @@ async fn malformed_durable_segment_boundaries_are_refused_on_reopen() {
         );
         std::fs::write(directory.join("frontier"), encoded.as_slice()).unwrap();
         drop(journal);
-        let error = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .err()
-            .expect(invalid);
+        let error = open_test_wal(&directory).await.err().expect(invalid);
         assert_eq!(
             error.kind(),
             io::ErrorKind::InvalidData,
@@ -2115,9 +2079,7 @@ async fn a_segment_candidate_below_the_checkpoint_cannot_rewind_its_boundary() {
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
         .await
@@ -2143,9 +2105,7 @@ async fn given_a_roll_when_taking_the_segment_boundary_through_it_should_name_th
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
         .await
@@ -2175,6 +2135,7 @@ async fn given_a_roll_when_taking_the_segment_boundary_through_it_should_name_th
             next_offset: offset,
             first_timestamp: 0,
         },
+        placed: false,
     };
 
     assert_eq!(journal.segment_boundary(2), Some(empty(1, 1)));
@@ -2205,9 +2166,7 @@ async fn given_a_roll_when_taking_the_segment_boundary_through_it_should_name_th
     // checkpoint at the segment it opened lets the next body extend it.
     journal.checkpoint(2).await.unwrap();
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.segment_checkpoint(), Some(empty(1, 1).position));
     assert_eq!(journal.prepares().await.unwrap().len(), 4);
 }
@@ -2221,9 +2180,7 @@ async fn given_two_bodies_inside_the_initial_segment_when_reopening_should_keep_
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     let first = segment_prepare(1, 0, 0, BODY_BYTES);
     let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
     let mut bodies = first.as_slice()[size_of::<PrepareHeader>()..].to_vec();
@@ -2259,9 +2216,7 @@ async fn given_two_bodies_inside_the_initial_segment_when_reopening_should_keep_
         .unwrap();
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
 
     assert_eq!(journal.segment_checkpoint(), Some(initial));
     assert_eq!(journal.segment_reference(second.header()), references[1]);
@@ -2275,9 +2230,7 @@ async fn given_a_retained_roll_when_checkpointing_and_truncating_should_replay_i
     const BODY_BYTES: usize = 4096;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
         .await
@@ -2313,9 +2266,7 @@ async fn given_a_retained_roll_when_checkpointing_and_truncating_should_replay_i
     );
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.prepares().await.unwrap().len(), 4);
     assert_eq!(journal.segment_checkpoint().unwrap().next_offset, 1);
 }
@@ -2324,9 +2275,7 @@ async fn given_a_retained_roll_when_checkpointing_and_truncating_should_replay_i
 async fn oversized_durable_segment_layout_is_refused_before_recovery_allocation() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(
             SegmentPosition::default(),
@@ -2346,7 +2295,7 @@ async fn oversized_durable_segment_layout_is_refused_before_recovery_allocation(
             &directory,
             42,
             7,
-            DiskStorage,
+            test_storage(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: true,
@@ -2404,9 +2353,7 @@ async fn given_checkpointed_history_when_reanchoring_a_reserved_gap_should_prese
     const RESERVED_OFFSET: u64 = 8;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
         .await
@@ -2433,9 +2380,7 @@ async fn given_checkpointed_history_when_reanchoring_a_reserved_gap_should_prese
         .unwrap();
     drop(journal);
 
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.head(), 1);
     assert_eq!(journal.checkpoint_op(), 1);
     assert_eq!(
@@ -2455,9 +2400,7 @@ async fn given_checkpointed_history_when_reanchoring_a_reserved_gap_should_prese
     journal.append(second.clone().into_frozen()).await.unwrap();
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered.len(), 2);
     assert_eq!(recovered[0].as_slice(), first.as_slice());
@@ -2473,9 +2416,7 @@ async fn owned_segments_rollback_physical_tails_without_advancing_the_checkpoint
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
@@ -2519,9 +2460,7 @@ async fn owned_segments_rollback_physical_tails_without_advancing_the_checkpoint
         .await
         .unwrap();
     drop(journal);
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(journal.segment_checkpoint(), Some(checkpoint));
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered[0].as_slice(), first.as_slice());
@@ -2535,9 +2474,7 @@ async fn given_a_truncated_roll_when_the_replacement_rolls_at_the_same_offset_sh
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), BODY_BYTES as u64, None)
         .await
@@ -2562,9 +2499,7 @@ async fn given_a_truncated_roll_when_the_replacement_rolls_at_the_same_offset_sh
     );
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered[0].as_slice(), first.as_slice());
     assert_eq!(recovered[1].as_slice(), replacement.as_slice());
@@ -2576,9 +2511,7 @@ async fn given_a_rewind_across_two_rolls_when_the_replacement_rolls_elsewhere_sh
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let mut journal = open_test_wal(&directory).await.unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
@@ -2622,9 +2555,7 @@ async fn given_a_rewind_across_two_rolls_when_the_replacement_rolls_elsewhere_sh
     assert_eq!(segment_names(partition.path()), expected);
     drop(journal);
 
-    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-        .await
-        .unwrap();
+    let journal = open_test_wal(&directory).await.unwrap();
     assert_eq!(segment_names(partition.path()), expected);
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered.len(), 4);
@@ -2632,21 +2563,4 @@ async fn given_a_rewind_across_two_rolls_when_the_replacement_rolls_elsewhere_sh
     for (recovered, replacement) in recovered[1..].iter().zip(&replacements) {
         assert_eq!(recovered.as_slice(), replacement.as_slice());
     }
-}
-
-fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
-    let size = size_of::<PrepareHeader>();
-    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
-        header.command = Command::Prepare;
-        header.operation = Operation::RollSegment;
-        header.group = 42;
-        header.op = op;
-        header.parent = parent;
-        header.client = 0;
-        header.request = op;
-        header.session = 1;
-        header.retry_capacity = 0;
-        header.size = u32::try_from(size).unwrap();
-        header.checksum = header.identity_checksum();
-    })
 }

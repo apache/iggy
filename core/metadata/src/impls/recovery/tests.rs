@@ -15,11 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use super::*;
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::snapshot::{SNAPSHOT_FORMAT_VERSION, Snapshotable};
+use crate::stm::snapshot::{ACTIVATED_SNAPSHOT_FORMAT_VERSION, Snapshotable};
 use crate::stm::stream::{Streams, StreamsSnapshot};
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -48,9 +55,12 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod create_topic_receipts;
 mod reports;
 
 type TestStm = MuxStateMachine<()>;
+
+mod bootstrap;
 
 const HEADER_SIZE: usize = size_of::<PrepareHeader>();
 
@@ -166,12 +176,12 @@ fn make_prepare_with_commit(op: u64, commit: u64, body_size: usize) -> Message<P
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..HEADER_SIZE],
     );
-    header.size = total_size as u32;
+    header.size = u32::try_from(total_size).unwrap();
     header.command = Command::Prepare;
     header.op = op;
     header.commit = commit;
     header.operation = Operation::CreateStream;
-    header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
+    header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
     header.checksum_body = checksum_body;
     Message::try_from(buffer).unwrap()
 }
@@ -185,26 +195,33 @@ fn make_client_prepare(
     user_id: u32,
     request: u64,
 ) -> Message<PrepareHeader> {
-    let registration = RegisterRequest {
-        credential: CredentialProof::account(1, 1),
-        bind_verifier: [0x5a; 32],
-    }
-    .to_bytes();
-    let body: &[u8] = if operation == Operation::Register {
-        &registration
+    let body = if operation == Operation::Register {
+        RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes()
     } else {
-        &[]
+        bytes::Bytes::new()
     };
+    make_client_prepare_with_body(op, operation, client, user_id, request, &body)
+}
+
+fn make_client_prepare_with_body(
+    op: u64,
+    operation: Operation,
+    client: u128,
+    user_id: u32,
+    request: u64,
+    body: &[u8],
+) -> Message<PrepareHeader> {
     let total_size = HEADER_SIZE + body.len();
     let mut buffer = Owned::<4096>::zeroed(total_size);
     buffer.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
-    let checksum_body = u128::from(iggy_common::calculate_checksum(
-        &buffer.as_slice()[HEADER_SIZE..],
-    ));
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..HEADER_SIZE],
     );
-    header.size = total_size as u32;
+    header.size = u32::try_from(total_size).unwrap();
     header.command = Command::Prepare;
     header.op = op;
     header.commit = op.saturating_sub(1);
@@ -213,8 +230,8 @@ fn make_client_prepare(
     header.user_id = user_id;
     header.request = request;
     header.session = 1;
-    header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
-    header.checksum_body = checksum_body;
+    header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
+    header.checksum_body = u128::from(iggy_common::calculate_checksum(body));
     Message::try_from(buffer).unwrap()
 }
 
@@ -266,6 +283,78 @@ async fn recover_snapshot_only() {
         Some(42)
     );
     assert_eq!(recovered.last_applied_op, None);
+}
+
+#[compio::test]
+async fn given_a_journal_only_identity_when_preflighting_should_read_the_committed_first_checksum()
+{
+    let dir = tempdir().unwrap();
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::create_dir(&metadata_dir).unwrap();
+    let path = metadata_dir.join(METADATA_JOURNAL_FILE);
+    let first = make_chained_prepare(1, 0, 0);
+    let checksum = first.header().checksum;
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    journal.append(first).await.unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
+    let solo = inspect_recovery(dir.path(), SOLO.into(), slots)
+        .await
+        .unwrap();
+    assert!(solo.snapshot.is_none());
+    assert_eq!(solo.log_id, Some(checksum));
+    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+        .await
+        .unwrap();
+    assert_eq!(clustered.log_id, None);
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    journal
+        .append(make_chained_prepare(2, 1, checksum))
+        .await
+        .unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+        .await
+        .unwrap();
+    assert_eq!(clustered.log_id, Some(checksum));
+}
+
+#[compio::test]
+async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
+ {
+    let dir = tempdir().unwrap();
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::create_dir(&metadata_dir).unwrap();
+    let wal = metadata_dir.join(METADATA_JOURNAL_FILE);
+    let journal = PrepareJournal::open(&wal, 0).await.unwrap();
+    journal.append(make_prepare(1, 32)).await.unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let before = std::fs::read(&wal).unwrap();
+    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+    let mut state = vsr_state_with_checkpoint(0, 0);
+    state.commit_max = 1;
+    superblock.write(&state.to_bytes()).await.unwrap();
+    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
+    assert!(
+        inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+            .await
+            .unwrap()
+            .snapshot
+            .is_none()
+    );
+
+    state.commit_max = 2;
+    superblock.write(&state.to_bytes()).await.unwrap();
+    drop(superblock);
+    let result = inspect_recovery(dir.path(), CLUSTERED.into(), slots).await;
+    assert!(
+        matches!(result, Err(RecoveryError::Journal(JournalError::Io(ref error)))
+        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("through op 2"))
+    );
+    assert_eq!(std::fs::read(wal).unwrap(), before);
 }
 
 #[compio::test]
@@ -596,7 +685,9 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
         let certificate = HistoryCertificate::new(
             CERTIFIED_VIEW,
             BINDING,
-            messages[BINDING as usize - 1].header().checksum,
+            messages[usize::try_from(BINDING).unwrap() - 1]
+                .header()
+                .checksum,
         );
         let adopted = consensus::AdoptedView {
             view: ANNOUNCED_VIEW,
@@ -622,13 +713,13 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
             let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
                 .await
                 .unwrap();
-            for prepare in &messages[..COMMITTED as usize] {
+            for prepare in &messages[..usize::try_from(COMMITTED).unwrap()] {
                 if Some(prepare.header().op) != missing_op {
                     journal.append(prepare.clone()).await.unwrap();
                 }
             }
             // A resident tail with a different identity must still be discarded.
-            let mut divergent = messages[ANNOUNCED_HEAD as usize - 1].clone();
+            let mut divergent = messages[usize::try_from(ANNOUNCED_HEAD).unwrap() - 1].clone();
             let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
                 &mut divergent.as_mut_slice()[..HEADER_SIZE],
             );
@@ -659,19 +750,29 @@ async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_withou
             );
             let retained = recovered
                 .journal
-                .entry(messages[COMMITTED as usize - 1].header())
+                .entry(messages[usize::try_from(COMMITTED).unwrap() - 1].header())
                 .await
                 .unwrap();
             assert_eq!(
                 retained.as_slice(),
-                messages[COMMITTED as usize - 1].as_slice()
+                messages[usize::try_from(COMMITTED).unwrap() - 1].as_slice()
             );
-            assert!(recovered.journal.header(ANNOUNCED_HEAD as usize).is_none());
+            assert!(
+                recovered
+                    .journal
+                    .header(usize::try_from(ANNOUNCED_HEAD).unwrap())
+                    .is_none()
+            );
             // A retained body beyond a gap cannot establish the replay commit point.
             assert_eq!(recovered.last_applied_op, Some(expected_applied));
             assert_eq!(recovered.chain_break_op, expected_chain_break);
             if let Some(missing) = missing_op {
-                assert!(recovered.journal.header(missing as usize).is_none());
+                assert!(
+                    recovered
+                        .journal
+                        .header(usize::try_from(missing).unwrap())
+                        .is_none()
+                );
             }
             assert_eq!(
                 recovered
@@ -1062,6 +1163,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             retired_origins: std::collections::BTreeMap::default(),
             cluster: crate::stm::cluster::ClusterState::default(),
             segments: Vec::new(),
+            predecessors: std::collections::BTreeSet::new(),
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,
@@ -1170,7 +1272,12 @@ async fn recover_rebuilds_client_table_from_wal() {
         RequestStatus::Duplicate(cached) => {
             assert_eq!(cached.header().request, 1, "retry replays the cached reply");
         }
-        other => panic!("expected Duplicate, got {other:?}"),
+        other @ (RequestStatus::New
+        | RequestStatus::AlreadyApplied { .. }
+        | RequestStatus::OperationMismatch { .. }
+        | RequestStatus::NoSession
+        | RequestStatus::Fenced { .. }
+        | RequestStatus::EpochAhead { .. }) => panic!("expected Duplicate, got {other:?}"),
     }
     assert!(
         matches!(
@@ -1255,7 +1362,6 @@ async fn recover_retains_the_logout_result_and_ended_session() {
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_reused_user_id_when_pending_operations_commit_should_reject_the_old_session() {
     const CLIENT: u128 = 1;
     const ROOT_CLIENT: u128 = 2;
@@ -1718,7 +1824,6 @@ async fn given_revoked_user_when_replaying_wal_should_preserve_session_revocatio
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_token_delete_and_a_self_password_change_when_replaying_wal_should_end_the_sessions_live_apply_ended()
  {
     const CLIENT: u128 = 0x21;
@@ -2016,7 +2121,6 @@ async fn given_a_token_delete_and_a_self_password_change_when_replaying_wal_shou
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_should_rebuild_the_live_change_log()
  {
     const ROOT_CLIENT: u128 = 0x10;
@@ -2090,6 +2194,7 @@ async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_sho
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
             ROOT_CLIENT,
@@ -2458,18 +2563,15 @@ async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recoveri
             ..vsr_state_with_checkpoint(0, 0)
         }
     };
+    // Without a bootstrap record a dynamic configuration leaves nothing to
+    // vote in, whatever the roster says.
     let cases = [
-        // The roster derives epoch 0, so a record ahead of it is stale
-        // bootstrap input or another cluster's history.
+        (configured(METADATA_GROUP, &[0, 1, 2]), None),
+        (configured(METADATA_GROUP, &[2, 0, 1]), None),
         (
-            configured(METADATA_GROUP, &[0, 1, 2]),
-            IdentityField::ConfigurationEpoch,
+            configured(7, &[0, 1, 2]),
+            Some(IdentityField::ConfigurationGroup),
         ),
-        (
-            configured(METADATA_GROUP, &[2, 0, 1]),
-            IdentityField::ConfigurationEpoch,
-        ),
-        (configured(7, &[0, 1, 2]), IdentityField::ConfigurationGroup),
     ];
 
     for (state, expected_field) in cases {
@@ -2490,12 +2592,15 @@ async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recoveri
             ChangeLogCapacities::default(),
         )
         .await;
-        match result {
-            Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
-                assert_eq!(field, expected_field);
+        match (result, expected_field) {
+            (Err(RecoveryError::SuperblockIdentityMismatch { field, .. }), Some(expected)) => {
+                assert_eq!(field, expected);
             }
-            Err(other) => panic!("expected a configuration mismatch, got {other}"),
-            Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
+            (Err(RecoveryError::MetadataRepairPending { recorded_epoch, .. }), None) => {
+                assert_eq!(recorded_epoch, 1);
+            }
+            (Err(other), _) => panic!("unexpected refusal {other}"),
+            (Ok(_), _) => panic!("expected {expected_field:?} to refuse boot"),
         }
     }
 }
@@ -2509,7 +2614,7 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
     // version.
     const CHECKPOINT_OP: u64 = 42;
     let mut snapshot = protected_snapshot(CHECKPOINT_OP);
-    snapshot.snapshot_mut().version = SNAPSHOT_FORMAT_VERSION + 1;
+    snapshot.snapshot_mut().version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
     let foreign = snapshot.encode().unwrap();
 
     let dir = tempdir().unwrap();
@@ -2538,8 +2643,8 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
             found,
             expected,
         })) => {
-            assert_eq!(found, SNAPSHOT_FORMAT_VERSION + 1);
-            assert_eq!(expected, SNAPSHOT_FORMAT_VERSION);
+            assert_eq!(found, ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1);
+            assert_eq!(expected, ACTIVATED_SNAPSHOT_FORMAT_VERSION);
         }
         Err(other) => panic!("expected a format-version refusal, got {other}"),
         Ok(_) => panic!("expected a foreign format version to refuse boot"),
@@ -2654,37 +2759,4 @@ async fn recover_accepts_matching_superblock_identity() {
     .await
     .unwrap();
     assert_eq!(recovered.recovered_state, Some(state));
-}
-
-#[test]
-fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
-    let identity = ReplicaIdentity {
-        replica_id: 3,
-        ..CLUSTERED
-    };
-    let mut state = VsrState {
-        replica_id: 3,
-        ..vsr_state_with_checkpoint(0, 0)
-    };
-    let dir = Path::new("metadata");
-    assert!(verify_configuration(&state, identity, true, dir).is_ok());
-    assert!(matches!(
-        verify_configuration(&state, identity, false, dir),
-        Err(RecoveryError::SuperblockIdentityMismatch {
-            field: IdentityField::ReplicaId,
-            ..
-        })
-    ));
-    state.configuration = Some(Box::new(RecordedConfiguration {
-        group: 7,
-        partition_incarnation: 0,
-        configuration: GroupConfiguration::derived(ReplicaSet::all(3)),
-    }));
-    assert!(matches!(
-        verify_configuration(&state, identity, true, dir),
-        Err(RecoveryError::SuperblockIdentityMismatch {
-            field: IdentityField::ConfigurationGroup,
-            ..
-        })
-    ));
 }

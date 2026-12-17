@@ -54,10 +54,17 @@ use iggy_common::ConsumerKind;
 use partitions::CheckpointTrigger;
 use server_common::sharding::IggyNamespace;
 
+mod catch_up;
 mod durability;
+mod link_holds;
+pub(crate) use link_holds::LinkHoldLabel;
+mod link_pulls;
+pub(crate) use link_pulls::LinkedPartitionLabel;
 mod long_term;
 mod object_store;
 mod partition_state;
+mod prepare_receipts;
+pub use prepare_receipts::PrepareDelivery;
 mod registration;
 
 /// Label for `frame_drops_total`.
@@ -76,31 +83,48 @@ mod registration;
 /// of the per-counter label set to keep cardinality bounded.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct FrameDropLabel {
-    pub variant: &'static str,
-    pub reason: &'static str,
+    pub(crate) variant: &'static str,
+    pub(crate) reason: &'static str,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct ConsumerOffsetKindLabel {
+pub(crate) struct ConsumerOffsetKindLabel {
     pub kind: &'static str,
+}
+
+impl ConsumerOffsetKindLabel {
+    /// The label of each consumer kind, in [`ConsumerKind::ALL`] order.
+    fn all() -> [Self; ConsumerKind::COUNT] {
+        ConsumerKind::ALL.map(|kind| Self {
+            kind: kind.as_str(),
+        })
+    }
 }
 
 /// Label of the geo peer gauges: the origin name of the peer, as the
 /// configuration gives it.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct GeoPeerLabel {
+pub(crate) struct GeoPeerLabel {
     pub origin: String,
 }
 
+/// Label of the `geo_link_state` gauge: the origin name of the peer and one
+/// of the states of its link.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct CheckpointTriggerLabel {
+struct GeoLinkStateLabel {
+    origin: String,
+    state: &'static str,
+}
+
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub(crate) struct CheckpointTriggerLabel {
     pub trigger: &'static str,
 }
 
 /// Label of the geo peer request counters: the peer's origin and the
 /// request, `list` or `get`.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct GeoPeerRequestLabel {
+pub(crate) struct GeoPeerRequestLabel {
     pub origin: String,
     pub request: &'static str,
 }
@@ -108,7 +132,7 @@ pub struct GeoPeerRequestLabel {
 /// Label of the counters of a geo peer's copies that say why: the peer's
 /// origin and the reason.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct GeoPeerReasonLabel {
+pub(crate) struct GeoPeerReasonLabel {
     pub origin: String,
     pub reason: &'static str,
 }
@@ -116,14 +140,14 @@ pub struct GeoPeerReasonLabel {
 /// Label for `partition_frames_incarnation_mismatch_total`: the dropped
 /// frame's [`Command`], spelled as the drop-site log prints it.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
-pub struct FrameCommandLabel {
+pub(crate) struct FrameCommandLabel {
     pub command: CommandLabel,
 }
 
 /// A [`Command`] as a label value. It is spelled only when a scrape encodes
 /// it, so counting a drop never allocates.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
-pub struct CommandLabel(pub Command);
+pub(crate) struct CommandLabel(pub Command);
 
 // `Command` derives no `Hash`; its discriminant identifies it.
 impl Hash for CommandLabel {
@@ -150,6 +174,7 @@ impl From<Command> for FrameCommandLabel {
 /// long-term segments, as the shard that leads it found at its last tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LongTermLag {
+    /// The partition.
     pub namespace: IggyNamespace,
     /// Messages it committed that no long-term segment holds.
     pub messages: u64,
@@ -188,14 +213,18 @@ struct LongTermLags {
 /// the gap check. The counter therefore signals a data-plane gap or recovery
 /// burden, not a requirement for a view change.
 pub mod frame_drop_variant {
+    /// A consensus frame.
     pub const CONSENSUS: &str = "consensus";
-    pub const FD_TRANSFER: &str = "fd_transfer";
+    pub(crate) const FD_TRANSFER: &str = "fd_transfer";
+    /// A frame of the partition plane.
     pub const PARTITION: &str = "partition";
+    /// A deny that the pump sends by client id.
     pub const FORWARD_CLIENT_SEND: &str = "forward_client_send";
-    pub const FORWARD_REPLICA_SEND: &str = "forward_replica_send";
+    pub(crate) const FORWARD_REPLICA_SEND: &str = "forward_replica_send";
+    /// The wake-up of the metadata commit tick.
     pub const METADATA_COMMIT_TICK: &str = "metadata_commit_tick";
-    pub const PARTITION_PLACEMENT_VIEWS: &str = "partition_placement_views";
-    pub const PRIMARY_REBALANCE: &str = "primary_rebalance";
+    pub(crate) const PARTITION_PLACEMENT_VIEWS: &str = "partition_placement_views";
+    pub(crate) const PRIMARY_REBALANCE: &str = "primary_rebalance";
     /// A delegated replica handshake's outcome ack to shard 0 was
     /// dropped; the shard-0 deadline expiry recovers the slot / pending
     /// entry, so this stays informational.
@@ -206,7 +235,7 @@ pub mod frame_drop_variant {
     /// Shard 0's request to close a link of a torn down bundle was
     /// dropped; the next bundle refresh sends it again.
     pub const REPLICA_LINK_CLOSE: &str = "replica_link_close";
-    pub const PARTITION_PERSISTENCE_COMPLETED: &str = "partition_persistence_completed";
+    pub(crate) const PARTITION_PERSISTENCE_COMPLETED: &str = "partition_persistence_completed";
     /// A disk poll could not reserve completion capacity or return its result
     /// to the owning shard.
     pub const PARTITION_POLL_COMPLETION: &str = "partition_poll_completion";
@@ -214,6 +243,10 @@ pub mod frame_drop_variant {
     /// was serving the request when it arrived is gone, or its queue is full.
     /// The reply is never delivered by client id instead.
     pub const CLIENT_REPLY: &str = "client_reply";
+    /// A frame of shard 0 about shared memory clients was dropped. After a
+    /// dropped setup the client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again.
+    pub const IPC: &str = "ipc";
 }
 
 /// Reason labels used in `frame_drops_total`.
@@ -246,12 +279,19 @@ pub mod frame_drop_reason {
     /// A consensus frame failed typed decode for any other reason (corrupt
     /// header, bad size, client-bound command on the inbound path).
     pub const UNPARSABLE: &str = "unparsable";
+    /// The target, such as an inbox, had no room for the frame.
     pub const FULL: &str = "full";
+    /// The target, such as an inbox, was closed.
     pub const DISCONNECTED: &str = "disconnected";
+    /// The target shard id has no sender slot.
     pub const UNROUTABLE: &str = "unroutable";
+    /// The owning shard got the frame, but its local registry refused it.
     pub const DELIVERY_FAILED: &str = "delivery_failed";
+    /// The frame reached a shard that does not own its target.
     pub const MISROUTED: &str = "misrouted";
+    /// The park buffer of the namespace was at its cap.
     pub const PARK_OVERFLOW: &str = "park_overflow";
+    /// A parked frame left unserved.
     pub const PARK_DROPPED: &str = "park_dropped";
     /// A partition write's reply channel was dropped before a reply arrived
     /// (view-change pipeline reset, park teardown, shutdown): the outcome is
@@ -264,13 +304,16 @@ pub mod frame_drop_reason {
     pub const SENDER_UNBOUND: &str = "sender_unbound";
     /// The frame was queued before its group installed its configuration.
     pub const STALE_CONFIGURATION: &str = "stale_configuration";
+    /// The frame names another configuration epoch of its group than the one
+    /// installed here.
+    pub const EPOCH_MISMATCH: &str = "epoch_mismatch";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
-const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 13;
+const VARIANT_COUNT: usize = 11;
+const REASON_COUNT: usize = 14;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -283,6 +326,7 @@ const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::PARTITION_PERSISTENCE_COMPLETED,
     frame_drop_variant::PARTITION_POLL_COMPLETION,
     frame_drop_variant::CLIENT_REPLY,
+    frame_drop_variant::IPC,
 ];
 
 const REASONS: [&str; REASON_COUNT] = [
@@ -299,6 +343,7 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::SUBMIT_TIMEOUT,
     frame_drop_reason::SENDER_UNBOUND,
     frame_drop_reason::STALE_CONFIGURATION,
+    frame_drop_reason::EPOCH_MISMATCH,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -327,49 +372,49 @@ pub struct TierStoreCounters {
 impl TierStoreCounters {
     /// A put is sent again after an attempt that failed.
     pub(crate) fn record_put_retry(&self) {
-        self.put_retries.inc();
+        let _: u64 = self.put_retries.inc();
     }
 
     /// A slow create-only put got a second attempt beside its first.
     pub(crate) fn record_second_attempt(&self) {
-        self.second_attempts.inc();
+        let _: u64 = self.second_attempts.inc();
     }
 
     /// The second attempt of a put stored the object first.
     pub(crate) fn record_second_attempt_win(&self) {
-        self.second_attempt_wins.inc();
+        let _: u64 = self.second_attempt_wins.inc();
     }
 
     /// A create-only put that the store refused found the object that an
     /// earlier attempt of the same put stored.
     pub(crate) fn record_own_object_found(&self) {
-        self.own_objects_found.inc();
+        let _: u64 = self.own_objects_found.inc();
     }
 
     /// An upload in parts began.
     pub(crate) fn record_parts_upload(&self) {
-        self.parts_uploads.inc();
+        let _: u64 = self.parts_uploads.inc();
     }
 
     /// An upload in parts created its object.
     pub(crate) fn record_parts_upload_completed(&self) {
-        self.parts_uploads_completed.inc();
+        let _: u64 = self.parts_uploads_completed.inc();
     }
 
     /// An upload in parts ended without its object and was aborted.
     pub(crate) fn record_parts_upload_aborted(&self) {
-        self.parts_uploads_aborted.inc();
+        let _: u64 = self.parts_uploads_aborted.inc();
     }
 
     /// A put that would go up in parts went whole, because the store does
     /// not take uploads in parts.
     pub(crate) fn record_parts_fallback(&self) {
-        self.parts_fallbacks.inc();
+        let _: u64 = self.parts_fallbacks.inc();
     }
 
     /// One attempt at a part went out.
     pub(crate) fn record_part_sent(&self) {
-        self.parts_sent.inc();
+        let _: u64 = self.parts_sent.inc();
     }
 
     /// Test-only read: uploads in parts begun, completed, aborted, fallen
@@ -456,6 +501,7 @@ impl TierStoreCounters {
 pub(crate) struct DeferredPollMetrics {
     pub pending: Gauge,
     pub inflight_bytes: Gauge,
+    pub read_waits: Counter,
     pub rejected: Counter,
     pub failed: Counter,
     pub cancelled: Counter,
@@ -477,6 +523,11 @@ impl DeferredPollMetrics {
             "deferred_poll_inflight_bytes",
             "reserved bytes for running or queued deferred reads",
             self.inflight_bytes.clone(),
+        );
+        registry.register(
+            "deferred_poll_read_waits",
+            "deferred reads that waited for room in the bytes of running deferred reads",
+            self.read_waits.clone(),
         );
         registry.register(
             "deferred_poll_rejected",
@@ -539,7 +590,14 @@ impl DeferredPollMetrics {
 /// resolved at scrape time via the per-shard registry, not as a label.
 #[derive(Clone)]
 pub struct ShardMetrics {
-    pub placement: Arc<crate::coordinator::ShardPlacement>,
+    placement: Arc<crate::coordinator::ShardPlacement>,
+    direct_append_bytes_in_flight: Gauge,
+    direct_extents: Counter,
+    direct_bytes: Counter,
+    direct_rewrites: Counter,
+    direct_padding: Counter,
+    direct_cached_pages: Counter,
+    direct_repair_read_bytes: Counter,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -551,6 +609,15 @@ pub struct ShardMetrics {
     partition_io_timeouts: Counter,
 
     pub(crate) deferred_polls: DeferredPollMetrics,
+    /// What the link pulls into each linked shadow partition led here.
+    link_pulls: link_pulls::LinkPullMetrics,
+    /// What the positions of the peers keep of the `geo_link` partitions
+    /// led here.
+    link_holds: link_holds::LinkHoldMetrics,
+    /// Primaries this node lost, and the traffic its replicas catch up with.
+    catch_up: catch_up::CatchUpMetrics,
+    /// The prepares and state this node's backups received to catch up.
+    prepare_receipts: prepare_receipts::PrepareReceiptMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -568,6 +635,10 @@ pub struct ShardMetrics {
     partition_journal_resident_bytes: Gauge,
     partition_journal_command_bytes: Gauge,
     partition_repair_ring_floor_bytes: Gauge,
+    partition_poll_window_offsets: Gauge,
+    partition_poll_window_bytes: Gauge,
+    polls_below_window: Counter,
+    poll_window_read_bytes: Counter,
     partition_repair_ring_bodies_released: Counter,
     partition_repair_ring_entries_dropped: Counter,
     partition_journal_relief_bytes: Gauge,
@@ -735,6 +806,19 @@ pub struct ShardMetrics {
     /// Blocks and objects that left the read cache because their partition
     /// was over its limit.
     remote_read_limit_evictions_total: Counter,
+    local_read_block_hits_total: Counter,
+    local_read_block_misses_total: Counter,
+    local_read_block_evictions_total: Counter,
+    remote_read_block_evictions_total: Counter,
+    local_read_ahead_hits_total: Counter,
+    read_ahead_unread_evictions_total: Counter,
+    poll_cache_hit_bytes_total: Counter,
+    poll_ahead_hit_bytes_total: Counter,
+    poll_device_read_bytes_total: Counter,
+    poll_bypass_read_bytes_total: Counter,
+    local_read_demand_bytes_in_flight: Gauge,
+    local_read_ahead_bytes_in_flight: Gauge,
+    read_cache_block_bytes_in_flight: Gauge,
     /// 1 while this node passes the store identity check of tiered storage.
     /// Both object store gauges hold for the whole node, so every shard
     /// exports the same ones, see [`Self::share_object_store_gauges`].
@@ -758,6 +842,17 @@ pub struct ShardMetrics {
     /// peer's store did not answer the last listing of its topic objects. Set
     /// by the metadata primary.
     geo_shadow_topics_stale: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer and state, 1 for the state that the link to the peer is
+    /// in and 0 for every other. Node-wide like the object store gauges: the
+    /// last finding of any shard that uses the link.
+    geo_link_state: Family<GeoLinkStateLabel, Gauge>,
+    /// Per geo peer, the checks in which the cluster that the link reached
+    /// named another origin or another `cluster_uid` than the peer's.
+    geo_link_identity_mismatches_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the shadow topics of its `geo_link` topics that nothing
+    /// pulls, because the peer has no link settings. Set by the metadata
+    /// primary.
+    geo_shadow_topics_unlinked: Family<GeoPeerLabel, Gauge>,
     /// Per geo peer and request, the manifest listings and reads this shard
     /// sent to the peer's store.
     geo_peer_manifest_requests_total: Family<GeoPeerRequestLabel, Counter>,
@@ -790,8 +885,19 @@ pub struct ShardMetrics {
     /// Per geo peer, the segments that the copies here stored in the
     /// node's own store.
     geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
-    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    /// Per geo peer, the bytes of their `.log` and `.index` objects that
+    /// the copies read from the peer's store, inside the store or through
+    /// the node.
     geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the merged segments whose `.log` the copies here
+    /// joined from their own objects inside the store.
+    geo_peer_composed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those `.log` objects.
+    geo_peer_composed_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the merged segments that the copies here
+    /// copied from the peer's store, although they listed segments it was
+    /// merged of.
+    geo_peer_compose_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
     /// Per geo peer, the copy passes that stopped early.
     geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that waited too long for their copy and
@@ -838,46 +944,32 @@ impl ShardMetrics {
         Self::with_placement(Arc::default())
     }
 
+    /// Create the metrics handle of a shard that reports the client and
+    /// replica link counts of `placement`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `ShardMetrics`"
+    )]
     pub fn with_placement(placement: Arc<crate::coordinator::ShardPlacement>) -> Self {
-        let partitions_awaiting_load = Gauge::default();
-        partitions_awaiting_load.set(-1);
-        let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
-        let cached_counters = Arc::new(std::array::from_fn(|_| {
-            std::array::from_fn(|_| OnceLock::new())
-        }));
-        let partition_consumer_offsets_denied_total: Family<ConsumerOffsetKindLabel, Counter> =
-            Family::default();
-        // End each Family read guard before creating the next series, which
-        // needs the same family's write lock on a miss.
-        let consumer_offset_denied_counters = ConsumerKind::ALL.map(|kind| {
-            partition_consumer_offsets_denied_total
-                .get_or_create(&ConsumerOffsetKindLabel {
-                    kind: kind.as_str(),
-                })
-                .clone()
-        });
-        let partition_wal_checkpoint_starts: Family<CheckpointTriggerLabel, Counter> =
-            Family::default();
-        let checkpoint_start_counters = CheckpointTrigger::ALL.map(|trigger| {
-            partition_wal_checkpoint_starts
-                .get_or_create(&CheckpointTriggerLabel {
-                    trigger: trigger.as_str(),
-                })
-                .clone()
-        });
-        let partition_consumer_offsets_stranded: Family<ConsumerOffsetKindLabel, Gauge> =
-            Family::default();
-        let consumer_offset_stranded_gauges = ConsumerKind::ALL.map(|kind| {
-            partition_consumer_offsets_stranded
-                .get_or_create(&ConsumerOffsetKindLabel {
-                    kind: kind.as_str(),
-                })
-                .clone()
-        });
+        let (partition_consumer_offsets_denied_total, consumer_offset_denied_counters) =
+            labelled_series(ConsumerOffsetKindLabel::all());
+        let (partition_wal_checkpoint_starts, checkpoint_start_counters) = labelled_series(
+            CheckpointTrigger::ALL.map(|trigger| CheckpointTriggerLabel {
+                trigger: trigger.as_str(),
+            }),
+        );
+        let (partition_consumer_offsets_stranded, consumer_offset_stranded_gauges) =
+            labelled_series(ConsumerOffsetKindLabel::all());
         Self {
             placement,
+            direct_append_bytes_in_flight: Gauge::default(),
+            direct_extents: Counter::default(),
+            direct_bytes: Counter::default(),
+            direct_rewrites: Counter::default(),
+            direct_padding: Counter::default(),
+            direct_cached_pages: Counter::default(),
+            direct_repair_read_bytes: Counter::default(),
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),
@@ -888,6 +980,10 @@ impl ShardMetrics {
             partition_io_fenced: Counter::default(),
             partition_io_timeouts: Counter::default(),
             deferred_polls: DeferredPollMetrics::default(),
+            link_pulls: link_pulls::LinkPullMetrics::default(),
+            link_holds: link_holds::LinkHoldMetrics::default(),
+            catch_up: catch_up::CatchUpMetrics::default(),
+            prepare_receipts: prepare_receipts::PrepareReceiptMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
@@ -905,6 +1001,10 @@ impl ShardMetrics {
             partition_journal_resident_bytes: Gauge::default(),
             partition_journal_command_bytes: Gauge::default(),
             partition_repair_ring_floor_bytes: Gauge::default(),
+            partition_poll_window_offsets: Gauge::default(),
+            partition_poll_window_bytes: Gauge::default(),
+            polls_below_window: Counter::default(),
+            poll_window_read_bytes: Counter::default(),
             partition_repair_ring_bodies_released: Counter::default(),
             partition_repair_ring_entries_dropped: Counter::default(),
             partition_journal_relief_bytes: Gauge::default(),
@@ -921,10 +1021,7 @@ impl ShardMetrics {
             partition_wal_errors: Counter::default(),
             partition_tick_visits: Counter::default(),
             partition_missed_wakeups: Counter::default(),
-            frame_drops: FrameDropMetrics {
-                total: frame_drops_total,
-                cached_counters,
-            },
+            frame_drops: FrameDropMetrics::new(),
             partitions_materialised_total: Counter::default(),
             partitions_removed_total: Counter::default(),
             partitions_reconcile_failures_total: Counter::default(),
@@ -943,7 +1040,7 @@ impl ShardMetrics {
             partitions_untrusted_log: Gauge::default(),
             partitions_merge_deadlocked: Gauge::default(),
             partitions_storage_recovering: Gauge::default(),
-            partitions_awaiting_load,
+            partitions_awaiting_load: unknown_inventory_gauge(),
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
@@ -1036,6 +1133,19 @@ impl ShardMetrics {
             remote_read_fresh_releases_total: Counter::default(),
             remote_read_carried_bytes_total: Counter::default(),
             remote_read_limit_evictions_total: Counter::default(),
+            local_read_block_hits_total: Counter::default(),
+            local_read_block_misses_total: Counter::default(),
+            local_read_block_evictions_total: Counter::default(),
+            remote_read_block_evictions_total: Counter::default(),
+            local_read_ahead_hits_total: Counter::default(),
+            read_ahead_unread_evictions_total: Counter::default(),
+            poll_cache_hit_bytes_total: Counter::default(),
+            poll_ahead_hit_bytes_total: Counter::default(),
+            poll_device_read_bytes_total: Counter::default(),
+            poll_bypass_read_bytes_total: Counter::default(),
+            local_read_demand_bytes_in_flight: Gauge::default(),
+            local_read_ahead_bytes_in_flight: Gauge::default(),
+            read_cache_block_bytes_in_flight: Gauge::default(),
             object_store_identity_verified: Gauge::default(),
             object_store_unreachable: Gauge::default(),
             tier_store: TierStoreCounters::default(),
@@ -1043,6 +1153,9 @@ impl ShardMetrics {
             geo_peer_unreachable: Family::default(),
             geo_peer_retired: Family::default(),
             geo_shadow_topics_stale: Family::default(),
+            geo_link_state: Family::default(),
+            geo_link_identity_mismatches_total: Family::default(),
+            geo_shadow_topics_unlinked: Family::default(),
             geo_peer_manifest_requests_total: Family::default(),
             geo_peer_manifest_failures_total: Family::default(),
             geo_peer_manifests_refused_total: Family::default(),
@@ -1055,6 +1168,9 @@ impl ShardMetrics {
             geo_peer_positions_adopted_total: Family::default(),
             geo_peer_copied_segments_total: Family::default(),
             geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_composed_segments_total: Family::default(),
+            geo_peer_composed_bytes_total: Family::default(),
+            geo_peer_compose_fallbacks_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
             geo_peer_copy_exposed_segments_total: Family::default(),
             geo_peer_server_side_copies_total: Family::default(),
@@ -1072,9 +1188,30 @@ impl ShardMetrics {
     }
 }
 
+/// A family with one series per label, and those series in label order.
+fn labelled_series<L, M, const N: usize>(labels: [L; N]) -> (Family<L, M>, [M; N])
+where
+    L: Clone + Hash + Eq,
+    M: Clone + Default,
+{
+    let family: Family<L, M> = Family::default();
+    // End each Family read guard before creating the next series, which
+    // needs the same family's write lock on a miss.
+    let series = labels.map(|label| family.get_or_create(&label).clone());
+    (family, series)
+}
+
+/// `partitions_awaiting_load` reads -1 until the shard knows its inventory.
+fn unknown_inventory_gauge() -> Gauge {
+    let gauge = Gauge::default();
+    let _: i64 = gauge.set(-1);
+    gauge
+}
+
 /// What one fetch (109) served, for [`ShardMetrics::record_fetch`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FetchRecord {
+    /// The partition sections of the reply.
     pub sections: u64,
     /// The record bytes of the sections. A fetch without any is empty.
     pub bytes: u64,
@@ -1113,14 +1250,14 @@ impl FetchMetrics {
     }
 
     fn record(&self, fetch: &FetchRecord) {
-        self.fetches.inc();
-        self.sections.inc_by(fetch.sections);
-        self.bytes.inc_by(fetch.bytes);
+        let _: u64 = self.fetches.inc();
+        let _: u64 = self.sections.inc_by(fetch.sections);
+        let _: u64 = self.bytes.inc_by(fetch.bytes);
         if fetch.bytes == 0 {
-            self.empty.inc();
+            let _: u64 = self.empty.inc();
         }
-        self.budget_waits.inc_by(fetch.budget_waits);
-        self.quota_refusals.inc_by(fetch.quota_refusals);
+        let _: u64 = self.budget_waits.inc_by(fetch.budget_waits);
+        let _: u64 = self.quota_refusals.inc_by(fetch.quota_refusals);
         self.fire_to_reply
             .observe(fetch.fire_to_reply.as_secs_f64());
     }
@@ -1222,7 +1359,7 @@ impl ClientRequestMetrics {
     fn record(&self, code: u32) {
         let cached = command_index(code)
             .and_then(|index| Some((self.cached.get(index)?, COMMAND_TABLE.get(index)?.name)));
-        match cached {
+        let _: u64 = match cached {
             Some((counter, command)) => counter
                 .get_or_init(|| {
                     self.total
@@ -1250,11 +1387,20 @@ pub(crate) struct FrameDropMetrics {
 }
 
 impl FrameDropMetrics {
+    fn new() -> Self {
+        Self {
+            total: Family::default(),
+            cached_counters: Arc::new(std::array::from_fn(|_| {
+                std::array::from_fn(|_| OnceLock::new())
+            })),
+        }
+    }
+
     pub(crate) fn record(&self, variant: &'static str, reason: &'static str) {
         if let (Some(variant_index), Some(reason_index)) =
             (variant_index(variant), reason_index(reason))
         {
-            self.cached_counters[variant_index][reason_index]
+            let _: u64 = self.cached_counters[variant_index][reason_index]
                 .get_or_init(|| {
                     self.total
                         .get_or_create(&FrameDropLabel { variant, reason })
@@ -1262,7 +1408,8 @@ impl FrameDropMetrics {
                 })
                 .inc();
         } else {
-            self.total
+            let _: u64 = self
+                .total
                 .get_or_create(&FrameDropLabel { variant, reason })
                 .inc();
         }
@@ -1283,15 +1430,16 @@ struct BatchCounters {
 
 impl BatchCounters {
     fn record_sent(&self, entries: usize) {
-        self.batches_sent.inc();
-        self.entries_sent.inc_by(entries as u64);
+        let _: u64 = self.batches_sent.inc();
+        let _: u64 = self.entries_sent.inc_by(entries as u64);
     }
 
     fn record_received(&self, entries: usize) {
-        self.batches_received.inc();
-        self.entries_received.inc_by(entries as u64);
+        let _: u64 = self.batches_received.inc();
+        let _: u64 = self.entries_received.inc_by(entries as u64);
     }
 
+    #[cfg(test)]
     fn values(&self) -> [u64; 4] {
         [
             self.batches_sent.get(),

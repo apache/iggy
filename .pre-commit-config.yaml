@@ -33,9 +33,9 @@ repos:
     hooks:
       - id: ruff-check
         args: [--fix]
-        files: ^(foreign|bdd|examples|conformance/agents)/python/.*\.(py|pyi)$
+        files: ^(foreign|examples|conformance/agents)/python/.*\.(py|pyi)$
       - id: ruff-format
-        files: ^(foreign|bdd|examples|conformance/agents)/python/.*\.(py|pyi)$
+        files: ^(foreign|examples|conformance/agents)/python/.*\.(py|pyi)$
 
   # Python type checking
   - repo: local
@@ -45,13 +45,6 @@ repos:
         entry: bash -lc 'cd foreign/python && uv run pyrefly check'
         language: system
         files: ^foreign/python/.*\.(py|pyi)$
-        pass_filenames: false
-
-      - id: pyrefly-bdd-python
-        name: pyrefly (bdd/python)
-        entry: bash -lc 'cd bdd/python && uv run pyrefly check'
-        language: system
-        files: ^bdd/python/.*\.py$
         pass_filenames: false
 
       - id: pyrefly-examples-python
@@ -108,7 +101,7 @@ repos:
         entry: ./scripts/ci/sync-python-interpreter-version.sh
         args: ["--fix"]
         language: system
-        files: ^(scripts/ci/sync-python-interpreter-version\.sh|foreign/python/(pyproject\.toml|pylock\.toml|Dockerfile\.test|README\.md|\.devcontainer/Dockerfile)|bdd/python/(pyproject\.toml|pylock\.toml)|examples/python/(pyproject\.toml|pylock\.toml)|\.github/actions/python-maturin/pre-merge/action\.yml|\.github/workflows/(_build_python_wheels|_test_examples|coverage-baseline)\.yml)$
+        files: ^(scripts/ci/sync-python-interpreter-version\.sh|foreign/python/(pyproject\.toml|pylock\.toml|Dockerfile\.test|README\.md|\.devcontainer/Dockerfile)|examples/python/(pyproject\.toml|pylock\.toml)|\.github/actions/python-maturin/pre-merge/action\.yml|\.github/workflows/(_build_python_wheels|_test_examples|coverage-baseline)\.yml)$
         pass_filenames: false
 
       - id: uv-lock-check
@@ -116,7 +109,7 @@ repos:
         entry: ./scripts/ci/uv-lock-check.sh
         args: ["--fix"]
         language: system
-        files: ^(foreign|bdd|examples)/python/(pyproject\.toml|uv\.lock)$
+        files: ^(foreign|examples)/python/(pyproject\.toml|uv\.lock)$
         pass_filenames: false
 
       - id: version-consistency
@@ -197,6 +190,15 @@ repos:
         files: (^|/)Cargo\.toml$
         pass_filenames: false
 
+      - id: cargo-deny
+        name: cargo deny
+        entry: ./scripts/ci/cargo-deny.sh
+        language: system
+        files: '(^|/)Cargo\.toml$|^(Cargo\.lock|deny\.toml|scripts/ci/cargo-deny\.sh)$'
+        exclude: ^foreign/
+        pass_filenames: false
+        stages: [pre-push]
+
       - id: cargo-clippy
         name: cargo clippy
         entry: cargo clippy
@@ -220,16 +222,16 @@ repos:
     hooks:
       - id: go-fmt
         name: go fmt
-        entry: bash -ec 'for dir in foreign/go bdd/go examples/go; do if [ -d "$dir" ]; then (cd "$dir" && gofmt -w -s .); fi; done'
+        entry: bash -ec 'for dir in foreign/go examples/go; do if [ -d "$dir" ]; then (cd "$dir" && gofmt -w -s .); fi; done'
         language: system
-        files: ^(foreign|bdd|examples)/go/.*\.go$
+        files: ^(foreign|examples)/go/.*\.go$
         pass_filenames: false
 
       - id: go-mod-tidy
         name: go mod tidy
-        entry: bash -ec 'for dir in foreign/go bdd/go examples/go; do if [ -f "$dir/go.mod" ]; then (cd "$dir" && go mod tidy && git diff --exit-code go.mod go.sum); fi; done'
+        entry: bash -ec 'for dir in foreign/go examples/go; do if [ -f "$dir/go.mod" ]; then (cd "$dir" && go mod tidy && git diff --exit-code go.mod go.sum); fi; done'
         language: system
-        files: ^(foreign|bdd|examples)/go/(.*\.go|go\.mod|go\.sum)$
+        files: ^(foreign|examples)/go/(.*\.go|go\.mod|go\.sum)$
         pass_filenames: false
 
   # Go SDK linting (version must match CI: .github/actions/go/pre-merge/action.yml)
@@ -242,16 +244,6 @@ repos:
         additional_dependencies:
           ["github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2"]
         files: ^foreign/go/.*\.go$
-        pass_filenames: false
-        stages: [pre-push]
-
-      - id: golangci-lint-bdd
-        name: golangci-lint (bdd/go)
-        entry: bash -c 'cd bdd/go && golangci-lint run --timeout=5m ./...'
-        language: golang
-        additional_dependencies:
-          ["github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2"]
-        files: ^bdd/go/.*\.go$
         pass_filenames: false
         stages: [pre-push]
 
@@ -285,24 +277,14 @@ repos:
         files: ^(foreign|examples|conformance/agents)/node/.*\.ts$
         pass_filenames: false
 
-  # Web UI linting (Svelte + TypeScript)
-  - repo: local
-    hooks:
-      - id: web-lint
-        name: web lint
-        entry: bash -c 'cd web && { [ -x node_modules/.bin/eslint ] && [ -x node_modules/.bin/prettier ] || npm ci; } && npm run lint'
-        language: system
-        files: ^web/.*\.(ts|js|svelte)$
-        pass_filenames: false
-
   # Java SDK linting (Checkstyle + Spotless via Gradle)
   - repo: local
     hooks:
       - id: java-gradle-check
         name: java gradle check
-        entry: bash -ec 'for dir in foreign/java bdd/java examples/java conformance/agents/java; do if [ -f "$dir/build.gradle.kts" ]; then (cd "$dir" && ./gradlew check -x test); fi; done'
+        entry: bash -ec 'for dir in foreign/java examples/java conformance/agents/java; do if [ -f "$dir/build.gradle.kts" ]; then (cd "$dir" && ./gradlew check -x test); fi; done'
         language: system
-        files: ^(foreign|bdd|examples|conformance/agents)/java/.*\.(java|kt|kts)$
+        files: ^(foreign|examples|conformance/agents)/java/.*\.(java|kt|kts)$
         pass_filenames: false
         stages: [pre-push]
 
@@ -311,7 +293,7 @@ repos:
     hooks:
       - id: csharp-dotnet-format
         name: csharp dotnet format
-        entry: bash -c 'dotnet format foreign/csharp/Iggy_SDK.sln --verify-no-changes && dotnet format examples/csharp/Iggy_SDK.Examples.sln --verify-no-changes && dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes'
+        entry: bash -c 'dotnet format foreign/csharp/Iggy_SDK.slnx --verify-no-changes && dotnet format examples/csharp/Iggy_SDK.Examples.slnx --verify-no-changes && dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes'
         language: system
         files: ^(foreign|examples|conformance/agents)/csharp/.*\.cs$
         pass_filenames: false

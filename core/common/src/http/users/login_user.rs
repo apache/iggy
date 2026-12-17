@@ -15,19 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::defaults::*;
+use super::defaults::{
+    MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, MIN_USERNAME_LENGTH,
+};
 use crate::Validatable;
 use crate::error::IggyError;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
+/// The HTTP body of a sign-in with a username and a password.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LoginUser {
+    /// The username, from [`MIN_USERNAME_LENGTH`] to [`MAX_USERNAME_LENGTH`]
+    /// bytes.
     pub username: String,
+    /// The password, from [`MIN_PASSWORD_LENGTH`] to [`MAX_PASSWORD_LENGTH`]
+    /// bytes.
     #[serde(serialize_with = "crate::utils::serde_secret::serialize_secret")]
     pub password: SecretString,
+    /// The version of the client. The server does not read it.
     #[serde(default)]
     pub version: Option<String>,
+    /// Free-form context of the client. The server does not read it.
     #[serde(default)]
     pub context: Option<String>,
 }

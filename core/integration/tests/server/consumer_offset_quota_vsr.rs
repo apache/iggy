@@ -139,7 +139,7 @@ async fn given_full_consumer_offset_table_when_creating_another_should_reject_wi
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(
+    assert_eq!(
         client
             .poll_messages(
                 &stream,
@@ -155,8 +155,8 @@ async fn given_full_consumer_offset_table_when_creating_another_should_reject_wi
             )
             .await
             .expect("next poll")
-            .messages
-            .is_empty()
+            .messages,
+        [] as [IggyMessage; 0]
     );
 
     for consumer_id in 1..=LIMIT {

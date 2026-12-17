@@ -24,8 +24,8 @@ public enum TopicType
     Normal,
 
     /// <summary>
-    ///     Messages also become readable in the other datacenters through the object store. The topic's
-    ///     <see cref="GeoMode" /> says how they get there.
+    ///     Messages also become readable in the other datacenters, through the object store or over a link
+    ///     between the clusters. The topic's <see cref="GeoMode" /> says how they get there.
     /// </summary>
     Geo
 }

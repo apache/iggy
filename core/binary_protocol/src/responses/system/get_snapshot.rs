@@ -25,6 +25,7 @@ use bytes::{BufMut, BytesMut};
 /// The payload is the complete archive with no additional framing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetSnapshotResponse {
+    /// The archive, the whole payload.
     pub data: Vec<u8>,
 }
 

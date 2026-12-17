@@ -22,9 +22,9 @@
 
 use std::fmt::{self, Write as _};
 
+use aws_lc_rs::{digest, hmac};
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use ring::{digest, hmac};
 
 /// The payload hash of a body that the signature does not cover. A streamed
 /// body goes out before its hash is known.
@@ -52,7 +52,9 @@ pub const S3_SERVICE: &str = "s3";
 /// `Debug` shows no value, so the keys never reach a log line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
+    /// The public id of the key, which each request names.
     pub access_key_id: String,
+    /// The secret key, which derives the signing key and is never sent.
     pub secret_access_key: String,
     /// The token of temporary credentials, which the store checks together
     /// with the keys.
@@ -139,7 +141,7 @@ pub fn authorization(
     let mut canonical_headers = String::new();
     for (name, value) in &headers {
         // Writing to a `String` cannot fail.
-        let _ = writeln!(canonical_headers, "{name}:{value}");
+        let _: Option<()> = writeln!(canonical_headers, "{name}:{value}").ok();
     }
     let canonical_request = format!(
         "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
@@ -155,9 +157,9 @@ pub fn authorization(
             format!("AWS4{}", credentials.secret_access_key).as_bytes(),
             date.as_bytes(),
         ),
-        |key, part| hmac_sha256(&key, part.as_bytes()),
+        |key, part| hmac_sha256(key.as_ref(), part.as_bytes()),
     );
-    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let signature = hex::encode(hmac_sha256(signing_key.as_ref(), string_to_sign.as_bytes()));
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, \
          Signature={signature}",
@@ -165,10 +167,8 @@ pub fn authorization(
     )
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
-        .as_ref()
-        .to_vec()
 }
 
 /// A header value with its runs of whitespace folded into one space, as the

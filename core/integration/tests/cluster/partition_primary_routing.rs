@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use super::STORAGE_PROOF_TIMEOUT;
 use super::register_forwarding::connect_without_login;
+use aws_lc_rs::hmac;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future::join_all;
@@ -117,7 +118,7 @@ const DATA_FAILOVER_BUDGET: Duration = Duration::from_secs(60);
 const INITIAL_VIEW: u32 = 0;
 const METADATA_CHECKPOINT_REQUESTS: usize = 256;
 // Keep handcrafted requests distinct from the parent SDK session's low IDs.
-const RAW_REQUEST_START: u64 = 1 << 63;
+pub(super) const RAW_REQUEST_START: u64 = 1 << 63;
 
 /// How long the metadata plane gets to settle on a leader that is not node 0,
 /// the state this test needs before it can observe anything.
@@ -237,7 +238,7 @@ impl RoutingCost {
         }
     }
 
-    fn since(self, earlier: Self) -> Self {
+    const fn since(self, earlier: Self) -> Self {
         Self {
             probes: self.probes - earlier.probes,
             relays: self.relays - earlier.relays,
@@ -260,6 +261,10 @@ fn counter(metrics: &str, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("{name} missing from the exposition:\n{metrics}"))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes only integers and touches no memory of this process"
+)]
 pub(super) fn pause_node(harness: &TestHarness, node: usize, paused: bool) {
     let pid = harness.node(node).pid().expect("the node is running");
     let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
@@ -392,7 +397,7 @@ fn advance_backup_metadata_view(harness: &mut TestHarness, backup: usize) {
 }
 
 // Session-fence probes must reach the selected socket without client routing or retries.
-async fn data_request(
+pub(super) async fn data_request(
     data: &mut TcpStream,
     request: &mut RequestHeader,
     code: u32,
@@ -430,8 +435,8 @@ async fn data_request(
 /// BLAKE3 derives from the cluster key material, over the length-prefixed
 /// method, path and query, and route, then the expiry in unix microseconds.
 fn relay_proof(method: &str, path_and_query: &str, route: &str, expires_at: u64) -> String {
-    let key = ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA256,
+    let key = hmac::Key::new(
+        hmac::HMAC_SHA256,
         &blake3::derive_key(RELAY_KEY_CONTEXT, RELAY_KEY_MATERIAL.as_bytes()),
     );
     let mut signed = Vec::new();
@@ -440,10 +445,7 @@ fn relay_proof(method: &str, path_and_query: &str, route: &str, expires_at: u64)
         signed.extend_from_slice(field.as_bytes());
     }
     signed.extend_from_slice(&expires_at.to_le_bytes());
-    format!(
-        "{expires_at},{}",
-        hex::encode(ring::hmac::sign(&key, &signed))
-    )
+    format!("{expires_at},{}", hex::encode(hmac::sign(&key, &signed)))
 }
 
 fn fresh_relay_proof(method: &str, path_and_query: &str, route: &str) -> String {

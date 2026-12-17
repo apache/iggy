@@ -23,30 +23,40 @@ use thiserror::Error;
 
 use crate::delta::Metric;
 
+/// The configuration file, `dashboard.toml` by default. The server reads it at start and sends it
+/// to the frontend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardConfig {
     /// A run is official if its `suite` is in this list.
     pub suites: Vec<SuiteConfig>,
+    /// The workloads that the Overview shows, one card each, in this order.
     pub headlines: Vec<HeadlineConfig>,
+    /// Thresholds of the delta rule and the badges.
     pub thresholds: Thresholds,
 }
 
+/// An official suite, `[[suites]]` in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuiteConfig {
     /// The `suite` label of the runs.
     pub name: String,
+    /// Display name of the suite, for example `AWS i4i.4xlarge, 1 node`.
     pub title: String,
 }
 
+/// A headline workload of the Overview, `[[headlines]]` in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeadlineConfig {
+    /// The `suite` label of the runs. It must name an entry of `suites`.
     pub suite: String,
     /// The `workload` label of the runs.
     pub workload: String,
+    /// Title of the card, for example `Write throughput`.
     pub title: String,
+    /// The number that the card shows.
     pub metric: Metric,
 }
 
@@ -55,25 +65,52 @@ pub struct HeadlineConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Thresholds {
+    /// Delta threshold of the throughput.
     pub throughput_pct: f64,
+    /// Delta threshold of the P50 latency.
     pub p50_pct: f64,
+    /// Delta threshold of the P90 latency.
     pub p90_pct: f64,
+    /// Delta threshold of the P95 latency.
     pub p95_pct: f64,
+    /// Delta threshold of the P99 latency.
     pub p99_pct: f64,
+    /// Delta threshold of the P99.9 latency.
     pub p999_pct: f64,
     /// Above this time spread, a rate-limited run gets the badge "uneven load".
     pub max_time_spread_pct: f64,
 }
 
+/// A configuration file that parses but breaks a rule that serde can't check.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ConfigError {
+    /// A headline names a suite that `suites` doesn't list.
     #[error("the headline \"{title}\" names the suite \"{suite}\", which isn't in [[suites]]")]
-    UnknownSuite { title: String, suite: String },
+    UnknownSuite {
+        /// Title of the headline.
+        title: String,
+        /// The suite that the headline names.
+        suite: String,
+    },
+    /// A threshold is not a finite number above 0.
     #[error("thresholds.{name} is {value}, but it must be a finite number above 0")]
-    InvalidThreshold { name: &'static str, value: f64 },
+    InvalidThreshold {
+        /// Key of the threshold in `[thresholds]`, for example `p99_pct`.
+        name: &'static str,
+        /// The value in the file.
+        value: f64,
+    },
 }
 
 impl DashboardConfig {
+    /// Checks the rules that serde can't: every headline names a listed suite, and every
+    /// threshold is a finite number above 0.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::UnknownSuite`] for the first headline whose suite isn't in `suites`,
+    /// else [`ConfigError::InvalidThreshold`] for the first threshold that isn't a finite
+    /// number above 0.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(headline) = self
             .headlines
@@ -88,6 +125,8 @@ impl DashboardConfig {
         self.thresholds.validate()
     }
 
+    /// Whether a run with this `suite` label is official. A run without a label never is.
+    #[must_use]
     pub fn is_official(&self, suite: Option<&str>) -> bool {
         suite.is_some_and(|suite| self.suites.iter().any(|known| known.name == suite))
     }

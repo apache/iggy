@@ -841,7 +841,6 @@ pub(super) fn transfer_with_tail(snapshot_op: u64, tail: u64) -> (Vec<u8>, Clien
 /// No checkpoint runs below the frontier of a transferred client table, so
 /// the journal must hold every op from the floor of the install up to it.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_the_install() {
     const SLOTS: usize = 4;
     const SNAPSHOT_OP: u64 = 1;
@@ -987,7 +986,6 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
 /// bodies as committed. The install discards that suffix and keeps the
 /// boundary header only when the adopted peer log confirms its checksum.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boundary() {
     for peer_matches in [None, Some(false), Some(true)] {
         const CLIENT: u128 = 9;
@@ -1104,7 +1102,8 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
                 release: 0,
                 command: Command::StartView,
                 replica: 1,
-                reserved_frame: [0; 66],
+                reserved_frame: [0; 58],
+                configuration_epoch: 0,
                 op: SNAPSHOT_SEQ,
                 commit: SNAPSHOT_SEQ,
                 group: server_common::sharding::METADATA_GROUP,
@@ -1159,9 +1158,52 @@ async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boun
 /// Polls before a stepped install counts as hung. Each one waits a millisecond.
 const INSTALL_POLL_BUDGET: usize = 10_000;
 
+#[compio::test]
+async fn given_a_source_superblock_write_when_entering_a_late_view_should_persist_the_target_epoch()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let store = Rc::new(PingPongSuperblock::open(directory.path()).await.unwrap());
+    let mut group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        server_common::sharding::METADATA_GROUP,
+        Rc::new(NoopBus),
+        LocalPipeline::new(),
+    );
+    group.set_view(8);
+    group.set_log_view(8);
+    let metadata: IggyMetadata<_, PrepareJournal, (), TestMux> = IggyMetadata::new(
+        Some(group),
+        None,
+        None,
+        Some(Rc::clone(&store)),
+        TestMux::default(),
+        None,
+    );
+    let group = metadata.consensus.as_ref().unwrap();
+    let mut write = Box::pin(metadata.persist_superblock_if_needed(group));
+    assert!(futures::poll!(&mut write).is_pending());
+    let target = consensus::GroupConfiguration::new(
+        1.into(),
+        consensus::ReplicaSet::new(&[0, 1, 3]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 4_u128.into()],
+    )
+    .unwrap();
+    group.enter_configuration_in_place(target, 5).unwrap();
+    assert!(!write.await);
+    assert!(group.needs_superblock_persist());
+    assert!(metadata.persist_superblock_if_needed(group).await);
+    let SuperblockContents::Present(bytes) = store.read_latest().await.unwrap() else {
+        panic!("missing target superblock");
+    };
+    let written = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert_eq!(written.configuration.unwrap().configuration, target);
+    assert_eq!((written.view, written.log_view), (8, 5));
+}
+
 /// What a restart from `image` decides about its WAL, and the WAL head left
 /// after that decision.
-#[allow(clippy::future_not_send)]
 async fn restarted_history(image: &Path) -> (HistoryRecovery, Option<u64>) {
     let recovered = recover::<crate::MuxStateMachine<()>>(
         image,
@@ -2258,8 +2300,12 @@ async fn failed_journal_append_hands_the_op_back_instead_of_leaving_a_phantom() 
         consensus.pipeline_is_empty(),
         "the undurable prepare must not stay live in the pipeline"
     );
-    #[allow(clippy::cast_possible_truncation)]
-    let journaled = md.journal.as_ref().unwrap().handle().header(op as usize);
+    let journaled = md
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(op).unwrap());
     assert!(
         journaled.is_none(),
         "the append failed, so the WAL must hold nothing at that op"

@@ -41,7 +41,7 @@ pub struct IggyBenchRunnerArgs {
 
     /// How many commits or tags to go back
     #[arg(long)]
-    pub count: u64,
+    pub count: usize,
 
     /// Skip checking out master branch before running benchmarks
     #[arg(long)]

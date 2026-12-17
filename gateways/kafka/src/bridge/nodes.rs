@@ -111,14 +111,15 @@ impl KnownNodes {
 
     /// Moves `address` to the back of the dial order for a while.
     pub fn mark_unreachable(&self, address: &str) {
-        self.known()
+        let _: Option<Instant> = self
+            .known()
             .unreachable
             .insert(address.to_owned(), Instant::now() + UNREACHABLE_FOR);
     }
 
     /// Puts `address` back in its place in the dial order.
     pub fn mark_reachable(&self, address: &str) {
-        self.known().unreachable.remove(address);
+        let _: Option<Instant> = self.known().unreachable.remove(address);
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -140,8 +141,8 @@ pub const fn is_unreachable(error: &IggyError) -> bool {
 }
 
 /// `ip:port`, with a literal IPv6 address in brackets. `None` for port 0 or a wildcard address.
-fn tcp_address(ip: &str, port: u16) -> Option<String> {
-    let host = ip.trim_start_matches('[').trim_end_matches(']');
+fn tcp_address(raw_ip: &str, port: u16) -> Option<String> {
+    let host = raw_ip.trim_start_matches('[').trim_end_matches(']');
     if port == 0 || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
         return None;
     }

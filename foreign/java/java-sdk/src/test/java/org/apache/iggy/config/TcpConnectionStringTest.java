@@ -134,6 +134,8 @@ class TcpConnectionStringTest {
                 "iggy://iggy:iggy@localhost:",
                 "iggy://iggy:iggy@:8090",
                 "iggy://iggy:iggy@localhost:port",
+                "iggy://iggy:iggy@localhost:0",
+                "iggy://iggy:iggy@[::1]:0",
                 "iggy://iggy:iggy@localhost:65536",
                 "iggy://iggy:iggy@localhost:123456",
                 "iggy://iggy:iggy@2001:db8::1:8090",
@@ -145,6 +147,14 @@ class TcpConnectionStringTest {
             })
     void shouldRejectInvalidServerAddress(String connectionString) {
         assertInvalid(connectionString, "Invalid connection string");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 65535})
+    void shouldAcceptPortsAtTheEdgesOfTheRange(int port) {
+        assertThat(TcpConnectionString.parse("iggy://iggy:iggy@localhost:" + port)
+                        .port())
+                .isEqualTo(port);
     }
 
     @ParameterizedTest

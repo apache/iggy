@@ -24,6 +24,17 @@
 //! with a pattern subscription moves from one datacenter to the other. It needs Docker,
 //! `apache/kafka:4.4.0` and a host JDK (`javac`), and it skips without them unless
 //! `KAFKA_E2E_REQUIRED=1`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;

@@ -25,39 +25,62 @@
 //! `NotConnected`.
 
 use super::connect::{
-    ConnectCoordinator, accepts_state, is_same_address, is_same_spelling, node_address,
+    ConnectCoordinator, accepts_state, is_same_socket, is_same_spelling, node_address, replica_at,
     transport_port,
 };
+use super::dial::{Upgrade, UpgradeTarget};
 use super::{
-    Dialer, Link, OPERATION_TIMEOUT, backoff, event_channel, exchange, lost_link,
+    Dialer, Link, OPERATION_TIMEOUT, Transport, backoff, event_channel, exchange, lost_link,
     pause_before_retry,
 };
 use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
 use async_broadcast::{Receiver, Sender};
+use bytes::Bytes;
 use futures::{FutureExt, future::join_all};
+use iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
-use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
+use iggy_binary_protocol::codes::{
+    BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, GET_IPC_KEY_CODE, PING_CODE,
+};
 use iggy_binary_protocol::requests::system::{
-    BindSessionRequest, GetClusterMetadataRequest, PingRequest,
+    BindSessionRequest, GetClusterMetadataRequest, PingRequest, SessionIdentity,
 };
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
+use iggy_binary_protocol::version::server_protocol;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
-    QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, rust_sdk_version_info, sign_in_request,
+    MAX_DEFERRED_POLL_TIMEOUT_US, QuicClientReconnectionConfig, TcpClientReconnectionConfig,
+    WebSocketClientReconnectionConfig, binary_operation_deadline, decode_session_binding,
+    server_endpoints, sign_in_request, with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout_at};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Dials that run at once, for one client.
 const MAX_CONCURRENT_DIALS: usize = 4;
+
+/// The pause before a slot asks again for a shared memory link, after an
+/// attempt that a later one can pass.
+const IPC_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A slot stays on TCP after this many of its shared memory links in a row
+/// closed within `reestablish_after` of their move, or within the backoff
+/// base if that is longer. A link that closes because the session changed
+/// does not count. The slot task keeps the
+/// count across its own TCP redials. Each new task starts it at zero: in a
+/// new client, after a connect that follows a disconnect, for a new or moved
+/// roster entry, and when a connect or a keepalive restarts a slot without a
+/// link.
+const IPC_MAX_LINK_FAILURES: u32 = 3;
 
 /// A replica holds a bind for at most two metadata read budgets, one for its
 /// frontier and one for the forward to shard 0: 6 s at the default
@@ -68,17 +91,32 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
+/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
+/// deadline, while a healthy node answers in milliseconds.
+const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A retired link closes this long after it left the table, if something
+/// still holds it. Every request that it carried is past its deadline by
+/// then, and the reply to a cancel had [`OPERATION_TIMEOUT`] to come. A
+/// settle callback that still waits gets the close as an error, so its
+/// outcome stays uncertain.
+const RETIRED_LINK_LIFETIME: Duration =
+    Duration::from_micros(MAX_DEFERRED_POLL_TIMEOUT_US).saturating_add(OPERATION_TIMEOUT);
+
 #[cfg(test)]
 const TEST_JITTER_DRAW: f64 = 0.5;
 
 /// The reconnection configuration, the same for every transport.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReconnectPolicy {
-    /// Without it, a lost link stays down, and a sweep makes one pass.
+pub struct ReconnectPolicy {
+    /// Without it, a lost link stays down, and a sweep makes one pass. A
+    /// closed shared memory link still gets one dial over TCP.
     pub(super) enabled: bool,
     /// The attempts of a slot after its first, and the passes of a sweep
     /// after its first. `None` means no limit. A keepalive restarts a slot
-    /// that used them up.
+    /// that used them up. The dial after a closed shared memory link is not
+    /// one of them.
     pub(super) max_retries: Option<u32>,
     /// The base of the backoff.
     pub(super) interval: Duration,
@@ -123,7 +161,7 @@ reconnect_policy_from!(
 
 /// Where a request goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     /// The metadata primary of the last roster, else the bootstrap link.
     MetadataPrimary,
     Replica(u8),
@@ -132,7 +170,7 @@ pub(crate) enum Target {
 /// The links of one client. Dropping it aborts every task and drops every
 /// link, without a runtime.
 #[derive(Debug)]
-pub(crate) struct ReplicaLinks {
+pub struct ReplicaLinks {
     shared: Arc<LinksShared>,
 }
 
@@ -141,13 +179,22 @@ pub(crate) struct ReplicaLinks {
 #[derive(Debug)]
 struct LinksShared {
     dialer: Dialer,
+    /// The first node of the configured server address.
     configured_endpoint: String,
+    /// Every node of the configured server address, in its order.
+    seed_endpoints: Vec<String>,
     policy: ReconnectPolicy,
     session: Arc<SessionOwner>,
     /// Never held across an await. The epoch of the session is read before
     /// this lock, never under it.
     table: Mutex<Table>,
     dial_permits: Semaphore,
+    /// One move to shared memory at a time, so a slot sees the claim of
+    /// [`Table::ipc_replica`] before it asks its server for a link.
+    ipc_turn: Semaphore,
+    /// Wakes the slots that wait for another slot's claim of
+    /// [`Table::ipc_replica`] when a roster read releases it.
+    ipc_released: Notify,
     coordinator: ConnectCoordinator,
     /// Wakes a sweep in the pause between two passes when a disconnect or a
     /// shutdown stops it. Notified under the table lock, together with the
@@ -173,6 +220,22 @@ struct Table {
     /// The endpoints of the last roster. A sweep dials them after the
     /// configured endpoint.
     roster: Vec<String>,
+    /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
+    clustered: bool,
+    /// Endpoints that left an explicit sign-in unanswered, which a sweep tries last.
+    passed: Vec<String>,
+    /// The replica whose slot moved to a shared memory link. A client shares
+    /// a host with at most one server of a cluster, so only the first slot
+    /// that moves keeps the link. The claim stays until a disconnect, or
+    /// until the roster drops that slot, because the server on the host of
+    /// the client can come back under another replica id.
+    ipc_replica: Option<u8>,
+    /// The links that left the table while requests can still hold them.
+    /// [`Self::clear`] returns the live ones, so a disconnect closes them.
+    retired: Vec<RetiredLink>,
+    /// Counts bootstrap links, TCP starts on the IPC slot and roster changes
+    /// that remove that slot. Each can interrupt a measurement over IPC.
+    tcp_link_starts: u64,
 }
 
 #[derive(Debug)]
@@ -182,6 +245,14 @@ struct Slot {
     /// `None` after the task stopped. Only the task of this handle changes
     /// the slot.
     task: Option<AbortHandle>,
+}
+
+/// Why a hold on a link ended.
+enum HoldEnd {
+    LinkClosed,
+    /// The hold closed the link, because a sign-in bound a new session and
+    /// the link carried the old one.
+    SessionChanged,
 }
 
 /// How the task of a slot gets its first link.
@@ -201,8 +272,24 @@ enum SlotStart {
 struct Bootstrap {
     endpoint: String,
     link: ReadyLink,
+    /// Whether an endpoint that no sign-in passed followed this one in its sweep.
+    followed: bool,
     /// `None` while the sweep still uses the link.
     watcher: Option<AbortHandle>,
+}
+
+/// A link that left the table, with the timer that closes it after
+/// [`RETIRED_LINK_LIFETIME`]. The drop of the entry ends the timer.
+#[derive(Debug)]
+struct RetiredLink {
+    link: Weak<Link>,
+    timer: AbortHandle,
+}
+
+impl Drop for RetiredLink {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
 }
 
 #[derive(Debug)]
@@ -248,6 +335,13 @@ impl ReplicaLinks {
         session: Arc<SessionOwner>,
     ) -> Self {
         let (events, subscribers) = event_channel();
+        let seed_endpoints: Vec<String> = server_endpoints(&configured_endpoint)
+            .map(str::to_owned)
+            .collect();
+        let configured_endpoint = seed_endpoints
+            .first()
+            .cloned()
+            .unwrap_or(configured_endpoint);
         let table = Table {
             state: ClientState::Disconnected,
             shutdown_complete: false,
@@ -255,15 +349,23 @@ impl ReplicaLinks {
             bootstrap: None,
             metadata_primary: None,
             roster: Vec::new(),
+            clustered: false,
+            passed: Vec::new(),
+            ipc_replica: None,
+            retired: Vec::new(),
+            tcp_link_starts: 0,
         };
         Self {
             shared: Arc::new(LinksShared {
                 dialer,
                 configured_endpoint,
+                seed_endpoints,
                 policy,
                 session,
                 table: Mutex::new(table),
                 dial_permits: Semaphore::new(MAX_CONCURRENT_DIALS),
+                ipc_turn: Semaphore::new(1),
+                ipc_released: Notify::new(),
                 coordinator: ConnectCoordinator::new(),
                 sweep_stop: Notify::new(),
                 ready_links: watch::Sender::new(()),
@@ -310,6 +412,56 @@ impl ReplicaLinks {
         }
     }
 
+    /// Runs the explicit sign-in `sign_in` until it ends. While the bootstrap
+    /// link of an unbound session has an endpoint after it, `sign_in` gets
+    /// [`ENDPOINT_SIGN_IN_TIMEOUT`] there, and a transient failure gives the
+    /// next endpoint its turn, as a sweep does for an automatic sign-in.
+    pub(crate) async fn sign_in_on_each_endpoint<T, F>(
+        &self,
+        mut sign_in: impl FnMut() -> F,
+    ) -> Result<T, IggyError>
+    where
+        F: Future<Output = Result<T, IggyError>>,
+    {
+        self.shared.table().passed.clear();
+        let result = loop {
+            if let Err(error) = self.prepare_sign_in().await {
+                break Err(error);
+            }
+            let Some(endpoint) = self.followed_bootstrap() else {
+                break sign_in().await;
+            };
+            let node_deadline = Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT;
+            match with_binary_deadline(node_deadline, sign_in()).await {
+                Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted) => {
+                    warn!("The sign-in on {endpoint} did not complete.");
+                    self.shared.pass_endpoint(&endpoint);
+                }
+                result => break result,
+            }
+        };
+        self.shared.table().passed.clear();
+        result
+    }
+
+    /// The endpoint of the bootstrap link that a sign-in of an unbound
+    /// session goes to, while an endpoint follows it.
+    fn followed_bootstrap(&self) -> Option<String> {
+        let epoch = self.shared.session.epoch();
+        if epoch.bound {
+            return None;
+        }
+        let table = self.shared.table();
+        let bootstrap = table
+            .bootstrap
+            .as_ref()
+            .filter(|bootstrap| bootstrap.followed)?;
+        table
+            .primary_link(epoch)
+            .filter(|ready| Arc::ptr_eq(&ready.link, &bootstrap.link.link))
+            .map(|_| bootstrap.endpoint.clone())
+    }
+
     pub(crate) fn disconnect(&self) {
         self.shared.disconnect();
     }
@@ -325,7 +477,7 @@ impl ReplicaLinks {
             self.shared.sweep_stop.notify_waiters();
             table.clear()
         };
-        join_all(links.into_iter().map(Link::shutdown)).await;
+        let _: Vec<()> = join_all(links.into_iter().map(Link::shutdown)).await;
         self.shared.dialer.shutdown().await;
         let mut table = self.shared.table();
         if !table.shutdown_complete {
@@ -396,12 +548,19 @@ impl ReplicaLinks {
     /// Whether the client is up or comes back without the caller. A
     /// disconnected client comes back only when a keepalive restarts it, and
     /// a shutdown is final.
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "the state and the keepalive check are read under one table lock"
+    )]
     pub(crate) fn can_recover(&self) -> bool {
         let epoch = self.shared.session.epoch();
         match self.shared.table().state {
             ClientState::Shutdown => false,
             ClientState::Disconnected => self.shared.keepalive_restarts(epoch),
-            _ => true,
+            ClientState::Connecting
+            | ClientState::Connected
+            | ClientState::Authenticating
+            | ClientState::Authenticated => true,
         }
     }
 
@@ -418,6 +577,10 @@ impl ReplicaLinks {
 
     /// The link for `target`. A request never dials, so a target without a
     /// ready link fails with `NotConnected`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the link is chosen from one consistent table"
+    )]
     pub(crate) fn link(&self, target: Target) -> Result<Arc<Link>, IggyError> {
         let epoch = self.shared.session.epoch();
         let table = self.shared.table();
@@ -450,6 +613,28 @@ impl ReplicaLinks {
             .collect()
     }
 
+    /// Whether the slot of [`Table::ipc_replica`] has a link that serves the
+    /// session over shared memory.
+    #[cfg(any(test, feature = "ipc"))]
+    pub(crate) fn uses_ipc(&self) -> bool {
+        let epoch = self.shared.session.epoch();
+        let table = self.shared.table();
+        // A pattern, not `==`: an expression would construct the variant, and
+        // its `expect(dead_code)` must hold in a build without the link.
+        table
+            .ipc_replica
+            .and_then(|id| table.slots.get(&id)?.link.as_ref())
+            .is_some_and(|ready| {
+                serves(ready, epoch) && matches!(ready.link.transport(), Transport::SharedMemory)
+            })
+    }
+
+    /// See [`Table::tcp_link_starts`].
+    #[cfg(any(test, feature = "ipc"))]
+    pub(crate) fn tcp_link_starts(&self) -> u64 {
+        self.shared.table().tcp_link_starts
+    }
+
     pub(crate) fn metadata_primary(&self) -> Option<u8> {
         self.shared.table().metadata_primary
     }
@@ -462,9 +647,28 @@ impl ReplicaLinks {
         self.shared.dialer.reply_body_limit()
     }
 
-    /// Records that `link` carries the session of `fence`. A sign-in calls it
-    /// before it binds the session, so the slots keep this link when they
-    /// close the links of the old session.
+    /// Binds the session of the sign-in reply `registered` on `link`, where
+    /// `fence` is the fence that the sign-in started at. If the server speaks
+    /// another protocol than `declared`, the link first binds the session
+    /// again at that protocol. Then the link is marked bound, and the session
+    /// and its protocol are published. That fails if the fence moved since
+    /// the sign-in.
+    pub(crate) async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        self.shared
+            .bind_registered(link, fence, registered, declared)
+            .await
+    }
+
+    /// Records that `link` carries the session of `fence`, when the server
+    /// answered a session bind on it. The caller binds the session after
+    /// this, so the slots keep this link when they close the links of the old
+    /// session.
     pub(crate) fn mark_bound(&self, link: &Arc<Link>, fence: u64) {
         self.shared.mark_bound(link, fence);
     }
@@ -483,6 +687,10 @@ impl ReplicaLinks {
         self.shared.subscribers.clone()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     pub(crate) fn publish(&self, event: DiagnosticEvent) {
         let table = self.shared.table();
         if event == DiagnosticEvent::SignedIn && table.state != ClientState::Authenticated {
@@ -511,10 +719,12 @@ impl ReplicaLinks {
             .metadata_primary
             .and_then(|id| table.slots.get(&id))
             .map(|slot| &slot.endpoint)
-            .or(table
-                .bootstrap
-                .as_ref()
-                .map(|bootstrap| &bootstrap.endpoint))
+            .or_else(|| {
+                table
+                    .bootstrap
+                    .as_ref()
+                    .map(|bootstrap| &bootstrap.endpoint)
+            })
             .unwrap_or(&self.shared.configured_endpoint)
             .clone()
     }
@@ -522,9 +732,13 @@ impl ReplicaLinks {
 
 impl Drop for ReplicaLinks {
     fn drop(&mut self) {
-        // An abort needs no runtime, and each dropped link stops its own
-        // tasks.
-        drop(self.shared.table().clear());
+        // Neither an abort nor a close needs a runtime. A dropped link
+        // stops its own tasks, but the callback of a cancelled committing
+        // request holds its link, and only the close answers it.
+        let links = self.shared.table().clear();
+        for link in &links {
+            link.close();
+        }
     }
 }
 
@@ -537,15 +751,21 @@ impl LinksShared {
     /// install and a last close publish under the table lock, so their events
     /// keep the order of the table changes.
     fn publish(&self, event: DiagnosticEvent) {
-        let _ = self.events.try_broadcast(event);
+        // With overflow on, a full channel drops its oldest event instead of this one, and
+        // `subscribers` keeps a receiver, so the channel stays open.
+        let _: Option<Option<DiagnosticEvent>> = self.events.try_broadcast(event).ok();
     }
 
     /// Whether a keepalive restarts the links that stopped, see
     /// [`ReplicaLinks::keepalive`].
-    fn keepalive_restarts(&self, epoch: SessionEpoch) -> bool {
+    const fn keepalive_restarts(&self, epoch: SessionEpoch) -> bool {
         self.policy.enabled && (epoch.bound || epoch.sign_in_owed)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the state changes and the links leave the table under one lock"
+    )]
     fn disconnect(&self) {
         let links = {
             let mut table = self.table();
@@ -560,7 +780,9 @@ impl LinksShared {
             self.sweep_stop.notify_waiters();
             links
         };
-        links.iter().for_each(|link| link.close());
+        for link in &links {
+            link.close();
+        }
     }
 
     async fn sweep_in(
@@ -589,7 +811,7 @@ impl LinksShared {
             // The last sweep lost its caller halfway.
             self.disconnect();
         }
-        let (candidates, stopped) = {
+        let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
             let mut table = self.table();
             match table.state {
@@ -614,16 +836,22 @@ impl LinksShared {
                 ClientState::Disconnected | ClientState::Connecting => {}
             }
             table.state = ClientState::Connecting;
-            (self.candidates(&table.roster), table.clear())
+            (self.candidates(&table.roster, &table.passed), table.clear())
         };
-        stopped.iter().for_each(|link| link.close());
+        for link in &stopped {
+            link.close();
+        }
 
         let mut pass = 0;
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
-            for endpoint in &candidates {
-                match self.try_endpoint(endpoint, automatic_sign_in).await {
+            for (index, endpoint) in candidates.iter().enumerate() {
+                let followed = index + 1 < unpassed;
+                match self
+                    .try_endpoint(endpoint, automatic_sign_in, followed)
+                    .await
+                {
                     Ok(()) => return Ok(()),
                     Err(Attempt::EndpointFailed) => {}
                     Err(Attempt::ConfigFault(error)) => config_fault = Some(error),
@@ -665,11 +893,13 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The configured endpoint, then the endpoints of the last roster, each
-    /// spelling once. Spellings need no name lookup, which can stall a sweep.
-    fn candidates(&self, roster: &[String]) -> Vec<String> {
+    /// The configured endpoints, then the endpoints of the last roster, each
+    /// spelling once, with those in `passed` moved to the end in that order,
+    /// and the number of endpoints before them. Spellings need no name
+    /// lookup, which can stall a sweep.
+    fn candidates(&self, roster: &[String], passed: &[String]) -> (Vec<String>, usize) {
         let mut candidates = vec![self.configured_endpoint.clone()];
-        for endpoint in roster {
+        for endpoint in self.seed_endpoints.iter().chain(roster) {
             if !candidates
                 .iter()
                 .any(|known| is_same_spelling(known, endpoint))
@@ -677,13 +907,28 @@ impl LinksShared {
                 candidates.push(endpoint.clone());
             }
         }
-        candidates
+        let passed_at = |endpoint: &String| {
+            passed
+                .iter()
+                .position(|known| is_same_spelling(known, endpoint))
+        };
+        let (mut candidates, mut tried): (Vec<String>, Vec<String>) = candidates
+            .into_iter()
+            .partition(|endpoint| passed_at(endpoint).is_none());
+        tried.sort_by_key(passed_at);
+        let unpassed = candidates.len();
+        candidates.append(&mut tried);
+        (candidates, unpassed)
     }
 
+    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
+    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
+    /// refusal, gives that endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
+        followed: bool,
     ) -> Result<(), Attempt> {
         sweeping(self.table().state).map_err(Attempt::Failed)?;
         info!("Connecting to {endpoint}...");
@@ -696,15 +941,30 @@ impl LinksShared {
             Err(IggyError::CannotEstablishConnection) => return Err(Attempt::EndpointFailed),
             Err(error) => return Err(Attempt::ConfigFault(error)),
         };
-        if let Err(error) = self.install_bootstrap(endpoint, &link) {
+        if let Err(error) = self.install_bootstrap(endpoint, &link, followed) {
             link.close();
             return Err(Attempt::Failed(error));
         }
         self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
-        if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
-            if failure.link_lost {
+        if !self.session.epoch().bound {
+            self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
+        }
+        let sign_in_deadline = followed.then(|| Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT);
+        let signed_in = within(
+            sign_in_deadline,
+            self.resume_or_sign_in(&link, automatic_sign_in),
+        )
+        .await;
+        if let Err(failure) = signed_in {
+            if failure.link_lost
+                || (followed
+                    && matches!(
+                        failure.error,
+                        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+                    ))
+            {
                 warn!(
                     "The sign-in on {endpoint} did not complete: {}",
                     failure.error
@@ -718,7 +978,7 @@ impl LinksShared {
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = self.refresh_roster(&link).await
+            && let Err(error) = within(sign_in_deadline, self.refresh_roster(&link)).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
             self.lose_bootstrap(&link);
@@ -740,7 +1000,16 @@ impl LinksShared {
         Ok(())
     }
 
-    fn install_bootstrap(&self, endpoint: &str, link: &Arc<Link>) -> Result<(), IggyError> {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the bootstrap is installed under the lock that checked the state"
+    )]
+    fn install_bootstrap(
+        &self,
+        endpoint: &str,
+        link: &Arc<Link>,
+        followed: bool,
+    ) -> Result<(), IggyError> {
         let mut table = self.table();
         sweeping(table.state)?;
         table.bootstrap = Some(Bootstrap {
@@ -749,10 +1018,30 @@ impl LinksShared {
                 link: Arc::clone(link),
                 bound_fence: None,
             },
+            followed,
             watcher: None,
         });
+        table.count_tcp_start(link);
         table.state = ClientState::Connected;
         Ok(())
+    }
+
+    /// Closes the bootstrap link at `endpoint`, which left an explicit sign-in
+    /// unanswered, and makes every later sweep try that endpoint last.
+    fn pass_endpoint(&self, endpoint: &str) {
+        let link = {
+            let mut table = self.table();
+            table.passed.push(endpoint.to_owned());
+            table
+                .bootstrap
+                .as_ref()
+                .filter(|bootstrap| bootstrap.endpoint == endpoint)
+                .map(|bootstrap| Arc::clone(&bootstrap.link.link))
+        };
+        if let Some(link) = link {
+            link.close();
+            self.bootstrap_down(&link);
+        }
     }
 
     /// Drops a bootstrap link that its sign-in lost. The sweep goes on.
@@ -778,6 +1067,10 @@ impl LinksShared {
     }
 
     /// Watches a bootstrap link that the sweep is done with, until it closes.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the handle of the watcher goes into the bootstrap that this lock found, so the bootstrap cannot change in between"
+    )]
     fn watch_bootstrap(self: &Arc<Self>, link: &Arc<Link>) {
         let mut table = self.table();
         let Some(bootstrap) = table
@@ -790,12 +1083,16 @@ impl LinksShared {
         let shared = Arc::clone(self);
         let link = Arc::clone(link);
         let watcher = tokio::spawn(async move {
-            shared.hold(&link).await;
+            let _: HoldEnd = shared.hold(&link).await;
             shared.bootstrap_down(&link);
         });
         bootstrap.watcher = Some(watcher.abort_handle());
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn bootstrap_down(&self, link: &Arc<Link>) {
         let mut table = self.table();
         if !table.is_bootstrap(link) {
@@ -803,7 +1100,7 @@ impl LinksShared {
         }
         table.bootstrap = None;
         let last = table.ready_count() == 0;
-        table.settle();
+        let _: bool = table.settle();
         if last {
             self.publish(DiagnosticEvent::Disconnected);
         }
@@ -830,7 +1127,7 @@ impl LinksShared {
                 Err(error) if session_lost(&error) => {
                     info!("The session ended ({error}). Signing in again.");
                     if automatic_sign_in {
-                        self.session.reset_if_fence(epoch.fence, true)?;
+                        let _: Option<u64> = self.session.reset_if_fence(epoch.fence, true)?;
                     } else {
                         self.session.reset_for_sign_in(epoch.lineage)?;
                     }
@@ -895,6 +1192,10 @@ impl LinksShared {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn finish_sign_in(
         &self,
         link: &Arc<Link>,
@@ -930,12 +1231,10 @@ impl LinksShared {
         credentials: &Credentials,
     ) -> Result<u32, IggyError> {
         let fence = self.session.fence();
-        let (code, body) = sign_in_request(
-            credentials,
-            rust_sdk_version_info(SDK_VERSION)?,
-            self.session.bind_secret()?,
-        )?;
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let info = self.session.sdk_version_info(SDK_VERSION)?;
+        let declared = info.protocol_version;
+        let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
+        let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
             let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
@@ -953,17 +1252,65 @@ impl LinksShared {
         };
         let registered =
             LoginRegisterResponse::decode_from(&reply).map_err(|_| IggyError::InvalidFormat)?;
-        self.mark_bound(link, fence);
-        self.session.bind_at(fence, registered.session)?;
+        self.bind_registered(link, fence, &registered, declared)
+            .await?;
         Ok(registered.user_id)
     }
 
-    /// Binds the bound session on `link`. The reply must name the same
-    /// session.
+    async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        let version = server_protocol(registered.server_protocol_version);
+        if declared != version {
+            let identity = SessionIdentity {
+                client_id: self.session.session()?.client_id(),
+                session: registered.session,
+                metadata_watermark: self.session.metadata_watermark(),
+            };
+            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
+        }
+        self.mark_bound(link, fence);
+        let _: bool = self
+            .session
+            .publish_registered(fence, registered.session, version)?;
+        Ok(())
+    }
+
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
+        let mut declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = match self.bind_identity(link, identity, declared).await {
+            Err(IggyError::IncompatibleProtocolVersion(..))
+                if declared != IGGY_PROTOCOL_VERSION_MIN =>
+            {
+                declared = IGGY_PROTOCOL_VERSION_MIN;
+                self.session.record_protocol(declared);
+                self.bind_identity(link, identity, declared).await?
+            }
+            result => result?,
+        };
+        let version = server_protocol(reply.server_protocol_version);
+        if version != declared {
+            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
+            self.session.record_protocol(version);
+        }
+        Ok(())
+    }
+
+    async fn bind_identity(
+        &self,
+        link: &Link,
+        identity: SessionIdentity,
+        version: u32,
+    ) -> Result<LoginRegisterResponse, IggyError> {
+        let mut info = self.session.sdk_version_info(SDK_VERSION)?;
+        info.protocol_version = version;
         let request = BindSessionRequest {
-            version_info: rust_sdk_version_info(SDK_VERSION)?,
+            version_info: info,
             identity,
             bind_secret: self.session.bind_secret()?,
         };
@@ -972,10 +1319,10 @@ impl LinksShared {
             link,
             BIND_SESSION_CODE,
             request.to_bytes(),
-            Instant::now() + BIND_TIMEOUT,
+            binary_operation_deadline().min(Instant::now() + BIND_TIMEOUT),
         )
         .await?;
-        decode_session_binding(&identity, &reply).map(drop)
+        decode_session_binding(&identity, &reply)
     }
 
     async fn refresh_roster(self: &Arc<Self>, link: &Arc<Link>) -> Result<(), IggyError> {
@@ -984,7 +1331,7 @@ impl LinksShared {
             link,
             GET_CLUSTER_METADATA_CODE,
             GetClusterMetadataRequest.to_bytes(),
-            Instant::now() + OPERATION_TIMEOUT,
+            binary_operation_deadline(),
         )
         .await?;
         let roster =
@@ -995,8 +1342,9 @@ impl LinksShared {
 
     /// Rebuilds the slots from the roster that `via` carried. A removed
     /// replica or a moved endpoint retires its link, so the requests that
-    /// hold it finish first. The slot of a one-node roster dials the
-    /// configured endpoint.
+    /// hold it finish first. A one-node roster uses the endpoint that reached
+    /// the node only until the client has seen a cluster. After a shrink it
+    /// keeps the advertised endpoint.
     async fn apply_roster(
         self: &Arc<Self>,
         roster: &ClusterMetadata,
@@ -1017,16 +1365,28 @@ impl LinksShared {
             // client never dials `ip:0`.
             let port = transport_port(node, protocol);
             if port != 0 {
-                wanted.insert(node.replica_id, node_address(node, port));
+                let _: Option<String> = wanted.insert(node.replica_id, node_address(node, port));
             }
         }
         // A single node advertises its own view of its address, such as a
-        // bind address or a container name. Only the configured endpoint is
-        // known to reach it.
-        if wanted.len() == 1
+        // bind address or a container name. Only the endpoint that the client
+        // reached it at is known to reach it, and of several configured
+        // endpoints that can be any one.
+        let (clustered, reached) = {
+            let table = self.table();
+            let clustered = table.clustered
+                || roster.nodes.len() > 1
+                || (!table.slots.is_empty()
+                    && wanted.keys().any(|id| !table.slots.contains_key(id)));
+            let reached = table.reached_endpoint(&wanted);
+            drop(table);
+            (clustered, reached)
+        };
+        if !clustered
+            && wanted.len() == 1
             && let Some(endpoint) = wanted.values_mut().next()
         {
-            endpoint.clone_from(&self.configured_endpoint);
+            *endpoint = reached.unwrap_or_else(|| self.configured_endpoint.clone());
         }
         let primary = roster
             .nodes
@@ -1034,7 +1394,7 @@ impl LinksShared {
             .find(|node| node.role == ClusterNodeRole::Leader)
             .map(|node| node.replica_id)
             .filter(|id| wanted.contains_key(id));
-        let adopt = self.bootstrap_replica(&wanted).await;
+        let adopt = self.bootstrap_replica(&wanted, clustered).await;
 
         let mut retired = Vec::new();
         let mut table = self.table();
@@ -1052,6 +1412,16 @@ impl LinksShared {
             }
             kept
         });
+        if table
+            .ipc_replica
+            .is_some_and(|id| !table.slots.contains_key(&id))
+        {
+            // The replacement can serve on TCP and move to IPC between two
+            // observations, before it has a claim of its own.
+            table.tcp_link_starts = table.tcp_link_starts.saturating_add(1);
+            table.ipc_replica = None;
+            self.ipc_released.notify_waiters();
+        }
         for (id, endpoint) in &wanted {
             if table.slots.contains_key(id) {
                 continue;
@@ -1066,7 +1436,7 @@ impl LinksShared {
                 SlotStart::Adopt(Arc::clone(&ready.link))
             });
             let task = self.spawn_slot(*id, endpoint.clone(), start);
-            table.slots.insert(
+            let _: Option<Slot> = table.slots.insert(
                 *id,
                 Slot {
                     endpoint: endpoint.clone(),
@@ -1076,32 +1446,38 @@ impl LinksShared {
             );
         }
         table.metadata_primary = primary;
+        table.clustered |= clustered;
         table.roster = wanted.into_values().collect();
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
         }
+        table.remember_retired(&retired);
         drop(table);
         drop(retired);
         Ok(())
     }
 
-    /// The replica that the bootstrap link reaches. With one replica in the
-    /// roster, that replica, because no other one serves this transport.
-    async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
-        let (link, endpoint) = {
-            let table = self.table();
-            let bootstrap = table.bootstrap.as_ref()?;
-            (Arc::clone(&bootstrap.link.link), bootstrap.endpoint.clone())
-        };
-        if wanted.len() == 1 {
+    /// The replica that the bootstrap link reaches, told by the address of
+    /// its socket. A single replica matches automatically only before the client has seen a cluster. After a shrink its advertised endpoint must match the socket.
+    async fn bootstrap_replica(
+        &self,
+        wanted: &BTreeMap<u8, String>,
+        clustered: bool,
+    ) -> Option<(Arc<Link>, u8)> {
+        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
+        if !clustered && wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
-        for (id, replica) in wanted {
-            if is_same_address(&endpoint, replica).await {
-                return Some((link, *id));
-            }
-        }
-        None
+        let peer = link.peer();
+        let Some(id) = replica_at(peer, wanted).await else {
+            info!(
+                "The bootstrap link reached {peer}, which the client could not match to a \
+                 single replica of the roster."
+            );
+            return None;
+        };
+        info!("The bootstrap link reached replica {id} at {peer}.");
+        Some((link, id))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -1122,44 +1498,80 @@ impl LinksShared {
         }
     }
 
-    /// A new slot dials at once, because requests wait for its link. Every
-    /// later dial waits its jitter, including the first redial after a stable
-    /// link resets the backoff.
+    /// A new slot dials at once, because requests wait for its link. So does
+    /// a slot whose shared memory link closed without an eviction, also with
+    /// reconnection off, because it cannot tell a server restart from a fault
+    /// of the link. After an eviction the slot follows the rules of a TCP
+    /// link: a dial at once would bind the session again and undo the
+    /// eviction. Every other dial waits its jitter, including the first
+    /// redial after a stable link resets the backoff.
     async fn run_slot(self: Arc<Self>, id: u8, endpoint: String, start: SlotStart) {
         let mut signs_in_at = None;
         let mut retry = 0_u32;
+        let mut ipc_failures = 0_u32;
         let (mut adopted, mut jitter) = match start {
             SlotStart::Adopt(link) => (Some(link), true),
             SlotStart::Dial => (None, false),
             SlotStart::Restart => (None, true),
         };
         loop {
-            let link = match adopted.take() {
-                Some(link) => link,
-                None => {
-                    if retry > 0 && !self.policy.allows(retry) {
-                        break;
-                    }
-                    if jitter {
-                        sleep(self.policy.pause(retry)).await;
-                    }
-                    jitter = true;
-                    match self.open(id, &endpoint, &mut signs_in_at).await {
-                        Some(link) => link,
-                        None => {
-                            retry = retry.saturating_add(1);
-                            continue;
-                        }
-                    }
+            let link = if let Some(link) = adopted.take() {
+                link
+            } else {
+                if retry > 0 && !self.policy.allows(retry) {
+                    break;
+                }
+                if jitter {
+                    sleep(self.policy.pause(retry)).await;
+                }
+                jitter = true;
+                if let Some(link) = self.open(id, &endpoint, &mut signs_in_at).await {
+                    link
+                } else {
+                    retry = retry.saturating_add(1);
+                    continue;
                 }
             };
-            let up_since = Instant::now();
-            self.hold(&link).await;
-            self.slot_down(id, &link);
+            let (link, served, ended) = self
+                .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES, &mut retry)
+                .await;
+            let runs = self.slot_down(id, &link);
+            if runs
+                && let Link::Mux(mux) = link.as_ref()
+                && matches!(mux.transport(), Transport::SharedMemory)
+                && !mux.evicted()
+            {
+                // A stable link ends an outage, as a stable TCP link does. A
+                // short one says nothing about the TCP path, so neither it nor
+                // the dial below adds to `retry`. With a `reestablish_after`
+                // of zero every link is stable, and a server that closes each
+                // link right after the move gets a dial and a move at once,
+                // with no end. So a link is stable only after the backoff
+                // base too. A new session closes the links of the other
+                // replicas with no fault of theirs, so that close does not
+                // count.
+                if served >= self.policy.reestablish_after.max(self.policy.interval) {
+                    retry = 0;
+                    ipc_failures = 0;
+                } else if matches!(ended, HoldEnd::LinkClosed) {
+                    ipc_failures = ipc_failures.saturating_add(1);
+                }
+                if ipc_failures == IPC_MAX_LINK_FAILURES {
+                    warn!(
+                        "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until its connection restarts, for example after disconnect() and connect()."
+                    );
+                }
+                match self.open(id, &endpoint, &mut signs_in_at).await {
+                    Some(tcp) => adopted = Some(tcp),
+                    None if self.policy.enabled => {}
+                    None => break,
+                }
+                continue;
+            }
             if !self.policy.enabled {
                 break;
             }
-            retry = if up_since.elapsed() >= self.policy.reestablish_after {
+            retry = if served >= self.policy.reestablish_after {
                 0
             } else {
                 retry.saturating_add(1)
@@ -1180,7 +1592,7 @@ impl LinksShared {
         let owed = *signs_in_at;
         // An extra link has no use without a session.
         let mut epochs = self.session.subscribe_epoch();
-        epochs
+        let _: watch::Ref<'_, SessionEpoch> = epochs
             .wait_for(|epoch| epoch.bound || Some(epoch.fence) == owed)
             .await
             .ok()?;
@@ -1239,15 +1651,22 @@ impl LinksShared {
             link.close();
             return None;
         };
-        slot.link = Some(ReadyLink {
+        let previous = slot.link.replace(ReadyLink {
             link: Arc::clone(&link),
             bound_fence,
         });
+        let peer = link.peer();
+        let replicas = table.replicas_linked_to(peer);
+        if matches!(link.transport(), Transport::SharedMemory) {
+            table.ipc_replica = Some(id);
+        }
+        table.count_slot_tcp_start(id, &link);
         let retired = if table.metadata_primary == Some(id) {
             table.retire_bootstrap()
         } else {
             None
         };
+        table.remember_retired(previous.iter().chain(&retired));
         if first {
             self.publish(DiagnosticEvent::Connected);
             // After every link closed, a link that binds the session again
@@ -1259,7 +1678,17 @@ impl LinksShared {
         drop(table);
         drop(retired);
         self.wake_requests();
-        info!("The link to replica {id} is ready.");
+        info!("The {} link to replica {id} is ready.", link.transport());
+        // No reply names the replica that answered, so the link stays. Which
+        // of these links reached its own replica is unknown, and refusing the
+        // newest one could keep the right replica down.
+        if replicas.len() > 1 {
+            warn!(
+                "The links to replicas {replicas:?} reach one address, {peer}. Unless a proxy \
+                 there routes each link to its own node, one node answers for all of them, and \
+                 the requests for all but one reach the wrong replica."
+            );
+        }
         Some(link)
     }
 
@@ -1268,17 +1697,19 @@ impl LinksShared {
         self.ready_links.send_replace(());
     }
 
-    fn slot_down(&self, id: u8, link: &Arc<Link>) {
+    /// Returns false when this task no longer runs slot `id`, as after a
+    /// disconnect. The task then ends at its next await without a dial.
+    fn slot_down(&self, id: u8, link: &Arc<Link>) -> bool {
         let mut table = self.table();
         let Some(slot) = table.own_slot(id) else {
-            return;
+            return false;
         };
         if !slot
             .link
             .as_ref()
             .is_some_and(|ready| Arc::ptr_eq(&ready.link, link))
         {
-            return;
+            return true;
         }
         slot.link = None;
         if table.ready_count() == 0 {
@@ -1286,6 +1717,7 @@ impl LinksShared {
         }
         drop(table);
         warn!("The link to replica {id} closed.");
+        true
     }
 
     fn slot_stopped(&self, id: u8) {
@@ -1304,22 +1736,195 @@ impl LinksShared {
         warn!("Replica {id} stays down until a keepalive or a connect restarts it.");
     }
 
+    /// Holds `link` until it closes, and on the way, if `upgrade`, moves the
+    /// slot from a TCP link to a shared memory link. Returns the link that
+    /// closed, how long it served and why its hold ended.
+    async fn serve(
+        &self,
+        id: u8,
+        link: Arc<Link>,
+        upgrade: bool,
+        retry: &mut u32,
+    ) -> (Arc<Link>, Duration, HoldEnd) {
+        let up_since = Instant::now();
+        let upgraded = tokio::select! {
+            biased;
+            ended = self.hold(&link) => return (link, up_since.elapsed(), ended),
+            Some(upgraded) = self.upgrade(id, &link), if upgrade => upgraded,
+        };
+        if up_since.elapsed() >= self.policy.reestablish_after {
+            *retry = 0;
+        }
+        // The requests in flight on the TCP link still get their replies, and
+        // the link closes when the last of them drops it. A hold must not see
+        // it again: the table no longer has it, so a hold would close it.
+        drop(link);
+        let upgraded_since = Instant::now();
+        let ended = self.hold(&upgraded).await;
+        (upgraded, upgraded_since.elapsed(), ended)
+    }
+
+    /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
+    /// the bound session, and returns the installed link. `None` when no later
+    /// attempt on `tcp` can pass, as when the server has no shared memory
+    /// link. While another slot holds the claim of [`Table::ipc_replica`],
+    /// it waits until a roster read releases it. It never signs in and never
+    /// resets the session.
+    async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
+        if !self.dialer.offers_ipc() {
+            return None;
+        }
+        let Transport::Tcp { peer } = tcp.transport() else {
+            return None;
+        };
+        let mut epochs = self.session.subscribe_epoch();
+        loop {
+            let epoch = *epochs.borrow_and_update();
+            if !epoch.bound || self.bound_fence(tcp) != Some(epoch.fence) {
+                epochs.changed().await.ok()?;
+                continue;
+            }
+            // Logout invalidates the key request, the handshake and the bind.
+            // The same TCP socket can carry the next session.
+            tokio::select! {
+                biased;
+                changed = epochs.wait_for(|current| current.fence != epoch.fence) => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+                result = self.upgrade_bound(id, tcp, peer, epoch.fence) => {
+                    if result.is_some() || self.session.fence() == epoch.fence {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn upgrade_bound(
+        &self,
+        id: u8,
+        tcp: &Link,
+        peer: SocketAddr,
+        fence: u64,
+    ) -> Option<Arc<Link>> {
+        loop {
+            // Asked before the turn, so a slow server holds back no other slot.
+            let (key, connection_id) = match self.ipc_key(tcp).await {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    info!("Replica {id} stays on TCP: the server has no shared memory link");
+                    return None;
+                }
+                Err(IggyError::InvalidFormat) => {
+                    warn!("Replica {id} stays on TCP: invalid shared memory key reply");
+                    return None;
+                }
+                Err(error) => {
+                    debug!(
+                        "Replica {id} asks for the shared memory key again in {IPC_RETRY_INTERVAL:?}: {error}"
+                    );
+                    sleep(IPC_RETRY_INTERVAL).await;
+                    continue;
+                }
+            };
+            // Registered before the look at the claim, so a release between
+            // the look and the wait still wakes this slot.
+            let mut released = pin!(self.ipc_released.notified());
+            let _: bool = released.as_mut().enable();
+            let turn = self.ipc_turn.acquire().await.ok()?;
+            if self
+                .table()
+                .ipc_replica
+                .is_some_and(|claimed| claimed != id)
+            {
+                drop(turn);
+                released.await;
+                continue;
+            }
+            let client_id = self.session.identity().ok()?.client_id;
+            let target = UpgradeTarget {
+                key: &key,
+                connection_id,
+                server_addr: peer,
+                client_id,
+            };
+            match self.dialer.upgrade(&target).await {
+                Upgrade::Link(link) => {
+                    let link = Arc::new(link);
+                    match self.bind_session(&link).await {
+                        Ok(()) => {
+                            if let Some(link) = self.install(id, link, Some(fence)) {
+                                return Some(link);
+                            }
+                        }
+                        Err(error) if session_lost(&error) => {
+                            link.close();
+                            warn!(
+                                "The shared memory link to replica {id} cannot bind the session, so the replica stays on TCP: {error}"
+                            );
+                            return None;
+                        }
+                        Err(error) => {
+                            link.close();
+                            warn!(
+                                "Failed to bind the session on the shared memory link to replica {id}: {error}"
+                            );
+                        }
+                    }
+                }
+                Upgrade::StayOnTcp(reason) => {
+                    info!("Replica {id} stays on TCP: {reason}");
+                    return None;
+                }
+                Upgrade::Retry(reason) => debug!(
+                    "Replica {id} asks for a shared memory link again in {IPC_RETRY_INTERVAL:?}: {reason}"
+                ),
+            }
+            drop(turn);
+            sleep(IPC_RETRY_INTERVAL).await;
+        }
+    }
+
+    /// The key of the shared memory link of the server behind `tcp`. `None`
+    /// when the server has the link off, or when its release has no such
+    /// link and refuses the request as [`IggyError::InvalidCommand`].
+    async fn ipc_key(&self, tcp: &Link) -> Result<Option<(String, u128)>, IggyError> {
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        match exchange(&self.session, tcp, GET_IPC_KEY_CODE, Bytes::new(), deadline).await {
+            Ok(key) if key.is_empty() => Ok(None),
+            Ok(reply) => {
+                let (key, id) = std::str::from_utf8(&reply)
+                    .ok()
+                    .and_then(|value| value.rsplit_once(':'))
+                    .filter(|(key, id)| !key.is_empty() && id.len() == 2 * size_of::<u128>())
+                    .ok_or(IggyError::InvalidFormat)?;
+                let connection_id =
+                    u128::from_str_radix(id, 16).map_err(|_| IggyError::InvalidFormat)?;
+                Ok(Some((key.to_owned(), connection_id)))
+            }
+            Err(IggyError::InvalidCommand) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Waits until `link` closes. When a sign-in binds a new session, a link
     /// that carries an older one closes here: the server keeps that link
-    /// bound to the old session.
-    async fn hold(&self, link: &Arc<Link>) {
+    /// bound to the old session. Returns why the wait ended.
+    async fn hold(&self, link: &Arc<Link>) -> HoldEnd {
         let mut epochs = self.session.subscribe_epoch();
         loop {
             let epoch = *epochs.borrow_and_update();
             if epoch.bound && self.bound_fence(link) != Some(epoch.fence) {
                 link.close();
-                return;
+                return HoldEnd::SessionChanged;
             }
             tokio::select! {
-                () = link.closed() => return,
+                () = link.closed() => return HoldEnd::LinkClosed,
                 changed = epochs.changed() => {
                     if changed.is_err() {
-                        return;
+                        return HoldEnd::LinkClosed;
                     }
                 }
             }
@@ -1342,6 +1947,10 @@ impl LinksShared {
 
     /// Sets the state for a sign-in on `link`, unless a disconnect or a
     /// roster change took the link away.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn set_state_on(&self, link: &Arc<Link>, state: ClientState) {
         let signing_in_again =
             state == ClientState::Authenticating && self.session.epoch().sign_in_owed;
@@ -1361,7 +1970,7 @@ impl Table {
             .and_then(|id| self.slots.get(&id))
             .and_then(|slot| slot.link.as_ref())
             .filter(|ready| serves(ready, epoch))
-            .or(self.bootstrap.as_ref().map(|bootstrap| &bootstrap.link))
+            .or_else(|| self.bootstrap.as_ref().map(|bootstrap| &bootstrap.link))
     }
 
     fn links(&self) -> impl Iterator<Item = &ReadyLink> {
@@ -1391,6 +2000,48 @@ impl Table {
         self.links().count()
     }
 
+    /// The replicas whose links reach `peer`, in id order. The bootstrap link
+    /// does not count: a slot dials its own link to the node that the
+    /// bootstrap link reached when the roster did not tell its replica.
+    fn replicas_linked_to(&self, peer: SocketAddr) -> Vec<u8> {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| {
+                slot.link
+                    .as_ref()
+                    .is_some_and(|ready| is_same_socket(ready.link.peer(), peer))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    const fn count_tcp_start(&mut self, link: &Link) {
+        if matches!(link.transport(), Transport::Tcp { .. }) {
+            self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
+        }
+    }
+
+    /// Counts the TCP link that slot `id` installs, if `id` holds the claim
+    /// on the shared memory link.
+    fn count_slot_tcp_start(&mut self, id: u8, link: &Link) {
+        if self.ipc_replica == Some(id) && matches!(link.transport(), Transport::Tcp { .. }) {
+            self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
+        }
+    }
+
+    /// The endpoint that reached the node of the one-node roster `wanted`:
+    /// that of the bootstrap link, else the one its slot already has.
+    fn reached_endpoint(&self, wanted: &BTreeMap<u8, String>) -> Option<String> {
+        self.bootstrap
+            .as_ref()
+            .map(|bootstrap| &bootstrap.endpoint)
+            .or_else(|| {
+                let id = wanted.keys().next()?;
+                self.slots.get(id).map(|slot| &slot.endpoint)
+            })
+            .cloned()
+    }
+
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
         self.bootstrap
             .as_ref()
@@ -1405,10 +2056,25 @@ impl Table {
         Some(bootstrap.link)
     }
 
+    /// Keeps a weak reference to each of `links`, which left the table, and
+    /// forgets the retired links that nothing holds now. Each of `links`
+    /// closes after [`RETIRED_LINK_LIFETIME`].
+    fn remember_retired<'a>(&mut self, links: impl IntoIterator<Item = &'a ReadyLink>) {
+        self.retired
+            .retain(|retired| retired.link.strong_count() > 0);
+        for ready in links {
+            let link = Arc::downgrade(&ready.link);
+            let timer = tokio::spawn(close_when_expired(Weak::clone(&link))).abort_handle();
+            self.retired.push(RetiredLink { link, timer });
+        }
+    }
+
     /// Aborts every task and empties the table, but keeps the state and the
-    /// roster. Returns the links, for the caller to close.
+    /// roster. Returns the links, with the retired ones that something still
+    /// holds, for the caller to close.
     fn clear(&mut self) -> Vec<Arc<Link>> {
         self.metadata_primary = None;
+        self.ipc_replica = None;
         let slots = std::mem::take(&mut self.slots)
             .into_values()
             .filter_map(|slot| {
@@ -1420,6 +2086,11 @@ impl Table {
         slots
             .chain(self.retire_bootstrap())
             .map(|ready| ready.link)
+            .chain(
+                self.retired
+                    .drain(..)
+                    .filter_map(|retired| retired.link.upgrade()),
+            )
             .collect()
     }
 
@@ -1449,24 +2120,52 @@ impl Table {
     }
 }
 
+/// Closes the retired `link` after [`RETIRED_LINK_LIFETIME`], if something
+/// still holds it.
+async fn close_when_expired(link: Weak<Link>) {
+    let closed = match link.upgrade().as_deref() {
+        Some(Link::Mux(mux)) => mux.closed().left_future(),
+        Some(Link::Quic(_)) => std::future::pending().right_future(),
+        None => return,
+    };
+    if tokio::time::timeout(RETIRED_LINK_LIFETIME, closed)
+        .await
+        .is_err()
+        && let Some(link) = link.upgrade()
+    {
+        link.close();
+    }
+}
+
 /// While a session is bound, only a link that carries it serves requests.
 /// Without one, every link does, for example for the next sign-in.
 fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
     !epoch.bound || ready.bound_fence == Some(epoch.fence)
 }
 
+/// Runs `future` with every request of it bound by `deadline`, if any.
+async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
+    match deadline {
+        Some(deadline) => with_binary_deadline(deadline, future).await,
+        None => future.await,
+    }
+}
+
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
-fn sweeping(state: ClientState) -> Result<(), IggyError> {
+const fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
         ClientState::Connecting => Ok(()),
         ClientState::Shutdown => Err(IggyError::ClientShutdown),
-        _ => Err(IggyError::Disconnected),
+        ClientState::Disconnected
+        | ClientState::Connected
+        | ClientState::Authenticating
+        | ClientState::Authenticated => Err(IggyError::Disconnected),
     }
 }
 
 /// Whether a bind failed because the server no longer knows the session.
-/// `StaleClient` is left out because no server path answers a BindSession with it.
-fn session_lost(error: &IggyError) -> bool {
+/// `StaleClient` is left out because no server path answers a `BindSession` with it.
+const fn session_lost(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::Unauthenticated | IggyError::TransientNotCommitted
@@ -1475,7 +2174,7 @@ fn session_lost(error: &IggyError) -> bool {
 
 /// Whether the server rejected the credentials of a sign-in for good, so a
 /// replay gets the same answer.
-fn rejects_credentials(error: &IggyError) -> bool {
+const fn rejects_credentials(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidCredentials
@@ -1490,1052 +2189,19 @@ fn rejects_credentials(error: &IggyError) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::links::dial::DIAL_TIMEOUT;
-    use crate::links::fake_cluster::{
-        Answer, FakeCluster, INTERVAL, PORT, REESTABLISH_AFTER, TEST_BUDGET, UNANSWERED_CODE,
-        connected, endpoint, eventually, ip, links, node, policy,
-    };
-    use bytes::Bytes;
-    use iggy_binary_protocol::codes::LOGIN_REGISTER_CODE;
-    use std::fmt::Debug;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tracing::field::{Field, Visit};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
-
-    /// A load balancer in front of the cluster, outside its roster.
-    const BALANCER: &str = "10.0.9.9:8090";
-
-    fn slot_endpoints(links: &ReplicaLinks) -> Vec<(u8, String)> {
-        links
-            .shared
-            .table()
-            .slots
-            .iter()
-            .map(|(id, slot)| (*id, slot.endpoint.clone()))
-            .collect()
-    }
-
-    fn slot_task_runs(links: &ReplicaLinks, id: u8) -> bool {
-        links.shared.table().slots[&id].task.is_some()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_cluster_metadata_when_building_slots_should_key_by_replica_id_and_skip_port_zero()
-     {
-        let cluster = FakeCluster::new(0);
-        *cluster.nodes.lock().unwrap() = vec![
-            node(2, &ip(2), PORT, false),
-            node(0, &ip(0), PORT, true),
-            node(1, &ip(1), 0, false),
-        ];
-        let links = links(&cluster, &endpoint(0), policy());
-
-        links.connect().await.unwrap();
-        eventually("both slots are ready", || links.ready_replicas() == [0, 2]).await;
-
-        assert_eq!(slot_endpoints(&links), [(0, endpoint(0)), (2, endpoint(2))]);
-        assert!(cluster.dials_to(&format!("{}:0", ip(1))).is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_duplicate_replica_id_when_building_slots_should_keep_the_previous_table() {
-        let cluster = FakeCluster::new(2);
-        let links = connected(&cluster, 2).await;
-        cluster
-            .nodes
-            .lock()
-            .unwrap()
-            .push(node(1, "10.0.0.9", PORT, false));
-        let link = links.link(Target::MetadataPrimary).unwrap();
-
-        let refreshed = links.refresh_roster(&link).await;
-
-        assert_eq!(refreshed.unwrap_err(), IggyError::InvalidFormat);
-        assert_eq!(slot_endpoints(&links), [(0, endpoint(0)), (1, endpoint(1))]);
-        assert_eq!(links.ready_replicas(), [0, 1]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_refused_initial_roster_when_connecting_should_install_managed_slots() {
-        let cluster = FakeCluster::new(1);
-        cluster.script(
-            &endpoint(0),
-            GET_CLUSTER_METADATA_CODE,
-            [Answer::Refuse(IggyError::TransientNotAccepted)],
-        );
-        let links = links(&cluster, &endpoint(0), policy());
-
-        links.connect().await.unwrap();
-
-        assert_eq!(links.ready_replicas(), [0]);
-        assert!(slot_task_runs(&links, 0));
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_stale_client_reply_to_the_initial_roster_when_connecting_should_sign_in_again()
-    {
-        let cluster = FakeCluster::new(1);
-        cluster.script(
-            &endpoint(0),
-            GET_CLUSTER_METADATA_CODE,
-            [Answer::Refuse(IggyError::StaleClient)],
-        );
-        let links = links(&cluster, &endpoint(0), policy());
-
-        links.connect().await.unwrap();
-
-        assert_eq!(links.ready_replicas(), [0]);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_single_node_roster_when_its_address_differs_should_adopt_the_bootstrap_link() {
-        let cluster = FakeCluster::new(0);
-        *cluster.nodes.lock().unwrap() = vec![node(0, "0.0.0.0", PORT, true)];
-        let links = links(&cluster, "127.0.0.1:8090", policy());
-
-        links.connect().await.unwrap();
-        sleep(RECONNECT_BACKOFF_MAX).await;
-
-        assert_eq!(links.ready_replicas(), [0]);
-        assert!(links.shared.table().bootstrap.is_none());
-        assert_eq!(cluster.dials.lock().unwrap().len(), 1, "no dial to 0.0.0.0");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_single_node_roster_when_its_link_drops_should_redial_the_configured_endpoint()
-    {
-        // A port map in front of the node, which advertises an address that
-        // the client cannot reach.
-        const MAPPED: &str = "127.0.0.1:18090";
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let links = links(&cluster, MAPPED, policy());
-        links.connect().await.unwrap();
-
-        cluster.drop_connections(MAPPED);
-        eventually("the slot redials the configured endpoint", || {
-            cluster.dials_to(MAPPED).len() == 2 && links.ready_replicas() == [0]
-        })
-        .await;
-        let link = links.link(Target::Replica(0)).unwrap();
-        links.refresh_roster(&link).await.unwrap();
-
-        assert!(cluster.dials_to(&endpoint(0)).is_empty());
-        assert_eq!(slot_endpoints(&links), [(0, MAPPED.to_owned())]);
-        assert!(Arc::ptr_eq(&links.link(Target::Replica(0)).unwrap(), &link));
-        assert_eq!(links.connection_address(), MAPPED);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_bootstrap_endpoint_outside_the_roster_when_the_primary_slot_is_ready_should_close_the_bootstrap_link()
-     {
-        let cluster = FakeCluster::new(2);
-        let links = links(&cluster, BALANCER, policy());
-
-        links.connect().await.unwrap();
-        eventually("the primary slot is ready", || {
-            links.ready_replicas().contains(&0)
-        })
-        .await;
-
-        assert!(links.shared.table().bootstrap.is_none());
-        eventually("the balancer connection closes", || {
-            cluster.open_connections(BALANCER) == 0
-        })
-        .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_extra_links_when_bound_should_send_bind_session_and_never_register() {
-        let cluster = FakeCluster::new(3);
-
-        let _links = connected(&cluster, 3).await;
-
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-        assert_eq!(cluster.codes(&endpoint(0))[0], LOGIN_REGISTER_CODE);
-        for id in 1..3 {
-            assert_eq!(cluster.codes(&endpoint(id)), [BIND_SESSION_CODE]);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_replica_that_never_answers_a_bind_when_its_deadline_passes_should_redial_and_bind()
-     {
-        let cluster = FakeCluster::new(2);
-        cluster.script(&endpoint(1), BIND_SESSION_CODE, [Answer::Silence]);
-
-        let links = connected(&cluster, 2).await;
-
-        let dials = cluster.dials_to(&endpoint(1));
-        let pause = backoff(1, INTERVAL, RECONNECT_BACKOFF_MAX, TEST_JITTER_DRAW);
-        assert_eq!(dials.len(), 2);
-        assert_eq!(dials[1], dials[0] + BIND_TIMEOUT + pause);
-        assert_eq!(
-            cluster.codes(&endpoint(1)),
-            [BIND_SESSION_CODE, BIND_SESSION_CODE]
-        );
-        assert_eq!(links.state(), ClientState::Authenticated);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_six_silent_replicas_when_dialing_should_keep_four_dials_and_cut_each_at_two_seconds()
-     {
-        let cluster = FakeCluster::new(7);
-        cluster.silent.lock().unwrap().extend((1..7).map(endpoint));
-        let links = links(&cluster, &endpoint(0), policy());
-
-        links.connect().await.unwrap();
-        sleep(DIAL_TIMEOUT * 3).await;
-
-        let cut_dials = cluster.cut_dials.lock().unwrap().clone();
-        assert_eq!(cluster.max_open_dials.load(Ordering::SeqCst), 4);
-        assert!(cut_dials.len() >= 6, "every silent replica was dialed");
-        assert!(cut_dials.iter().all(|lasted| *lasted == DIAL_TIMEOUT));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_stable_link_when_it_drops_should_jitter_its_first_redial() {
-        let cluster = FakeCluster::new(2);
-        let links = connected(&cluster, 2).await;
-        sleep(REESTABLISH_AFTER).await;
-
-        let dropped_at = Instant::now();
-        cluster.drop_connections(&endpoint(1));
-        eventually("replica 1 is ready again", || {
-            cluster.dials_to(&endpoint(1)).len() == 2 && links.ready_replicas().len() == 2
-        })
-        .await;
-
-        let delay = backoff(0, INTERVAL, RECONNECT_BACKOFF_MAX, TEST_JITTER_DRAW);
-        assert_eq!(cluster.dials_to(&endpoint(1))[1], dropped_at + delay);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_new_client_when_connecting_should_dial_the_bootstrap_without_backoff() {
-        let cluster = FakeCluster::new(1);
-        let links = links(&cluster, &endpoint(0), policy());
-        let started = Instant::now();
-
-        links.connect().await.unwrap();
-
-        assert_eq!(cluster.dials_to(&endpoint(0)), [started]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_new_roster_when_connecting_should_dial_each_replica_at_once() {
-        let cluster = FakeCluster::new(3);
-        let links = links(&cluster, &endpoint(0), policy());
-        let started = Instant::now();
-
-        links.connect().await.unwrap();
-        eventually("every replica is ready", || {
-            links.ready_replicas().len() == 3
-        })
-        .await;
-
-        for replica in 1..3 {
-            assert_eq!(
-                cluster.dials_to(&endpoint(replica)),
-                [started],
-                "replica {replica}"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_reconnection_disabled_when_a_link_drops_should_not_redial() {
-        let cluster = FakeCluster::new(2);
-        let disabled = ReconnectPolicy {
-            enabled: false,
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), disabled);
-        links.connect().await.unwrap();
-        eventually("both slots are ready", || links.ready_replicas().len() == 2).await;
-        // A stable link resets its retry count, but still honors the switch.
-        sleep(REESTABLISH_AFTER).await;
-
-        cluster.drop_connections(&endpoint(1));
-        sleep(RECONNECT_BACKOFF_MAX * 2).await;
-        assert!(links.keepalive().await.unwrap());
-
-        assert_eq!(cluster.dials_to(&endpoint(1)).len(), 1);
-        assert_eq!(links.ready_replicas(), [0]);
-        assert!(!slot_task_runs(&links, 1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_max_retries_when_a_slot_keeps_failing_should_stop_after_that_many_attempts() {
-        const MAX_RETRIES: u32 = 3;
-        let cluster = FakeCluster::new(2);
-        cluster.down.lock().unwrap().insert(endpoint(1));
-        let limited = ReconnectPolicy {
-            max_retries: Some(MAX_RETRIES),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-
-        links.connect().await.unwrap();
-        eventually("slot 1 stops", || !slot_task_runs(&links, 1)).await;
-
-        assert_eq!(
-            cluster.dials_to(&endpoint(1)).len(),
-            1 + MAX_RETRIES as usize
-        );
-        assert_eq!(links.state(), ClientState::Authenticated);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_slot_out_of_retries_when_keepalive_ticks_should_restart_it_with_a_fresh_budget()
-     {
-        const MAX_RETRIES: u32 = 1;
-        let cluster = FakeCluster::new(2);
-        cluster.down.lock().unwrap().insert(endpoint(1));
-        let limited = ReconnectPolicy {
-            max_retries: Some(MAX_RETRIES),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-        links.connect().await.unwrap();
-        eventually("slot 1 stops", || !slot_task_runs(&links, 1)).await;
-
-        assert!(links.keepalive().await.unwrap());
-        eventually("slot 1 stops again", || !slot_task_runs(&links, 1)).await;
-        assert_eq!(
-            cluster.dials_to(&endpoint(1)).len(),
-            2 * (1 + MAX_RETRIES as usize)
-        );
-
-        cluster.down.lock().unwrap().clear();
-        assert!(links.keepalive().await.unwrap());
-        eventually("slot 1 is ready", || links.ready_replicas() == [0, 1]).await;
-        assert_eq!(links.state(), ClientState::Authenticated);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_every_slot_out_of_retries_when_keepalive_ticks_should_resume_the_session() {
-        let cluster = FakeCluster::new(1);
-        let limited = ReconnectPolicy {
-            max_retries: Some(1),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-        links.connect().await.unwrap();
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        cluster.drop_connections(&endpoint(0));
-        eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
-        })
-        .await;
-
-        assert!(!links.keepalive().await.unwrap());
-        assert_eq!(links.state(), ClientState::Disconnected);
-        cluster.down.lock().unwrap().clear();
-        assert!(links.keepalive().await.unwrap());
-
-        assert_eq!(links.state(), ClientState::Authenticated);
-        assert_eq!(links.ready_replicas(), [0]);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_slot_that_owes_the_sign_in_when_it_runs_out_of_retries_should_sign_in_on_the_next_keepalive()
-     {
-        let cluster = FakeCluster::new(1);
-        let limited = ReconnectPolicy {
-            max_retries: Some(1),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-        links.connect().await.unwrap();
-        // The bind finds the session gone, so the slot resets it, and the
-        // sign-in that the slot owes loses its link.
-        *cluster.session.lock().unwrap() = None;
-        cluster
-            .hang_up_on_register
-            .lock()
-            .unwrap()
-            .insert(endpoint(0));
-        cluster.drop_connections(&endpoint(0));
-        eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
-        })
-        .await;
-        assert!(!links.shared.session.epoch().bound);
-
-        cluster.hang_up_on_register.lock().unwrap().clear();
-        assert!(links.keepalive().await.unwrap());
-
-        assert_eq!(links.state(), ClientState::Authenticated);
-        assert!(links.shared.session.epoch().bound);
-        assert_eq!(links.ready_replicas(), [0]);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_live_primary_link_when_the_slot_that_owes_the_sign_in_stops_should_sign_in_on_the_next_keepalive()
-     {
-        let cluster = FakeCluster::new(2);
-        let limited = ReconnectPolicy {
-            max_retries: Some(1),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-        links.connect().await.unwrap();
-        eventually("both slots are ready", || links.ready_replicas() == [0, 1]).await;
-        *cluster.session.lock().unwrap() = None;
-        cluster
-            .hang_up_on_register
-            .lock()
-            .unwrap()
-            .insert(endpoint(1));
-        cluster.drop_connections(&endpoint(1));
-        eventually("slot 1 stops", || !slot_task_runs(&links, 1)).await;
-        assert!(!links.shared.session.epoch().bound);
-
-        cluster.hang_up_on_register.lock().unwrap().clear();
-        assert!(links.keepalive().await.unwrap());
-
-        eventually("both slots serve a new session", || {
-            links.shared.session.epoch().bound && links.ready_replicas() == [0, 1]
-        })
-        .await;
-        assert_eq!(links.state(), ClientState::Authenticated);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_rejected_sign_in_after_the_session_was_lost_when_keepalive_ticks_should_not_sign_in_again()
-     {
-        let cluster = FakeCluster::new(1);
-        let limited = ReconnectPolicy {
-            max_retries: Some(1),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-        links.connect().await.unwrap();
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        cluster.drop_connections(&endpoint(0));
-        eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
-        })
-        .await;
-        *cluster.session.lock().unwrap() = None;
-        *cluster.reject_credentials.lock().unwrap() = true;
-        cluster.down.lock().unwrap().clear();
-        links.keepalive().await.unwrap();
-        assert_eq!(links.state(), ClientState::Connected);
-        cluster.drop_connections(&endpoint(0));
-        eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
-        })
-        .await;
-
-        let pinged = links.keepalive().await.unwrap();
-
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
-        assert!(!pinged);
-        assert_eq!(links.state(), ClientState::Disconnected);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_ready_links_when_keepalive_ticks_should_ping_each_one() {
-        let cluster = FakeCluster::new(3);
-        let links = connected(&cluster, 3).await;
-
-        assert!(links.keepalive().await.unwrap());
-
-        for id in 0..3 {
-            let pings = cluster
-                .codes(&endpoint(id))
-                .into_iter()
-                .filter(|code| *code == PING_CODE)
-                .count();
-            assert_eq!(pings, 1, "replica {id}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_silent_links_when_keepalive_expires_should_rebind_the_same_session() {
-        let cluster = FakeCluster::new(2);
-        let links = connected(&cluster, 2).await;
-        let fence = links.shared.session.fence();
-        for id in 0..2 {
-            cluster.script(&endpoint(id), PING_CODE, [Answer::Silence]);
-        }
-
-        assert!(!links.keepalive().await.unwrap());
-        eventually("both silent links rebind", || {
-            (0..2).all(|id| cluster.dials_to(&endpoint(id)).len() == 2)
-                && links.ready_replicas().len() == 2
-        })
-        .await;
-        assert_eq!(links.shared.session.fence(), fence);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-        assert!(links.keepalive().await.unwrap());
-
-        // As `Client::disconnect` does, so the keepalive does not reconnect.
-        links.disconnect();
-        links.shared.session.reset().unwrap();
-        assert!(!links.keepalive().await.unwrap());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_one_of_three_links_lost_when_others_are_ready_should_publish_no_event() {
-        let cluster = FakeCluster::new(3);
-        let links = connected(&cluster, 3).await;
-        let mut events = links.subscribe();
-        while events.try_recv().is_ok() {}
-
-        cluster.drop_connections(&endpoint(2));
-        eventually("replica 2 is ready again", || {
-            cluster.dials_to(&endpoint(2)).len() == 2 && links.ready_replicas().len() == 3
-        })
-        .await;
-
-        assert!(events.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_every_link_lost_when_a_slot_binds_the_session_again_should_publish_signed_in() {
-        let cluster = FakeCluster::new(3);
-        let links = connected(&cluster, 3).await;
-        let fence = links.shared.session.fence();
-        let mut events = links.subscribe();
-        while events.try_recv().is_ok() {}
-
-        // Refused dials keep every slot down until the last link closed.
-        cluster.down.lock().unwrap().extend((0..3).map(endpoint));
-        for id in 0..3 {
-            cluster.drop_connections(&endpoint(id));
-        }
-        eventually("every link is down", || links.ready_replicas().is_empty()).await;
-        assert_eq!(links.state(), ClientState::Authenticated);
-        cluster.down.lock().unwrap().clear();
-        eventually("every slot is ready again", || {
-            links.ready_replicas().len() == 3
-        })
-        .await;
-
-        let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert_eq!(
-            published,
-            [
-                DiagnosticEvent::Disconnected,
-                DiagnosticEvent::Connected,
-                DiagnosticEvent::SignedIn
-            ]
-        );
-        assert_eq!(links.shared.session.fence(), fence);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_session_reset_when_links_are_ready_should_close_all_but_the_sign_in_link() {
-        let cluster = FakeCluster::new(3);
-        let links = connected(&cluster, 3).await;
-        let sign_in_link = links.link(Target::Replica(1)).unwrap();
-        let old_links = [0, 2].map(|id| links.link(Target::Replica(id)).unwrap());
-
-        links.shared.session.reset().unwrap();
-        links.shared.sign_in(&sign_in_link).await.unwrap();
-        eventually("every slot serves the new session", || {
-            links.ready_replicas().len() == 3
-        })
-        .await;
-
-        assert!(Arc::ptr_eq(
-            &links.link(Target::Replica(1)).unwrap(),
-            &sign_in_link
-        ));
-        for (id, old_link) in [0, 2].into_iter().zip(old_links) {
-            let link = links.link(Target::Replica(id)).unwrap();
-            assert!(!Arc::ptr_eq(&link, &old_link), "replica {id}");
-        }
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_disconnect_when_slot_tasks_run_should_abort_them_and_fail_pending_requests() {
-        let cluster = FakeCluster::new(3);
-        cluster.down.lock().unwrap().insert(endpoint(2));
-        let links = links(&cluster, &endpoint(0), policy());
-        links.connect().await.unwrap();
-        eventually("replica 1 is ready", || links.ready_replicas() == [0, 1]).await;
-        let link = links.link(Target::Replica(1)).unwrap();
-        let pending = exchange(
-            &links.shared.session,
-            &link,
-            UNANSWERED_CODE,
-            Bytes::new(),
-            Instant::now() + TEST_BUDGET,
-        );
-
-        let (result, ()) = tokio::join!(pending, async {
-            eventually("the request reaches replica 1", || {
-                cluster.codes(&endpoint(1)).contains(&UNANSWERED_CODE)
-            })
-            .await;
-            links.disconnect();
-        });
-        let dials = cluster.dials.lock().unwrap().len();
-        sleep(RECONNECT_BACKOFF_MAX * 2).await;
-
-        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
-        assert_eq!(cluster.dials.lock().unwrap().len(), dials);
-        assert_eq!(links.state(), ClientState::Disconnected);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_completed_disconnect_when_automatic_sign_in_finishes_should_keep_credentials_forgotten()
-     {
-        let cluster = FakeCluster::new(1);
-        let session = Arc::new(SessionOwner::new(iggy_common::AutoLogin::Disabled));
-        let credentials = Credentials::UsernamePassword("iggy".to_owned(), "iggy".into());
-        session.remember(credentials.clone(), 1);
-        let links = ReplicaLinks::new(
-            cluster.dialer(),
-            endpoint(0),
-            policy(),
-            Arc::clone(&session),
-        );
-        links.connect().await.unwrap();
-        let link = links.link(Target::MetadataPrimary).unwrap();
-        let fence = session.fence();
-        let mut events = links.subscribe();
-        while events.try_recv().is_ok() {}
-        links.disconnect();
-        session.forget();
-        session.reset().unwrap();
-
-        assert!(links.shared.finish_sign_in(&link, fence, 1).is_err());
-
-        assert!(session.sign_in_credentials().is_none());
-        assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::Disconnected);
-        assert!(events.try_recv().is_err());
-        links.connect().await.unwrap();
-        assert_eq!(links.state(), ClientState::Connected);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_an_interrupted_dial_when_connecting_after_disconnect_should_start_a_new_dial() {
-        let cluster = FakeCluster::new(1);
-        cluster.silent.lock().unwrap().insert(endpoint(0));
-        let links = links(&cluster, &endpoint(0), policy());
-        let mut first = Box::pin(links.connect());
-        assert!(futures_util::poll!(&mut first).is_pending());
-        links.disconnect();
-        cluster.silent.lock().unwrap().clear();
-
-        let (interrupted, reconnected) = tokio::join!(first, links.connect());
-
-        assert!(interrupted.is_err());
-        assert_eq!(reconnected, Ok(()));
-        assert_eq!(links.state(), ClientState::Authenticated);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_disconnect_when_late_sign_in_steps_run_should_keep_the_client_disconnected() {
-        let cluster = FakeCluster::new(2);
-        let links = connected(&cluster, 2).await;
-        let mut events = links.subscribe();
-        while events.try_recv().is_ok() {}
-        links.disconnect();
-        links.set_state(ClientState::Authenticated);
-        links.publish(DiagnosticEvent::SignedIn);
-        assert_eq!(links.state(), ClientState::Disconnected);
-        assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::Disconnected);
-        assert!(events.try_recv().is_err());
-        links.connect().await.unwrap();
-        assert_eq!(links.state(), ClientState::Authenticated);
-        links.shutdown().await;
-        links.set_state(ClientState::Connected);
-        assert_eq!(links.state(), ClientState::Shutdown);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_reconnect_sweep_when_shutdown_should_stop_before_the_next_dial() {
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let links = links(&cluster, &endpoint(0), policy());
-
-        let (result, stopped_at) = tokio::join!(links.connect(), async {
-            eventually("the first dial fails", || {
-                cluster.dials_to(&endpoint(0)).len() == 1
-            })
-            .await;
-            let stopped_at = Instant::now();
-            links.shutdown().await;
-            cluster.down.lock().unwrap().clear();
-            stopped_at
-        });
-
-        assert_eq!(result.unwrap_err(), IggyError::ClientShutdown);
-        assert_eq!(
-            stopped_at.elapsed(),
-            Duration::ZERO,
-            "the sweep waited out its pause after the shutdown"
-        );
-        assert_eq!(links.state(), ClientState::Shutdown);
-        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
-        assert!(links.ready_replicas().is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_sweep_in_its_pause_when_disconnecting_should_end_it_at_once() {
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let links = links(
-            &cluster,
-            &endpoint(0),
-            ReconnectPolicy {
-                interval: RECONNECT_BACKOFF_MAX,
-                ..policy()
-            },
-        );
-
-        let (interrupted, (waited, reconnected)) = tokio::join!(links.connect(), async {
-            eventually("the first dial fails", || {
-                cluster.dials_to(&endpoint(0)).len() == 1
-            })
-            .await;
-            // Well inside the pause before the next pass.
-            sleep(Duration::from_secs(1)).await;
-            links.disconnect();
-            cluster.down.lock().unwrap().clear();
-            let started = Instant::now();
-            let reconnected = links.connect().await;
-            (started.elapsed(), reconnected)
-        });
-
-        assert_eq!(interrupted.unwrap_err(), IggyError::Disconnected);
-        assert_eq!(reconnected, Ok(()));
-        assert_eq!(
-            waited,
-            Duration::ZERO,
-            "a connect after the disconnect waited out the pause of the old sweep"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_second_disconnect_during_a_new_sweep_when_connecting_should_not_wait_or_redial()
-     {
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let links = links(
-            &cluster,
-            &endpoint(0),
-            ReconnectPolicy {
-                interval: RECONNECT_BACKOFF_MAX,
-                ..policy()
-            },
-        );
-
-        let (first, (second, dials_before_second_stop, waited, third)) =
-            tokio::join!(links.connect(), async {
-                eventually("the first dial fails", || {
-                    cluster.dials_to(&endpoint(0)).len() == 1
-                })
-                .await;
-                sleep(Duration::from_secs(1)).await;
-                links.disconnect();
-                let (second, dials_before_second_stop) = tokio::join!(links.connect(), async {
-                    eventually("the second dial fails", || {
-                        cluster.dials_to(&endpoint(0)).len() == 2
-                    })
-                    .await;
-                    // A stale wake from the first stop would have skipped
-                    // this pause and dialed again.
-                    sleep(Duration::from_secs(1)).await;
-                    let dials = cluster.dials_to(&endpoint(0)).len();
-                    links.disconnect();
-                    dials
-                });
-                cluster.down.lock().unwrap().clear();
-                let started = Instant::now();
-                let third = links.connect().await;
-                (second, dials_before_second_stop, started.elapsed(), third)
-            });
-
-        assert_eq!(first.unwrap_err(), IggyError::Disconnected);
-        assert_eq!(second.unwrap_err(), IggyError::Disconnected);
-        assert_eq!(dials_before_second_stop, 2);
-        assert_eq!(third, Ok(()));
-        assert_eq!(
-            waited,
-            Duration::ZERO,
-            "a connect after the second disconnect waited out a pause"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_stop_between_the_state_read_and_the_wait_when_pausing_should_still_wake_it() {
-        // Another test thread that registers the log line while this test
-        // installs its subscriber can cache that no one listens to it. Then
-        // the subscriber does not fire, and the next attempt, after a rebuild
-        // of the interest cache, sees the line.
-        for _ in 0..3 {
-            let cluster = FakeCluster::new(1);
-            cluster.down.lock().unwrap().insert(endpoint(0));
-            let links = links(
-                &cluster,
-                &endpoint(0),
-                ReconnectPolicy {
-                    interval: RECONNECT_BACKOFF_MAX,
-                    // The sweep ends after its second pass, so an attempt
-                    // ends even when the subscriber does not fire.
-                    max_retries: Some(1),
-                    ..policy()
-                },
-            );
-            let fired = Arc::new(AtomicBool::new(false));
-            let _stop_at_pause_log = tracing::subscriber::set_default(StopAtPauseLog {
-                links: Arc::clone(&links.shared),
-                fired: Arc::clone(&fired),
-            });
-            tracing::callsite::rebuild_interest_cache();
-            let started = Instant::now();
-
-            let result = links.connect().await;
-
-            if !fired.load(Ordering::SeqCst) {
-                continue;
-            }
-            assert_eq!(result.unwrap_err(), IggyError::Disconnected);
-            assert_eq!(
-                started.elapsed(),
-                Duration::ZERO,
-                "the stop did not wake the pause"
-            );
-            return;
-        }
-        panic!("the log line of the sweep pause never reached the subscriber");
-    }
-
-    /// Disconnects at the log line of the sweep pause, which sits after the
-    /// state read and before the wait.
-    struct StopAtPauseLog {
-        links: Arc<LinksShared>,
-        fired: Arc<AtomicBool>,
-    }
-
-    impl Subscriber for StopAtPauseLog {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            let mut message = LogMessage::default();
-            event.record(&mut message);
-            if message.0.starts_with("No endpoint signed in.")
-                && !self.fired.swap(true, Ordering::SeqCst)
-            {
-                self.links.disconnect();
-            }
-        }
-
-        fn enter(&self, _span: &Id) {}
-
-        fn exit(&self, _span: &Id) {}
-    }
-
-    #[derive(Default)]
-    struct LogMessage(String);
-
-    impl Visit for LogMessage {
-        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_shutdown_during_the_last_dial_when_it_fails_should_skip_retry_backoff() {
-        let cluster = FakeCluster::new(1);
-        cluster.silent.lock().unwrap().insert(endpoint(0));
-        let links = links(
-            &cluster,
-            &endpoint(0),
-            ReconnectPolicy {
-                interval: RECONNECT_BACKOFF_MAX,
-                ..policy()
-            },
-        );
-        let started = Instant::now();
-
-        let (result, ()) = tokio::join!(links.connect(), async {
-            eventually("the dial starts", || {
-                !cluster.dials_to(&endpoint(0)).is_empty()
-            })
-            .await;
-            links.shutdown().await;
-        });
-
-        assert_eq!(result.unwrap_err(), IggyError::ClientShutdown);
-        assert_eq!(started.elapsed(), DIAL_TIMEOUT);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_connection_info_when_slots_change_should_name_the_metadata_primary() {
-        let cluster = FakeCluster::new(2);
-        let links = links(&cluster, BALANCER, policy());
-        assert_eq!(links.connection_address(), BALANCER);
-
-        links.connect().await.unwrap();
-        eventually("both slots are ready", || links.ready_replicas().len() == 2).await;
-        assert_eq!(links.connection_address(), endpoint(0));
-
-        {
-            let mut nodes = cluster.nodes.lock().unwrap();
-            nodes[0].role = ClusterNodeRole::Follower as u8;
-            nodes[1].role = ClusterNodeRole::Leader as u8;
-        }
-        let link = links.link(Target::Replica(1)).unwrap();
-        links.refresh_roster(&link).await.unwrap();
-
-        assert_eq!(links.connection_address(), endpoint(1));
-        assert_eq!(links.metadata_primary(), Some(1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_lost_session_when_the_slots_bind_again_should_register_one_new_session() {
-        let cluster = FakeCluster::new(3);
-        let links = connected(&cluster, 3).await;
-        let fence = links.shared.session.fence();
-        // Each slot waits its initial jitter, then its bind finds the session gone.
-        sleep(REESTABLISH_AFTER).await;
-        let mut events = links.subscribe();
-        while events.try_recv().is_ok() {}
-
-        *cluster.session.lock().unwrap() = None;
-        for id in 0..3 {
-            cluster.drop_connections(&endpoint(id));
-        }
-        eventually("every slot serves a new session", || {
-            links.shared.session.fence() > fence && links.ready_replicas().len() == 3
-        })
-        .await;
-
-        assert_eq!(links.shared.session.fence(), fence + 1);
-        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
-        assert_eq!(links.state(), ClientState::Authenticated);
-        let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert_eq!(
-            published,
-            [
-                DiagnosticEvent::Disconnected,
-                DiagnosticEvent::Connected,
-                DiagnosticEvent::SignedOut,
-                DiagnosticEvent::SignedIn
-            ]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_no_endpoint_when_connecting_should_make_one_pass_more_than_max_retries() {
-        const MAX_RETRIES: u32 = 2;
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let limited = ReconnectPolicy {
-            max_retries: Some(MAX_RETRIES),
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), limited);
-
-        let connected = links.connect().await;
-
-        assert_eq!(connected.unwrap_err(), IggyError::CannotEstablishConnection);
-        assert_eq!(
-            cluster.dials_to(&endpoint(0)).len(),
-            1 + MAX_RETRIES as usize
-        );
-        assert_eq!(links.state(), ClientState::Disconnected);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_reconnection_disabled_when_no_endpoint_answers_should_make_one_pass() {
-        let cluster = FakeCluster::new(1);
-        cluster.down.lock().unwrap().insert(endpoint(0));
-        let disabled = ReconnectPolicy {
-            enabled: false,
-            ..policy()
-        };
-        let links = links(&cluster, &endpoint(0), disabled);
-        links.shared.table().roster = vec![endpoint(0), BALANCER.to_owned()];
-        cluster.down.lock().unwrap().insert(BALANCER.to_owned());
-
-        let connected = links.connect().await;
-
-        assert_eq!(connected.unwrap_err(), IggyError::CannotEstablishConnection);
-        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
-        assert_eq!(cluster.dials_to(BALANCER).len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_sign_in_that_loses_its_link_when_sweeping_should_sign_in_on_the_next_endpoint()
-    {
-        let cluster = FakeCluster::new(2);
-        cluster
-            .hang_up_on_register
-            .lock()
-            .unwrap()
-            .insert(endpoint(0));
-        let links = links(&cluster, &endpoint(0), policy());
-        links.shared.table().roster = vec![endpoint(0), endpoint(1)];
-
-        links.connect().await.unwrap();
-
-        assert_eq!(links.state(), ClientState::Authenticated);
-        assert_eq!(cluster.codes(&endpoint(1))[0], LOGIN_REGISTER_CODE);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_rejected_credentials_when_sweeping_should_stop_and_keep_the_link() {
-        let cluster = FakeCluster::new(2);
-        *cluster.reject_credentials.lock().unwrap() = true;
-        let links = links(&cluster, &endpoint(0), policy());
-        links.shared.table().roster = vec![endpoint(0), endpoint(1)];
-
-        let connected = links.connect().await;
-
-        assert_eq!(connected.unwrap_err(), IggyError::InvalidCredentials);
-        assert_eq!(links.state(), ClientState::Connected);
-        assert!(links.link(Target::MetadataPrimary).is_ok());
-        assert!(cluster.dials_to(&endpoint(1)).is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_sweep_owner_cancelled_in_its_pause_when_keepalive_ticks_should_restart_the_links()
-     {
-        let cluster = FakeCluster::new(1);
-        let links = connected(&cluster, 1).await;
-        links.disconnect();
-        cluster.down.lock().unwrap().insert(endpoint(0));
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), links.connect())
-                .await
-                .is_err()
-        );
-        cluster.down.lock().unwrap().clear();
-
-        links.keepalive().await.unwrap();
-
-        assert_eq!(links.state(), ClientState::Authenticated);
-    }
-}
+mod sweep_failover_tests;
+
+#[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
+mod tests;
+
+#[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+mod upgrade_tests;

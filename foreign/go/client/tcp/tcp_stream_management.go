@@ -48,15 +48,9 @@ func (c *IggyTcpClient) GetStream(ctx context.Context, streamId iggcon.Identifie
 		return nil, err
 	}
 	if len(buffer) == 0 {
-		return nil, ierror.ErrStreamIdNotFound
+		return nil, nil
 	}
-
-	stream, err := binaryserialization.DeserializeStream(buffer)
-	if err != nil {
-		return nil, err
-	}
-
-	return stream, nil
+	return binaryserialization.DeserializeStream(buffer)
 }
 
 func (c *IggyTcpClient) CreateStream(ctx context.Context, name string, options *iggcon.StreamOptions) (*iggcon.StreamDetails, error) {
@@ -71,12 +65,7 @@ func (c *IggyTcpClient) CreateStream(ctx context.Context, name string, options *
 	if err != nil {
 		return nil, err
 	}
-	stream, err := binaryserialization.DeserializeStream(buffer)
-	if err != nil {
-		return nil, err
-	}
-
-	return stream, err
+	return binaryserialization.DeserializeStream(buffer)
 }
 
 func (c *IggyTcpClient) UpdateStream(ctx context.Context, streamId iggcon.Identifier, update iggcon.StreamUpdate) error {

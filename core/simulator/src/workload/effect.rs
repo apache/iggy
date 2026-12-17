@@ -109,19 +109,8 @@ pub enum Effect {
     },
 }
 
-/// Side-effects the driver must run against the simulator. Returned by
-/// `Shadow::apply` so the auditor stays pure (no `&mut Simulator`).
-#[derive(Debug, Clone)]
-pub enum SimCommand {
-    /// Reserved hook: no op currently emits this. Will be wired when a
-    /// workload-driven namespace-creation op lands (today, namespaces are
-    /// pre-seeded by the test fixture via `Simulator::init_partition`).
-    InitPartition { ns: IggyNamespace },
-}
-
 #[derive(Debug, Clone)]
 pub struct ApplyResult {
-    pub sim_commands: Vec<SimCommand>,
     /// `true` when the shadow actually mutated; `false` when the effect
     /// was a no-op (e.g. `AddTopic` after parent stream removed, or a
     /// `Rename*` whose `old` key is gone).
@@ -130,9 +119,6 @@ pub struct ApplyResult {
 
 impl Default for ApplyResult {
     fn default() -> Self {
-        Self {
-            sim_commands: Vec::new(),
-            applied: true,
-        }
+        Self { applied: true }
     }
 }

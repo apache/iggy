@@ -17,9 +17,6 @@
 
 use super::*;
 
-/// Polls before a parked job counts as hung. Each one waits a millisecond.
-const JOB_POLL_BUDGET: usize = 10_000;
-
 fn spawn_replicate(md: &Rc<JobMetadata>, op: u64) -> compio::runtime::JoinHandle<()> {
     let prepare = primary_prepare(md, op);
     let md = Rc::clone(md);
@@ -69,7 +66,6 @@ async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_a
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn persist_initial_snapshot(md: &JobMetadata) {
     IggySnapshot::create(&TestMux::default(), 0, 1)
         .unwrap()
@@ -501,6 +497,37 @@ async fn given_a_failed_job_when_commits_continue_should_back_off_and_retry_inli
     }
 }
 
+#[compio::test]
+async fn given_a_quiet_activation_when_pairing_fails_should_retry_the_same_snapshot_after_backoff()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let superblock = Rc::new(CheckpointSuperblock::default());
+    let (md, jobs) = job_metadata(dir.path(), 0, 1, Some(Rc::clone(&superblock))).await;
+    commit_on_primary(&md, 1..=1).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    superblock.fail.set(true);
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert_eq!(await_jobs(&jobs).await, 1);
+    let checkpoint = coordinator.last_checkpoint();
+    assert_eq!(checkpoint.0, 1);
+    let (deadline, delay) = coordinator.activation_retry.get().unwrap();
+    assert_eq!(delay, Duration::from_millis(250));
+    coordinator
+        .activation_retry
+        .set(Some((deadline + Duration::from_secs(30), delay)));
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert!(jobs.borrow().is_empty());
+    superblock.fail.set(false);
+    coordinator
+        .activation_retry
+        .set(Some((deadline.checked_sub(delay).unwrap(), delay)));
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert_eq!(await_jobs(&jobs).await, 1);
+    assert!(md.release_activation_checkpoint_ready(1));
+    assert_eq!(coordinator.last_checkpoint(), checkpoint);
+    assert!(coordinator.activation_retry.get().is_none());
+}
+
 /// The backoff of a failed job counts from the commit at its failure, so
 /// the commits during a slow write do not use it up.
 #[compio::test]
@@ -557,7 +584,6 @@ async fn given_commits_lagging_the_journal_when_committing_should_start_one_job_
 /// Damages `segment`, a file that the primary `md` lists, and builds an
 /// offer, which reads every listed file. Fails unless the offer is
 /// refused and the file is recorded as one that did not read.
-#[allow(clippy::future_not_send)]
 async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
     let coordinator = md.coordinator.as_ref().unwrap();
     break_listed_file(
@@ -751,30 +777,18 @@ async fn given_a_job_waiting_on_the_journal_gate_when_the_checkpoint_lock_is_tak
         consensus.advance_commit_max(op);
         md.commit_journal().await;
     }
-    for _ in 0..JOB_POLL_BUDGET {
-        if coordinator.superblock_checkpoint_op.get() == JOB_TRIGGER_OP {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let newer_job = md.checkpoint_lock.acquire().await;
     assert_eq!(
         coordinator.superblock_checkpoint_op.get(),
         JOB_TRIGGER_OP,
         "the job's checkpoint must be durable while it waits on the gate"
     );
-    let newer_job = md.checkpoint_lock.try_acquire().unwrap();
     drop(gate);
 
-    let mut ended = Box::pin(await_jobs(&jobs));
-    let mut started = None;
-    for _ in 0..JOB_POLL_BUDGET {
-        if let std::task::Poll::Ready(count) = futures::poll!(&mut ended) {
-            started = Some(count);
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(started, Some(1), "the job must end without the lock");
+    let started = compio::time::timeout(Duration::from_secs(10), await_jobs(&jobs))
+        .await
+        .expect("the job must end without the lock");
+    assert_eq!(started, 1);
     assert_eq!(journal_floor(&md), 0, "the trim is the lock holder's");
     assert_eq!(COMPLETED_CHECKPOINTS.get(), 0);
     drop(newer_job);
@@ -802,12 +816,7 @@ async fn given_a_job_waiting_on_the_journal_gate_when_asked_should_report_a_pend
         !md.checkpoint_trim_pending(),
         "a held gate alone is no pending trim"
     );
-    for _ in 0..JOB_POLL_BUDGET {
-        if md.checkpoint_trim_pending() {
-            break;
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
+    drop(md.checkpoint_lock.acquire().await);
     assert!(
         md.checkpoint_trim_pending(),
         "a job that waits for the gate must report its trim"

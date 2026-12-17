@@ -15,8 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A bounded model of a group handover: moving a consensus group from one
+//! replica set to another. The search tries every order of the steps within
+//! the bounds and checks that committed history survives, and each guard is
+//! disabled alone to show that the search finds the error it prevents.
+
 // Safe Rust searches far too slow to interpret, so Miri skips the model.
 #![cfg(not(miri))]
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption, discards the results that it does not assert on and reuses names for each step"
+)]
 
 mod actions;
 mod coordinator;
@@ -96,7 +110,27 @@ fn given_static_voters_when_the_primary_crashes_should_recover_the_acknowledged_
                 kind: Kind::User, ..
             } => Some(0),
             Action::Propose { .. } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         100,
     )
@@ -113,7 +147,27 @@ fn given_static_voters_when_the_primary_crashes_should_recover_the_acknowledged_
         },
         |action| match action {
             Action::Propose { .. } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         200,
     )
@@ -287,7 +341,27 @@ fn given_source_and_target_sizes_one_through_five_when_moving_should_serve_every
                     |world| model.succeeded(world) && model.confirmation_witnessed(world),
                     |action| match action {
                         Action::Retire { .. } => Some(7),
-                        other => progress_rank(other, &target),
+                        other @ (Action::Propose { .. }
+                        | Action::Deliver { .. }
+                        | Action::Write { .. }
+                        | Action::IssueWrite { .. }
+                        | Action::CompleteWrite { .. }
+                        | Action::StartViewChange { .. }
+                        | Action::ProbeExhausted { .. }
+                        | Action::UnenteredJoin { .. }
+                        | Action::Placeholder { .. }
+                        | Action::StartView { .. }
+                        | Action::RepairBody { .. }
+                        | Action::BindRecoveryView { .. }
+                        | Action::StateTransfer { .. }
+                        | Action::Enter { .. }
+                        | Action::Stage { .. }
+                        | Action::ExpireStage { .. }
+                        | Action::Cancel
+                        | Action::Crash { .. }
+                        | Action::Restart { .. }
+                        | Action::LoseStorage { .. }
+                        | Action::LoseBody { .. }) => progress_rank(other, &target),
                     },
                     1_000,
                 );
@@ -901,7 +975,27 @@ fn given_barred_copies_that_answered_a_withdrawn_view_change_when_they_refuse_ac
             |world| model.succeeded(world),
             |action| match action {
                 Action::Retire { .. } => Some(7),
-                other => progress_rank(other, &[0]),
+                other @ (Action::Propose { .. }
+                | Action::Deliver { .. }
+                | Action::Write { .. }
+                | Action::IssueWrite { .. }
+                | Action::CompleteWrite { .. }
+                | Action::StartViewChange { .. }
+                | Action::ProbeExhausted { .. }
+                | Action::UnenteredJoin { .. }
+                | Action::Placeholder { .. }
+                | Action::StartView { .. }
+                | Action::RepairBody { .. }
+                | Action::BindRecoveryView { .. }
+                | Action::StateTransfer { .. }
+                | Action::Enter { .. }
+                | Action::Stage { .. }
+                | Action::ExpireStage { .. }
+                | Action::Cancel
+                | Action::Crash { .. }
+                | Action::Restart { .. }
+                | Action::LoseStorage { .. }
+                | Action::LoseBody { .. }) => progress_rank(other, &[0]),
             },
             400,
         )
@@ -964,7 +1058,27 @@ fn given_source_primary_lost_before_notice_when_exploring_from_there_should_reco
                 message: state::Message::Prepare { .. },
             } => Some(1),
             Action::Write { node: 0 | 1 } => Some(2),
-            _ => None,
+            Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. } => None,
         },
         20,
     )
@@ -980,7 +1094,26 @@ fn given_source_primary_lost_before_notice_when_exploring_from_there_should_reco
         |action| match action {
             Action::Restart { .. } => None,
             Action::Retire { .. } => Some(7),
-            other => progress_rank(other, &[1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[1, 3]),
         },
         200,
     )
@@ -1013,7 +1146,28 @@ fn given_designated_target_primary_lost_before_confirm_when_exploring_should_ele
                 kind: Kind::Confirm,
                 ..
             } => None,
-            other => progress_rank(other, &[0, 1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[0, 1, 3]),
         },
         200,
     )
@@ -1062,7 +1216,28 @@ fn given_target_missing_one_body_when_its_holder_is_lost_should_repair_from_a_re
                 node: 3,
                 message: state::Message::Body { .. },
             } => None,
-            other => progress_rank(other, &[]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::StartViewChange { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[]),
         },
         200,
     )
@@ -1198,6 +1373,43 @@ fn given_seven_witnesses_when_a_rack_and_an_extra_node_fail_should_elect_from_th
             can_elect,
             "failed rack {failed_rack:?} plus node {additional_failure}"
         );
+    }
+}
+
+#[test]
+fn given_five_targets_on_three_racks_when_the_primary_rack_fails_should_need_three_survivors() {
+    let source = [0, 1, 2, 3, 4];
+    let target = [0, 2, 1, 4, 5];
+    let mut spec = Spec::reference("five on three racks", &source, &target, 0);
+    spec.bounds.crashes = 3;
+    spec.retirement_margin = 2;
+    let table = HeaderTable::new(&spec);
+    let model = Model {
+        spec: &spec,
+        table: &table,
+    };
+    let (confirmation, _) = confirm_with(&model, &target);
+    let (witnessed, _) = drive_greedy(
+        &model,
+        &confirmation,
+        |world| model.confirmation_witnessed(world),
+        |action| progress_rank(action, &target),
+        900,
+    )
+    .expect("all five targets witness");
+    let retired = apply(&model, &witnessed, &Action::Retire { node: 3 });
+    for (failed, can_elect) in [(&[0, 1][..], true), (&[0, 1, 5][..], false)] {
+        let world = failed.iter().fold(retired.clone(), |world, node| {
+            apply(&model, &world, &Action::Crash { node: *node })
+        });
+        let view = drive_greedy(
+            &model,
+            &world,
+            |world| target_view_started(&spec, world),
+            |action| progress_rank(action, &target),
+            900,
+        );
+        assert_eq!(view.is_some(), can_elect, "failed rack {failed:?}");
     }
 }
 
@@ -1716,7 +1928,27 @@ fn acknowledged_confirmation_root(spec: &Spec, table: &HeaderTable) -> World {
                     | state::Message::PrepareOk { epoch: TARGET, .. },
             }
             | Action::StartViewChange { .. } => None,
-            other => progress_rank(other, &[0, 1, 3]),
+            other @ (Action::Propose { .. }
+            | Action::Deliver { .. }
+            | Action::Write { .. }
+            | Action::IssueWrite { .. }
+            | Action::CompleteWrite { .. }
+            | Action::ProbeExhausted { .. }
+            | Action::UnenteredJoin { .. }
+            | Action::Placeholder { .. }
+            | Action::StartView { .. }
+            | Action::RepairBody { .. }
+            | Action::BindRecoveryView { .. }
+            | Action::StateTransfer { .. }
+            | Action::Enter { .. }
+            | Action::Stage { .. }
+            | Action::ExpireStage { .. }
+            | Action::Retire { .. }
+            | Action::Cancel
+            | Action::Crash { .. }
+            | Action::Restart { .. }
+            | Action::LoseStorage { .. }
+            | Action::LoseBody { .. }) => progress_rank(other, &[0, 1, 3]),
         },
         200,
     )
@@ -2232,7 +2464,22 @@ fn progress_rank(action: &Action, entering: &[u8]) -> Option<u8> {
         Action::Enter { node } if entering.contains(node) => Some(4),
         Action::StartView { .. } => Some(5),
         Action::StartViewChange { .. } => Some(6),
-        _ => None,
+        Action::IssueWrite { .. }
+        | Action::CompleteWrite { .. }
+        | Action::ProbeExhausted { .. }
+        | Action::UnenteredJoin { .. }
+        | Action::Placeholder { .. }
+        | Action::BindRecoveryView { .. }
+        | Action::StateTransfer { .. }
+        | Action::Enter { .. }
+        | Action::Stage { .. }
+        | Action::ExpireStage { .. }
+        | Action::Retire { .. }
+        | Action::Cancel
+        | Action::Crash { .. }
+        | Action::Restart { .. }
+        | Action::LoseStorage { .. }
+        | Action::LoseBody { .. } => None,
     }
 }
 

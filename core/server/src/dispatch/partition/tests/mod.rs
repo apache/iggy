@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::dispatch::test_support::{
     SpyBus, TestMux, TestShard, apply_metadata_op, attach_root_session, create_consumer_group,
@@ -23,7 +30,8 @@ use crate::dispatch::test_support::{
 };
 use crate::dispatch::tests::non_replicated_request;
 use crate::dispatch::{
-    ActiveClientRequests, Admission, ClientDrain, ClientRequestQueues, enqueue_client_request,
+    ActiveClientRequests, Admission, ClientDispatch, ClientDrain, ClientRequestQueues,
+    enqueue_client_request,
 };
 use crate::reply_frame::build_deny_reply;
 use crate::session_manager::SessionManager;
@@ -55,7 +63,7 @@ use iggy_binary_protocol::{
     WireIdentifier, WireName, WireOptions, WirePartitioning,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-use iggy_common::{Aes256GcmEncryptor, EncryptorKind, Identifier};
+use iggy_common::{Aes256GcmEncryptor, Durability, EncryptorKind, Identifier};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::{BusReceiver, IggyMessageBus, Shutdown, ShutdownToken};
 use metadata::IggyMetadata;

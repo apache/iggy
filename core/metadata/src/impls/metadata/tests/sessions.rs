@@ -297,7 +297,7 @@ async fn given_reserved_client_id_when_registering_in_process_should_reject_befo
             message_bus::server_internal_client_id(server_common::sharding::METADATA_GROUP),
             message_bus::AUTO_COMMIT_CLIENT_ID,
         ] {
-            let result = compio::time::timeout(
+            let result = Box::pin(compio::time::timeout(
                 REGISTRATION_TIMEOUT,
                 metadata.submit_register_in_process(
                     client,
@@ -307,7 +307,7 @@ async fn given_reserved_client_id_when_registering_in_process_should_reject_befo
                         bind_verifier: [0x5a; 32],
                     },
                 ),
-            )
+            ))
             .await
             .expect("reserved IDs must be rejected without waiting for consensus");
             let error = result.expect_err("reserved IDs cannot acquire a session");

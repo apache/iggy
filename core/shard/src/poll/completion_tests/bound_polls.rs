@@ -16,6 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::router::COOPERATIVE_EVENT_BUDGET;
+use server_common::disk_io::DiskIo;
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
+use std::time::Duration;
 
 /// A replica applies the delete fence from its partition log, and its metadata
 /// can apply the delete later. Until then that metadata authorizes reads of the
@@ -23,7 +27,6 @@ use super::*;
 /// partition refuses them before reading, and refuses a read captured before
 /// the fence when it completes.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_deleted_history_when_metadata_still_lists_the_partition_should_refuse_every_poll() {
     const CLIENT: u128 = 41;
     const USER: u32 = 7;
@@ -89,7 +92,7 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
         DELETE_METADATA_OP,
     )
     .await;
-    late.complete(late_result);
+    late.complete(late_result).await;
     let completion = owner
         .poll_completions
         .try_recv()
@@ -194,7 +197,6 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_admission() {
     const PARENT: u128 = 41;
     const DATA_CLIENT: u128 = PARENT;
@@ -464,7 +466,6 @@ async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_a
 /// must reject the old completion by history, then accept a fresh completion
 /// through the same completion lane without inheriting stale group progress.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale_completion_through_owner_pump()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -517,7 +518,7 @@ async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale
     let (_stop_sender, stop_receiver) = channel(1);
     let pump = owner.run_message_pump(stop_receiver, Arc::new(AtomicBool::new(false)));
     futures::pin_mut!(pump);
-    old_completion.complete(delayed_result);
+    old_completion.complete(delayed_result).await;
     assert_eq!(
         owner.poll_completion_inbox_len(),
         1,
@@ -566,7 +567,7 @@ async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale
         .expect("replacement has a read snapshot");
     assert!(!fresh_plan.needs_off_pump_io());
     let fresh_result = fresh_plan.execute_resident();
-    fresh_completion.complete(fresh_result);
+    fresh_completion.complete(fresh_result).await;
     assert_eq!(
         owner.poll_completion_inbox_len(),
         1,
@@ -616,7 +617,6 @@ async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale
 /// queries with two reads also proves neither lane drains its whole backlog
 /// before giving the other lane a turn.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_full_owner_inbox_when_reserved_reads_complete_should_interleave_both_lanes() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let group_id = 7;
@@ -676,7 +676,7 @@ async fn given_full_owner_inbox_when_reserved_reads_complete_should_interleave_b
         Err(crossfire::TrySendError::Full(_))
     ));
     for (completion, result) in delayed_reads {
-        completion.complete(result);
+        completion.complete(result).await;
     }
     assert_eq!(owner.inbox_len(), 2, "ordinary work remains queued");
     assert_eq!(owner.poll_completion_inbox_len(), 2);
@@ -757,7 +757,7 @@ async fn given_owner_processed_completion_when_shutdown_arrives_should_wake_and_
 
     // Processing a completion advances the pump into another wait. Shutdown
     // must still wake it after a completion branch has already won.
-    let first_reply = queue_resident_poll(&owner, namespace);
+    let first_reply = queue_resident_poll(&owner, namespace).await;
     assert!(pump.as_mut().poll(&mut context).is_pending());
     assert_single_message_reply(&first_reply);
     wake_observer.notified.store(false, Ordering::Relaxed);
@@ -766,7 +766,7 @@ async fn given_owner_processed_completion_when_shutdown_arrives_should_wake_and_
 
     // Both shutdown and a completion are ready before the pump resumes.
     // Graceful shutdown must drain the completion before the final flush.
-    let queued_reply = queue_resident_poll(&owner, namespace);
+    let queued_reply = queue_resident_poll(&owner, namespace).await;
     assert!(matches!(
         pump.as_mut().poll(&mut context),
         Poll::Ready(None)
@@ -792,7 +792,7 @@ async fn given_owner_processed_completion_when_shutdown_sender_drops_should_wake
     let pump = owner.run_message_pump(stop_receiver, Arc::clone(&shutdown_flag));
     futures::pin_mut!(pump);
 
-    let reply = queue_resident_poll(&owner, namespace);
+    let reply = queue_resident_poll(&owner, namespace).await;
     assert!(pump.as_mut().poll(&mut context).is_pending());
     assert_single_message_reply(&reply);
 
@@ -810,7 +810,236 @@ async fn given_owner_processed_completion_when_shutdown_sender_drops_should_wake
     assert!(!shutdown_flag.load(Ordering::Relaxed));
 }
 
-fn queue_resident_poll(
+#[compio::test]
+async fn given_parked_pump_when_shutdown_and_main_are_ready_should_stop_before_draining() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (partition, config) = partition_with_messages(&bus, namespace, &["message"]).await;
+    let (owner, sender) = owner_with_inbox(&bus, config, namespace);
+    owner.plane.partitions().insert(namespace, partition);
+    let (stop, receiver) = channel(1);
+    let pump = owner.run_message_pump(receiver, Arc::new(AtomicBool::new(false)));
+    futures::pin_mut!(pump);
+
+    let first = Arc::new(PumpWakeObserver::default());
+    let latest = Arc::new(PumpWakeObserver::default());
+    for observer in [&first, &latest] {
+        let waker = Arc::clone(observer).into();
+        assert!(
+            pump.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        observer.notified.store(false, Ordering::Relaxed);
+    }
+
+    stop.try_send(()).unwrap();
+    assert!(latest.notified.load(Ordering::Relaxed));
+    assert!(!first.notified.load(Ordering::Relaxed));
+    assert!(
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+            .is_ok()
+    );
+    owner.cooperative_events.set(COOPERATIVE_EVENT_BUDGET - 1);
+    assert!(futures::poll!(pump.as_mut()).is_pending());
+    assert!(owner.shutting_down.get());
+    assert_eq!(owner.inbox_len(), 0);
+    assert!(pump.await.is_none());
+}
+
+#[compio::test]
+async fn large_direct_reply_copy_returns_to_the_owner_before_auto_commit() {
+    const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let payload = "x".repeat(512 * 1024);
+    let (mut partition, mut config) = partition_with_messages(&bus, namespace, &[&payload]).await;
+    config.disk_io = DiskIo::Direct;
+    partition.set_disk_io(config.disk_io);
+    let journal = &partition.log.journal().inner;
+    let entries = journal.commit();
+    assert_eq!(entries.len(), 1);
+    let mut buffer = Owned::<MESSAGE_ALIGN>::with_capacity(IMMEDIATE_REPLY_BYTES);
+    buffer.extend_from_slice(&entries[0]);
+    journal.append(buffer.into()).await.unwrap();
+
+    let (owner, _sender) = owner_with_inbox(&bus, config, namespace);
+    let partitions = owner.plane.partitions();
+    partitions.insert(namespace, partition);
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let args = PollingArgs::new(PollingStrategy::first(), 1, true);
+    let plan = partitions
+        .build_poll_snapshot(&namespace, consumer, &args)
+        .unwrap();
+    let (reply, replies) = channel(1);
+    let reserved = owner
+        .poll_completions
+        .reserve_reply(plan.execute_resident(), &reply)
+        .unwrap();
+    let completion = owner
+        .poll_completions
+        .try_reserve(namespace, reply, None)
+        .unwrap();
+    drop(replies);
+    let mut cancelled = std::pin::pin!(completion.complete_reserved(reserved));
+    assert!(
+        futures::poll!(cancelled.as_mut()).is_ready(),
+        "a disconnected caller needs no copy"
+    );
+    assert_eq!(owner.poll_completions.len(), 0);
+    assert_eq!(budget.used(), 0);
+    let poll = PartitionRead::Poll {
+        consumer,
+        args,
+        metadata: None,
+    };
+    let (reply, replies) = channel(1);
+    owner.on_partition_read(namespace, poll, reply, None).await;
+    assert!(matches!(
+        replies.try_recv(),
+        Err(crossfire::TryRecvError::Empty)
+    ));
+    assert!(budget.used() > IMMEDIATE_REPLY_BYTES as u64);
+    let completion = compio::time::timeout(COMPLETION_TIMEOUT, owner.poll_completions.recv())
+        .await
+        .expect("the packed reply must return to the owner")
+        .unwrap();
+    assert!(budget.used() <= IMMEDIATE_REPLY_BYTES as u64);
+    assert_eq!(
+        partitions
+            .consumer_offset_read(&namespace, consumer)
+            .unwrap()
+            .0,
+        None
+    );
+    owner.on_poll_completed(*completion).await;
+    assert_eq!(
+        partitions
+            .consumer_offset_read(&namespace, consumer)
+            .unwrap()
+            .0,
+        Some(0)
+    );
+    let PartitionReadReply::Poll { fragments, .. } = replies.try_recv().unwrap() else {
+        panic!("the packed reply must reach the consumer");
+    };
+    assert_eq!(fragments.len(), 1);
+    let batch = decode_batch_slice(fragments[0].as_slice()).unwrap();
+    assert_eq!(batch.iter().next().unwrap().payload, payload.as_bytes());
+    drop(fragments);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
+async fn empty_direct_poll_holds_its_head_in_the_reply_mailbox() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (partition, mut config) = partition_with_messages(&bus, namespace, &["message"]).await;
+    config.disk_io = DiskIo::Direct;
+    let (owner, _sender) = owner_with_inbox(&bus, config, namespace);
+    owner.plane.partitions().insert(namespace, partition);
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let poll = || PartitionRead::Poll {
+        consumer: PollingConsumer::Consumer(7, 0),
+        args: PollingArgs::new(PollingStrategy::offset(1), 1, false),
+        metadata: None,
+    };
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, poll(), reply, None)
+        .await;
+    let charged = budget.used();
+    assert!(charged > 0, "the empty reply already owns its aligned head");
+    let room = IMMEDIATE_REPLY_BYTES - usize::try_from(charged).unwrap();
+    let occupied = budget.try_acquire(room).unwrap();
+    let (reply, rejected) = channel(1);
+    owner
+        .on_partition_read(namespace, poll(), reply, None)
+        .await;
+    assert!(matches!(
+        rejected.try_recv(),
+        Ok(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted
+        ))
+    ));
+    drop(occupied);
+    let response = replies.try_recv().unwrap();
+    assert!(
+        matches!(&response, PartitionReadReply::Poll { fragments, .. } if fragments.is_empty())
+    );
+    assert_eq!(budget.used(), charged);
+    drop(response);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
+async fn direct_poll_holds_capacity_until_the_last_slice_and_refuses_before_advancing() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (partition, mut config) = partition_with_messages(&bus, namespace, &["message"]).await;
+    config.disk_io = DiskIo::Direct;
+    let (owner, _sender) = owner_with_inbox(&bus, config, namespace);
+    let partitions = owner.plane.partitions();
+    partitions.insert(namespace, partition);
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let replies = queue_resident_poll(&owner, namespace).await;
+    let charged = budget.used();
+    assert!(charged > 0, "queued bytes must already hold capacity");
+    let room = IMMEDIATE_REPLY_BYTES - usize::try_from(charged).unwrap();
+    let _occupied = budget.try_acquire(room).unwrap();
+
+    let completion = owner.poll_completions.try_recv().unwrap();
+    owner.on_poll_completed(*completion).await;
+    assert_eq!(budget.used(), IMMEDIATE_REPLY_BYTES as u64);
+    let PartitionReadReply::Poll { fragments, .. } = replies.try_recv().unwrap() else {
+        panic!("the reserved reply must reach the mailbox");
+    };
+    let last_slice = fragments[0].clone().into_frozen().slice(..1);
+    drop(fragments);
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let poll = || PartitionRead::Poll {
+        consumer,
+        args: PollingArgs::new(PollingStrategy::next(), 1, true),
+        metadata: None,
+    };
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, poll(), reply, None)
+        .await;
+    assert!(matches!(
+        replies.try_recv(),
+        Ok(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted
+        ))
+    ));
+    assert_eq!(
+        partitions
+            .consumer_offset_read(&namespace, consumer)
+            .unwrap()
+            .0,
+        None
+    );
+
+    std::thread::spawn(move || drop(last_slice)).join().unwrap();
+    assert_eq!(budget.used(), room as u64);
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, poll(), reply, None)
+        .await;
+    assert_single_message_reply(&replies);
+    assert_eq!(
+        partitions
+            .consumer_offset_read(&namespace, consumer)
+            .unwrap()
+            .0,
+        Some(0)
+    );
+    assert_eq!(budget.used(), room as u64);
+}
+
+async fn queue_resident_poll(
     owner: &CompletionTestShard,
     namespace: IggyNamespace,
 ) -> Receiver<PartitionReadReply> {
@@ -829,7 +1058,8 @@ fn queue_resident_poll(
         .poll_completions
         .try_reserve(namespace, reply_sender, None)
         .expect("reserve capacity before completing the read")
-        .complete(plan.execute_resident());
+        .complete(plan.execute_resident())
+        .await;
     assert_eq!(
         owner.poll_completion_inbox_len(),
         1,
@@ -880,7 +1110,6 @@ impl Wake for PumpWakeObserver {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn install_test_group_owner(
     partition: &mut partitions::IggyPartition<Rc<IggyMessageBus>>,
     config: &PartitionsConfig,

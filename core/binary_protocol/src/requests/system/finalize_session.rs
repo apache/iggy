@@ -24,11 +24,14 @@ use crate::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
 /// primary retires the session before serving session-bound requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RetirementDebt {
+    /// Packed stream, topic and partition key of [`crate::namespace`].
     pub namespace: u64,
+    /// Metadata creation revision of the partition, its incarnation.
     pub created_revision: u64,
 }
 
 impl RetirementDebt {
+    /// Wire size in bytes: `namespace` and `created_revision`, each a little-endian `u64`.
     pub const ENCODED_SIZE: usize = 2 * size_of::<u64>();
 }
 
@@ -39,7 +42,10 @@ impl RetirementDebt {
 /// `debt` rides as a trailing section that is absent when empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizeSessionRequest {
+    /// Ended sessions whose end op is at or below this op are finalized. Decode refuses zero.
     pub retired_through: u64,
+    /// Partition incarnations that could not prove the retirement. A `u32` count and the entries
+    /// follow on the wire, nothing when empty. Decode refuses a zero count.
     pub debt: Vec<RetirementDebt>,
 }
 
@@ -58,6 +64,11 @@ impl WireEncode for FinalizeSessionRequest {
         if self.debt.is_empty() {
             return;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the debt holds at most one entry per partition incarnation of the cluster, \
+                      far below `u32::MAX`, and `encode` has no error path"
+        )]
         buf.put_u32_le(u32::try_from(self.debt.len()).expect("debt list fits a message"));
         for debt in &self.debt {
             buf.put_u64_le(debt.namespace);

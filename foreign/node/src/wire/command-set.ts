@@ -75,6 +75,8 @@ import { snapshot } from './system/snapshot.command.js';
 import { ping } from './system/ping.command.js';
 
 import { getClusterMetadata } from './cluster/get-cluster-metadata.command.js';
+import { clusterScaling } from './cluster/cluster-scaling.command.js';
+import { getClusterIdentity } from './cluster/get-cluster-identity.command.js';
 import { retireGeoOrigin } from './cluster/retire-geo-origin.command.js';
 
 import { getTokens } from './token/get-tokens.command.js';
@@ -208,7 +210,9 @@ const systemAPI = (c: ClientProvider) => ({
 type SystemAPI = ReturnType<typeof systemAPI>;
 
 const clusterAPI = (c: ClientProvider) => ({
+  ...clusterScaling(c),
   getClusterMetadata: getClusterMetadata(c),
+  getClusterIdentity: getClusterIdentity(c),
   retireGeoOrigin: retireGeoOrigin(c)
 });
 

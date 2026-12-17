@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::dispatch::test_support::{
     FIRST_BOOT, SpyBus, create_one_partition, create_reader_request, prepare_message, test_shard,
@@ -283,6 +290,7 @@ fn partition_response_lists_members_and_the_reported_ones_in_sync() {
     let report = |in_sync_nodes| PartitionStatusEntry {
         namespace: IggyNamespace::new(0, 0, 0).inner(),
         created_revision: 0,
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -359,6 +367,7 @@ fn committed_tree(partitions: u32) -> StreamsInner {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
     );
     commit(
@@ -723,6 +732,7 @@ fn create_topic(name: &str) -> CreateTopicWithAssignmentsRequest {
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     }
 }
 

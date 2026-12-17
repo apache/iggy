@@ -200,6 +200,7 @@ struct RequestVectorTests {
         #expect(Requests.getClient(clientID: 42) == golden.bytes("request.get_client"))
         #expect(golden.bytes("request.get_clients").isEmpty)
         #expect(golden.bytes("request.get_cluster_metadata").isEmpty)
+        #expect(golden.bytes("request.get_cluster_identity").isEmpty)
         #expect(try Requests.getSnapshot(compression: .deflated, types: [.filesystemOverview, .serverLogs]) == golden.bytes("request.get_snapshot"))
         #expect(Requests.describeOptions(scope: .topic) == golden.bytes("request.describe_options"))
         let cursor = MetadataChangeCursor(
@@ -216,8 +217,8 @@ struct RequestVectorTests {
     }
 
     @Test func protocolVersionMatchesTheCrate() {
+        #expect(ProtocolVersion.minimum.packed == golden.protocolVersionMin)
         #expect(ProtocolVersion.current.packed == golden.protocolVersion)
-        #expect(ProtocolVersion.current.description == ProtocolVersion(packed: golden.protocolVersion).description)
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 0).description == "0.12.0")
     }
 }

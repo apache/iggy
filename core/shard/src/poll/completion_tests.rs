@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
@@ -159,6 +165,7 @@ fn primary_commit_at(
         0,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     encode_commit_batch(1, replica, &[entry]).unwrap()
 }

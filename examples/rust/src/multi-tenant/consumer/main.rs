@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Creates a user for each tenant that can read only the topics of the stream
+//! of its tenant, and polls those topics in a consumer group. Run
+//! `multi-tenant-producer` first. The environment variables `TENANTS_COUNT`,
+//! `CONSUMERS_COUNT` and `ENSURE_ACCESS` change the setup, and `--help` lists
+//! the flags.
+
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use iggy::prelude::*;
@@ -23,7 +29,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -42,7 +48,7 @@ struct Tenant {
 }
 
 impl Tenant {
-    pub fn new(id: u32, stream: String, user: String, client: IggyClient) -> Self {
+    pub const fn new(id: u32, stream: String, user: String, client: IggyClient) -> Self {
         Self {
             id,
             stream,
@@ -65,7 +71,7 @@ struct TenantConsumer {
 }
 
 impl TenantConsumer {
-    pub fn new(id: u32, stream: String, topic: String, consumer: IggyConsumer) -> Self {
+    pub const fn new(id: u32, stream: String, topic: String, consumer: IggyConsumer) -> Self {
         Self {
             id,
             stream,
@@ -76,26 +82,31 @@ impl TenantConsumer {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`tenants` moves into the consumer tasks and each list of consumers moves into \
+              its tenant, so neither is dropped at the end of its scope"
+)]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("multi-tenant-consumer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     let tenants_count = env::var("TENANTS_COUNT")
         .unwrap_or_else(|_| 3.to_string())
         .parse::<u32>()
-        .expect("Invalid tenants count");
+        .map_err(|error| format!("Invalid tenants count: {error}"))?;
 
     let consumers_count = env::var("CONSUMERS_COUNT")
         .unwrap_or_else(|_| 1.to_string())
         .parse::<u32>()
-        .expect("Invalid consumers count");
+        .map_err(|error| format!("Invalid consumers count: {error}"))?;
 
     let ensure_access = env::var("ENSURE_ACCESS")
         .unwrap_or_else(|_| "true".to_string())
         .parse::<bool>()
-        .expect("Invalid ensure stream access");
+        .map_err(|error| format!("Invalid ensure stream access: {error}"))?;
 
     print_info(&format!(
         "Multi-tenant consumers has started, tenants: {tenants_count}, consumers: {consumers_count}"
@@ -112,7 +123,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         let stream = format!("{name}_stream");
         let user = format!("{name}_consumer");
         create_user(&stream, TOPICS, &user, &root_client).await?;
-        streams_with_users.insert(stream, user);
+        let _: Option<String> = streams_with_users.insert(stream, user);
     }
 
     print_info("Disconnecting root client");
@@ -127,7 +138,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
 
     if ensure_access {
         print_info("Ensuring access to stream topics for each tenant");
-        for tenant in tenants.iter() {
+        for tenant in &tenants {
             let unavailable_streams = tenants
                 .iter()
                 .filter(|t| t.stream != tenant.stream)
@@ -146,7 +157,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     print_info(&format!(
         "Creating {consumers_count} consumer(s) for each tenant"
     ));
-    for tenant in tenants.iter_mut() {
+    for tenant in &mut tenants {
         let consumers = create_consumers(
             &tenant.client,
             consumers_count,
@@ -166,13 +177,13 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         "Starting {consumers_count} consumers(s) for each tenant"
     ));
     let mut tasks = Vec::new();
-    for tenant in tenants.into_iter() {
+    for tenant in tenants {
         let consumer_tasks =
             start_consumers(tenant.id, tenant.consumers, args.message_batches_limit);
         tasks.extend(consumer_tasks);
     }
 
-    join_all(tasks).await;
+    let _: Vec<Result<(), JoinError>> = join_all(tasks).await;
     print_info("Disconnecting clients");
     Ok(())
 }
@@ -182,21 +193,21 @@ async fn create_user(
     topics: &[&str],
     username: &str,
     client: &IggyClient,
-) -> Result<(), IggyError> {
+) -> Result<(), Box<dyn Error>> {
     let stream = client
         .get_stream(&stream_name.try_into()?)
         .await?
-        .expect("Stream does not exist");
+        .ok_or("Stream does not exist")?;
     let mut topic_permissions = BTreeMap::new();
     for topic in topics {
         let topic_id = Identifier::named(topic)?;
-        let topic = client
+        let topic_details = client
             .get_topic(&stream_name.try_into()?, &topic_id)
             .await?
-            .expect("Topic does not exist");
+            .ok_or("Topic does not exist")?;
 
-        topic_permissions.insert(
-            topic.id as usize,
+        let _: Option<TopicPermissions> = topic_permissions.insert(
+            topic_details.id as usize,
             TopicPermissions {
                 read_topic: true,
                 poll_messages: true,
@@ -205,15 +216,14 @@ async fn create_user(
         );
     }
 
-    let mut streams_permissions = BTreeMap::new();
-    streams_permissions.insert(
+    let streams_permissions = BTreeMap::from([(
         stream.id as usize,
         StreamPermissions {
             read_stream: true,
             topics: Some(topic_permissions),
             ..Default::default()
         },
-    );
+    )]);
     let permissions = Permissions {
         streams: Some(streams_permissions),
         ..Default::default()
@@ -257,15 +267,15 @@ fn start_consumers(
                     let current_offset = message.current_offset;
                     let partition_id = message.partition_id;
                     let offset = message.message.header.offset;
-                    let payload = std::str::from_utf8(&message.message.payload);
-                    if let Err(error) = payload {
-                        error!(
-                            "Error while decoding the message payload at offset: {offset}, partition ID: {partition_id}, perhaps it's encrypted? {error}"
-                        );
-                        continue;
-                    }
-
-                    let payload = payload.unwrap();
+                    let payload = match std::str::from_utf8(&message.message.payload) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            error!(
+                                "Error while decoding the message payload at offset: {offset}, partition ID: {partition_id}, perhaps it's encrypted? {error}"
+                            );
+                            continue;
+                        }
+                    };
                     info!(
                         "Tenant: {tenant_id} consumer: {consumer_id} received: {payload} from partition: {partition_id}, topic: {topic}, stream: {stream}, at offset: {offset}, current offset: {current_offset}"
                     );
@@ -274,7 +284,6 @@ fn start_consumers(
                     error!(
                         "Error while handling message: {error} by tenant: {tenant_id} consumer: {consumer_id}, topic: {topic}, stream: {stream}"
                     );
-                    continue;
                 }
             }
         });
@@ -319,13 +328,13 @@ async fn ensure_stream_topics_access(
     topics: &[&str],
     available_stream: &str,
     unavailable_streams: &[&str],
-) -> Result<(), IggyError> {
+) -> Result<(), Box<dyn Error>> {
     for topic in topics {
         let topic_id = Identifier::named(topic)?;
-        client
+        let _: TopicDetails = client
             .get_topic(&available_stream.try_into()?, &topic_id)
             .await?
-            .unwrap_or_else(|| panic!("No access to topic: {topic} in stream: {available_stream}"));
+            .ok_or_else(|| format!("No access to topic: {topic} in stream: {available_stream}"))?;
         info!("Ensured access to topic: {topic} in stream: {available_stream}");
         for stream in unavailable_streams {
             match client
@@ -339,9 +348,12 @@ async fn ensure_stream_topics_access(
                     info!("Ensured no access to topic: {topic} in stream: {stream} (not visible)");
                 }
                 Ok(Some(_)) => {
-                    panic!("Access to topic: {topic} in stream: {stream} should not be allowed");
+                    return Err(format!(
+                        "Access to topic: {topic} in stream: {stream} should not be allowed"
+                    )
+                    .into());
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
     }

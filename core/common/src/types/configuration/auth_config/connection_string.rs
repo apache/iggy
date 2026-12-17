@@ -27,6 +27,13 @@ use crate::{
 const DEFAULT_CONNECTION_STRING_PREFIX: &str = "iggy://";
 const CONNECTION_STRING_PREFIX: &str = "iggy+";
 
+/// A parsed connection string:
+/// `iggy+<transport>://<username>:<password>@<host>:<port>?<options>`, or a
+/// personal access token in place of `<username>:<password>`. `iggy://` means
+/// TCP.
+///
+/// TCP, QUIC and WebSocket accept several `<host>:<port>` nodes of one cluster,
+/// separated by commas, and the client signs in on the first one that answers.
 #[derive(Debug)]
 pub struct ConnectionString<T: ConnectionStringOptions + Default> {
     server_address: String,
@@ -35,25 +42,38 @@ pub struct ConnectionString<T: ConnectionStringOptions + Default> {
 }
 
 impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
+    /// The `host:port` part, or `[ipv6]:port`, or several of them separated by commas.
     pub fn server_address(&self) -> &str {
         &self.server_address
     }
 
-    pub fn auto_login(&self) -> &AutoLogin {
+    /// The login that the credentials of the string enable.
+    pub const fn auto_login(&self) -> &AutoLogin {
         &self.auto_login
     }
 
-    pub fn options(&self) -> &T {
+    /// The transport options, the defaults of `T` when the string has none.
+    pub const fn options(&self) -> &T {
         &self.options
     }
 
+    /// Parses a connection string. The scheme is not checked here,
+    /// `ConnectionStringUtils::parse_protocol` reads it.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::InvalidConnectionString` when the string does not hold
+    /// exactly one `://` and one `@`, the credentials hold more than one `:`
+    /// or an empty username or password, the string holds more than one `?`,
+    /// the server address is not valid, or `T::parse_options` refuses the
+    /// options.
     pub fn new(connection_string: &str) -> Result<Self, IggyError> {
         let protocol_parts = connection_string.split("://").collect::<Vec<&str>>();
         if protocol_parts.len() != 2 {
             return Err(IggyError::InvalidConnectionString);
         }
-        let connection_string = protocol_parts[1];
-        let parts = connection_string.split('@').collect::<Vec<&str>>();
+        let credentials_and_server = protocol_parts[1];
+        let parts = credentials_and_server.split('@').collect::<Vec<&str>>();
         let mut username = "";
         let mut password = "";
         let mut pat_token = "";
@@ -82,17 +102,10 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
         }
 
         let server_address = server_and_options[0];
-        if server_address.starts_with('[') {
-            validate_server_address(server_address)
-                .map_err(|_| IggyError::InvalidConnectionString)?;
-        } else {
-            let (host, port) = server_address
-                .split_once(':')
-                .ok_or(IggyError::InvalidConnectionString)?;
-            if host.is_empty() || !port.parse::<u16>().is_ok_and(|port| port != 0) {
-                return Err(IggyError::InvalidConnectionString);
-            }
+        if server_address.contains(',') && !T::accepts_node_list() {
+            return Err(IggyError::InvalidConnectionString);
         }
+        server_address.split(',').try_for_each(validate_endpoint)?;
 
         let connection_string_options;
         if let Some(options) = server_and_options.get(1) {
@@ -102,7 +115,7 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
         }
 
         if credentials.len() == 1 {
-            return Ok(ConnectionString {
+            return Ok(Self {
                 server_address: server_address.to_owned(),
                 auto_login: AutoLogin::Enabled(Credentials::PersonalAccessToken(
                     SecretString::from(pat_token),
@@ -111,7 +124,7 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
             });
         }
 
-        Ok(ConnectionString {
+        Ok(Self {
             server_address: server_address.to_owned(),
             auto_login: AutoLogin::Enabled(Credentials::UsernamePassword(
                 username.to_owned(),
@@ -122,17 +135,38 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
     }
 }
 
+/// Checks one `host:port` or `[ipv6]:port` of the server address.
+fn validate_endpoint(endpoint: &str) -> Result<(), IggyError> {
+    if endpoint.starts_with('[') {
+        return validate_server_address(endpoint).map_err(|_| IggyError::InvalidConnectionString);
+    }
+    let (host, port) = endpoint
+        .split_once(':')
+        .ok_or(IggyError::InvalidConnectionString)?;
+    if host.is_empty() || !port.parse::<u16>().is_ok_and(|port| port != 0) {
+        return Err(IggyError::InvalidConnectionString);
+    }
+    Ok(())
+}
+
 impl<T: ConnectionStringOptions + Default> FromStr for ConnectionString<T> {
     type Err = IggyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        ConnectionString::<T>::new(s)
+        Self::new(s)
     }
 }
 
-/// ConnectionStringUtils is a utility struct for connection strings.
+/// `ConnectionStringUtils` is a utility struct for connection strings.
 pub struct ConnectionStringUtils;
 
 impl ConnectionStringUtils {
+    /// The transport that the scheme of a connection string names: `iggy://`
+    /// is TCP, `iggy+<transport>://` names one.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::InvalidConnectionString` for an empty string, another
+    /// scheme, or an unknown transport name.
     pub fn parse_protocol(connection_string: &str) -> Result<TransportProtocol, IggyError> {
         if connection_string.is_empty() {
             return Err(IggyError::InvalidConnectionString);
@@ -152,8 +186,8 @@ impl ConnectionStringUtils {
     }
 }
 
-/// Unit tests for ConnectionString and ConnectionStringUtils,
-/// common behavior which isn't type-specific will use TcpConnectionStringOptions
+/// Unit tests for `ConnectionString` and `ConnectionStringUtils`,
+/// common behavior which isn't type-specific will use `TcpConnectionStringOptions`
 /// as default.
 #[cfg(test)]
 mod tests {
@@ -281,13 +315,54 @@ mod tests {
                     assert_eq!(username, "user");
                     assert_eq!(password.expose_secret(), "secret");
                 }
-                _ => panic!("Expected UsernamePassword credentials"),
+                AutoLogin::Disabled | AutoLogin::Enabled(_) => {
+                    panic!("Expected UsernamePassword credentials")
+                }
             }
             assert_eq!(connection_string.options().retries(), Some(3));
             assert_eq!(
                 connection_string.options().heartbeat_interval(),
                 NonZeroIggyDuration::from_str("10s").unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn given_several_nodes_when_parsing_should_keep_them_for_every_binary_transport() {
+        let nodes = "10.0.0.2:8090,10.0.0.1:8090,[::1]:8090";
+        let tcp = ConnectionString::<TcpConnectionStringOptions>::new(&format!(
+            "iggy://user:secret@{nodes}"
+        ))
+        .unwrap();
+        assert_eq!(tcp.server_address(), nodes);
+        assert_eq!(TcpClientConfig::from(tcp).server_address, nodes);
+        assert!(
+            ConnectionString::<QuicConnectionStringOptions>::new(&format!(
+                "iggy+quic://user:secret@{nodes}"
+            ))
+            .is_ok()
+        );
+        assert!(
+            ConnectionString::<WebSocketConnectionStringOptions>::new(&format!(
+                "iggy+ws://user:secret@{nodes}"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_several_nodes_when_one_is_invalid_or_the_transport_is_http_should_reject_them() {
+        for value in [
+            "iggy://user:secret@10.0.0.2:8090,10.0.0.1",
+            "iggy://user:secret@10.0.0.2:8090,",
+            "iggy+http://user:secret@10.0.0.2:3000,10.0.0.1:3000",
+        ] {
+            let error = if value.starts_with("iggy+http") {
+                ConnectionString::<HttpConnectionStringOptions>::new(value).unwrap_err()
+            } else {
+                ConnectionString::<TcpConnectionStringOptions>::new(value).unwrap_err()
+            };
+            assert_eq!(error, IggyError::InvalidConnectionString, "{value}");
         }
     }
 
@@ -310,7 +385,9 @@ mod tests {
             AutoLogin::Enabled(Credentials::PersonalAccessToken(token)) => {
                 assert_eq!(token.expose_secret(), "iggypat-1234567890abcdef");
             }
-            _ => panic!("Expected PersonalAccessToken credentials"),
+            AutoLogin::Disabled | AutoLogin::Enabled(_) => {
+                panic!("Expected PersonalAccessToken credentials")
+            }
         }
     }
 
@@ -462,7 +539,9 @@ mod tests {
                 assert_eq!(u, username);
                 assert_eq!(p.expose_secret(), password);
             }
-            _ => panic!("Expected UsernamePassword credentials"),
+            AutoLogin::Disabled | AutoLogin::Enabled(_) => {
+                panic!("Expected UsernamePassword credentials")
+            }
         }
 
         assert!(connection_string.options.retries().is_none());
@@ -496,7 +575,9 @@ mod tests {
                 assert_eq!(u, username);
                 assert_eq!(p.expose_secret(), password);
             }
-            _ => panic!("Expected UsernamePassword credentials"),
+            AutoLogin::Disabled | AutoLogin::Enabled(_) => {
+                panic!("Expected UsernamePassword credentials")
+            }
         }
 
         assert_eq!(connection_string.options.retries().unwrap(), 3);
@@ -524,7 +605,9 @@ mod tests {
             AutoLogin::Enabled(Credentials::PersonalAccessToken(token)) => {
                 assert_eq!(token.expose_secret(), pat);
             }
-            _ => panic!("Expected PersonalAccessToken credentials"),
+            AutoLogin::Disabled | AutoLogin::Enabled(_) => {
+                panic!("Expected PersonalAccessToken credentials")
+            }
         }
 
         assert!(connection_string.options.retries().is_none());

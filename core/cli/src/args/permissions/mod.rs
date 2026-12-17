@@ -17,15 +17,15 @@
 
 use self::{global::GlobalPermissionsArg, stream::StreamPermissionsArg};
 use clap::ValueEnum;
-use iggy::prelude::{Permissions, StreamPermissions, UserStatus};
+use iggy::prelude::{GlobalPermissions, Permissions, StreamPermissions, UserStatus};
 use std::collections::BTreeMap;
 
-pub(crate) mod constants;
-pub(crate) mod global;
-pub(crate) mod stream;
-pub(crate) mod topic;
+pub mod constants;
+pub mod global;
+pub mod stream;
+pub mod topic;
 
-pub(crate) struct PermissionsArgs {
+pub struct PermissionsArgs {
     global: Option<GlobalPermissionsArg>,
     stream: Vec<StreamPermissionsArg>,
 }
@@ -61,14 +61,14 @@ impl From<PermissionsArgs> for Option<Permissions> {
             }),
             (None, true) => None,
             (None, false) => Some(Permissions {
-                global: Default::default(),
+                global: GlobalPermissions::default(),
                 streams: Some(stream_permissions),
             }),
         }
     }
 }
 
-#[derive(Debug, Clone, ValueEnum, PartialEq, Default)]
+#[derive(Debug, Clone, ValueEnum, PartialEq, Eq, Default)]
 pub enum UserStatusArg {
     #[default]
     Active,
@@ -78,13 +78,17 @@ pub enum UserStatusArg {
 impl From<UserStatusArg> for UserStatus {
     fn from(value: UserStatusArg) -> Self {
         match value {
-            UserStatusArg::Active => UserStatus::Active,
-            UserStatusArg::Inactive => UserStatus::Inactive,
+            UserStatusArg::Active => Self::Active,
+            UserStatusArg::Inactive => Self::Inactive,
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
     use crate::args::permissions::global::GlobalPermission;

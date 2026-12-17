@@ -129,12 +129,12 @@ fn views(detail: &DetailRef) -> Html {
     }
 }
 
-fn window_card(detail: &DetailRef, metric: WindowMetric, note: &'static str) -> Html {
+fn window_card(detail: &DetailRef, metric: WindowMetric, caption: &'static str) -> Html {
     html! {
         <article class="card run-chart-card">
             <h3>{ card_title(metric) }</h3>
             <WindowChart detail={detail.clone()} {metric} />
-            <p class="card-note">{ note }</p>
+            <p class="card-note">{ caption }</p>
         </article>
     }
 }
@@ -168,7 +168,7 @@ mod tests {
         let mut older_omb = without_errors.clone();
         older_omb.publish_errors_per_second.clear();
 
-        assert!(!without_errors.publish_errors_per_second.is_empty());
+        assert_ne!(without_errors.publish_errors_per_second, Vec::<f64>::new());
         assert_eq!(
             PublishErrors::of(&without_errors),
             PublishErrors::NoneFailed

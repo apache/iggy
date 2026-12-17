@@ -15,18 +15,42 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod bucket;
+//! Deterministic simulator of an Iggy cluster.
+//!
+//! [`Simulator`] runs the real shards of every replica on one deterministic
+//! executor, over a simulated network, storage and clock. One seed fixes every
+//! draw, so a run replays exactly. The `workload-fuzz` binary drives seeded
+//! workloads with faults through it, and the test modules of this crate use it
+//! as their cluster.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "the simulator polls all its futures on the thread that drives it, through the \
+              deterministic executor, `block_on` or `now_or_never`, and they hold `Rc`, `Cell` \
+              and `RefCell` state that never crosses threads"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
+mod bucket;
 pub mod bus;
 pub mod client;
-pub mod deps;
-pub mod executor;
-pub mod geo;
+mod deps;
+mod executor;
+mod geo;
 pub mod geo_fuzz;
 pub mod geo_world;
 pub mod network;
 pub mod packet;
-pub mod ready_queue;
-pub mod replica;
+mod ready_queue;
+mod replica;
 pub mod seeds;
 pub mod storage;
 pub mod workload;
@@ -45,14 +69,18 @@ use deps::SimSuperblock;
 use deps::{MemStorage, SimJournal};
 use executor::{DetExecutor, RunOutcome, TaskId};
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
+
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, DoViewChangeHeader, GenericHeader, PrepareHeader,
     ReplyHeader, RequestHeader, RoutedRequestHeader, StartViewHeader,
 };
-use iggy_common::{Durability, IggyError};
+use iggy_common::{Durability, IggyError, StorageIncarnation};
 use message_bus::MessageBus;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use metadata::impls::metadata::StreamsFrontend;
+
+use metadata::stm::cluster::MoveRecord;
 use network::Network;
 use packet::{PacketSimulatorOptions, ProcessId};
 use partitions::{
@@ -62,9 +90,10 @@ use partitions::{
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
-use replica::{Replica, SIM_INBOX_CAPACITY, new_shard};
+use replica::{Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
 use seeds::SimSeeds;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, ShardId};
 use shard::commit_batch;
 use shard::shards_table::ShardsTable;
@@ -90,9 +119,12 @@ const POLL_BUDGET: u32 = 100_000;
 const SETUP_RETRY_STEPS: u32 = 50;
 const SETUP_TOTAL_STEPS: u32 = 4_000;
 
+#[cfg(test)]
+const DISK_MODES: [DiskIo; 2] = [DiskIo::Buffered, DiskIo::Direct];
+
 /// One simulated replica: shards plus the executor bookkeeping to crash it. One
 /// entry per shard in `shards` / `pump_tasks`.
-pub struct SimReplica {
+pub(crate) struct SimReplica {
     /// Fixture metadata this replica observed before any WAL replay. Runtime
     /// allocations must be recovered from their logged commands instead.
     seeded_namespaces: RefCell<BTreeMap<IggyNamespace, (u32, Durability)>>,
@@ -102,6 +134,9 @@ pub struct SimReplica {
     /// it beside the seed and `materialise_partition` applies it each time it
     /// builds the partition, a restart included.
     placing_namespaces: RefCell<BTreeSet<IggyNamespace>>,
+    /// The partitions whose log a link feeds, kept as `placing_namespaces`
+    /// is and for the same reason.
+    linked_namespaces: RefCell<BTreeSet<IggyNamespace>>,
     /// Shards of this replica, indexed by shard id.
     pub shards: Vec<Rc<Replica>>,
     /// Shard 0's durable superblock. Held here, not in the shard, so its bytes
@@ -151,7 +186,7 @@ pub struct SimReplica {
     system_path: std::path::PathBuf,
     /// Keeps each pump's stop channel alive. Dropping one ends that pump gracefully,
     /// reserved for shutdown tests; crash uses `DetExecutor::abort`.
-    _stop_txs: Vec<shard::Sender<()>>,
+    stop_txs: Vec<shard::Sender<()>>,
     /// Pump task per shard, aborted on crash.
     pump_tasks: Vec<TaskId>,
     /// Lifecycle report state per shard, indexed by shard id. A restart starts
@@ -160,9 +195,62 @@ pub struct SimReplica {
     /// Group offset cleanup state per shard, indexed by shard id, reset by a
     /// restart like `lifecycle_reports`.
     group_offset_cleanups: Vec<server::GroupOffsetCleanup>,
+    /// When each cluster transition was last reported, by operation id, in
+    /// realtime micros. Reset by a restart, as a rebooted reconciler's is.
+    transition_reports: RefCell<BTreeMap<u64, u64>>,
+    /// Copies their move left behind, with when that was first seen, in
+    /// realtime micros.
+    stranded_copies: RefCell<BTreeMap<IggyNamespace, u64>>,
 }
 
 impl SimReplica {
+    fn fresh(id: u8, system_root: &std::path::Path, checkpoint: bool, disk_io: DiskIo) -> Self {
+        // Harness-owned so the superblock's VSR state and the metadata WAL
+        // outlive a restart, which drops and rebuilds the shards.
+        let superblock = Rc::new(SimSuperblock::default());
+        let metadata_journal = Rc::new(SimJournal::<MemStorage>::default());
+        // Spread across the 128-bit space per replica so `replica_restart`'s
+        // increments never collide across replicas. Non-zero.
+        let metadata_incarnation = 1 + (u128::from(id) << 64);
+        // Created up front: the snapshot coordinator writes into
+        // `<dir>/metadata/` and does not create it. Retained on `SimReplica` so a
+        // restart reads back the snapshot its previous incarnation wrote.
+        let system_path = system_root.join(format!("replica-{id}"));
+        std::fs::create_dir_all(&system_path)
+            .expect("simulator replica system directory is creatable");
+        let replica_data_dir = checkpoint.then(|| {
+            let dir = system_path.clone();
+            std::fs::create_dir_all(dir.join(metadata::impls::METADATA_DIR))
+                .expect("simulator data directory is creatable");
+            dir
+        });
+
+        Self {
+            seeded_namespaces: RefCell::new(BTreeMap::new()),
+            placing_namespaces: RefCell::new(BTreeSet::new()),
+            linked_namespaces: RefCell::new(BTreeSet::new()),
+            shards: Vec::new(),
+            superblock,
+            metadata_journal,
+            metadata_incarnation,
+            partition_superblocks: RefCell::new(HashMap::new()),
+            partition_storage: SimStorage::new(disk_io),
+            partition_logs: RefCell::new(HashMap::new()),
+            unsynced_partition_logs: RefCell::new(BTreeSet::new()),
+            deferred_partitions: RefCell::new(BTreeSet::new()),
+            partition_fences: Cell::new(0),
+            pending_history: RefCell::default(),
+            data_dir: replica_data_dir,
+            system_path,
+            stop_txs: Vec::new(),
+            pump_tasks: Vec::new(),
+            lifecycle_reports: Vec::new(),
+            group_offset_cleanups: Vec::new(),
+            transition_reports: RefCell::default(),
+            stranded_copies: RefCell::default(),
+        }
+    }
+
     /// The shard owning `namespace`'s partition data, by the placement the
     /// router uses.
     #[must_use]
@@ -232,18 +320,26 @@ impl CommitPrefixHole {
     }
 }
 
+/// A simulated cluster and its clients.
+///
+/// Every replica runs its real shards as tasks of one deterministic executor.
+/// [`Self::step`] advances the whole cluster by one tick and returns the
+/// client replies of that tick.
 pub struct Simulator {
     /// All replicas, indexed by replica id. Always fully populated; crashed replicas
     /// stay alive but are skipped during dispatch.
-    pub replicas: Vec<SimReplica>,
+    pub(crate) replicas: Vec<SimReplica>,
     /// Per-replica outbox, indexed by replica id. Shared with consensus via
     /// [`SharedSimOutbox`](bus::SharedSimOutbox).
     pub outboxes: Vec<Rc<SimOutbox>>,
     /// Currently-crashed replica ids. Dispatch and outbox drain skip these.
     pub crashed: HashSet<u8>,
+    /// The links between replicas and clients. It carries every packet and
+    /// injects the network faults: loss, partitions and clogs.
     pub network: Network,
-    pub replica_count: u8,
-    pub client_ids: Vec<u128>,
+    pub(crate) replica_count: u8,
+    initial_voters: u8,
+    pub(crate) client_ids: Vec<u128>,
     /// Drives every shard pump. Scheduling picks and virtual time both derive from
     /// the seed, so the schedule replays with it.
     executor: DetExecutor,
@@ -288,11 +384,41 @@ pub struct Simulator {
     /// Repair ring budget of every shard, `None` for no budget. A restart
     /// gives the rebuilt shards the same one.
     repair_ring_bytes_max: Option<usize>,
+    /// Partition WAL and resident poll mode. Retained logs stand in for segment files.
+    disk_io: DiskIo,
     consumer_offsets_max: usize,
     /// Geo topics of this cluster, see [`Self::enable_geo`]. `None` without.
     geo: Option<geo::SimGeo>,
+    /// Whether each node binds its disk in metadata, see [`Self::bind_static_disks`].
+    static_disk_voters: u8,
+    /// Replicas whose pumps run on only some steps, see
+    /// [`Self::throttle_replica`].
+    throttles: BTreeMap<u8, PumpThrottle>,
+    /// Steps taken, the clock of the throttles.
+    steps: u64,
     // The liveness fence directory survives replica restarts and is removed last.
-    _system_directory: Option<tempfile::TempDir>,
+    system_directory: Option<tempfile::TempDir>,
+}
+
+/// The pumps of a replica run on `run` of every `every` steps.
+#[derive(Debug, Clone, Copy)]
+struct PumpThrottle {
+    run: u64,
+    every: u64,
+}
+
+/// What [`Simulator::build_inner`] builds a cluster from.
+struct BuildParams<'a, C> {
+    replica_count: usize,
+    shards_per_replica: u16,
+    clients: C,
+    network_options: PacketSimulatorOptions,
+    shell: bool,
+    data_dir_root: Option<&'a std::path::Path>,
+    seed_root: bool,
+    repair_ring_bytes_max: Option<usize>,
+    disk_io: DiskIo,
+    fenced_bootstrap: bool,
 }
 
 impl Simulator {
@@ -378,28 +504,28 @@ impl Simulator {
         shell: bool,
         data_dir_root: &std::path::Path,
     ) -> Self {
-        Self::build_inner(
+        Self::build_inner(BuildParams {
             replica_count,
-            1,
+            shards_per_replica: 1,
             clients,
             network_options,
             shell,
-            Some(data_dir_root),
-            true,
-            None,
-            false,
-        )
+            data_dir_root: Some(data_dir_root),
+            seed_root: true,
+            repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
+            fenced_bootstrap: false,
+        })
     }
 
     /// Bound every replica's metadata journal to `slots`, so filling it forces a
-    /// checkpoint. See [`deps::SimJournal::set_slot_count`].
+    /// checkpoint. See `deps::SimJournal::set_slot_count`.
     pub fn set_metadata_journal_slots(&self, slots: usize) {
         for replica in &self.replicas {
             replica.metadata_journal.set_slot_count(slots);
         }
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn build(
         replica_count: usize,
         shards_per_replica: u16,
@@ -407,34 +533,33 @@ impl Simulator {
         network_options: PacketSimulatorOptions,
         shell: bool,
     ) -> Self {
-        Self::build_inner(
+        Self::build_inner(BuildParams {
             replica_count,
             shards_per_replica,
             clients,
             network_options,
             shell,
-            None,
-            true,
-            None,
-            false,
-        )
+            data_dir_root: None,
+            seed_root: true,
+            repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
+            fenced_bootstrap: false,
+        })
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::too_many_arguments,
-        clippy::too_many_lines
-    )]
     fn build_inner(
-        replica_count: usize,
-        shards_per_replica: u16,
-        clients: impl Iterator<Item = u128>,
-        network_options: PacketSimulatorOptions,
-        shell: bool,
-        data_dir_root: Option<&std::path::Path>,
-        seed_root: bool,
-        repair_ring_bytes_max: Option<usize>,
-        fenced_bootstrap: bool,
+        BuildParams {
+            replica_count,
+            shards_per_replica,
+            clients,
+            network_options,
+            shell,
+            data_dir_root,
+            seed_root,
+            repair_ring_bytes_max,
+            disk_io,
+            fenced_bootstrap,
+        }: BuildParams<'_, impl Iterator<Item = u128>>,
     ) -> Self {
         assert!(
             shards_per_replica >= 1,
@@ -458,190 +583,19 @@ impl Simulator {
             network.register_client(cid);
         }
 
-        let mut executor = DetExecutor::new(seed);
-        let timer = executor.timer();
-        let spawns = executor.spawner();
-        // One virtual clock for every consensus group, so prepare timestamps are a
-        // pure function of the seed rather than the wall clock.
-        let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(timer.clone())));
-
-        let rc = replica_count as u8;
+        let rc = u8::try_from(replica_count).expect("replica count fits a slot");
         let system_directory = data_dir_root
             .is_none()
             .then(|| tempfile::tempdir().expect("simulator system directory is creatable"));
-        let system_root = data_dir_root.unwrap_or_else(|| {
-            system_directory
-                .as_ref()
-                .expect("a simulator without a checkpoint root owns a temporary directory")
-                .path()
-        });
-        let mut replicas = Vec::with_capacity(replica_count);
-        let mut outboxes = Vec::with_capacity(replica_count);
-
-        for i in 0..replica_count {
-            let id = i as u8;
-            let mut bus = SimOutbox::new(id, timer.clone(), spawns.clone(), shell);
-            for &cid in &client_ids {
-                bus.add_client(cid);
-            }
-            for j in 0..rc {
-                bus.add_replica(j);
-            }
-            let outbox = Rc::new(bus);
-            // Harness-owned so the superblock's VSR state and the metadata WAL
-            // outlive a restart, which drops and rebuilds the shards.
-            let superblock = Rc::new(SimSuperblock::default());
-            let metadata_journal = Rc::new(SimJournal::<MemStorage>::default());
-            // Spread across the 128-bit space per replica so `replica_restart`'s
-            // increments never collide across replicas. Non-zero.
-            let metadata_incarnation = 1 + (u128::from(id) << 64);
-            // Created up front: the snapshot coordinator writes into
-            // `<dir>/metadata/` and does not create it. Retained on `SimReplica` so a
-            // restart reads back the snapshot its previous incarnation wrote.
-            let system_path = system_root.join(format!("replica-{i}"));
-            std::fs::create_dir_all(&system_path)
-                .expect("simulator replica system directory is creatable");
-            let replica_data_dir = data_dir_root.map(|_| {
-                let dir = system_path.clone();
-                std::fs::create_dir_all(dir.join(metadata::impls::METADATA_DIR))
-                    .expect("simulator data directory is creatable");
-                dir
-            });
-
-            // One crossfire mesh per replica. Every shard clones the canonical
-            // senders vec and exclusively takes its inbox.
-            let (senders, mut inboxes, mut reply_inboxes) = shard::shard_mesh_channels(
-                shards_per_replica,
-                SIM_INBOX_CAPACITY,
-                SIM_INBOX_CAPACITY,
-            );
-
-            let mut shards = Vec::with_capacity(usize::from(shards_per_replica));
-            let mut stop_txs = Vec::with_capacity(usize::from(shards_per_replica));
-            let mut pump_tasks = Vec::with_capacity(usize::from(shards_per_replica));
-            // Single-writer metadata, as the server bootstrap does: shard 0 builds
-            // the writable STM and mints a factory bundle, every peer rebuilds a
-            // reader-mode mirror from it and reads committed metadata through the
-            // shared handle. Built in index order, so shard 0's bundle exists first.
-            let mut metadata_bundle: Option<replica::SimMetadataBundle> = None;
-            // One applied-metadata frontier per REPLICA, shared by its shards,
-            // as the server bootstrap mints one per process. Volatile: a restart
-            // below builds a fresh cell, matching a rebooted node.
-            let mut metadata_applied_frontier = metadata::AppliedFrontier::default();
-            if replica_count > 1 {
-                metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
-                    outbox.monotonic_now(),
-                    configs::server::ServerConfig::default()
-                        .cluster
-                        .commit_busy_heartbeat_timeout
-                        .get_duration(),
-                );
-            }
-            let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
-            for shard_idx in 0..shards_per_replica {
-                let inbox = inboxes[usize::from(shard_idx)]
-                    .take()
-                    .expect("mesh yields exactly one inbox per shard");
-                let reply_inbox = reply_inboxes[usize::from(shard_idx)]
-                    .take()
-                    .expect("mesh yields exactly one reply inbox per shard");
-                // Shard 0 owns metadata consensus, so only it carries the
-                // superblock. Peers persist nothing.
-                let shard_superblock = if shard_idx == 0 {
-                    Some(superblock.clone())
-                } else {
-                    None
-                };
-                let shard_journal = (shard_idx == 0).then(|| Rc::clone(&metadata_journal));
-                let (shard, writer_bundle, liveness_stops) = new_shard(
-                    id,
-                    shard_idx,
-                    format!("replica-{i}-shard-{shard_idx}"),
-                    &outbox,
-                    rc,
-                    senders.clone(),
-                    inbox,
-                    reply_inbox,
-                    consensus_clock.clone(),
-                    shell,
-                    seed_root,
-                    metadata_bundle.clone(),
-                    shard_superblock,
-                    shard_journal,
-                    None, // fresh boot: no recovered VSR state
-                    metadata_incarnation,
-                    fenced_bootstrap,
-                    (shard_idx == 0).then(|| replica_data_dir.clone()).flatten(),
-                    &system_path,
-                    // Fresh boot: `init_partition` seeds later, before any workload.
-                    &[],
-                    Arc::clone(&metadata_applied_frontier),
-                    repair_ring_bytes_max,
-                );
-                stop_txs.extend(liveness_stops);
-                if shard_idx == 0 {
-                    metadata_bundle = Some(
-                        writer_bundle
-                            .expect("shard 0 returns the metadata factory bundle for peers"),
-                    );
-                }
-
-                // Server-bootstrap wiring: one pump task per shard, stopped only by
-                // the held stop channel or a crash abort.
-                let (stop_tx, stop_rx) = shard::channel::<()>(1);
-                let pump_shard = Rc::clone(&shard);
-                // The simulator crashes replicas explicitly, so nothing reads
-                // the shutdown flag a commit fault would flip.
-                let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
-                pump_tasks.push(executor.spawn(async move {
-                    pump_shard
-                        .run_message_pump(stop_rx, pump_shutdown_flag)
-                        .await;
-                }));
-                stop_txs.push(stop_tx);
-                shards.push(shard);
-            }
-
-            let lifecycle_reports = shards
-                .iter()
-                .map(|_| server::LifecycleReports::default())
-                .collect();
-            let group_offset_cleanups = shards
-                .iter()
-                .map(|_| server::GroupOffsetCleanup::default())
-                .collect();
-            replicas.push(SimReplica {
-                seeded_namespaces: RefCell::new(BTreeMap::new()),
-                placing_namespaces: RefCell::new(BTreeSet::new()),
-                shards,
-                superblock,
-                metadata_journal,
-                metadata_incarnation,
-                partition_superblocks: RefCell::new(HashMap::new()),
-                partition_storage: SimStorage::default(),
-                partition_logs: RefCell::new(HashMap::new()),
-                unsynced_partition_logs: RefCell::new(BTreeSet::new()),
-                deferred_partitions: RefCell::new(BTreeSet::new()),
-                partition_fences: Cell::new(0),
-                pending_history: RefCell::default(),
-                data_dir: replica_data_dir,
-                system_path,
-                _stop_txs: stop_txs,
-                pump_tasks,
-                lifecycle_reports,
-                group_offset_cleanups,
-            });
-            outboxes.push(outbox);
-        }
-
-        Self {
-            replicas,
-            outboxes,
+        let mut sim = Self {
+            replicas: Vec::with_capacity(replica_count),
+            outboxes: Vec::with_capacity(replica_count),
             crashed: HashSet::new(),
             network,
-            replica_count: rc,
+            replica_count: 0,
+            initial_voters: rc,
             client_ids,
-            executor,
+            executor: DetExecutor::new(seed),
             entry_rng: Xoshiro256PlusPlus::seed_from_u64(SimSeeds::derive(seed).entry_shard),
             evicted: Vec::new(),
             partition_created_views: HashMap::new(),
@@ -653,10 +607,149 @@ impl Simulator {
             seed_root,
             every_partition_due: false,
             repair_ring_bytes_max,
+            disk_io,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             geo: None,
-            _system_directory: system_directory,
+            static_disk_voters: 0,
+            throttles: BTreeMap::new(),
+            steps: 0,
+            system_directory,
+        };
+        for _ in 0..rc {
+            sim.start_replica(shards_per_replica, data_dir_root, fenced_bootstrap);
         }
+        sim
+    }
+
+    fn start_replica(
+        &mut self,
+        shards_per_replica: u16,
+        data_dir_root: Option<&std::path::Path>,
+        fenced_bootstrap: bool,
+    ) {
+        let id = self.replica_count;
+        let timer = self.executor.timer();
+        let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(timer.clone())));
+        let system_root = data_dir_root.unwrap_or_else(|| {
+            self.system_directory
+                .as_ref()
+                .expect("simulator directory")
+                .path()
+        });
+        for peer in &self.outboxes {
+            peer.add_replica(id);
+        }
+        let mut bus = SimOutbox::new(id, timer, self.executor.spawner(), self.shell);
+        for &cid in &self.client_ids {
+            bus.add_client(cid);
+        }
+        for j in 0..=id.max(self.initial_voters - 1) {
+            bus.add_replica(j);
+        }
+        let outbox = Rc::new(bus);
+        let mut replica = SimReplica::fresh(id, system_root, data_dir_root.is_some(), self.disk_io);
+        // One crossfire mesh per replica. Every shard clones the canonical
+        // senders vec and exclusively takes its inbox.
+        let (senders, mut inboxes, mut reply_inboxes) =
+            shard::shard_mesh_channels(shards_per_replica, SIM_INBOX_CAPACITY, SIM_INBOX_CAPACITY);
+
+        // Single-writer metadata, as the server bootstrap does: shard 0 builds
+        // the writable STM and mints a factory bundle, every peer rebuilds a
+        // reader-mode mirror from it and reads committed metadata through the
+        // shared handle. Built in index order, so shard 0's bundle exists first.
+        let mut metadata_bundle: Option<replica::SimMetadataBundle> = None;
+        // One applied-metadata frontier per REPLICA, shared by its shards,
+        // as the server bootstrap mints one per process. Volatile: a restart
+        // below builds a fresh cell, matching a rebooted node.
+        let mut metadata_applied_frontier = metadata::AppliedFrontier::default();
+        if self.initial_voters > 1 {
+            metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
+                outbox.monotonic_now(),
+                configs::server::ServerConfig::default()
+                    .cluster
+                    .commit_busy_heartbeat_timeout
+                    .get_duration(),
+            );
+        }
+        let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
+        for shard_idx in 0..shards_per_replica {
+            let inbox = inboxes[usize::from(shard_idx)]
+                .take()
+                .expect("mesh yields exactly one inbox per shard");
+            let reply_inbox = reply_inboxes[usize::from(shard_idx)]
+                .take()
+                .expect("mesh yields exactly one reply inbox per shard");
+            // Shard 0 owns metadata consensus, so only it carries the
+            // superblock. Peers persist nothing.
+            let shard_superblock = (shard_idx == 0).then(|| Rc::clone(&replica.superblock));
+            let shard_journal = (shard_idx == 0).then(|| Rc::clone(&replica.metadata_journal));
+            let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
+                replica_id: id,
+                shard_idx,
+                name: format!("replica-{id}-shard-{shard_idx}"),
+                bus: &outbox,
+                replica_count: self.initial_voters,
+                senders: senders.clone(),
+                inbox,
+                reply_inbox,
+                clock: consensus_clock.clone(),
+                shell: self.shell,
+                seed_root: self.seed_root,
+                reader_bundle: metadata_bundle.clone(),
+                superblock: shard_superblock,
+                metadata_journal: shard_journal,
+                recovered_state: None, // fresh boot: no recovered VSR state
+                incarnation: replica.metadata_incarnation,
+                fence_storage: fenced_bootstrap,
+                data_dir: (shard_idx == 0).then(|| replica.data_dir.clone()).flatten(),
+                system_path: &replica.system_path,
+                // Fresh boot: `init_partition` seeds later, before any workload.
+                seed_namespaces: &[],
+                applied_frontier: Arc::clone(&metadata_applied_frontier),
+                repair_ring_bytes_max: self.repair_ring_bytes_max,
+                disk_io: self.disk_io,
+            });
+            replica.stop_txs.extend(liveness_stops);
+            if shard_idx == 0 {
+                metadata_bundle = Some(
+                    writer_bundle.expect("shard 0 returns the metadata factory bundle for peers"),
+                );
+            }
+
+            // Server-bootstrap wiring: one pump task per shard, stopped only by
+            // the held stop channel or a crash abort.
+            let (stop_tx, stop_rx) = shard::channel::<()>(1);
+            let pump_shard = Rc::clone(&shard);
+            // The simulator crashes replicas explicitly, so nothing reads
+            // the shutdown flag a commit fault would flip.
+            let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
+            replica
+                .pump_tasks
+                .push(self.executor.spawn_owned(id, async move {
+                    pump_shard
+                        .run_message_pump(stop_rx, pump_shutdown_flag)
+                        .await;
+                }));
+            replica.stop_txs.push(stop_tx);
+            replica.shards.push(shard);
+            replica
+                .lifecycle_reports
+                .push(server::LifecycleReports::default());
+            replica
+                .group_offset_cleanups
+                .push(server::GroupOffsetCleanup::default());
+        }
+
+        self.replicas.push(replica);
+        self.outboxes.push(outbox);
+        self.replica_count += 1;
+    }
+
+    /// Make every node bind its disk in metadata, as the server does, so a
+    /// partition move can name it. Off by default because each binding is a
+    /// metadata op that shifts the op numbers other runs replay.
+    pub const fn bind_static_disks(&mut self) {
+        self.static_disk_voters = self.initial_voters;
     }
 
     /// Configure the per-kind offset limit used by partitions materialised
@@ -707,7 +800,11 @@ impl Simulator {
     // `IggyPartition::with_in_memory_storage` and rely on the writer-less
     // persist branch in `IggyPartition`; give them first-class in-memory
     // segment storage so that branch can be deleted.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     pub fn init_partition(&mut self, namespace: IggyNamespace) {
         let Some(created_view) = self.partition_created_view(namespace) else {
             return;
@@ -751,6 +848,23 @@ impl Simulator {
         }
     }
 
+    /// Make `namespace` a partition whose log a link feeds on every replica,
+    /// now and each time a replica builds it again. Call it right after
+    /// [`Self::init_partition`], before the partition takes a prepare.
+    pub fn link_partition(&mut self, namespace: IggyNamespace) {
+        for replica in &self.replicas {
+            replica.linked_namespaces.borrow_mut().insert(namespace);
+            if let Some(partition) = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .get_mut_by_ns(&namespace)
+            {
+                partition.set_linked(true);
+            }
+        }
+    }
+
     /// Seed the metadata `Streams` STM on each live replica's shard-0 writer, so a
     /// poll's `resolve_partition_namespace` succeeds for `namespace`, which the
     /// partition-plane-only [`Self::init_partition`] does not populate.
@@ -761,7 +875,11 @@ impl Simulator {
     /// does for the partition plane. Pair the two for the same namespace on the
     /// dispatch-shell poll path.
     ///
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     pub fn seed_stream_topic_partition(&mut self, namespace: IggyNamespace) {
         let Some(created_view) = self.partition_created_view(namespace) else {
             return;
@@ -823,7 +941,7 @@ impl Simulator {
     /// Log `client` in against the deterministic root user through the dispatch
     /// shell: the real `on_client_request` path verifies the seeded root credentials
     /// and runs the consensus `Register`, then this binds the assigned session.
-    /// Needs the shell on and the root user seeded (see [`new_shard`]); targets the
+    /// Needs the shell on and the root user seeded (see `new_shard`); targets the
     /// primary, as [`Self::register_client_with_primary`] does.
     ///
     /// # Panics
@@ -1045,7 +1163,6 @@ impl Simulator {
     ///
     /// # Panics
     /// As [`Self::step`].
-    #[allow(clippy::cast_possible_truncation)]
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
         // Ahead of this step's own traffic, so a driver sees replies in delivery
         // order rather than the order a handshake happened to interrupt.
@@ -1055,6 +1172,7 @@ impl Simulator {
         // retransmits) and run them to quiescence. Crashed replicas have no
         // live pump tasks, so they are skipped implicitly.
         self.wake_partitions_if_every_one_is_due();
+        self.apply_throttles();
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
         self.persist_retirements();
@@ -1129,6 +1247,11 @@ impl Simulator {
         self.run_pumps();
 
         // Phase 2: Drain each replica's outbox into the network.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it \
+                      numbers each replica with the u8 `replica_count`, so every index fits a u8"
+        )]
         for (i, outbox) in self.outboxes.iter().enumerate() {
             let envelopes = outbox.drain();
             if self.crashed.contains(&(i as u8)) {
@@ -1272,10 +1395,16 @@ impl Simulator {
     ///
     /// Crashed replicas are skipped: their pump tasks are aborted, so a stranded
     /// frame has no drainer and is expected.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     fn assert_inboxes_drained(&self) {
         for (replica_id, replica) in self.replicas.iter().enumerate() {
-            if self.crashed.contains(&(replica_id as u8)) {
+            if self.crashed.contains(&(replica_id as u8))
+                || self.executor.replica_paused(replica_id as u8)
+            {
                 continue;
             }
             for shard in &replica.shards {
@@ -1440,6 +1569,17 @@ impl Simulator {
                     .iter()
                     .map(|&namespace| (namespace, true)),
             );
+            let node = u8::try_from(index).expect("replica id fits u8");
+            report_static_disk(replica, node, self.static_disk_voters, now);
+            // A move stages its incoming copies before it changes any committed
+            // assignment, so no partition change announces them.
+            let moves = streams.active_moves();
+            targets.extend(
+                moves
+                    .iter()
+                    .filter(|record| server::incoming_copy(record, node))
+                    .map(|record| (IggyNamespace::from_raw(record.namespace), true)),
+            );
             for intent in streams.pending_lifecycles() {
                 for target in intent.partitions {
                     targets.insert(
@@ -1499,6 +1639,8 @@ impl Simulator {
                     }
                 }
             }
+            release_moved_copies(replica, node, &moves, now);
+            rebuild_stranded_copies(replica, self.initial_voters, now);
             for ((shard, reports), cleanup) in replica
                 .shards
                 .iter()
@@ -1607,7 +1749,6 @@ impl Simulator {
     ///
     /// # Panics
     /// If no reply arrives within `SETUP_TOTAL_STEPS`.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn register_client_via(&mut self, client: &SimClient, target: u8) {
         let msg = client.register().into_generic();
         let reply = self.await_setup_reply(
@@ -1729,7 +1870,8 @@ impl Simulator {
     ///
     /// # Panics
     /// If the replica is running or has no store for this namespace.
-    pub fn replica_restart_with_partition_store(
+    #[cfg(test)]
+    pub(crate) fn replica_restart_with_partition_store(
         &mut self,
         replica_index: u8,
         namespace: IggyNamespace,
@@ -1813,7 +1955,6 @@ impl Simulator {
         self.restart_replica(replica_index, &[], true, false);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn restart_replica(
         &mut self,
         replica_index: u8,
@@ -1866,6 +2007,7 @@ impl Simulator {
         unsynced_partition_logs.retain(|namespace| partition_logs.contains_key(namespace));
         let seeded_namespaces = self.replicas[idx].seeded_namespaces.borrow().clone();
         let placing_namespaces = self.replicas[idx].placing_namespaces.borrow().clone();
+        let linked_namespaces = self.replicas[idx].linked_namespaces.borrow().clone();
         let seed_namespaces: Vec<_> = seeded_namespaces
             .iter()
             .map(|(&namespace, &(view, durability))| (namespace, view, durability))
@@ -1876,16 +2018,81 @@ impl Simulator {
             .copied()
             .collect();
 
+        // Carried like the WAL and superblocks: the rebuilt replica has to find the
+        // snapshot its previous incarnation persisted.
+        let replica_data_dir = self.replicas[idx].data_dir.clone();
+        let system_path = self.replicas[idx].system_path.clone();
+
+        let (shards, stop_txs, pump_tasks) = self.restart_shards(
+            replica_index,
+            shards_per_replica,
+            &superblock,
+            &metadata_journal,
+            metadata_incarnation,
+            &seed_namespaces,
+        );
+
+        // Replacing the replica drops the old shards, losing all volatile consensus
+        // state as a real restart does. The harness-owned superblock carries over.
+        let lifecycle_reports = shards
+            .iter()
+            .map(|_| server::LifecycleReports::default())
+            .collect();
+        let group_offset_cleanups = shards
+            .iter()
+            .map(|_| server::GroupOffsetCleanup::default())
+            .collect();
+        self.replicas[idx] = SimReplica {
+            seeded_namespaces: RefCell::new(seeded_namespaces),
+            placing_namespaces: RefCell::new(placing_namespaces),
+            linked_namespaces: RefCell::new(linked_namespaces),
+            shards,
+            superblock,
+            metadata_journal,
+            metadata_incarnation,
+            partition_superblocks: RefCell::new(partition_superblocks),
+            partition_storage,
+            partition_logs: RefCell::new(partition_logs),
+            unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
+            deferred_partitions: RefCell::new(BTreeSet::new()),
+            partition_fences: Cell::new(0),
+            pending_history: std::mem::take(&mut self.replicas[idx].pending_history),
+            data_dir: replica_data_dir,
+            system_path,
+            stop_txs,
+            pump_tasks,
+            lifecycle_reports,
+            group_offset_cleanups,
+            transition_reports: RefCell::default(),
+            stranded_copies: RefCell::default(),
+        };
+
+        self.rejoin_replica(replica_index, materialized_namespaces, metadata_lost);
+    }
+
+    /// Build the shards of a restarted replica on a fresh mesh, each with its
+    /// message pump. Runs while the crashed shards still stand, so their drop
+    /// comes after, when the caller replaces the replica. The new shards keep
+    /// the data directory and the system path of the crashed replica.
+    ///
+    /// # Panics
+    /// If the mesh does not yield one inbox per shard, or if shard 0 returns no
+    /// metadata bundle.
+    fn restart_shards(
+        &mut self,
+        replica_index: u8,
+        shards_per_replica: u16,
+        superblock: &Rc<SimSuperblock>,
+        metadata_journal: &Rc<SimJournal<MemStorage>>,
+        metadata_incarnation: u128,
+        seed_namespaces: &[(IggyNamespace, u32, Durability)],
+    ) -> (Vec<Rc<Replica>>, Vec<shard::Sender<()>>, Vec<TaskId>) {
+        let idx = usize::from(replica_index);
         // Durable VSR state from the retained superblock, before the rebuild, as
         // production reads it in `restore_metadata_consensus`.
         let recovered_state = superblock
             .read_latest_sync()
             .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
-
-        // Carried like the WAL and superblocks: the rebuilt replica has to find the
-        // snapshot its previous incarnation persisted.
-        let replica_data_dir = self.replicas[idx].data_dir.clone();
-        let system_path = self.replicas[idx].system_path.clone();
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
@@ -1919,31 +2126,34 @@ impl Simulator {
             } else {
                 None
             };
-            let shard_journal = (shard_idx == 0).then(|| Rc::clone(&metadata_journal));
-            let (shard, writer_bundle, liveness_stops) = new_shard(
-                replica_index,
+            let shard_journal = (shard_idx == 0).then(|| Rc::clone(metadata_journal));
+            let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
+                replica_id: replica_index,
                 shard_idx,
-                format!("replica-{replica_index}-shard-{shard_idx}"),
-                &outbox,
-                self.replica_count,
-                senders.clone(),
+                name: format!("replica-{replica_index}-shard-{shard_idx}"),
+                bus: &outbox,
+                replica_count: self.initial_voters,
+                senders: senders.clone(),
                 inbox,
                 reply_inbox,
-                consensus_clock.clone(),
-                self.shell,
-                self.seed_root,
-                metadata_bundle.clone(),
-                shard_superblock,
-                shard_journal,
-                recovered_state.as_ref(),
-                metadata_incarnation,
-                true,
-                (shard_idx == 0).then(|| replica_data_dir.clone()).flatten(),
-                &system_path,
-                &seed_namespaces,
-                Arc::clone(&metadata_applied_frontier),
-                self.repair_ring_bytes_max,
-            );
+                clock: consensus_clock.clone(),
+                shell: self.shell,
+                seed_root: self.seed_root,
+                reader_bundle: metadata_bundle.clone(),
+                superblock: shard_superblock,
+                metadata_journal: shard_journal,
+                recovered_state: recovered_state.as_ref(),
+                incarnation: metadata_incarnation,
+                fence_storage: true,
+                data_dir: (shard_idx == 0)
+                    .then(|| self.replicas[idx].data_dir.clone())
+                    .flatten(),
+                system_path: &self.replicas[idx].system_path,
+                seed_namespaces,
+                applied_frontier: Arc::clone(&metadata_applied_frontier),
+                repair_ring_bytes_max: self.repair_ring_bytes_max,
+                disk_io: self.disk_io,
+            });
             stop_txs.extend(liveness_stops);
             if shard_idx == 0 {
                 metadata_bundle =
@@ -1952,7 +2162,7 @@ impl Simulator {
             let (stop_tx, stop_rx) = shard::channel::<()>(1);
             let pump_shard = Rc::clone(&shard);
             let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
-            pump_tasks.push(self.executor.spawn(async move {
+            pump_tasks.push(self.executor.spawn_owned(replica_index, async move {
                 pump_shard
                     .run_message_pump(stop_rx, pump_shutdown_flag)
                     .await;
@@ -1960,39 +2170,21 @@ impl Simulator {
             stop_txs.push(stop_tx);
             shards.push(shard);
         }
+        (shards, stop_txs, pump_tasks)
+    }
 
-        // Replacing the replica drops the old shards, losing all volatile consensus
-        // state as a real restart does. The harness-owned superblock carries over.
-        let lifecycle_reports = shards
-            .iter()
-            .map(|_| server::LifecycleReports::default())
-            .collect();
-        let group_offset_cleanups = shards
-            .iter()
-            .map(|_| server::GroupOffsetCleanup::default())
-            .collect();
-        self.replicas[idx] = SimReplica {
-            seeded_namespaces: RefCell::new(seeded_namespaces),
-            placing_namespaces: RefCell::new(placing_namespaces),
-            shards,
-            superblock,
-            metadata_journal,
-            metadata_incarnation,
-            partition_superblocks: RefCell::new(partition_superblocks),
-            partition_storage,
-            partition_logs: RefCell::new(partition_logs),
-            unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
-            deferred_partitions: RefCell::new(BTreeSet::new()),
-            partition_fences: Cell::new(0),
-            pending_history: std::mem::take(&mut self.replicas[idx].pending_history),
-            data_dir: replica_data_dir,
-            system_path,
-            _stop_txs: stop_txs,
-            pump_tasks,
-            lifecycle_reports,
-            group_offset_cleanups,
-        };
-
+    /// Bring a rebuilt replica back: re-materialise the groups it had, wire its
+    /// geo store, record a lost metadata store, and reconnect it.
+    ///
+    /// # Panics
+    /// If `metadata_lost` and shard 0 of the replica runs no metadata consensus.
+    fn rejoin_replica(
+        &mut self,
+        replica_index: u8,
+        materialized_namespaces: BTreeSet<IggyNamespace>,
+        metadata_lost: bool,
+    ) {
+        let idx = usize::from(replica_index);
         // Re-materialise every group this replica had before the crash, as a
         // rebooted server re-opens every partition directory it owns. This is what
         // makes the carried-forward superblock load-bearing: the group recovers its
@@ -2053,6 +2245,31 @@ impl Simulator {
         retained
     }
 
+    /// Run the pumps of `replica` on only `run` of every `every` steps, as a
+    /// node starved of CPU does while time runs on. The frames sent to it wait
+    /// in its inboxes meanwhile.
+    ///
+    /// # Panics
+    /// If `run` is zero or larger than `every`.
+    pub fn throttle_replica(&mut self, replica: u8, run: u64, every: u64) {
+        assert!(run > 0 && run <= every, "throttle {run} of {every}");
+        let _: Option<PumpThrottle> = self.throttles.insert(replica, PumpThrottle { run, every });
+    }
+
+    /// End the throttle of `replica`.
+    pub fn unthrottle_replica(&mut self, replica: u8) {
+        let _: Option<PumpThrottle> = self.throttles.remove(&replica);
+        self.executor.set_replica_paused(replica, false);
+    }
+
+    fn apply_throttles(&mut self) {
+        self.steps += 1;
+        for (&replica, throttle) in &self.throttles {
+            self.executor
+                .set_replica_paused(replica, self.steps % throttle.every >= throttle.run);
+        }
+    }
+
     /// Advance consensus timeouts on every live replica without a full step cycle:
     /// fire the pumps' virtual tick timers, run the executor to quiescence.
     ///
@@ -2079,7 +2296,6 @@ impl Simulator {
     ///
     /// # Panics
     /// If `replica_idx` is out of bounds or the owner replies for a different read type.
-    #[allow(clippy::future_not_send)]
     pub fn poll_messages(
         &self,
         replica_idx: usize,
@@ -2433,82 +2649,159 @@ impl Simulator {
 ///
 /// Returns whether it materialised the group, which it declines while the
 /// replica's metadata names no incarnation for it, or one older than its store.
-#[allow(clippy::too_many_lines)]
+/// The disk of simulated node `replica`, kept across restarts as a disk is.
+fn disk_incarnation(replica: u8) -> StorageIncarnation {
+    StorageIncarnation::from(u128::from(replica) + 1)
+}
+
+/// The server reconciler's pace for one cluster transition report.
+const TRANSITION_REPORT_INTERVAL_MICROS: u64 = 500_000;
+
+/// The report key of a static disk binding, which no operation uses.
+const STATIC_DISK_REPORT: u64 = 0;
+
+/// How long the server reconciler keeps a copy its move left behind.
+const STRANDED_COPY_GRACE_MICROS: u64 = 30_000_000;
+
+/// Whether a report for operation `operation_id` may go out at `now`,
+/// recording it when it may.
+fn transition_report_due(replica: &SimReplica, operation_id: u64, now: u64) -> bool {
+    let mut reports = replica.transition_reports.borrow_mut();
+    let due = reports
+        .get(&operation_id)
+        .is_none_or(|sent| now.saturating_sub(*sent) >= TRANSITION_REPORT_INTERVAL_MICROS);
+    if due {
+        reports.insert(operation_id, now);
+    }
+    due
+}
+
+/// Binds the disk of static node `node` in metadata, as the server
+/// reconciler does, so a move can name it.
+fn report_static_disk(replica: &SimReplica, node: u8, nodes: u8, now: u64) {
+    let shard = &replica.shards[0];
+    if node >= nodes
+        || nodes < 2
+        || shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .static_binding(node)
+            .is_some()
+        || !transition_report_due(replica, STATIC_DISK_REPORT, now)
+    {
+        return;
+    }
+    shard.forward_metadata_submit(shard::MetadataSubmit::ReportClusterTransition(
+        ReportClusterTransitionRequest::BindStaticDisk {
+            slot: node,
+            incarnation: disk_incarnation(node).into(),
+        },
+    ));
+}
+
+/// Drops the copy of every partition whose move confirmed without this
+/// node once every target member witnessed it, and reports the release
+/// until metadata records it.
+fn release_moved_copies(replica: &SimReplica, node: u8, moves: &[MoveRecord], now: u64) {
+    for record in moves {
+        let server::SourceCopyDuty::Release(record) = server::copy_duty(record.clone(), node)
+        else {
+            continue;
+        };
+        drop_partition_copy(replica, IggyNamespace::from_raw(record.namespace));
+        if transition_report_due(replica, record.operation_id, now) {
+            replica.shards[0].forward_metadata_submit(
+                shard::MetadataSubmit::ReportClusterTransition(
+                    record.release_report(node, disk_incarnation(node).into()),
+                ),
+            );
+        }
+    }
+}
+
+/// Rebuilds a copy its move left behind, after the server's grace, so it
+/// comes back as a copy of the target.
+fn rebuild_stranded_copies(replica: &SimReplica, static_nodes: u8, now: u64) {
+    let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+    let mut left_behind = BTreeSet::new();
+    for shard in &replica.shards {
+        let partitions = shard.plane.partitions();
+        left_behind.extend(partitions.namespaces().copied().filter(|namespace| {
+            partitions.peek_by_ns(namespace).is_some_and(|partition| {
+                let consensus = partition.consensus();
+                let committed_voter_epoch = streams
+                    .with_committed_partition(*namespace, |committed| {
+                        committed
+                            .replica_set(static_nodes)
+                            .member(consensus.node_id())
+                            .map(|_| committed.configuration_epoch)
+                    })
+                    .flatten();
+                server::left_behind_copy(
+                    streams.partition_move(*namespace).as_ref(),
+                    consensus.is_learner(),
+                    consensus.configuration_epoch(),
+                    committed_voter_epoch,
+                )
+            })
+        }));
+    }
+    let mut stranded = replica.stranded_copies.borrow_mut();
+    stranded.retain(|namespace, _| left_behind.contains(namespace));
+    for namespace in left_behind {
+        let since = *stranded.entry(namespace).or_insert(now);
+        if now.saturating_sub(since) < STRANDED_COPY_GRACE_MICROS {
+            continue;
+        }
+        stranded.remove(&namespace);
+        drop_partition_copy(replica, namespace);
+        replica.deferred_partitions.borrow_mut().insert(namespace);
+    }
+}
+
+/// Removes this node's copy of `namespace` with its stores, as the server
+/// deletes the partition directory.
+fn drop_partition_copy(replica: &SimReplica, namespace: IggyNamespace) {
+    replica
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .remove(&namespace);
+    if let Some((incarnation, _)) = replica
+        .partition_superblocks
+        .borrow_mut()
+        .remove(&namespace)
+    {
+        partition_wal::remove(&replica.partition_storage, namespace, incarnation);
+    }
+    replica.partition_logs.borrow_mut().remove(&namespace);
+    replica
+        .unsynced_partition_logs
+        .borrow_mut()
+        .remove(&namespace);
+    replica.pending_history.borrow_mut().remove(&namespace);
+}
+
 fn materialise_partition(
     replica: &SimReplica,
     namespace: IggyNamespace,
     consumer_offsets_max: usize,
 ) -> bool {
     let owner = replica.shards[0].partition_shards().shard_for(&namespace);
-    let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-    // Materialization and recovery must never create metadata. Seeding a vacant
-    // slab here changes future allocation and makes replicas diverge after deletion.
-    let Some(epoch) = streams.created_revision_for_namespace(namespace) else {
+    let Some(PartitionBoot {
+        epoch,
+        first_initialization,
+        lost_record,
+        superblock,
+        recovered_state,
+        materialisation,
+        group,
+    }) = prepare_partition(replica, namespace, consumer_offsets_max)
+    else {
         return false;
     };
-    // Production seeds from the committed partition, never from a live view.
-    let created_view = streams
-        .created_view_for_namespace(namespace)
-        .expect("a committed partition records its creation view");
-    let members = streams
-        .members_for_namespace(namespace)
-        .expect("a committed partition records its members");
-    let created_op = streams
-        .with_committed_partition(namespace, |partition| partition.created_op)
-        .expect("a committed partition records its create op");
-    let metadata_consensus = replica.shards[0]
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .expect("shard 0 runs metadata consensus");
-    // Production builds a partition only on the nodes that store it.
-    if members.is_some_and(|members| members.member(metadata_consensus.replica()).is_none()) {
-        return false;
-    }
-    // One store per incarnation, minted on first materialisation and reused after, so
-    // the recorded view survives a replica restart. A deleted incarnation's store
-    // must not reach its successor, and metadata replayed behind the store waits for
-    // repair to catch it up.
-    let (superblock, first_initialization, lost_record) = {
-        let mut stores = replica.partition_superblocks.borrow_mut();
-        let record = stores.get(&namespace).map(|(incarnation, _)| *incarnation);
-        if record != Some(epoch) && metadata_consensus.is_storage_recovering() {
-            return false;
-        }
-        let lost_record = record != Some(epoch)
-            && metadata_consensus
-                .storage_recovery_head()
-                .is_some_and(|head| created_op <= head);
-        if let Some(stored) = record {
-            match stored.cmp(&epoch) {
-                Ordering::Greater => return false,
-                Ordering::Less => {
-                    stores.remove(&namespace);
-                    replica.partition_logs.borrow_mut().remove(&namespace);
-                    partition_wal::remove(&replica.partition_storage, namespace, stored);
-                }
-                Ordering::Equal => {}
-            }
-        }
-        // Store creation and shard initialization run synchronously, with no
-        // simulated crash between them. Keep this record even if history is lost.
-        let first_initialization = !stores.contains_key(&namespace);
-        let superblock = Rc::clone(
-            &stores
-                .entry(namespace)
-                .or_insert_with(|| (epoch, Rc::default()))
-                .1,
-        );
-        (
-            superblock,
-            first_initialization && !lost_record,
-            lost_record,
-        )
-    };
-    let recovered_state = superblock
-        .read_latest_sync()
-        .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
     // Hand back the log this group left behind, if it was materialised here before.
     // Removed rather than cloned: the rebuilt partition becomes its sole owner, and
     // a second materialisation with no restart between would otherwise resurrect a
@@ -2546,16 +2839,19 @@ fn materialise_partition(
                 owner_shard.plane.partitions().config().segment_size,
             );
         }
+        let materialisation = if let Some((placement, resolved)) = group {
+            let group = placement.recover_group(resolved, &persistence);
+            materialisation.with_group(group.configuration, group.view_floor, group.learners)
+        } else {
+            materialisation
+        };
         owner_shard.init_partition(
             namespace,
             Some(superblock),
             recovered_state.as_ref(),
             retained,
             persistence,
-            PartitionMaterialisation::new(epoch, created_view, first_initialization)
-                .with_consumer_offsets_max(consumer_offsets_max)
-                .with_members(members)
-                .with_created_op(created_op),
+            materialisation,
         );
         finish_build(replica, owner_shard, namespace, peer_log);
         if lost_record {
@@ -2580,6 +2876,145 @@ fn materialise_partition(
         );
     }
     true
+}
+
+struct PartitionBoot {
+    epoch: u64,
+    first_initialization: bool,
+    lost_record: bool,
+    superblock: Rc<SimSuperblock>,
+    recovered_state: Option<VsrState>,
+    materialisation: PartitionMaterialisation,
+    group: Option<(server::GroupPlacement, server::ResolvedGroup)>,
+}
+
+fn prepare_partition(
+    replica: &SimReplica,
+    namespace: IggyNamespace,
+    consumer_offsets_max: usize,
+) -> Option<PartitionBoot> {
+    let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+    let committed = streams.with_committed_partition(namespace, Clone::clone)?;
+    let epoch = committed.created_revision;
+    let created_op = committed.created_op;
+    let members = committed.members;
+    let metadata_consensus = replica.shards[0]
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .expect("shard 0 runs metadata consensus");
+    let node = metadata_consensus.node_id();
+    let transition = streams.partition_move(namespace);
+    // Production builds a partition only on the nodes that store it, and on
+    // the nodes an open move stages it on.
+    let incoming = transition
+        .as_ref()
+        .is_some_and(|record| server::incoming_copy(record, node));
+    if !incoming && members.is_some_and(|members| members.member(node).is_none()) {
+        return None;
+    }
+    let moved = committed.configuration_epoch != 0 || transition.is_some();
+    let Ok(placement) = server::GroupPlacement::committed(
+        &committed,
+        transition.as_ref(),
+        metadata_consensus.replica_count(),
+    ) else {
+        return None;
+    };
+    let (superblock, first_initialization, lost_record) =
+        partition_superblock(replica, namespace, epoch, created_op, metadata_consensus)?;
+    let recovered_state = superblock
+        .read_latest_sync()
+        .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
+    // A group past epoch 0 or of a move runs what the server resolves for it.
+    let resolved = if moved {
+        match placement.resolve(
+            namespace,
+            epoch,
+            node,
+            disk_incarnation(node),
+            recovered_state
+                .as_ref()
+                .and_then(|state| state.configuration.as_deref()),
+        ) {
+            Ok(resolved) => Some(resolved),
+            Err(mismatch) => {
+                tracing::warn!(
+                    namespace_raw = namespace.inner(),
+                    ?mismatch,
+                    "The record of partition {} does not match its committed configuration.",
+                    namespace.inner()
+                );
+                if first_initialization {
+                    replica
+                        .partition_superblocks
+                        .borrow_mut()
+                        .remove(&namespace);
+                }
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let materialisation =
+        PartitionMaterialisation::new(epoch, committed.created_view, first_initialization)
+            .with_consumer_offsets_max(consumer_offsets_max)
+            .with_members(members)
+            .with_created_op(created_op);
+    Some(PartitionBoot {
+        epoch,
+        first_initialization,
+        lost_record,
+        superblock,
+        recovered_state,
+        materialisation,
+        group: resolved.map(|group| (placement, group)),
+    })
+}
+
+fn partition_superblock(
+    replica: &SimReplica,
+    namespace: IggyNamespace,
+    epoch: u64,
+    created_op: u64,
+    metadata_consensus: &consensus::VsrConsensus<bus::SharedSimOutbox>,
+) -> Option<(Rc<SimSuperblock>, bool, bool)> {
+    let mut stores = replica.partition_superblocks.borrow_mut();
+    let record = stores.get(&namespace).map(|(incarnation, _)| *incarnation);
+    if record != Some(epoch) && metadata_consensus.is_storage_recovering() {
+        return None;
+    }
+    let lost_record = record != Some(epoch)
+        && metadata_consensus
+            .storage_recovery_head()
+            .is_some_and(|head| created_op <= head);
+    if let Some(stored) = record {
+        match stored.cmp(&epoch) {
+            Ordering::Greater => return None,
+            Ordering::Less => {
+                stores.remove(&namespace);
+                replica.partition_logs.borrow_mut().remove(&namespace);
+                partition_wal::remove(&replica.partition_storage, namespace, stored);
+            }
+            Ordering::Equal => {}
+        }
+    }
+    // Store creation and shard initialization run synchronously, with no
+    // simulated crash between them. Keep this record even if history is lost.
+    let first_initialization = !stores.contains_key(&namespace);
+    let superblock = Rc::clone(
+        &stores
+            .entry(namespace)
+            .or_insert_with(|| (epoch, Rc::default()))
+            .1,
+    );
+    Some((
+        superblock,
+        first_initialization && !lost_record,
+        lost_record,
+    ))
 }
 
 /// As a server boot does, give each build its own incarnation, and fence a
@@ -2630,8 +3065,8 @@ fn peer_log_of(
 }
 
 /// What a partition of `namespace` takes before the pump hands it its first
-/// frame: whether it places its batches, which its log holds one kind of
-/// for good, and the log of its peer when it belongs to a shadow topic, which
+/// frame: whether it places its batches or a link feeds it, which its log
+/// holds one kind of for good, and the log of its peer when it belongs to a shadow topic, which
 /// the production reconciler has it follow once it built it.
 fn finish_build(
     replica: &SimReplica,
@@ -2644,6 +3079,9 @@ fn finish_build(
     };
     if replica.placing_namespaces.borrow().contains(&namespace) {
         partition.set_places_batches(true);
+    }
+    if replica.linked_namespaces.borrow().contains(&namespace) {
+        partition.set_linked(true);
     }
     let Some((origin, prefix)) = peer_log else {
         return;
@@ -2676,6 +3114,11 @@ fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamesp
 /// holds until the replica's view is durable, or `None` for any other message.
 /// `PrepareOk` names no incarnation, so it is left out. A `StartViewChange` is
 /// left out too, because a replica votes for a view before it enters it.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `Prepare`, `Commit`, `DoViewChange` and `StartView` carry a view that the gate \
+              holds, and every other of the 37 commands of `Command` passes"
+)]
 fn view_scoped_partition_frame(
     message: &Message<GenericHeader>,
 ) -> Option<(IggyNamespace, u64, u32)> {
@@ -2773,10 +3216,16 @@ mod idempotent_producer_tests;
 mod slow_replica_tests;
 
 #[cfg(test)]
+mod slow_node_handoff_tests;
+
+#[cfg(test)]
 mod stale_prepare_commit_tests;
 
 #[cfg(test)]
 mod placed_batches_tests;
+
+#[cfg(test)]
+mod linked_append_tests;
 
 #[cfg(test)]
 mod geo_tests;
@@ -2789,6 +3238,12 @@ mod readiness_mirror_tests;
 
 #[cfg(test)]
 mod primary_loss_tests;
+
+#[cfg(test)]
+mod membership_growth_tests;
+
+#[cfg(test)]
+mod partition_move_tests;
 
 #[cfg(test)]
 mod tests;

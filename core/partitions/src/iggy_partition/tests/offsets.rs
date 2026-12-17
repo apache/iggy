@@ -587,7 +587,7 @@ async fn recover_offsets_at(
         partition.dirty_offset.store(last_offset, Ordering::Relaxed);
     }
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         config,
         IggyNamespace::new(1, 1, 0),
@@ -621,7 +621,9 @@ fn persisted_offset(path: &str) -> Option<u64> {
     };
     match decode_offset_record(&bytes) {
         OffsetRecord::Value { offset, .. } => Some(offset),
-        record => panic!("{path} holds {record:?}"),
+        record @ (OffsetRecord::Torn | OffsetRecord::Corrupt { .. }) => {
+            panic!("{path} holds {record:?}")
+        }
     }
 }
 

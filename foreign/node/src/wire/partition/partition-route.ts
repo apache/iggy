@@ -20,13 +20,36 @@ import { serializeIdentifier, type Id } from '../identifier.utils.js';
 import type { PartitionContext } from '../vsr/header.js';
 
 export const PARTITION_ROUTE_SIZE = 25;
+export const PARTITION_EPOCH_ROUTE_SIZE = 33;
 const ROUTE_OFFSET = { incarnation: 0, metadataOp: 8, view: 16, partitionsCount: 20, primaryReplica: 24 };
+const EPOCH_ROUTE_OFFSET = {
+  incarnation: 0,
+  configurationEpoch: 8,
+  metadataOp: 16,
+  view: 24,
+  partitionsCount: 28,
+  primaryReplica: 32
+};
 
 export type PartitionRoute = {
   context: PartitionContext,
+  configurationEpoch: bigint,
   view: number,
   partitionsCount: number,
   primaryReplica: number
+};
+
+export const compareEpochView = (
+  leftEpoch: bigint,
+  leftView: number,
+  rightEpoch: bigint,
+  rightView: number
+): number => {
+  if (leftEpoch !== rightEpoch)
+    return leftEpoch < rightEpoch ? -1 : 1;
+  if (leftView !== rightView)
+    return leftView < rightView ? -1 : 1;
+  return 0;
 };
 
 export const deserializePartitionRoute = (data: Buffer): PartitionRoute => {
@@ -38,9 +61,28 @@ export const deserializePartitionRoute = (data: Buffer): PartitionRoute => {
       ownerGeneration: 0n,
       metadataOp: data.readBigUInt64LE(ROUTE_OFFSET.metadataOp)
     },
+    configurationEpoch: 0n,
     view: data.readUInt32LE(ROUTE_OFFSET.view),
     partitionsCount: data.readUInt32LE(ROUTE_OFFSET.partitionsCount),
     primaryReplica: data.readUInt8(ROUTE_OFFSET.primaryReplica)
+  };
+};
+
+export const deserializePartitionEpochRoute = (data: Buffer): PartitionRoute => {
+  if (data.length !== PARTITION_EPOCH_ROUTE_SIZE)
+    throw new DeserializeError(
+      `partition epoch route must contain exactly ${PARTITION_EPOCH_ROUTE_SIZE} bytes`
+    );
+  return {
+    context: {
+      incarnation: data.readBigUInt64LE(EPOCH_ROUTE_OFFSET.incarnation),
+      ownerGeneration: 0n,
+      metadataOp: data.readBigUInt64LE(EPOCH_ROUTE_OFFSET.metadataOp)
+    },
+    configurationEpoch: data.readBigUInt64LE(EPOCH_ROUTE_OFFSET.configurationEpoch),
+    view: data.readUInt32LE(EPOCH_ROUTE_OFFSET.view),
+    partitionsCount: data.readUInt32LE(EPOCH_ROUTE_OFFSET.partitionsCount),
+    primaryReplica: data.readUInt8(EPOCH_ROUTE_OFFSET.primaryReplica)
   };
 };
 

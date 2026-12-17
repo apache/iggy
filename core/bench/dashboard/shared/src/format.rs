@@ -15,10 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Number texts: latencies, throughputs, counts and byte sizes in short form.
+//!
+//! A latency or a throughput that is not finite or below 0 prints as `-`.
+
 const DIGITS_PER_GROUP: usize = 3;
 const DIGIT_GROUP_SEPARATOR: char = ',';
 
 /// Format milliseconds with adaptive precision (100+ = int, 10+ = 1dp, 1+ = 2dp, else 3dp).
+#[must_use]
 pub fn format_ms(value: f64) -> String {
     if !value.is_finite() || value < 0.0 {
         return "-".to_string();
@@ -35,6 +40,7 @@ pub fn format_ms(value: f64) -> String {
 }
 
 /// Format throughput in MB/s, auto-scaling to GB/s or TB/s for large values.
+#[must_use]
 pub fn format_throughput_mb_s(megabytes_per_second: f64) -> String {
     if !megabytes_per_second.is_finite() || megabytes_per_second < 0.0 {
         return "-".to_string();
@@ -51,6 +57,11 @@ pub fn format_throughput_mb_s(megabytes_per_second: f64) -> String {
 }
 
 /// Format a count with SI suffixes (k, M, B).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "even for `u64::MAX` the text keeps at most 13 significant digits, fewer than the 15 that `f64` holds"
+)]
 pub fn format_count(value: u64) -> String {
     if value >= 1_000_000_000 {
         format!("{:.2}B", value as f64 / 1_000_000_000.0)
@@ -64,6 +75,11 @@ pub fn format_count(value: u64) -> String {
 }
 
 /// Format a byte count with decimal SI prefixes (matches throughput conventions).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "even for `u64::MAX` the text keeps at most 13 significant digits, fewer than the 15 that `f64` holds"
+)]
 pub fn format_bytes(value: u64) -> String {
     let value = value as f64;
     if value >= 1_000_000_000_000.0 {
@@ -80,6 +96,7 @@ pub fn format_bytes(value: u64) -> String {
 }
 
 /// Format a count with a comma between groups of three digits, for example 40,000.
+#[must_use]
 pub fn group_digits(value: u64) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / DIGITS_PER_GROUP);
@@ -92,6 +109,8 @@ pub fn group_digits(value: u64) -> String {
     grouped
 }
 
+/// For example `1 run` or `317 runs`.
+#[must_use]
 pub fn runs_text(count: usize) -> String {
     match count {
         1 => "1 run".to_owned(),
@@ -106,7 +125,7 @@ mod tests {
     #[test]
     fn given_small_values_when_formatting_ms_should_use_three_decimals() {
         assert_eq!(format_ms(0.0), "0.000");
-        assert_eq!(format_ms(0.123456), "0.123");
+        assert_eq!(format_ms(0.123_456), "0.123");
     }
 
     #[test]

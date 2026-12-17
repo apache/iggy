@@ -147,12 +147,14 @@ internal static class MockFrames
     internal static byte[] RouteReply(MockRequest request, PartitionContext context, byte primaryReplica,
         uint partitionsCount = 1, uint view = 0)
     {
-        var body = new byte[PartitionRoute.ENCODED_SIZE];
+        var byEpoch = request.Code == CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE;
+        var body = new byte[byEpoch ? PartitionRoute.EPOCH_ENCODED_SIZE : PartitionRoute.ENCODED_SIZE];
         BinaryPrimitives.WriteUInt64LittleEndian(body, context.Incarnation);
-        BinaryPrimitives.WriteUInt64LittleEndian(body.AsSpan(8), context.MetadataOp);
-        BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(16), view);
-        BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(20), partitionsCount);
-        body[24] = primaryReplica;
+        var tail = body.AsSpan(^17);
+        BinaryPrimitives.WriteUInt64LittleEndian(tail, Math.Max(context.MetadataOp, request.Context.MetadataOp));
+        BinaryPrimitives.WriteUInt32LittleEndian(tail[8..], view);
+        BinaryPrimitives.WriteUInt32LittleEndian(tail[12..], partitionsCount);
+        tail[16] = primaryReplica;
         return Reply(OPERATION_NON_REPLICATED, body);
     }
 
@@ -337,14 +339,14 @@ internal static class MockFrames
     ///     A register reply carries a committed result section, so its four leading zero bytes announce zero
     ///     entries and the typed payload starts right after them. A non-replicated read carries none.
     /// </summary>
-    internal static byte[] RegisterBody(ulong session)
+    internal static byte[] RegisterBody(ulong session, uint protocol = LoginRegister.PROTOCOL_VERSION_MIN)
     {
         var serverVersion = Encoding.UTF8.GetBytes("0.0.0");
         var body = new byte[4 + 17 + serverVersion.Length];
         var payload = body.AsSpan(4);
         BinaryPrimitives.WriteUInt32LittleEndian(payload[..4], 7);
         BinaryPrimitives.WriteUInt64LittleEndian(payload[4..12], session);
-        BinaryPrimitives.WriteUInt32LittleEndian(payload[12..16], Apache.Iggy.Vsr.LoginRegister.PROTOCOL_VERSION);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload[12..16], protocol);
         payload[16] = (byte)serverVersion.Length;
         serverVersion.CopyTo(payload[17..]);
 

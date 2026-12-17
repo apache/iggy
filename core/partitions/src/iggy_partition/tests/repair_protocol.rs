@@ -111,6 +111,30 @@ async fn given_a_fenced_window_when_its_hole_fills_should_report_it_held() {
 }
 
 #[compio::test]
+async fn given_a_hole_in_the_log_when_it_is_at_or_below_the_commit_point_should_miss_known_commits()
+{
+    assert!(test_partition().holds_known_commits(), "no commit is known");
+
+    for (commit_min, commit_max, held) in [(0, 2, true), (2, 2, true), (0, 3, false), (2, 4, false)]
+    {
+        let partition = test_partition();
+        let first = journal_sealed(&partition, 1, 0, 1).await;
+        let second = journal_sealed(&partition, 2, first.checksum, 2).await;
+        journal_sealed(&partition, 4, second.checksum, 4).await;
+
+        partition
+            .consensus
+            .restore_commit_state(commit_min, commit_max);
+
+        assert_eq!(
+            partition.holds_known_commits(),
+            held,
+            "{commit_min}..={commit_max}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_an_anchor_from_another_view_when_offered_should_refuse_it() {
     let mut partition = test_partition();
     let first = journal_sealed(&partition, 1, 0, 1).await;
@@ -334,7 +358,14 @@ async fn given_a_dispatcher_when_the_proof_breaks_should_defer_the_drop_to_the_l
                     .await
                     .unwrap();
             }
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
     assert!(applied, "the lane never ran the truncation");

@@ -123,6 +123,7 @@ pub struct WsTransportConn {
 }
 
 impl WsTransportConn {
+    /// A server-role connection on a stream the listener already upgraded.
     #[must_use]
     pub const fn new_server(stream: WebSocketStream<TcpStream>) -> Self {
         Self {
@@ -131,6 +132,7 @@ impl WsTransportConn {
         }
     }
 
+    /// A client-role connection on a stream the dialer already upgraded.
     #[must_use]
     pub const fn new_client(stream: WebSocketStream<TcpStream>) -> Self {
         Self {
@@ -148,7 +150,6 @@ impl WsTransportConn {
 }
 
 impl TransportConn for WsTransportConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let label = ctx.label;
         let peer = ctx.peer.clone();
@@ -182,7 +183,6 @@ enum PumpAction {
 /// previously had to serialize around). `rx.recv()` and the shutdown
 /// future are likewise cancel-safe. Sends run to completion outside the
 /// `select!`.
-#[allow(clippy::future_not_send)]
 async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
     let ActorContext {
         in_tx,
@@ -237,7 +237,11 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
                     .iter_mut()
                     .filter_map(BusMessage::take_write_receipt)
                     .collect();
-                #[allow(clippy::iter_with_drain)]
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "`drain(..)` consumes the batch in FIFO order and keeps its allocation \
+                              for the next round; `into_iter` would move the buffer out"
+                )]
                 // One WS frame per message: tungstenite takes a single payload
                 // buffer, so a multi-fragment frame is joined here (the only
                 // record copy left on this plane; single-fragment frames move).
@@ -294,7 +298,6 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
 
 /// Best-effort cooperative close: send WS Close frame, flush, then drop
 /// the stream. Bounded by `close_grace`; on timeout the OS sends RST.
-#[allow(clippy::future_not_send)]
 async fn drive_close(
     ws: &mut WebSocketStream<TcpStream>,
     close_grace: Duration,
@@ -302,8 +305,9 @@ async fn drive_close(
     peer: &str,
 ) {
     if compio::time::timeout(close_grace, async {
-        let _ = ws.close(None).await;
-        let _ = ws.flush().await;
+        // Best effort: a peer that is gone cannot take the close frame.
+        let _: Option<()> = ws.close(None).await.ok();
+        let _: Option<()> = ws.flush().await.ok();
     })
     .await
     .is_err()
@@ -318,9 +322,11 @@ async fn drive_close(
 }
 
 #[cfg(test)]
-// compio-ws 0.4's `WebSocketStream` read/send futures are large (~17 KB);
-// the test driver awaits them directly. Not worth boxing in tests.
-#[allow(clippy::large_futures)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::framing;
@@ -337,7 +343,7 @@ mod tests {
     use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
@@ -347,24 +353,21 @@ mod tests {
             .into_frozen()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(total_size)
             .transmute_header(|_, h: &mut GenericHeader| {
                 h.command = command;
-                h.size = total_size as u32;
+                h.size = u32::try_from(total_size).expect("test frame size fits u32");
             })
             .into_frozen()
     }
 
-    #[allow(clippy::future_not_send)]
     async fn ws_pair() -> (WebSocketStream<TcpStream>, WebSocketStream<TcpStream>) {
         let (client, server, _server_fd) = ws_pair_with_server_fd().await;
         (client, server)
     }
 
     /// The raw fd is the server's socket, which the stream hides.
-    #[allow(clippy::future_not_send)]
     async fn ws_pair_with_server_fd() -> (
         WebSocketStream<TcpStream>,
         WebSocketStream<TcpStream>,
@@ -391,7 +394,6 @@ mod tests {
         (client, server, server_fd)
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive(
         conn: WsTransportConn,
     ) -> (
@@ -403,7 +405,6 @@ mod tests {
         drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive_with_cap(
         conn: WsTransportConn,
         max_message_size: usize,
@@ -433,7 +434,6 @@ mod tests {
     /// Raw-send a consensus frame over a client `WebSocketStream` (the
     /// production WS transport is server-role only, so tests drive the
     /// client side directly rather than through `run()`).
-    #[allow(clippy::future_not_send)]
     async fn raw_send(ws: &mut WebSocketStream<TcpStream>, frame: Frozen<MESSAGE_ALIGN>) {
         ws.send(WsMessage::Binary(Bytes::from_owner(frame)))
             .await
@@ -441,7 +441,6 @@ mod tests {
     }
 
     /// Raw-read one consensus frame from a client `WebSocketStream`.
-    #[allow(clippy::future_not_send)]
     async fn raw_recv(ws: &mut WebSocketStream<TcpStream>) -> Message<GenericHeader> {
         loop {
             match ws.read().await.expect("client raw read") {
@@ -450,13 +449,14 @@ mod tests {
                         .expect("decode client frame");
                 }
                 WsMessage::Ping(_) | WsMessage::Pong(_) => {}
-                other => panic!("unexpected client ws frame: {other:?}"),
+                other @ (WsMessage::Text(_) | WsMessage::Close(_) | WsMessage::Frame(_)) => {
+                    panic!("unexpected client ws frame: {other:?}")
+                }
             }
         }
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn ws_loopback_round_trip() {
         let (mut client_ws, server_ws) = ws_pair().await;
         let server_conn = WsTransportConn::new_server(server_ws);
@@ -486,7 +486,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn ws_large_frame_round_trip() {
         const BODY_SIZE: usize = 1024 * 1024;
         let total = HEADER_SIZE + BODY_SIZE;
@@ -508,7 +507,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn ws_rejects_oversize_against_custom_cap() {
         const CUSTOM_CAP: usize = HEADER_SIZE + 1024;
         const OVER_CAP: usize = HEADER_SIZE + 64 * 1024;
@@ -535,7 +533,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_server_conn_when_shut_down_should_send_a_close_frame() {
         let (mut client_ws, server_ws) = ws_pair().await;
         let (_server_out, _server_in, server_shutdown, server_handle) =
@@ -554,7 +551,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn ws_shutdown_exits_promptly() {
         let (client_ws, server_ws) = ws_pair().await;
         let server_conn = WsTransportConn::new_server(server_ws);
@@ -578,7 +574,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_more_queued_frames_than_max_batch_when_a_send_fails_should_report_one_full_batch()
      {
         let (_client, mut server, server_fd) = ws_pair_with_server_fd().await;

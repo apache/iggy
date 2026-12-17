@@ -45,14 +45,26 @@ pub struct CompioSender<T> {
 }
 
 impl<T> CompioSender<T> {
-    pub fn new(sender: mpsc::UnboundedSender<T>) -> Self {
+    #[must_use]
+    pub const fn new(sender: mpsc::UnboundedSender<T>) -> Self {
         Self { sender }
     }
 }
 
 // Safety: Since we use compio runtime which is single-threaded, or rather the Future: !Send + !Sync,
 // we can implement those traits, to satisfy the trait bounds from `Runtime` and `RuntimeChannel` traits.
+#[expect(
+    unsafe_code,
+    clippy::non_send_fields_in_send_ty,
+    reason = "compio runs this sender on one thread, and its only use, `TrySend`, needs \
+              `T: Send`, for which the `futures` channel is `Send` and `Sync` anyway"
+)]
 unsafe impl<T> Send for CompioSender<T> {}
+#[expect(
+    unsafe_code,
+    reason = "compio runs this sender on one thread, and its only use, `TrySend`, needs \
+              `T: Send`, for which the `futures` channel is `Send` and `Sync` anyway"
+)]
 unsafe impl<T> Sync for CompioSender<T> {}
 
 impl<T: std::fmt::Debug + Send> TrySend for CompioSender<T> {
@@ -74,7 +86,8 @@ pub struct CompioReceiver<T> {
 }
 
 impl<T> CompioReceiver<T> {
-    pub fn new(receiver: mpsc::UnboundedReceiver<T>) -> Self {
+    #[must_use]
+    pub const fn new(receiver: mpsc::UnboundedReceiver<T>) -> Self {
         Self { receiver }
     }
 }
