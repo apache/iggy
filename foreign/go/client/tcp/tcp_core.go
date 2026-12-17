@@ -323,9 +323,14 @@ func (c *IggyTcpClient) SessionErr(ctx context.Context) error {
 	return c.callEpoch(ctx).err()
 }
 
+// PayloadCompression is the compression that SendMessages applies to payloads.
+func (c *IggyTcpClient) PayloadCompression() iggcon.IggyMessageCompression {
+	return c.MessageCompression
+}
+
 // CheckSendSize fails as SendMessages does for a batch that is too long for
-// one request. payloads and userHeaders are the total bytes of those fields.
-// Payloads do not count with compression, which changes their size.
+// one request. payloads and userHeaders are the total bytes of those fields as
+// they are sent, so after compression.
 func (c *IggyTcpClient) CheckSendSize(
 	streamId iggcon.Identifier,
 	topicId iggcon.Identifier,
@@ -339,12 +344,8 @@ func (c *IggyTcpClient) CheckSendSize(
 	if partitioning.Kind == iggcon.PartitionIdKind {
 		partitioningLength = len(partitioning.Value)
 	}
-	size := vsr.HeaderSize + command.SendMessagesFixedSize(streamId, topicId, partitioningLength, messagesCount) + userHeaders
-	switch c.MessageCompression {
-	case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
-	default:
-		size += payloads
-	}
+	size := vsr.HeaderSize + command.SendMessagesFixedSize(streamId, topicId, partitioningLength, messagesCount) +
+		payloads + userHeaders
 	if size > uint64(c.config.maxPendingBytes) {
 		return ierror.ErrInvalidSizeBytes
 	}

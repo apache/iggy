@@ -262,34 +262,56 @@ func reserve(b []byte, size, ceiling int) []byte {
 // above iggcon.MaxPayloadSize fails with ierror.ErrTooBigMessagePayload, since
 // its record can be longer than a consumer accepts.
 func (s *SendMessages) compressPayloads() error {
-	switch s.Compression {
-	case iggcon.MESSAGE_COMPRESSION_S2,
-		iggcon.MESSAGE_COMPRESSION_S2_BETTER,
-		iggcon.MESSAGE_COMPRESSION_S2_BEST:
-	default:
+	if !Compresses(s.Compression) {
 		return nil
 	}
 
 	s.Messages = slices.Clone(s.Messages)
 	for i := range s.Messages {
-		payload := s.Messages[i].Payload
-		if len(payload) == 0 {
-			continue
+		payload, err := CompressPayload(s.Compression, nil, s.Messages[i].Payload)
+		if err != nil {
+			return err
 		}
-		switch s.Compression {
-		case iggcon.MESSAGE_COMPRESSION_S2:
-			s.Messages[i].Payload = s2.Encode(nil, payload)
-		case iggcon.MESSAGE_COMPRESSION_S2_BETTER:
-			s.Messages[i].Payload = s2.EncodeBetter(nil, payload)
-		case iggcon.MESSAGE_COMPRESSION_S2_BEST:
-			s.Messages[i].Payload = s2.EncodeBest(nil, payload)
-		}
-		if len(s.Messages[i].Payload) > iggcon.MaxPayloadSize {
-			return ierror.ErrTooBigMessagePayload
-		}
-		s.Messages[i].Header.PayloadLength = uint32(len(s.Messages[i].Payload))
+		s.Messages[i].Payload = payload
+		s.Messages[i].Header.PayloadLength = uint32(len(payload))
 	}
 	return nil
+}
+
+// Compresses reports whether compression changes the payloads of a batch.
+func Compresses(compression iggcon.IggyMessageCompression) bool {
+	switch compression {
+	case iggcon.MESSAGE_COMPRESSION_S2,
+		iggcon.MESSAGE_COMPRESSION_S2_BETTER,
+		iggcon.MESSAGE_COMPRESSION_S2_BEST:
+		return true
+	default:
+		return false
+	}
+}
+
+// CompressPayload compresses one payload as compressPayloads describes. The
+// result lies in dst if dst has room for the longest output of the payload,
+// and in a new slice otherwise. A payload that stays as it is comes back as
+// the same slice.
+func CompressPayload(compression iggcon.IggyMessageCompression, dst, payload []byte) ([]byte, error) {
+	if len(payload) == 0 {
+		return payload, nil
+	}
+	switch compression {
+	case iggcon.MESSAGE_COMPRESSION_S2:
+		payload = s2.Encode(dst, payload)
+	case iggcon.MESSAGE_COMPRESSION_S2_BETTER:
+		payload = s2.EncodeBetter(dst, payload)
+	case iggcon.MESSAGE_COMPRESSION_S2_BEST:
+		payload = s2.EncodeBest(dst, payload)
+	default:
+		return payload, nil
+	}
+	if len(payload) > iggcon.MaxPayloadSize {
+		return nil, ierror.ErrTooBigMessagePayload
+	}
+	return payload, nil
 }
 
 type PollMessages struct {

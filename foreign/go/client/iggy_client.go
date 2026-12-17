@@ -80,6 +80,9 @@ func WithLogger(logger *slog.Logger) Option {
 // batch before the client decrypts it, so a batch that fails to decrypt
 // would be skipped. A reader.PartitionReader cannot read through the client,
 // because it would return the messages still encrypted.
+//
+// S2 compression applies to the encrypted payload. The Rust SDK has none, so
+// the two SDKs read each other's messages only without it.
 func WithEncryptor(encryptor iggcon.Encryptor) Option {
 	return func(opts *Options) {
 		opts.encryptor = encryptor
@@ -110,6 +113,9 @@ type callTransport interface {
 	SessionErr(ctx context.Context) error
 	CheckSendSize(streamId, topicId iggcon.Identifier, partitioning iggcon.Partitioning,
 		messagesCount int, payloads, userHeaders uint64) error
+	PayloadCompression() iggcon.IggyMessageCompression
+	SendCompressedMessages(ctx context.Context, streamId, topicId iggcon.Identifier, partitioning iggcon.Partitioning,
+		messages []iggcon.IggyMessage) (*iggcon.SendMessagesResponse, error)
 }
 
 var _ callTransport = (*tcp.IggyTcpClient)(nil)
@@ -169,6 +175,7 @@ func (c IggyClient) SendMessages(
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
+	compression := iggcon.MESSAGE_COMPRESSION_NONE
 	// The call starts before encryption, so a sign-in during encryption ends it
 	// instead of moving it to the new session, and encryption counts against
 	// its timeout.
@@ -177,11 +184,10 @@ func (c IggyClient) SendMessages(
 		var cancel context.CancelFunc
 		ctx, cancel = transport.OperationContext(ctx)
 		defer cancel()
+		compression = transport.PayloadCompression()
 	}
-	// The client of the protocol returns ErrTransientNotAccepted for a send
-	// whose context ends before it is written, and so do the checks here.
-	if ctx.Err() != nil {
-		return nil, ierror.ErrTransientNotAccepted
+	if err := callEnded(ctx, transport); err != nil {
+		return nil, err
 	}
 	// Messages can share one payload, so a small batch can need gigabytes of ciphertext.
 	checkSize := func(payloads, userHeaders uint64) error {
@@ -191,24 +197,31 @@ func (c IggyClient) SendMessages(
 		return transport.CheckSendSize(streamId, topicId, partitioning, len(messages), payloads, userHeaders)
 	}
 	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
-		if err := checkAesSize(messages, checkSize); err != nil {
+		if err := checkAesSize(messages, command.Compresses(compression), checkSize); err != nil {
 			return nil, err
 		}
 	}
 	var payloads, userHeaders uint64
+	var compressed []byte // reused, since S2 needs more room than its output takes
 	encrypted := make([]iggcon.IggyMessage, 0, len(messages))
 	for i := range messages {
 		command.AssignMessageID(&messages[i].Header.Id)
 		message := messages[i]
-		payload, err := c.encrypt(ctx, message.Payload)
+		payload, err := c.encrypt(ctx, transport, message.Payload)
 		if err != nil {
 			return nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, ierror.ErrTransientNotAccepted
+		if err := callEnded(ctx, transport); err != nil {
+			return nil, err
 		}
 		if len(payload) > iggcon.MaxPayloadSize {
 			return nil, ierror.ErrTooBigMessagePayload
+		}
+		if command.Compresses(compression) {
+			if compressed, err = command.CompressPayload(compression, compressed, payload); err != nil {
+				return nil, err
+			}
+			payload = bytes.Clone(compressed)
 		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
@@ -217,12 +230,12 @@ func (c IggyClient) SendMessages(
 			return nil, err
 		}
 		if len(message.UserHeaders) > 0 {
-			headers, err := c.encrypt(ctx, message.UserHeaders)
+			headers, err := c.encrypt(ctx, transport, message.UserHeaders)
 			if err != nil {
 				return nil, err
 			}
-			if ctx.Err() != nil {
-				return nil, ierror.ErrTransientNotAccepted
+			if err := callEnded(ctx, transport); err != nil {
+				return nil, err
 			}
 			if len(headers) > iggcon.MaxUserHeadersSize {
 				return nil, ierror.ErrTooBigUserHeaders
@@ -236,19 +249,42 @@ func (c IggyClient) SendMessages(
 		}
 		encrypted = append(encrypted, message)
 	}
+	if transport != nil {
+		return transport.SendCompressedMessages(ctx, streamId, topicId, partitioning, encrypted)
+	}
 	return c.Client.SendMessages(ctx, streamId, topicId, partitioning, encrypted)
+}
+
+// callEnded fails once the sign-in or the context of a call has ended. The
+// client of the protocol returns ErrTransientNotAccepted for a send whose
+// context ends before it is written and for a poll that its context ends,
+// which stored no offset, so this does too.
+func callEnded(ctx context.Context, transport callTransport) error {
+	if transport != nil {
+		if err := transport.SessionErr(ctx); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return ierror.ErrTransientNotAccepted
+	}
+	return nil
 }
 
 // checkAesSize refuses a batch that is too long once encrypted before any of
 // it is encrypted, since the output of the built-in encryptor has a known length.
-func checkAesSize(messages []iggcon.IggyMessage, checkSize func(payloads, userHeaders uint64) error) error {
+// With compression, the total leaves out the payloads, whose sent length is not
+// known yet.
+func checkAesSize(messages []iggcon.IggyMessage, compresses bool, checkSize func(payloads, userHeaders uint64) error) error {
 	var payloads, userHeaders uint64
 	for i := range messages {
 		payload := len(messages[i].Payload) + iggcon.Aes256GcmOverhead
 		if payload > iggcon.MaxPayloadSize {
 			return ierror.ErrTooBigMessagePayload
 		}
-		payloads += uint64(payload)
+		if !compresses {
+			payloads += uint64(payload)
+		}
 		if len(messages[i].UserHeaders) > 0 {
 			headers := len(messages[i].UserHeaders) + iggcon.Aes256GcmOverhead
 			if headers > iggcon.MaxUserHeadersSize {
@@ -263,33 +299,38 @@ func checkAesSize(messages []iggcon.IggyMessage, checkSize func(payloads, userHe
 // encrypt gives a custom encryptor a copy of data, so it cannot change the
 // caller's messages, and copies its result, so it can reuse its output buffer.
 // The built-in one never writes to its input and returns a new slice.
-func (c IggyClient) encrypt(ctx context.Context, data []byte) ([]byte, error) {
+func (c IggyClient) encrypt(ctx context.Context, transport callTransport, data []byte) ([]byte, error) {
 	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
 		return c.encryptor.Encrypt(data)
 	}
-	return c.callCustom(ctx, c.encryptor.Encrypt, bytes.Clone(data))
+	return c.callCustom(ctx, transport, func() ([]byte, error) { return c.encryptor.Encrypt(bytes.Clone(data)) })
 }
 
 // decrypt copies the result of a custom encryptor, as encrypt does. The fields
 // of a batch lie in one buffer, and Clip keeps an encryptor that appends to its
 // input from writing over the next field.
-func (c IggyClient) decrypt(ctx context.Context, data []byte) ([]byte, error) {
+func (c IggyClient) decrypt(ctx context.Context, transport callTransport, data []byte) ([]byte, error) {
 	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); builtIn {
 		return c.encryptor.Decrypt(data)
 	}
-	return c.callCustom(ctx, c.encryptor.Decrypt, slices.Clip(data))
+	return c.callCustom(ctx, transport, func() ([]byte, error) { return c.encryptor.Decrypt(slices.Clip(data)) })
 }
 
-// callCustom runs call, a method of a custom encryptor, and copies its result
-// before another call can overwrite it.
-func (c IggyClient) callCustom(ctx context.Context, call func([]byte) ([]byte, error), data []byte) ([]byte, error) {
+// callCustom waits for its turn, runs call, which calls a custom encryptor, and
+// copies its result before another call can overwrite it. call makes the copy of
+// its input itself, so a call that waits holds none.
+func (c IggyClient) callCustom(ctx context.Context, transport callTransport, call func() ([]byte, error)) ([]byte, error) {
 	select {
 	case c.encryptorTurn <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ierror.ErrTransientNotAccepted
+		return nil, callEnded(ctx, transport)
 	}
 	defer func() { <-c.encryptorTurn }()
-	result, err := call(data)
+	// The call can end while it waits for its turn.
+	if err := callEnded(ctx, transport); err != nil {
+		return nil, err
+	}
+	result, err := call()
 	return bytes.Clone(result), err
 }
 
@@ -328,39 +369,26 @@ func (c IggyClient) PollMessages(
 		ctx, cancel = context.WithTimeout(ctx, options.RequestTimeout())
 	}
 	defer cancel()
-	ended := func() error {
-		if transport != nil {
-			if err := transport.SessionErr(ctx); err != nil {
-				return err
-			}
-		}
-		// The client of the protocol returns this for a poll that its context
-		// ends, and the poll stored no offset.
-		if ctx.Err() != nil {
-			return ierror.ErrTransientNotAccepted
-		}
-		return nil
-	}
 	polled, err := c.Client.PollMessages(ctx, streamId, topicId, partitionId, consumer, strategy, options)
 	if err != nil {
 		return nil, err
 	}
 	for i := range polled.Messages {
-		if err := ended(); err != nil {
+		if err := callEnded(ctx, transport); err != nil {
 			return nil, err
 		}
 		message := &polled.Messages[i]
-		payload, err := c.decrypt(ctx, message.Payload)
+		payload, err := c.decrypt(ctx, transport, message.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("payload of the message at offset %d: %w", message.Header.Offset, err)
 		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
 		if len(message.UserHeaders) > 0 {
-			if err := ended(); err != nil {
+			if err := callEnded(ctx, transport); err != nil {
 				return nil, err
 			}
-			userHeaders, err := c.decrypt(ctx, message.UserHeaders)
+			userHeaders, err := c.decrypt(ctx, transport, message.UserHeaders)
 			if err != nil {
 				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)
 			}
@@ -368,7 +396,7 @@ func (c IggyClient) PollMessages(
 			message.Header.UserHeaderLength = uint32(len(userHeaders))
 		}
 	}
-	if err := ended(); err != nil {
+	if err := callEnded(ctx, transport); err != nil {
 		return nil, err
 	}
 	return polled, nil
