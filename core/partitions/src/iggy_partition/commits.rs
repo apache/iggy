@@ -662,7 +662,7 @@ where
             let due = self.control_ops_due(config);
             if due && during_checkpoint {
                 // The flush would write the files that the checkpoint syncs.
-                self.maintenance.flush_after_checkpoint = true;
+                self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
             }
             due && !during_checkpoint
         };
@@ -671,6 +671,17 @@ where
         // before it can publish its replies.
         let materialize =
             flush_due && (self.durability().is_persisted() || !self.has_io_dispatcher());
+        // The commit would take the end of the running flush for its own, and
+        // publish ops whose index that flush never wrote. The I/O lane selects
+        // the commit again once the flush ends.
+        if materialize
+            && let Some(running) = &self.materialization
+            && headers
+                .last()
+                .is_some_and(|last| last.op > running.through_op)
+        {
+            return false;
+        }
         if flush_due
             && !materialize
             && let Some(last) = headers.last()

@@ -518,7 +518,7 @@ where
                 CommitStep::Pending => Ok(crate::PartitionIoStep::Pending),
                 CommitStep::Ready => self.io_plan(crate::PartitionIoContinuation::Commit),
                 CommitStep::Publish => {
-                    self.finish_pending_commit().await;
+                    self.finish_pending_commit(config).await;
                     Ok(crate::PartitionIoStep::Progress)
                 }
             };
@@ -1473,7 +1473,7 @@ where
         true
     }
 
-    pub(super) async fn finish_pending_commit(&mut self) {
+    pub(super) async fn finish_pending_commit(&mut self, config: &PartitionsConfig) {
         if let Some(committed) = self.publish_pending_commit() {
             let committed_count = committed.len();
             self.deliver_commit_replies(committed).await;
@@ -1481,26 +1481,53 @@ where
             self.drain_request_queue_into_prepares(committed_count)
                 .await;
         }
-        self.flush_held_by_checkpoint();
+        self.flush_held_by_checkpoint(config).await;
     }
 
-    /// Schedule the flush that a commit left for the end of the checkpoint,
-    /// since no later commit may come to find it due. Waits for a commit that
-    /// still runs, whose end calls this again.
-    pub(super) fn flush_held_by_checkpoint(&mut self) {
-        if !self.maintenance.flush_after_checkpoint
-            || self.fatal.is_some()
+    /// Runs the flush that a commit left for the end of the checkpoint, since
+    /// no later commit may come to find it due. The I/O lane runs it where
+    /// there is one.
+    pub(super) async fn flush_held_by_checkpoint(&mut self, config: &PartitionsConfig) {
+        if self.has_io_dispatcher() {
+            self.schedule_held_flush();
+            return;
+        }
+        let Some(through) = self.take_held_flush() else {
+            return;
+        };
+        match self.commit_messages_inner(config, true, through).await {
+            Ok(true) => {}
+            Ok(false) => self.maintenance.flush_after_checkpoint = Some(through),
+            Err(error) => {
+                warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), %error, "flush after a checkpoint failed");
+                self.fence_flush_failure();
+            }
+        }
+    }
+
+    /// Hands a held flush to the I/O lane. The shard tick calls this too,
+    /// because a full inbox drops the notice that the checkpoint ended.
+    pub(super) fn schedule_held_flush(&mut self) {
+        if self.has_io_dispatcher()
+            && let Some(through) = self.take_held_flush()
+        {
+            self.defer_flush(through);
+            self.notify_io();
+        }
+    }
+
+    /// The op to flush through, once neither a checkpoint nor a commit is in
+    /// the way. `None` as well when another flush covered it meanwhile.
+    fn take_held_flush(&mut self) -> Option<u64> {
+        if self.fatal.is_some()
             || self.pending_commit.is_some()
             || self.persistence_checkpoint_pending()
         {
-            return;
+            return None;
         }
-        self.maintenance.flush_after_checkpoint = false;
+        let through = self.maintenance.flush_after_checkpoint.take()?;
         // The shutdown flushes on its own.
-        if !self.is_shutting_down() {
-            self.defer_flush(self.consensus.commit_min());
-            self.notify_io();
-        }
+        (!self.is_shutting_down() && self.materializable_prefix_len(through) > 0).then_some(through)
     }
 
     pub(crate) fn invalidate_workerless_offset_files(&self) {

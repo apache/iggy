@@ -617,7 +617,7 @@ where
         {
             self.commit_journal(config).await;
         }
-        self.flush_held_by_checkpoint();
+        self.flush_held_by_checkpoint(config).await;
         self.notify_io();
     }
 
@@ -1023,16 +1023,28 @@ where
     }
 
     /// Whether a pending checkpoint holds the running commit, or the op that
-    /// commits next. True as well while offset I/O is in flight: its completion
-    /// resumes the commit, and until then a scan of the run gains nothing. A
-    /// view fence proves its window before it commits more, so
-    /// it waits for the checkpoint too.
+    /// commits next. True as well while the offset writes of the commit run or
+    /// wait for room on the I/O lane: the lane resumes the commit, and until
+    /// then a scan of the run gains nothing. A view fence proves its window
+    /// before it commits more, so it waits for the checkpoint too.
     pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
         if !self.messages_wait_for_checkpoint() {
             return false;
         }
         if let Some(pending) = &self.pending_commit {
-            return matches!(pending.phase, CommitPhase::OffsetSubmitted(_))
+            let lane_resumes = match pending.phase {
+                CommitPhase::OffsetSubmitted(_) => true,
+                CommitPhase::OffsetReady(_) => self.has_io_dispatcher(),
+                CommitPhase::Start
+                | CommitPhase::Materialize
+                | CommitPhase::Offsets
+                | CommitPhase::SegmentDirectory
+                | CommitPhase::SegmentDirectorySubmitted
+                | CommitPhase::OffsetDirectories
+                | CommitPhase::OffsetDirectoriesSubmitted
+                | CommitPhase::Publish => false,
+            };
+            return lane_resumes
                 || pending.materialize
                 || !pending.headers.iter().all(passes_checkpoint);
         }
@@ -1071,7 +1083,7 @@ where
         if self.fatal.is_some() {
             return;
         }
-        let Some(persistence) = self.persistence.as_ref() else {
+        let Some(persistence) = self.persistence.clone() else {
             return;
         };
         if let Some(error) = persistence.failure() {
@@ -1101,6 +1113,7 @@ where
         if self.superblock.is_some() && self.consensus.needs_superblock_persist() {
             return;
         }
+        self.schedule_held_flush();
         loop {
             let pending = self
                 .pending_persisted_acks

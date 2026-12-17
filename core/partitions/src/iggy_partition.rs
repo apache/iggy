@@ -928,9 +928,9 @@ struct PendingMaterializationSave {
 
 struct PendingPartitionMaintenance {
     flush_through: Option<u64>,
-    /// A commit found a flush due while a checkpoint synced the files that
-    /// the flush writes.
-    flush_after_checkpoint: bool,
+    /// The last op of the commit that found a flush due while a checkpoint
+    /// synced the files that the flush writes.
+    flush_after_checkpoint: Option<u64>,
     flush_drain: Option<crate::PersistenceDrain>,
     transfer_flush: bool,
     shutdown: Option<PartitionShutdownPhase>,
@@ -947,7 +947,7 @@ struct PendingPartitionMaintenance {
 impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
-        flush_after_checkpoint: false,
+        flush_after_checkpoint: None,
         flush_drain: None,
         transfer_flush: false,
         shutdown: None,
@@ -978,7 +978,7 @@ impl PendingPartitionMaintenance {
             tiering,
         } = self;
         flush_through.is_none()
-            && !*flush_after_checkpoint
+            && flush_after_checkpoint.is_none()
             && flush_drain.is_none()
             && !*transfer_flush
             && shutdown.is_none()
