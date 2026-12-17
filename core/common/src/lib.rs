@@ -99,8 +99,9 @@ pub use traits::binary_client::BinaryClient;
 pub use traits::binary_transport::BinaryTransport;
 #[doc(hidden)]
 pub use traits::binary_transport::{
-    BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, binary_deadline_in_force,
-    binary_operation_deadline, binary_operation_lineage, with_binary_deadline, with_binary_lineage,
+    BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, IdleRoute, RoutedCount,
+    binary_deadline_in_force, binary_operation_deadline, binary_operation_lineage,
+    with_binary_deadline, with_binary_lineage,
 };
 pub use traits::binary_transport::{VsrSessionControl, VsrSessionSealed, decode_session_binding};
 pub use traits::client::Client;
@@ -120,7 +121,8 @@ pub use traits::user_client::UserClient;
 pub use traits::validatable::Validatable;
 #[doc(hidden)]
 pub use traits::{
-    BinarySendPartitioning, fetch_binary_messages, select_send_partition, send_binary_messages,
+    BinarySendPartitioning, SendTransforms, fetch_binary_messages, look_up_partition_count,
+    select_counted_partition, select_send_partition, send_binary_messages,
 };
 pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};
@@ -183,7 +185,7 @@ pub use utils::duration::{IggyDuration, NonZeroDurationError, NonZeroIggyDuratio
 pub use utils::expiry::IggyExpiry;
 pub use utils::hash::*;
 pub use utils::net::validate_api_url;
-pub use utils::net::validate_server_address;
+pub use utils::net::{server_endpoints, validate_server_address, validate_server_addresses};
 pub use utils::personal_access_token_expiry::PersonalAccessTokenExpiry;
 pub use utils::random_id;
 pub use utils::serde_secret;

@@ -28,9 +28,10 @@ use crate::partition_helpers::{
 };
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
+use crate::shadow_topics::attach_peer_log;
 use crate::shell::{
-    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, repair_gap_debounce_ticks,
-    repair_retry_ticks,
+    ServerMetadata, ServerShard, ShellShardHandle, consensus_timers, overload_thresholds,
+    repair_gap_debounce_ticks, repair_retry_ticks,
 };
 use configs::server::ServerConfig;
 use consensus::{
@@ -53,7 +54,8 @@ use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
     StreamKeyIdentity,
 };
-use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
+use server_common::disk_io::DiskIo;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
 use shard::config::DeferredPollConfig;
 use shard::metrics::ShardMetrics;
@@ -328,6 +330,7 @@ fn new_partition_store(
             size_of_messages_required_to_save: IggyByteSize::from(
                 iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
             ),
+            disk_io: config.partition.disk_io,
             validate_checksum: config.partition.validate_checksum,
             segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
             preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -351,6 +354,9 @@ fn new_partition_store(
             .with_wal_reload_budget(wal_reload_bytes),
         None => partitions,
     };
+    if config.partition.disk_io == DiskIo::Direct {
+        partitions.set_read_cache(crate::tiered_storage::read_cache(&config.tiered_storage));
+    }
     let shards_table = PapayaShardsTable::with_capacity(total_partitions);
     Ok(PartitionStore {
         partition_shards,
@@ -525,22 +531,12 @@ async fn load_owned_partitions(
             shard::enforce_published_partition_release(&state.cluster.activation, &mut partition);
         });
         partition.set_encryptor(encryptor);
-        // A shadow partition holds none of its peer's messages on disk, so
-        // it follows the peer's log again after every start.
-        if let Some((origin, prefix)) = peer_log
-            && let Err(error) = partition.follow_peer_log(origin, prefix)
+        if !attach_peer_log(&mut partition, namespace, peer_log)
+            || store.partitions.try_insert(namespace, partition).is_err()
         {
-            error!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                %error,
-                "skipping this partition at boot; a partition of a shadow topic cannot follow its peer's log"
-            );
             unbuilt.push(namespace);
             continue;
         }
-        let _: LocalIdx = store.partitions.insert(namespace, partition);
         store.shards_table.insert(
             namespace,
             PartitionLocation::new(ShardId::new(shard_id), partition_metadata.created_revision),
@@ -607,6 +603,7 @@ fn configure_shard(shard: &ServerShard, config: &ServerConfig) {
     // per-shard tunable set once here rather than per consensus group.
     shard.set_repair_retry_ticks(repair_retry_ticks(config));
     shard.set_repair_gap_debounce_ticks(repair_gap_debounce_ticks(config));
+    shard.set_overload_thresholds(overload_thresholds(config));
     shard.set_superblock_wedged_fatal_failures(superblock_wedged_fatal_failures(config));
     shard.set_partition_io_timeout(
         config
@@ -1690,6 +1687,7 @@ mod tests {
                 PartitionsConfig {
                     messages_required_to_save: 1,
                     size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
+                    disk_io: server_common::disk_io::DiskIo::Buffered,
                     validate_checksum: true,
                     segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
                     preallocate_segments: false,
@@ -1754,6 +1752,7 @@ mod tests {
             size_of_messages_required_to_save: IggyByteSize::from(
                 iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
             ),
+            disk_io: server.partition.disk_io,
             validate_checksum: server.partition.validate_checksum,
             segment_size: IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
             preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -2091,6 +2090,17 @@ mod tests {
             config_default, built_in,
             "[cluster] repair_gap_debounce_interval default drifted from the shard's \
              compile-time debounce"
+        );
+    }
+
+    #[test]
+    fn default_overload_section_matches_the_shard_thresholds() {
+        // The simulator and the unit fixtures judge by the shard's built-in
+        // thresholds, so they must be what the shipped config.toml sets.
+        let config = ServerConfig::default();
+        assert_eq!(
+            crate::shell::overload_thresholds(&config),
+            shard::overload::OverloadThresholds::DEFAULT
         );
     }
 

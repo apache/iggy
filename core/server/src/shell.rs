@@ -39,6 +39,7 @@ use metadata::stm::mux::WithFactory;
 use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use shard::IggyShard;
+use shard::overload::OverloadThresholds;
 use shard::shards_table::PapayaShardsTable;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -200,6 +201,20 @@ pub(crate) fn repair_retry_ticks(config: &ServerConfig) -> u32 {
         config.cluster.repair_retry_interval.get_duration(),
     ))
     .unwrap_or(u32::MAX)
+}
+
+/// `[cluster.overload]`: when a shard counts as too slow for the node to lead
+/// partitions.
+pub(crate) const fn overload_thresholds(config: &ServerConfig) -> OverloadThresholds {
+    let overload = &config.cluster.overload;
+    OverloadThresholds {
+        window: overload.window.get_duration(),
+        ticks_run_percent_min: overload.ticks_run_percent_min,
+        tick_lateness_p99_max: overload.tick_lateness_p99_max.get_duration(),
+        entry_interval: overload.entry_interval.get_duration(),
+        recovery_interval: overload.recovery_interval.get_duration(),
+        recovery_tick_lateness_p99_max: overload.recovery_tick_lateness_p99_max.get_duration(),
+    }
 }
 
 /// `[cluster] repair_gap_debounce_interval` in consensus ticks: how long a

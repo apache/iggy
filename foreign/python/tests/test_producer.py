@@ -289,7 +289,7 @@ class TestBackgroundProducerSurface:
         assert config.batch_length == 1_000
         assert config.max_buffer_size == 32 * 1024 * 1024
         assert repr(config.failure_mode) == "BackpressureMode.block()"
-        assert config.max_in_flight == 1
+        assert config.max_in_flight == 0
         assert config.sharding == ProducerSharding.ORDERED
 
     def test_every_field_round_trips(self):

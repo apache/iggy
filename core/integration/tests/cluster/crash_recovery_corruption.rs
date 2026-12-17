@@ -674,11 +674,16 @@ fn fenced_segment_paths(data_path: &Path) -> Vec<PathBuf> {
 fn segment_file_sizes(data_paths: &[PathBuf], extension: &str) -> BTreeMap<PathBuf, u64> {
     let mut sizes = BTreeMap::new();
     for data_path in data_paths {
+        let reader = disk::SegmentReader::new(data_path).unwrap();
         let _ = disk::walk(data_path, &mut |path| {
             if disk::is_segment_log(path) {
                 let file = path.with_extension(extension);
-                // A missing file reads as empty, so a removed file shows as truncated.
-                let size = fs::metadata(&file).map_or(0, |meta| meta.len());
+                let size = if file == path {
+                    // Reopening drops verified zero padding on the WAL tail.
+                    reader.read(path).unwrap().len() as u64
+                } else {
+                    fs::metadata(&file).map_or(0, |meta| meta.len())
+                };
                 sizes.insert(file, size);
             }
             false

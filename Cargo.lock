@@ -5988,6 +5988,7 @@ dependencies = [
  "iggy_binary_protocol",
  "nonzero_lit",
  "rand 0.10.4",
+ "rand_xoshiro",
  "rayon",
  "serde",
  "sysinfo 0.40.5",
@@ -10238,7 +10239,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.4"
+version = "0.10.1-edge.9"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -10332,6 +10333,7 @@ dependencies = [
  "iggy_binary_protocol",
  "iggy_common",
  "io-uring",
+ "linux-raw-sys 0.12.1",
  "nix",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -10348,6 +10350,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-opentelemetry",

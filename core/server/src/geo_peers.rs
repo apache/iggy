@@ -81,7 +81,7 @@ use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 #[cfg(doc)]
 use metadata::stm::stream::StreamsInner;
-use partitions::{DiskIndexFiles, IndexFiles, ReadCache};
+use partitions::{DiskIndexFiles, IndexFiles};
 use shard::metrics::ShardMetrics;
 use shard::peers::{PeerIdentity, PeerRead, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use shard::{Receiver, Sender, channel};
@@ -206,12 +206,11 @@ pub fn start(
     if !config.has_store_peers() {
         return None;
     }
-    let settings = crate::tiered_storage::read_cache_settings(tiered);
     let partitions = shard.plane.partitions();
     // A node with a store of its own made the cache already. One without
     // makes it only when it keeps what the peers' polls fetch.
-    if partitions.read_cache().is_none() && settings.cache_bytes > 0 {
-        partitions.set_read_cache(ReadCache::new(settings));
+    if partitions.read_cache().is_none() && tiered.read_cache_size.as_bytes_u64() > 0 {
+        partitions.set_read_cache(crate::tiered_storage::read_cache(tiered));
     }
     serve_peers(
         tiered,

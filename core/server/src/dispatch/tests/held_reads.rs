@@ -985,6 +985,7 @@ fn answer_shard_read(code: u32, frame: LifecycleFrame) {
         } => reply
             .try_send(PartitionReadReply::Poll {
                 context: attachment.metadata.context(0),
+                empty_permit: None,
                 fragments: Vec::new().into(),
                 current_offset: STORED_OFFSET,
                 encryptor: None,

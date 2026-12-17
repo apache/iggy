@@ -599,7 +599,8 @@ Zero disables either batching threshold, while a zero linger flushes as soon as
 the worker receives a send.
 
 `ProducerSharding.ORDERED` hashes the stream/topic destination so its sends use
-one sequential worker and retain dispatch order. `ProducerSharding.BALANCED`
+one worker, which writes the sends of each partition in dispatch order and
+different partitions independently. `ProducerSharding.BALANCED`
 assigns consecutive sends round-robin across the shards for throughput; ordering
 for one destination is not guaranteed.
 
@@ -609,7 +610,8 @@ When it is full, `BackpressureMode.block()` waits indefinitely,
 `fail_immediately()` raises `RuntimeError` without accepting the batch. A single
 batch larger than the whole budget always fails. A zero byte budget is
 unlimited. `max_in_flight` separately bounds concurrent write requests across
-all shards; zero uses the runtime maximum.
+all shards. The default zero sets no bound, so a partition that answers late
+holds up only its own sends; one writes a single request at a time.
 
 Binary driver retries and transport reconnection happen inside background workers.
 The Python API does not currently expose a background error callback, so a write

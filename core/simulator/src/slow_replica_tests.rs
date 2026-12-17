@@ -42,6 +42,7 @@ use consensus::{PartitionsHandle, Status, TimeoutManager};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, ReplyHeader, RequestPreparesHeader};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::metrics::PrepareDelivery;
 use shard::{CONSENSUS_TICK_INTERVAL, DEFAULT_PARTITION_IO_CAPACITY};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,7 +191,7 @@ fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoi
     for peer in [0, 1] {
         hook_link(&mut sim, SLOW, peer, block_pull_repair);
     }
-    let repair_prepares = sim.network.command_counts()[Command::RepairPrepare as usize];
+    let repair_prepares = repair_prepares_received(&sim, SLOW);
     let reply = send_and_await(
         &mut sim,
         &client,
@@ -225,11 +226,28 @@ fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoi
         repair_progress(&sim, SLOW, namespace),
     );
     assert!(sim.network.delivered_any(Command::PrepareProgress));
+    // Counted at the slow replica only: a healthy backup that hears a commit
+    // before its prepare arms a repair of its own at once, which tells
+    // nothing about this hole.
     assert_eq!(
-        sim.network.command_counts()[Command::RepairPrepare as usize],
+        repair_prepares_received(&sim, SLOW),
         repair_prepares,
         "the committed hole must heal through ordered live replay while pull repair is blocked"
     );
+}
+
+/// Repair prepares that `replica` received, over all of its shards.
+fn repair_prepares_received(sim: &Simulator, replica: u8) -> u64 {
+    sim.replicas[usize::from(replica)]
+        .shards
+        .iter()
+        .map(|shard| {
+            shard
+                .metrics()
+                .partition_prepares_received_value(PrepareDelivery::Repair)
+                .0
+        })
+        .sum()
 }
 
 /// Send one message of `payload` to [`LEADER`] and wait for its reply.
