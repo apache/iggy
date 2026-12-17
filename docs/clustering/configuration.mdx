@@ -111,7 +111,9 @@ TCP, WebSocket and their TLS variants delegate new sockets round-robin across th
 
 ## Node roster
 
-`cluster.nodes` is the full roster of cluster members and is intended to be **byte-identical on every node**. The running node finds its own entry through the `--replica-id` CLI flag. Environment variables replace the entire `cluster.nodes` array rather than merging individual fields into TOML entries. If you configure any roster entry through environment variables, provide the complete roster that way.
+`cluster.nodes` lists the initial members. Use the same list on all nodes. To [scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster), use admission and placement operations. The running node finds its own entry through the `--replica-id` CLI flag.
+
+Environment variables replace the entire `cluster.nodes` array rather than merging individual fields into TOML entries. If you configure any roster entry through environment variables, provide the complete roster that way.
 
 ```toml
 [[cluster.nodes]]

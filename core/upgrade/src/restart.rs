@@ -591,13 +591,16 @@ pub trait RestartExecutor: Send {
         &mut self,
         slot: NodeSlot,
         _build: &PinnedBuild,
+        _selected: Option<&Selection>,
     ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         self.occupants(slot).await
     }
     /// Whether a process recorded as started has since exited.
-    async fn exited(&mut self, process: &ProcessIdentity) -> Result<bool, ExecutorError> {
-        Ok(!self.occupants(process.slot).await?.contains(process))
-    }
+    async fn exited(
+        &mut self,
+        process: &ProcessIdentity,
+        pending_stop: bool,
+    ) -> Result<bool, ExecutorError>;
     /// Stop exactly `process`, gracefully first.
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError>;
     /// Read every canary through the running cluster.
@@ -655,6 +658,13 @@ pub struct CoordinatedRestart<E> {
     journal: ControlJournal<CoordinatedPlan>,
     executor: E,
     matrix: SupportMatrix,
+}
+
+#[derive(Default)]
+struct RunState {
+    reconciled: bool,
+    retried: BTreeSet<NodeSlot>,
+    first_stop_checked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -924,8 +934,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     /// failures halt the plan instead.
     pub async fn run(&mut self) -> Result<RunOutcome, RestartError> {
         let mut cleared = false;
-        let mut reconciled = false;
-        let mut retried = BTreeSet::new();
+        let mut run = RunState::default();
         let mut verified_this_run = false;
         loop {
             let state = self.journal.state();
@@ -957,9 +966,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 cleared = true;
             }
             if let Some(intent) = plan.outstanding().cloned() {
-                verified_this_run = self
-                    .continue_step(&plan, &intent, &mut reconciled, &mut retried)
-                    .await?;
+                verified_this_run = self.continue_step(&plan, &intent, &mut run).await?;
                 continue;
             }
             let selection = state.selection.clone();
@@ -967,7 +974,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             match self.next_action(&plan, selection.as_ref(), assessed, verified_this_run)? {
                 Action::Select(selection) => {
                     self.select(plan.generation, selection.clone())?;
-                    reconciled = self.reconcile(&plan, Some(&selection)).await?;
+                    run.reconciled = self.reconcile(&plan, Some(&selection)).await?;
                 }
                 Action::Step { slot, boot, effect } => {
                     if let IntendedEffect::StartProcess { .. } = effect
@@ -975,7 +982,8 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     {
                         continue;
                     }
-                    self.intend(&plan, slot, boot.as_ref(), effect)?;
+                    self.intend(&plan, slot, boot.as_ref(), effect, &mut run)
+                        .await?;
                 }
                 Action::Reassess(digest) => {
                     let _: RecordSequence =
@@ -1026,10 +1034,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         &mut self,
         plan: &PlanState<CoordinatedPlan>,
         intent: &StepIntent<CoordinatedEffect>,
-        reconciled: &mut bool,
-        retried: &mut BTreeSet<NodeSlot>,
+        run: &mut RunState,
     ) -> Result<bool, RestartError> {
-        let before_sample = !*reconciled
+        let before_sample = !run.reconciled
             && plan.plan.kind == CoordinatedKind::Restart
             && !plan.cancel_requested
             && matches!(
@@ -1046,9 +1053,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             if !self.reconcile(plan, selection.as_ref()).await? {
                 return Ok(false);
             }
-            *reconciled = true;
+            run.reconciled = true;
         }
-        self.settle(plan, intent).await?;
+        self.settle(plan, intent, run.first_stop_checked).await?;
         let outcome = self
             .journal
             .state()
@@ -1056,7 +1063,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .and_then(|current| current.steps.last())
             .and_then(|step| step.outcome.as_ref());
         if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Exited { slot, .. })) = outcome
-            && !retried.insert(*slot)
+            && !run.retried.insert(*slot)
         {
             self.halt(
                 plan.generation,
@@ -1257,6 +1264,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         &mut self,
         plan: &PlanState<CoordinatedPlan>,
         intent: &StepIntent<CoordinatedEffect>,
+        first_stop_checked: bool,
     ) -> Result<(), RestartError> {
         let slot = intent.target.slot;
         let coordinated = &plan.plan;
@@ -1280,7 +1288,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .get(&slot)
                     .and_then(|planned| planned.process)
                     .ok_or(RestartError::InvalidPlan("a stop names a planned process"))?;
-                self.settle_stop(&process, &coordinated.source).await
+                self.settle_stop(&process, plan, first_stop_checked).await
             }
             IntendedEffect::StartProcess { executable } => {
                 let build = if executable == coordinated.target.digest && !plan.cancel_requested {
@@ -1325,30 +1333,64 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     async fn settle_stop(
         &mut self,
         process: &ProcessIdentity,
-        build: &PinnedBuild,
+        plan: &PlanState<CoordinatedPlan>,
+        first_stop_checked: bool,
     ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
+        let build = &plan.plan.source;
         let slot = process.slot;
         let occupants = self
             .executor
-            .occupants_for(slot, build)
+            .occupants_for(slot, build, None)
             .await
             .map_err(|error| stop_failed(slot, &error))?;
-        if !occupants
-            .iter()
-            .any(|occupant| occupant.boot == process.boot)
-        {
-            if let Some(foreign) = occupants.first() {
-                return Err(RecoveryRequired {
-                    slot: Some(slot),
-                    cause: RecoveryCause::ForeignOccupant,
-                    choice: RecoveryChoice::RemoveForeignProcessThenResume,
-                    detail: format!("process {} uses the data directory", foreign.pid.0),
-                });
+        let conflict = |found: &[ProcessIdentity]| RecoveryRequired {
+            slot: Some(slot),
+            cause: RecoveryCause::ForeignOccupant,
+            choice: RecoveryChoice::RemoveForeignProcessThenResume,
+            detail: format!(
+                "{slot} must host only process {}, found {found:?}",
+                process.pid.0
+            ),
+        };
+        if !occupants.is_empty() && occupants.as_slice() != [*process] {
+            return Err(conflict(&occupants));
+        }
+        if plan.cancel_requested || occupants.is_empty() {
+            if !self
+                .executor
+                .exited(process, true)
+                .await
+                .map_err(|error| stop_failed(slot, &error))?
+            {
+                return Err(stop_failed(
+                    slot,
+                    &ExecutorError::Uncertain(format!(
+                        "the stop of process {} on {slot} is pending, confirm its exit before resuming",
+                        process.pid.0
+                    )),
+                ));
+            }
+            let remaining = self
+                .executor
+                .occupants_for(slot, build, None)
+                .await
+                .map_err(|error| stop_failed(slot, &error))?;
+            if !remaining.is_empty() {
+                return Err(conflict(&remaining));
             }
             return Ok(StepOutcome::Stopped {
                 forced: false,
                 reconciled: true,
             });
+        }
+        if !first_stop_checked
+            && plan.plan.kind == CoordinatedKind::Restart
+            && Progress::of(plan).stopped.is_empty()
+        {
+            self.executor
+                .prepare_rehearsal(&plan.plan, plan.generation)
+                .await
+                .map_err(|error| stop_failed(slot, &error))?;
         }
         let report = self
             .executor
@@ -1393,7 +1435,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         };
         let occupants = self
             .executor
-            .occupants_for(slot, build)
+            .occupants_for(slot, build, Some(selection))
             .await
             .map_err(|error| failed(error.to_string()))?;
         if let Some(running) = occupants.iter().find(|occupant| {
@@ -1593,7 +1635,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         for (slot, process) in &progress.started {
             if self
                 .executor
-                .exited(process)
+                .exited(process, false)
                 .await
                 .map_err(|error| failed(error.to_string()))?
             {
@@ -1603,11 +1645,35 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 });
             }
         }
-        self.executor
+        let report = self
+            .executor
             .verify(coordinated, build, &progress.started, expected)
             .await
-            .map(CoordinatedOutcome::Verified)
-            .map_err(|error| failed(error.to_string()))
+            .map_err(|error| failed(error.to_string()))?;
+        let selection = self
+            .journal
+            .state()
+            .selection
+            .as_ref()
+            .ok_or_else(|| failed("no selection for the running set".to_owned()))?;
+        for (slot, process) in &progress.started {
+            let existing = coordinated
+                .slots
+                .get(slot)
+                .and_then(|planned| planned.process)
+                == Some(*process);
+            let occupants = self
+                .executor
+                .occupants_for(*slot, build, (!existing).then_some(selection))
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            if occupants.as_slice() != [*process] {
+                return Err(failed(format!(
+                    "the process serving {slot} changed during verification"
+                )));
+            }
+        }
+        Ok(CoordinatedOutcome::Verified(report))
     }
 
     async fn restore(
@@ -1696,13 +1762,27 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         Ok(())
     }
 
-    fn intend(
+    async fn intend(
         &mut self,
         plan: &PlanState<CoordinatedPlan>,
         slot: NodeSlot,
         boot: Option<&ProcessIdentity>,
         effect: IntendedEffect<CoordinatedEffect>,
+        run: &mut RunState,
     ) -> Result<(), RestartError> {
+        if effect == IntendedEffect::StopProcess
+            && plan.plan.kind == CoordinatedKind::Restart
+            && Progress::of(plan).stopped.is_empty()
+        {
+            if let Err(error) = self
+                .executor
+                .prepare_rehearsal(&plan.plan, plan.generation)
+                .await
+            {
+                return self.halt(plan.generation, stop_failed(slot, &error));
+            }
+            run.first_stop_checked = true;
+        }
         let disk = plan
             .plan
             .slots
