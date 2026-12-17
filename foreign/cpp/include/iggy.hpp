@@ -7755,7 +7755,13 @@ class SendMessagesResponse final {
      * @return Confirmations owned by this response. The reference remains
      *         valid while this SendMessagesResponse remains alive.
      */
-    [[nodiscard]] const std::vector<SendMessagesConfirmation> &Confirmations() const noexcept { return confirmations_; }
+    [[nodiscard]] const std::vector<SendMessagesConfirmation> &Confirmations() const & noexcept {
+        return confirmations_;
+    }
+
+    [[nodiscard]] std::vector<SendMessagesConfirmation> Confirmations() && noexcept {
+        return std::move(confirmations_);
+    }
 
   private:
     explicit SendMessagesResponse(std::vector<SendMessagesConfirmation> confirmations)
