@@ -1481,6 +1481,26 @@ where
             self.drain_request_queue_into_prepares(committed_count)
                 .await;
         }
+        self.flush_held_by_checkpoint();
+    }
+
+    /// Schedule the flush that a commit left for the end of the checkpoint,
+    /// since no later commit may come to find it due. Waits for a commit that
+    /// still runs, whose end calls this again.
+    pub(super) fn flush_held_by_checkpoint(&mut self) {
+        if !self.maintenance.flush_after_checkpoint
+            || self.fatal.is_some()
+            || self.pending_commit.is_some()
+            || self.persistence_checkpoint_pending()
+        {
+            return;
+        }
+        self.maintenance.flush_after_checkpoint = false;
+        // The shutdown flushes on its own.
+        if !self.is_shutting_down() {
+            self.defer_flush(self.consensus.commit_min());
+            self.notify_io();
+        }
     }
 
     pub(crate) fn invalidate_workerless_offset_files(&self) {

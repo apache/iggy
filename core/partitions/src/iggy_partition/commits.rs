@@ -69,6 +69,15 @@ where
                   `drive_quarantine_io` clear it"
     )]
     pub(super) fn drive_validated_commit(&mut self) -> Result<CommitStep, IggyError> {
+        // A commit that passes a checkpoint runs while the WAL writer works, so
+        // the WAL can fail during its offset I/O. It must not publish then.
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|persistence| persistence.failure().is_some())
+        {
+            return Err(IggyError::CannotSyncFile);
+        }
         // Selection bounds the commit run. Revalidate after yielding or I/O,
         // while CPU-only phases can share this validation in the same turn.
         loop {
@@ -650,9 +659,12 @@ where
             self.should_persist_messages(config)
                 || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
         } else {
-            // The flush would write the files that the checkpoint syncs. The
-            // first commit after the checkpoint finds it due again.
-            !during_checkpoint && self.control_ops_due(config)
+            let due = self.control_ops_due(config);
+            if due && during_checkpoint {
+                // The flush would write the files that the checkpoint syncs.
+                self.maintenance.flush_after_checkpoint = true;
+            }
+            due && !during_checkpoint
         };
         // Replicated sends defer message materialization to maintenance. A
         // commit run containing offset writes still needs the partition's slot

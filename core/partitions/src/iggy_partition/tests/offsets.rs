@@ -22,15 +22,20 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
     const CLIENT: u128 = 42;
     const CONSUMER: u32 = 7;
     let kind = ConsumerKind::Consumer;
-    for (durability, delete) in [
-        (iggy_common::Durability::Replicated, false),
-        (iggy_common::Durability::Replicated, true),
-        (iggy_common::Durability::Persisted, false),
-        (iggy_common::Durability::Persisted, true),
+    let replicated = iggy_common::Durability::Replicated;
+    let persisted = iggy_common::Durability::Persisted;
+    for (durability, offset_durability, delete) in [
+        (replicated, replicated, false),
+        (replicated, replicated, true),
+        (persisted, replicated, false),
+        (persisted, replicated, true),
+        (persisted, persisted, false),
+        (persisted, persisted, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let (mut partition, replies, config, parent) =
             partition_with_committed_send(root.path(), durability, 3).await;
+        partition.runtime_options.consumer_offset_durability = offset_durability;
         let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
         let request = if delete {
             let initial = PendingConsumerOffsetCommit::upsert(kind, CONSUMER, 0);
@@ -45,24 +50,13 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         };
         let store = offset_prepare(&partition, request, 2, parent);
         let header = *store.header();
+        let entry = partition.apply_replicated_operation(store).await.unwrap();
         persistence
-            .append(store.clone().into_frozen(), durability.is_persisted())
+            .append(entry, offset_durability.is_persisted())
             .unwrap();
         partition.consensus.with_pipeline_mut(|pipeline| {
             pipeline.push(PipelineEntry::new(header));
         });
-        partition
-            .log
-            .journal()
-            .inner
-            .append(store.into_frozen())
-            .await
-            .unwrap();
-        if delete {
-            partition.stage_consumer_offset_delete(header.op, kind, CONSUMER);
-        } else {
-            partition.stage_consumer_offset_upsert(header.op, kind, CONSUMER, 0, false);
-        }
         Box::pin(partition.persist_retry_checkpoint(1))
             .await
             .unwrap();
@@ -113,7 +107,7 @@ async fn committed_offset_mutations_obey_checkpoint_dependencies() {
         assert_eq!(
             consumer_offset(&recovered, CONSUMER as usize),
             (!delete).then_some(0),
-            "{durability:?}"
+            "{durability:?} messages, {offset_durability:?} offsets"
         );
         assert_eq!(persisted_offset(&path), (!delete).then_some(0));
     }

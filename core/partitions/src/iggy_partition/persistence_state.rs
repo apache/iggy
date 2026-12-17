@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
+    CommitPhase, ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
     PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
     SuperblockIntent, checkpoint_policy::CheckpointTrigger,
 };
@@ -617,6 +617,7 @@ where
         {
             self.commit_journal(config).await;
         }
+        self.flush_held_by_checkpoint();
         self.notify_io();
     }
 
@@ -1022,14 +1023,18 @@ where
     }
 
     /// Whether a pending checkpoint holds the running commit, or the op that
-    /// commits next. A view fence proves its window before it commits more, so
+    /// commits next. True as well while offset I/O is in flight: its completion
+    /// resumes the commit, and until then a scan of the run gains nothing. A
+    /// view fence proves its window before it commits more, so
     /// it waits for the checkpoint too.
     pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
         if !self.messages_wait_for_checkpoint() {
             return false;
         }
         if let Some(pending) = &self.pending_commit {
-            return pending.materialize || !pending.headers.iter().all(passes_checkpoint);
+            return matches!(pending.phase, CommitPhase::OffsetSubmitted(_))
+                || pending.materialize
+                || !pending.headers.iter().all(passes_checkpoint);
         }
         self.view_fenced()
             || !self
@@ -1525,10 +1530,10 @@ where
 /// requested, and an op that commits meanwhile is above it, so the checkpoint
 /// never drops the entry of an offset store that passes it.
 ///
-/// That says nothing about whether the entry is on this disk yet. The offset
-/// durability policy decides that before the commit: a persisted store waits
-/// for its synced WAL entry, while a replicated one rests on its quorum and
-/// may commit with its append still queued behind the checkpoint.
+/// That says nothing about whether the entry is on this disk yet. Under the
+/// persisted offset policy each replica counted in the quorum synced the entry
+/// before it voted, and the primary need not be one of them. A replicated
+/// store may commit with its append still queued behind the checkpoint.
 pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
     header.operation == Operation::StoreConsumerOffset
 }
