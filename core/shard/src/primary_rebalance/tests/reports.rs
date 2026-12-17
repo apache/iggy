@@ -356,7 +356,7 @@ async fn given_an_unsent_probe_when_probing_again_should_carry_its_reports() {
     shard
         .primary_rebalance
         .borrow_mut()
-        .forget_unsent(PEER, NONCE, unsent);
+        .forget_unsent(PEER, PEER, NONCE, unsent);
     let (again, _) = shard.next_status_batch(PEER);
     assert_eq!(again, sent);
 }

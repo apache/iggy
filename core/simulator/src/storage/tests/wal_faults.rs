@@ -90,7 +90,7 @@ fn wal_fault_sweep_preserves_acknowledged_history_at_every_io_boundary() {
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
                             drop(journal);
                             if writeback {
@@ -133,7 +133,7 @@ fn referenced_wal_fault_sweep_preserves_bodies_through_publication_and_reclamati
                     for crash in [Crash::Process, Crash::PowerLoss] {
                         for writeback in [false, true] {
                             let (storage, mut journal) = referenced_baseline().await;
-                            storage.fail_at(cut, mode);
+                            storage.fail_at(cut, mode.clone());
                             let completed = mutate_referenced(&storage, &mut journal, mutation)
                                 .await
                                 .is_ok();
@@ -177,7 +177,7 @@ fn transfer_fault_sweep_restores_one_complete_materialization_including_the_wal(
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let (storage, mut journal) = baseline().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let completed = install(&storage, &mut journal).await.is_ok();
                     drop(journal);
                     storage.crash(crash);
@@ -389,7 +389,7 @@ fn interrupted_rollback_can_itself_restart_at_every_io_boundary() {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     let storage = interrupted_install().await;
-                    storage.fail_at(cut, mode);
+                    storage.fail_at(cut, mode.clone());
                     let _ =
                         install_backup::recover_with_storage(Path::new(DIRECTORY), &storage).await;
                     storage.crash(crash);
@@ -452,7 +452,7 @@ fn failed_durable_completion_never_releases_a_prepare_ack() {
                 persistence
                     .append(first.clone().into_frozen(), true)
                     .unwrap();
-                storage.fail_at(cut, mode);
+                storage.fail_at(cut, mode.clone());
                 assert!(persistence.start());
                 Rc::clone(&persistence).run().await;
                 assert!(persistence.failure().is_some());

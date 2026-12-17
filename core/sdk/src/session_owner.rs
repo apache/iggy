@@ -37,7 +37,7 @@ mod lanes;
 mod pending;
 mod producer_ids;
 
-pub use lanes::{LaneKey, LaneTicket, RetainedOperation};
+pub use lanes::{FetchSettlement, LaneKey, LaneTicket, RetainedOperation};
 
 /// The session state that every link of one client shares: the consensus
 /// session, its epoch, the lanes, the metadata watermark, the sign-in and the

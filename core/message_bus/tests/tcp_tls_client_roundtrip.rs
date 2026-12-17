@@ -46,7 +46,9 @@ use message_bus::client_listener::RequestHandler;
 use message_bus::replica::io::start_on_shard_zero;
 use message_bus::replica::listener::MessageHandler;
 use message_bus::transports::tcp_tls::TcpTlsTransportConn;
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{
+    client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
+};
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, Shutdown, framing};
 use rustls::RootCertStore;
@@ -120,7 +122,8 @@ async fn start_on_shard_zero_tcp_tls_round_trip() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );

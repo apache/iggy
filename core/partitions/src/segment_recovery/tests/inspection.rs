@@ -21,6 +21,7 @@ use super::segment_recovery_tests::{
 };
 use super::*;
 use journal::partition_journal::SegmentPosition;
+use server_common::disk_io::direct_test_supported;
 use std::fs;
 use tempfile::{TempDir, tempdir};
 
@@ -45,9 +46,34 @@ async fn given_intact_segments_when_inspecting_should_verify_every_batch_and_pla
 }
 
 #[compio::test]
+async fn given_direct_io_when_inspecting_should_verify_unaligned_batches_without_mutation() {
+    let mut fixture = Fixture::new();
+    if !direct_test_supported(Path::new(&fixture.directory)).await {
+        return;
+    }
+    fixture.config.disk_io = DiskIo::Direct;
+    let before = fixture.files();
+    let inspection = fixture.inspect(None).await.expect("intact segments");
+    assert_eq!((inspection.batches, inspection.messages), (5, 10));
+    assert_eq!(fixture.files(), before);
+
+    fixture.damage_payload(SEALED_START, 1);
+    let damaged = fixture.files();
+    assert!(matches!(
+        fixture.inspect_durable(None, true).await,
+        Err(SegmentInspectionError::DamagedBatch {
+            start_offset: SEALED_START,
+            ..
+        })
+    ));
+    assert_eq!(fixture.files(), damaged);
+}
+
+#[compio::test]
 async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
     let fixture = Fixture::new();
     let identity = PartitionIdentity {
+        disk_io: fixture.config.disk_io,
         partition_path: &fixture.directory,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,

@@ -1297,6 +1297,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: size,
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: false,
                 segment_size: size,
                 preallocate_segments: false,

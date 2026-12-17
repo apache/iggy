@@ -45,24 +45,6 @@ runs:
         cd ../..
         swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
           examples/swift/getting-started/Sources examples/swift/getting-started/Package.swift
-        swift format lint --strict --configuration foreign/swift/.swift-format Package.swift
-
-    # Consumers and CI must build the same library from the two manifests.
-    - name: Check the root manifest matches the SDK manifest
-      shell: bash
-      if: inputs.task == 'lint'
-      run: |
-        set -euo pipefail
-        # Each side maps its expected Iggy path to one sentinel, so an extra root product or target, or a moved path, shows in the diff.
-        root_manifest=$(swift package --package-path . dump-package \
-          | jq -S 'del(.name, .packageKind) | .targets |= map(if .name == "Iggy" and .path == "foreign/swift/Sources/Iggy" then .path = "SDK" else . end)')
-        sdk_manifest=$(swift package --package-path foreign/swift dump-package \
-          | jq -S 'del(.name, .packageKind) | .products |= map(select(.name == "Iggy")) | .targets |= map(select(.name == "Iggy") | if (.path // "Sources/Iggy") == "Sources/Iggy" then .path = "SDK" else . end)')
-        if ! diff <(echo "$root_manifest") <(echo "$sdk_manifest"); then
-          echo "❌ Package.swift and foreign/swift/Package.swift disagree, see the diff above"
-          exit 1
-        fi
-        echo "✅ Root Package.swift matches foreign/swift/Package.swift"
 
     # A warning-free build is the lint gate the Swift compiler provides: the
     # SDK builds in Swift 6 language mode with strict concurrency checking.

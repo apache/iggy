@@ -212,6 +212,15 @@ impl RewriteShare {
         self.since_yield = self.since_yield.saturating_add(len);
     }
 
+    pub(crate) async fn copy_in_strides(&mut self, mut bytes: &[u8], mut copy: impl FnMut(&[u8])) {
+        while !bytes.is_empty() {
+            let (piece, rest) = bytes.split_at(bytes.len().min(self.room().await));
+            copy(piece);
+            self.took(piece.len());
+            bytes = rest;
+        }
+    }
+
     /// Bytes the rewrite copies and sums between two calls of
     /// [`Self::give_way`]: fewer while it keeps to its share.
     fn stride(&self) -> usize {

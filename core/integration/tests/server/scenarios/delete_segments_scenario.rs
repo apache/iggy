@@ -19,6 +19,7 @@ use super::{CONVERGENCE_TIMEOUT, RETRY_INTERVAL};
 use bytes::Bytes;
 use iggy::prelude::*;
 use iggy_common::Credentials;
+use integration::harness::disk::segment_length;
 use integration::harness::{TestHarness, fetch_sections};
 use secrecy::SecretString;
 use std::fs::{metadata, read_dir};
@@ -1179,9 +1180,8 @@ fn assert_segment_file_sizes(partition_path: &str, offsets: &[u64]) {
         let log_path = format!("{partition_path}/{offset:0>20}.{LOG_EXTENSION}");
         let index_path = format!("{partition_path}/{offset:0>20}.{INDEX_EXTENSION}");
 
-        let log_size = metadata(&log_path)
-            .unwrap_or_else(|e| panic!("{log_path}: {e}"))
-            .len();
+        let log_size =
+            segment_length(Path::new(&log_path)).unwrap_or_else(|e| panic!("{log_path}: {e}"));
         let index_size = metadata(&index_path)
             .unwrap_or_else(|e| panic!("{index_path}: {e}"))
             .len();

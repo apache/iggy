@@ -193,6 +193,7 @@ pub async fn inspect_segments(
     storage: &ReadOnlyStorage,
 ) -> Result<SegmentInspection, SegmentInspectionError> {
     let identity = PartitionIdentity {
+        disk_io: config.disk_io,
         partition_path,
         stream_id: namespace.stream_id(),
         topic_id: namespace.topic_id(),

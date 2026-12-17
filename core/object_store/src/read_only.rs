@@ -27,7 +27,7 @@ use std::ops::Range;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
@@ -107,6 +107,20 @@ impl ObjectStore for ReadOnlyStore {
     ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
         std::future::ready(Err(ObjectStoreError::ReadOnly {
             operation: "COPY",
+            key: to.to_owned(),
+        }))
+    }
+
+    fn compose(
+        &self,
+        _sources: &[ComposeSource],
+        to: &str,
+        _len: u64,
+        _crc32c: u32,
+        _admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
+            operation: "COMPOSE",
             key: to.to_owned(),
         }))
     }

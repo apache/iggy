@@ -59,6 +59,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 metadata = { workspace = true, features = ["simulator"] }
+partitions = { workspace = true, features = ["simulator"] }
 secrecy = { workspace = true }
 tempfile = { workspace = true }
 

@@ -16,13 +16,16 @@
 // under the License.
 
 //! What a poll holds on the shard that owns its partition: the identity of
-//! the message history it reads, and the guards of auto-commit capacity.
+//! the message history it reads, reply bytes and auto-commit capacity.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iggy_common::ConsumerKind;
+
+/// Per-shard cap on the buffers retained by immediate polls in direct mode.
+pub const IMMEDIATE_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 static NEXT_POLL_HISTORY_ID: AtomicU64 = AtomicU64::new(0);
 

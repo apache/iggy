@@ -18,7 +18,7 @@
 use crate::durable_storage::{
     DiskStorage, DurableFile, DurableStorage, OpenMode, StorageEntry, normalized,
 };
-use compio::fs::File;
+use server_common::disk_io::DataFile;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -100,7 +100,7 @@ pub enum PlannedChange {
 /// A file of a [`ReadOnlyStorage`].
 pub struct ReadOnlyFile {
     inode: Rc<RefCell<Inode>>,
-    origin: Option<Rc<File>>,
+    origin: Option<Rc<DataFile>>,
     path: PathBuf,
     overlay: Rc<RefCell<Overlay>>,
 }
@@ -133,7 +133,7 @@ struct Inode {
     /// The disk file the bytes start from, `None` for a file the inspection created.
     origin: Option<PathBuf>,
     /// The open descriptor of `origin`, while a handle holds it.
-    descriptor: Weak<File>,
+    descriptor: Weak<DataFile>,
     /// The device and inode of `origin`, which its hard links share.
     disk_identity: Option<(u64, u64)>,
     /// Bytes of `origin` still visible below every truncation.
@@ -422,7 +422,7 @@ impl ReadOnlyStorage {
         let origin = match (origin, open) {
             (_, Some(open)) => Some(open),
             (Some(origin), None) => {
-                let opened = Rc::new(DiskStorage.open(&origin, OpenMode::Read).await?);
+                let opened = Rc::new(DiskStorage::default().open(&origin, OpenMode::Read).await?);
                 inode.borrow_mut().descriptor = Rc::downgrade(&opened);
                 Some(opened)
             }
@@ -648,7 +648,7 @@ impl DurableStorage for ReadOnlyStorage {
         let mut names: BTreeMap<OsString, bool> = BTreeMap::new();
         match self.find(&key)? {
             Found::Directory if !fresh => {
-                for entry in DiskStorage.entries(&key).await? {
+                for entry in DiskStorage::default().entries(&key).await? {
                     let _: Option<bool> = names.insert(entry.name, entry.directory);
                 }
             }
@@ -848,8 +848,12 @@ async fn matching_prefix(retained: &Path, verified: &Path, bytes: u64) -> io::Re
         verified.display(),
         retained.display()
     );
-    let retained = DiskStorage.open(retained, OpenMode::Read).await?;
-    let verified = DiskStorage.open(verified, OpenMode::Read).await?;
+    let retained = DiskStorage::default()
+        .open(retained, OpenMode::Read)
+        .await?;
+    let verified = DiskStorage::default()
+        .open(verified, OpenMode::Read)
+        .await?;
     if retained.length().await? < bytes || verified.length().await? < bytes {
         return Ok(false);
     }
