@@ -1399,9 +1399,9 @@ class Consumer final {
  * @brief Snapshot of a consumer offset and its partition state.
  *
  * GetConsumerOffset() returns this value for an individual consumer or a
- * consumer group. The partition's current offset can advance immediately after
- * the request completes, while the stored offset changes only when explicitly
- * stored or deleted.
+ * consumer group. Both offsets can change after the request completes. The
+ * stored offset changes through explicit stores or deletes and automatic
+ * commits.
  */
 class ConsumerOffsetInfo final {
   public:
@@ -1677,8 +1677,9 @@ class IggyMessagePolled final {
     [[nodiscard]] std::uint64_t Checksum() const noexcept { return checksum_; }
 
     /**
-     * @brief Returns the application-defined message ID.
-     * @return Message ID supplied when the message was sent.
+     * @brief Returns the stored message ID.
+     * @return Supplied message ID, or a generated ID when a binary send
+     *         replaced a zero ID.
      */
     [[nodiscard]] absl::uint128 Id() const noexcept { return id_; }
 
@@ -3804,7 +3805,7 @@ class MaxTopicSize final : private detail::StringTag<MaxTopicSize> {
      * @param bytes Maximum topic size in bytes.
      * @return Server-default size for zero, unlimited size for
      *         std::numeric_limits<std::uint64_t>::max(), or the requested limit.
-     * @note The configured limit cannot be smaller than the server segment size.
+     * @note The configured limit cannot be smaller than the topic's effective segment size.
      */
     static MaxTopicSize FromBytes(std::uint64_t bytes) {
         if (bytes == 0) {
@@ -4756,12 +4757,14 @@ class TopicCreateOptions final {
  * SetGeoMode(), the durations from SetFreshUploadInterval() to
  * SetLongTermRewriteMaxInterval() and the read cache settings
  * SetReadCacheSize() and SetReadAhead() have no default, so none of them can
- * be reset: UpdateTopic() refuses a Reset() of one before sending with
- * OptionNotResettable. With the local retention settings they are the only
- * settings an update can change on a geo topic. The server refuses a mode or
- * a duration on a normal topic with InvalidOptionValue, while the read cache
- * settings apply to any topic. A zero duration or size is a value, sent as
- * zero.
+ * be reset: a reset fails with OptionNotResettable. With the local retention
+ * settings they are the only settings an update can change on a geo topic.
+ * The server refuses a mode or a duration on a normal topic with
+ * InvalidOptionValue, while the read cache settings apply to any topic. A zero
+ * duration or size is a value, sent as zero.
+ *
+ * Reset eligibility is checked before sending unless the update includes raw
+ * entries or raw reset names, in which case the server checks it.
  */
 class TopicUpdateOptions final {
   public:
@@ -5145,8 +5148,7 @@ class TopicUpdateOptions final {
      * @brief Resets a setting to its server default.
      * @param key Setting to reset. Only MessageExpiry, MaxTopicSize,
      *        LocalRetentionAge, and LocalRetentionSize are resettable.
-     *        UpdateTopic() refuses any other key before sending with the
-     *        error the server would return.
+     *        UpdateTopic() refuses any other key.
      * @return Reference to this options object.
      */
     TopicUpdateOptions &Reset(TopicOptionKey key) {
@@ -5291,10 +5293,10 @@ class StreamCreateOptions final {
  * @brief Options for updating a stream.
  *
  * Leave a setting unset to retain its current value. The name is the only
- * updatable stream setting, and no stream setting is resettable, so Reset()
- * exists to refuse a reset before anything is sent, with the error the server
- * would return. RawReset() names keys newer than this SDK build and leaves the
- * decision to the server. An update must change at least one setting.
+ * updatable stream setting, and no stream setting is resettable. Reset
+ * eligibility is checked before sending unless the update includes raw entries
+ * or raw reset names, in which case the server checks it. RawReset() names keys
+ * newer than this SDK build. An update must change at least one setting.
  */
 class StreamUpdateOptions final {
   public:
@@ -5360,7 +5362,7 @@ class StreamUpdateOptions final {
     /**
      * @brief Requests a reset of a stream setting.
      * @param key Setting to reset. No stream key is resettable in this
-     *        release, so UpdateStream() refuses every reset before sending.
+     *        release, so UpdateStream() refuses every reset.
      * @return Reference to this options object.
      */
     StreamUpdateOptions &Reset(StreamOptionKey key) {
@@ -5451,10 +5453,10 @@ class UserCreateOptions final {
  * @brief Options for updating a user.
  *
  * Updating a user patches only the supplied settings. Omitted settings remain
- * unchanged. No user setting is resettable, so Reset() exists to refuse a
- * reset before anything is sent, with the error the server would return.
- * RawReset() names keys newer than this SDK build and leaves the decision to
- * the server. An update must change at least one setting.
+ * unchanged. No user setting is resettable. Reset eligibility is checked before
+ * sending unless the update includes raw entries or raw reset names, in which
+ * case the server checks it. RawReset() names keys newer than this SDK build.
+ * An update must change at least one setting.
  */
 class UserUpdateOptions final {
   public:
@@ -5540,7 +5542,7 @@ class UserUpdateOptions final {
     /**
      * @brief Requests a reset of a user setting.
      * @param key Setting to reset. No user key is resettable in this release,
-     *        so UpdateUser() refuses every reset before sending.
+     *        so UpdateUser() refuses every reset.
      * @return Reference to this options object.
      */
     UserUpdateOptions &Reset(UserOptionKey key) {
@@ -8137,7 +8139,9 @@ class ReaderOptions final {
         return *this;
     }
 
-    /** @param start Where a partition without a stored offset starts. Default next. A continuation is refused. */
+    /** @param start Where a partition starts. Default next. With CommitPolicy::OnRead, an existing stored offset
+     * takes precedence. Other commit policies use this strategy even when an offset is stored. A continuation is
+     * refused. */
     ReaderOptions &SetStart(const PollingStrategy &start) {
         start_ = start;
         return *this;
@@ -8200,9 +8204,10 @@ class PendingPoll final {
     /**
      * @brief Drops the request, also while another thread waits for it.
      *
-     * A parked deferred poll is cancelled on the server. A poll with
-     * CommitPolicy::OnRead that the server had not answered stores nothing. It
-     * returns after the request was dropped and does nothing after the poll ended.
+     * Cancellation can stop a parked deferred poll on the server. It does not
+     * undo an OnRead offset update that already happened, even if no reply was
+     * received. It returns after the local request was dropped and does
+     * nothing after the poll ended.
      */
     void Cancel();
 
@@ -8331,7 +8336,8 @@ class ConsumerOptions final {
         return *this;
     }
 
-    /** @param start Where a partition without a stored offset starts. Default next. */
+    /** @param start Where a partition starts. Default next. With CommitPolicy::OnRead, an existing stored offset
+     * takes precedence. Other commit policies use this strategy even when an offset is stored. */
     ConsumerOptions &SetStart(const PollingStrategy &start) {
         start_ = start;
         return *this;
@@ -8920,9 +8926,9 @@ class IggyBlockingClient final {
      * Settings left unset retain their current values. A supplied name must
      * contain between 3 and 50 bytes and remain unique. Setting the status to
      * inactive prevents subsequent authentication. An update that changes
-     * nothing, sets and resets the same setting, or resets a typed user
-     * setting is refused before anything is sent. Renaming the authenticated user also
-     * updates the credentials the client uses when it reconnects.
+     * nothing or sets and resets the same setting is refused before anything
+     * is sent. No user setting is resettable. Renaming the authenticated user
+     * also updates the credentials the client uses when it reconnects.
      *
      * A failed or unknown transport outcome can leave the update committed.
      * Retrieve the user before retrying with different values.
@@ -8990,8 +8996,8 @@ class IggyBlockingClient final {
      *
      * The supplied StreamUpdateOptions changes only the settings it contains.
      * Renaming keeps the stream's ID, encryption key, and data. An update that
-     * changes nothing or resets any stream setting is refused before anything
-     * is sent.
+     * changes nothing is refused before anything is sent. No stream setting
+     * is resettable.
      *
      * @param stream Stream to update, addressed by numeric ID or name.
      * @param options Settings to change.
@@ -9089,9 +9095,9 @@ class IggyBlockingClient final {
      * Topic creation settings, such as the compression algorithm, partition
      * count, and segment size, cannot be changed after the topic is created.
      * Use SetRawEntries() for supported mutable settings without a dedicated
-     * setter. An update that changes nothing, sets and resets the same
-     * setting, or resets a setting that has no default is refused before
-     * anything is sent.
+     * setter. An update that changes nothing or sets and resets the same
+     * setting is refused before anything is sent. A setting without a default
+     * cannot be reset.
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Topic to update, addressed by numeric ID or name.
@@ -9465,12 +9471,13 @@ class IggyBlockingClient final {
                                const Checkpoint &checkpoint);
 
     /**
-     * @brief Deletes the stored offset of the partition of a checkpoint under
-     *        the partition context that delivered it.
+     * @brief Deletes the stored offset of the partition of a checkpoint.
      *
-     * The delete fails instead of removing the offset of a recreated
-     * partition or of a newer consumer-group owner. The offset of
-     * @p checkpoint is not used.
+     * Over TCP, QUIC, and WebSocket, the checkpoint's context prevents deleting
+     * the offset of a recreated partition or a newer consumer-group owner.
+     * Over HTTP, this behaves as DeleteConsumerOffset() for the checkpoint's
+     * partition and does not send its context. The offset of @p checkpoint is
+     * not used.
      *
      * @param consumer Consumer identity that owns the offset.
      * @param stream Parent stream, addressed by numeric ID or name.
@@ -9479,10 +9486,11 @@ class IggyBlockingClient final {
      *        from a batch that PollMessages() or PartitionReader::Next()
      *        returned.
      * @throws IggyException if no offset is stored (ConsumerOffsetNotFound,
-     *         3021), if the partition was deleted or recreated after the
-     *         context of @p checkpoint was captured (HistoryUnavailable, 87),
-     *         or if this client no longer owns the partition in the consumer
-     *         group (ConsumerGroupPartitionNotOwned, 5009).
+     *         3021). Over TCP, QUIC, and WebSocket, also if the partition was
+     *         deleted or recreated after the context of @p checkpoint was
+     *         captured (HistoryUnavailable, 87), or if this client no longer
+     *         owns the partition in the consumer group
+     *         (ConsumerGroupPartitionNotOwned, 5009).
      */
     void DeleteConsumerPosition(const Consumer &consumer,
                                 const Identifier &stream,
@@ -9832,8 +9840,13 @@ class IggyBlockingClient final {
 
     /**
      * @brief Sends a non-replicated raw command to a specific cluster replica.
-     * @throws IggyException for an unknown replica, a replicated or session-control command,
-     *         or a failed request.
+     *
+     * Use the typed APIs for writes and partition reads.
+     *
+     * @throws IggyException with InvalidCommand for replicated or session-control
+     *         commands, polls, fetches, deferred-request cancellation, or
+     *         consumer-offset reads.
+     * @throws IggyException for an unknown replica or a failed request.
      */
     std::vector<std::uint8_t> SendBinaryRequestToReplica(std::uint32_t code,
                                                          const std::vector<std::uint8_t> &payload,
