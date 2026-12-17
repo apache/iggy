@@ -19,8 +19,8 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { RawClient } from '../client/client.type.js';
-import { Checkpoint } from '../wire/message/checkpoint.js';
-import { PollingStrategy, type Message } from '../wire/message/poll.utils.js';
+import { Checkpoint, continuation } from '../wire/message/checkpoint.js';
+import { PollingStrategy, PollingStrategyKind, type Message } from '../wire/message/poll.utils.js';
 import { ResponseError, responseError } from '../wire/error.utils.js';
 import type { ConsumerMessage } from './iggy-consumer.js';
 import {
@@ -31,6 +31,8 @@ import { ReadError } from './partition-reader.js';
 
 const DISCOVERY_MS = 5;
 const WAIT_MS = 5_000;
+/** The id of the stream of the one shadow that a test has. */
+const SHADOW_ID = 7;
 const INVALID_CONFIGURATION = 2;
 const INVALID_COMMAND = 3;
 const TOPIC_NAME_NOT_FOUND = 2011;
@@ -51,6 +53,8 @@ const until = async (condition: () => boolean) => {
 
 /** The consumer of one topic. Its items are the partitions of messages, and errors. */
 class FakeLog implements GeoLogConsumer {
+  /** A hold found a message, and only then one is handed over. */
+  held = false;
   handed = 0;
   counted = 0;
   commits = 0;
@@ -69,19 +73,27 @@ class FakeLog implements GeoLogConsumer {
     this.wake();
   }
 
-  async hold(): Promise<boolean> {
+  async hold({ signal }: { signal?: AbortSignal } = {}): Promise<boolean> {
+    this.held = false;
     while (this.items.length === 0) {
       if (this.shutdowns > 0) return false;
-      await new Promise<void>((resolve) => { this.wake = resolve; });
+      signal?.throwIfAborted();
+      await new Promise<void>((resolve) => {
+        this.wake = resolve;
+        signal?.addEventListener('abort', () => resolve());
+      });
     }
     const item = this.items[0];
-    if (typeof item === 'number') return true;
+    if (typeof item === 'number') return this.held = true;
     this.items.shift();
     throw item;
   }
 
   takeHeld(): ConsumerMessage | undefined {
-    if (typeof this.items[0] !== 'number') return undefined;
+    if (!this.held || typeof this.items[0] !== 'number') {
+      this.held = false;
+      return undefined;
+    }
     const partitionId = this.items.shift() as number;
     this.handed += 1;
     return { partitionId, message: {} as Message, checkpoint: new Checkpoint(partitionId, 0n, CONTEXT) };
@@ -118,6 +130,7 @@ class FakeCatalog implements GeoCatalog {
   shadowOrigin: string | null = null;
   topic = 'payments';
   topicGone = false;
+  createdAt = 0;
   opened = 0;
   listError?: Error;
   openError?: Error;
@@ -142,23 +155,23 @@ class FakeCatalog implements GeoCatalog {
   async shadowStreams() {
     if (this.listError) throw this.listError;
     return [
-      { name: '__shadow_dc-z_invoices', origin: 'dc-z' },
-      ...[...this.shadows.keys()].map((origin) => ({ name: `__shadow_${origin}_orders`, origin }))
+      { id: 99, name: '__shadow_dc-z_invoices', origin: 'dc-z' },
+      ...[...this.shadows.keys()].map((origin) => ({ id: SHADOW_ID, name: `__shadow_${origin}_orders`, origin }))
     ];
   }
 
-  async holdsTopic(stream: string) {
-    return !this.topicGone && this.find(stream) !== undefined;
+  async findTopic(streamId: number) {
+    return !this.topicGone && this.find(streamId) ? { id: 0, createdAt: this.createdAt } : undefined;
   }
 
-  async openShadow(stream: string) {
+  async openShadow(streamId: number) {
     this.opened += 1;
     if (this.openError) throw this.openError;
-    return this.find(stream)!;
+    return this.find(streamId)!;
   }
 
-  private find(stream: string): FakeLog | undefined {
-    return [...this.shadows].find(([origin]) => `__shadow_${origin}_orders` === stream)?.[1];
+  private find(streamId: number): FakeLog | undefined {
+    return streamId === SHADOW_ID ? [...this.shadows.values()][0] : undefined;
   }
 }
 
@@ -232,10 +245,65 @@ describe('IggyGeoConsumer', () => {
     assert.deepEqual(message.origin, { kind: 'shadow', name: 'dc-b' });
 
     catalog.shadows.delete('dc-b');
+    await until(() => origins().length === 1);
+    await consumer.commit(message.checkpoint);
+    assert.equal(shadow.shutdowns, 0, 'the shutdown would count the message that the application works on');
+    catalog.local.push(0);
+    await receive(consumer, 1);
     await until(() => shadow.shutdowns === 1);
 
-    assert.deepEqual(origins(), ['local']);
     await assert.rejects(consumer.commit(message.checkpoint), hasCode(INVALID_COMMAND));
+  });
+
+  it('shuts down a dropped topic whose message was the last', async () => {
+    const shadow = new FakeLog(1);
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': shadow });
+    const { consumer, origins } = await open(catalog);
+    await receive(consumer, 1);
+    catalog.shadows.delete('dc-b');
+    await until(() => origins().length === 1);
+
+    await consumer.shutdown();
+
+    assert.equal(shadow.shutdowns, 1);
+  });
+
+  it('reopens a topic that returned under the same name', async () => {
+    const old = new FakeLog();
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': old });
+    const { consumer, origins } = await open(catalog);
+    await until(() => origins().length === 2);
+
+    catalog.createdAt = 1;
+    catalog.shadows.set('dc-b', new FakeLog(1));
+
+    assert.equal((await receive(consumer, 1)).length, 1);
+    assert.equal(old.shutdowns, 1);
+  });
+
+  it('reads on demand only when a read stores offsets', async () => {
+    const local = new FakeLog();
+    const shadow = new FakeLog(1);
+    const consumer = await IggyGeoConsumer.open(new FakeCatalog(local, { 'dc-b': shadow }),
+      { discoveryInterval: DISCOVERY_MS, options: { commit: { kind: 'onRead' } } });
+    opened.push(consumer);
+    await until(() => consumer.origins().length === 2);
+    await sleep(3 * DISCOVERY_MS);
+    assert.equal(shadow.held, false);
+
+    assert.equal((await receive(consumer, 1))[0].origin.kind, 'shadow');
+    local.push(0);
+    await sleep(3 * DISCOVERY_MS);
+    assert.equal(local.held, false);
+
+    assert.equal((await receive(consumer, 1))[0].origin.kind, 'local');
+  });
+
+  it('checks the options of the readers before it looks for shadows', async () => {
+    const openGroup = openGeoConsumerGroup(() => assert.fail('a request went out'));
+    const request = { name: 'billing', streamId: 1, topicId: 2, sources: GeoSources.ShadowsOnly };
+    await assert.rejects(openGroup({ ...request, options: { count: 0 } }), ResponseError);
+    await assert.rejects(openGroup({ ...request, start: continuation(0, PollingStrategyKind.Offset, 1n, CONTEXT) }), hasCode(INVALID_COMMAND));
   });
 
   it('joins a shadow that returned only after its old consumer left', async () => {

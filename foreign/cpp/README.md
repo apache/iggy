@@ -179,7 +179,7 @@ With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists,
 
 `IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
 
-`IggyBlockingClient::GeoGroupConsumer` builds an `IggyGeoConsumer`, which reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A `GeoReceivedMessage` is a `ReceivedMessage` with an `Origin()`, and a `GeoReadException` is a `ReadException` with the `Origin()` and the `Stream()` of its topic.
+`IggyBlockingClient::GeoGroupConsumer` builds an `IggyGeoConsumer`, which reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A `GeoReceivedMessage` has the accessors of a `ReceivedMessage` and an `Origin()`, and a `GeoReadException` is a `ReadException` with the `Origin()` and the `Stream()` of its topic.
 
 `IggyBlockingClient::StartPollMessages` runs the poll of `PollMessages` in the background and returns a `PendingPoll` at once. `Wait` returns its batch, or `std::nullopt` while the poll still runs, and `Cancel` drops the request, which cancels a parked deferred poll on the server. Destroying a `PendingPoll` cancels it. A parked poll holds its connection, so start it on a client that sends nothing else meanwhile.
 

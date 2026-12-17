@@ -19,6 +19,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Collections.Concurrent;
 using Apache.Iggy.Consumers;
 using Apache.Iggy.Contracts;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
 using Apache.Iggy.IggyClient;
 using Apache.Iggy.Kinds;
@@ -91,11 +92,64 @@ public sealed class IggyGeoConsumerTests
         Assert.Equal("dc-b", message.Origin.Name);
 
         catalog.Shadows.TryRemove("dc-b", out _);
+        await UntilAsync(() => consumer.Origins.Count == 1);
+        await consumer.CommitAsync(message.Checkpoint, Token);
+        Assert.Equal(0, shadow.Shutdowns);
+        catalog.Local.Push(0u);
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsLocal);
         await UntilAsync(() => shadow.Shutdowns == 1);
-        Assert.True(Assert.Single(consumer.Origins).IsLocal);
         var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(
             () => consumer.CommitAsync(message.Checkpoint, Token));
         Assert.Equal(VsrError.INVALID_COMMAND, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task given_a_dropped_topic_with_the_last_message_when_shutting_down_should_shut_it_down()
+    {
+        var shadow = new FakeLog(1);
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = shadow } };
+        await using var consumer = await StartAsync(catalog);
+        await ReceiveAsync(consumer, 1);
+        catalog.Shadows.TryRemove("dc-b", out _);
+        await UntilAsync(() => consumer.Origins.Count == 1);
+
+        await consumer.ShutdownAsync(Token);
+
+        Assert.Equal(1, shadow.Shutdowns);
+    }
+
+    [Fact]
+    public async Task given_a_topic_that_returned_under_its_name_when_searching_should_open_it_again()
+    {
+        var old = new FakeLog();
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = old } };
+        await using var consumer = await StartAsync(catalog);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+
+        catalog.Shadows["dc-b"] = new FakeLog(1);
+        catalog.CreatedAt = DateTimeOffset.UnixEpoch;
+
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
+        Assert.Equal(1, old.Shutdowns);
+    }
+
+    [Fact]
+    public async Task given_reads_that_store_offsets_when_no_loop_waits_should_not_read()
+    {
+        var shadow = new FakeLog(1);
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = shadow } };
+        await using var consumer = await StartAsync(catalog, onRead: true);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+        await Task.Delay(Discovery * 3, Token);
+        Assert.Equal(0, shadow.Holds);
+
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
+        await UntilAsync(() => catalog.Local.Canceled == 1);
+        catalog.Local.Push(0u);
+        await Task.Delay(Discovery * 3, Token);
+        Assert.Equal(0, catalog.Local.Holds);
+
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsLocal);
     }
 
     [Fact]
@@ -306,6 +360,8 @@ public sealed class IggyGeoConsumerTests
             () => Builder(Consumer.Group("billing")).WithShadows().WithDiscoveryInterval(TimeSpan.Zero).Build());
         Assert.Throws<InvalidOperationException>(
             () => Builder(Consumer.Group("billing")).WithShadows().WithSources((GeoSources)7).Build());
+        Assert.Throws<InvalidOperationException>(() => Builder(Consumer.Group("billing"))
+            .WithPollingStrategy(PollingStrategy.Continuation(0, MessagePolling.Offset, 1, default)).WithShadows().Build());
         Assert.Equal("billing", Builder(Consumer.Group("billing")).WithShadows().Build().Name);
     }
 
@@ -323,15 +379,16 @@ public sealed class IggyGeoConsumerTests
         return new ReadException(0, VsrError.Exception(VsrError.TOPIC_NAME_NOT_FOUND, "missing")) { StopsPartition = stops };
     }
 
-    private static IggyGeoConsumer Create(FakeCatalog catalog, GeoSources sources = GeoSources.Both)
+    private static IggyGeoConsumer Create(FakeCatalog catalog, GeoSources sources = GeoSources.Both,
+        bool onRead = false)
     {
-        return new IggyGeoConsumer("billing", sources, Discovery, catalog, NullLoggerFactory.Instance);
+        return new IggyGeoConsumer("billing", sources, Discovery, catalog, onRead, NullLoggerFactory.Instance);
     }
 
     private static async Task<IggyGeoConsumer> StartAsync(FakeCatalog catalog, GeoSources sources = GeoSources.Both,
-        ConcurrentQueue<GeoReadException>? errors = null)
+        ConcurrentQueue<GeoReadException>? errors = null, bool onRead = false)
     {
-        var consumer = Create(catalog, sources);
+        var consumer = Create(catalog, sources, onRead);
         consumer.SubscribeToErrorEvents(args =>
         {
             errors?.Enqueue(args.Error);
@@ -389,6 +446,9 @@ public sealed class IggyGeoConsumerTests
         private readonly object _gate = new();
         private readonly Queue<object> _items = new();
 
+        /// <summary>A hold found a message, and only then one is handed over.</summary>
+        private bool _held;
+
         internal FakeLog(params object[] items)
         {
             foreach (var item in items)
@@ -397,6 +457,7 @@ public sealed class IggyGeoConsumerTests
             }
         }
 
+        internal int Canceled { get; private set; }
         internal int Commits { get; private set; }
         internal int Counted { get; private set; }
         internal int Handed { get; private set; }
@@ -420,6 +481,7 @@ public sealed class IggyGeoConsumerTests
                         }
 
                         Holds++;
+                        _held = true;
                         return true;
                     }
                 }
@@ -430,6 +492,7 @@ public sealed class IggyGeoConsumerTests
                 }
                 catch (OperationCanceledException)
                 {
+                    Canceled++;
                     return false;
                 }
             }
@@ -440,8 +503,9 @@ public sealed class IggyGeoConsumerTests
             message = null;
             lock (_gate)
             {
-                if (!_items.TryPeek(out var item) || item is not uint partition)
+                if (!_held || !_items.TryPeek(out var item) || item is not uint partition)
                 {
+                    _held = false;
                     return false;
                 }
 
@@ -513,9 +577,13 @@ public sealed class IggyGeoConsumerTests
     /// <summary>Serves the topic payments of the stream orders, and its shadows by the name of their origin.</summary>
     private sealed class FakeCatalog : IGeoCatalog
     {
+        /// <summary>The id of the stream of the one shadow that a test has.</summary>
+        private const uint SHADOW_ID = 7;
+
         private int _opened;
 
         internal bool Closed { get; private set; }
+        internal DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UnixEpoch.AddDays(1);
         internal bool IsGeo { get; init; } = true;
         internal Exception? ListError { get; set; }
         internal FakeLog Local { get; init; } = new();
@@ -554,33 +622,28 @@ public sealed class IggyGeoConsumerTests
                 ? Task.FromException<IReadOnlyList<ShadowStream>>(error)
                 : Task.FromResult<IReadOnlyList<ShadowStream>>(
                 [
-                    new ShadowStream("__shadow_dc-z_invoices", "dc-z"),
-                    .. Shadows.Keys.Select(origin => new ShadowStream(StreamOf(origin), origin))
+                    new ShadowStream(99, "__shadow_dc-z_invoices", "dc-z"),
+                    .. Shadows.Keys.Select(origin => new ShadowStream(SHADOW_ID, $"__shadow_{origin}_orders", origin))
                 ]);
         }
 
-        public Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token)
+        public Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token)
         {
-            return Task.FromResult(!TopicGone && Shadows.Keys.Any(origin => StreamOf(origin) == stream));
+            return Task.FromResult<ShadowTopic?>(TopicGone || Shadows.IsEmpty ? null : new ShadowTopic(0, CreatedAt));
         }
 
-        public Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic)
+        public Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId)
         {
             Interlocked.Increment(ref _opened);
             return OpenError is { } error
                 ? Task.FromException<IGeoLogConsumer>(error)
-                : Task.FromResult<IGeoLogConsumer>(Shadows.Single(shadow => StreamOf(shadow.Key) == stream).Value);
+                : Task.FromResult<IGeoLogConsumer>(Shadows.Single().Value);
         }
 
         public Task CloseAsync()
         {
             Closed = true;
             return Task.CompletedTask;
-        }
-
-        private static string StreamOf(string origin)
-        {
-            return $"__shadow_{origin}_orders";
         }
     }
 }

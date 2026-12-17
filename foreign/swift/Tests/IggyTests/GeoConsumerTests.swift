@@ -33,6 +33,8 @@ private actor FakeLog: GeoLogConsumer {
         case failure(any Error)
     }
 
+    /// A hold found a message, and only then one is handed over.
+    private(set) var isHeld = false
     private(set) var handed = 0
     private(set) var counted = 0
     private(set) var commits = 0
@@ -57,6 +59,7 @@ private actor FakeLog: GeoLogConsumer {
         while shutdowns == 0 {
             switch items.first {
             case .message:
+                isHeld = true
                 return true
             case .failure(let error):
                 items.removeFirst()
@@ -69,13 +72,15 @@ private actor FakeLog: GeoLogConsumer {
     }
 
     func takeHeld() async -> ReceivedMessage? {
-        guard case .message(let partition)? = items.first, let message = try? IggyMessage("payload") else {
+        guard isHeld, case .message(let partition)? = items.first else {
+            isHeld = false
             return nil
         }
         items.removeFirst()
         handed += 1
         return ReceivedMessage(
-            message: message, currentOffset: 0, partitionID: partition, checkpoint: Checkpoint(partitionID: partition, offset: 0, context: .empty))
+            message: IggyMessage("payload"), currentOffset: 0, partitionID: partition,
+            checkpoint: Checkpoint(partitionID: partition, offset: 0, context: .empty))
     }
 
     func countUnprocessed() async {
@@ -106,12 +111,16 @@ private actor FakeLog: GeoLogConsumer {
 /// Serves the topic payments of the stream orders, and its shadows by the
 /// name of their origin.
 private actor FakeCatalog: GeoCatalog {
+    /// The id of the stream of the one shadow that a test has.
+    private static let shadowID: UInt32 = 7
+
     private let local: FakeLog
     private let isGeo: Bool
     private let shadowOrigin: String?
     private var shadows: [String: FakeLog]
     private var topic = "payments"
     private var isTopicGone = false
+    private var createdAt: UInt64 = 0
     private var listFailure: TestFailure?
     private var openFailure: TestFailure?
     private(set) var opened = 0
@@ -134,6 +143,11 @@ private actor FakeCatalog: GeoCatalog {
 
     func rename(topic: String, shadow origin: String, _ log: FakeLog) {
         self.topic = topic
+        shadows[origin] = log
+    }
+
+    func replaceTopic(shadow origin: String, _ log: FakeLog) {
+        createdAt += 1
         shadows[origin] = log
     }
 
@@ -162,36 +176,32 @@ private actor FakeCatalog: GeoCatalog {
         if let listFailure {
             throw listFailure
         }
-        let other = ShadowStream(name: "__shadow_dc-z_invoices", origin: "dc-z")
-        return [other] + shadows.keys.map { ShadowStream(name: Self.stream(of: $0), origin: $0) }
+        let other = ShadowStream(id: 99, name: "__shadow_dc-z_invoices", origin: "dc-z")
+        return [other] + shadows.keys.map { ShadowStream(id: Self.shadowID, name: "__shadow_\($0)_orders", origin: $0) }
     }
 
-    func holdsTopic(stream: String, topic: String) async throws -> Bool {
-        !isTopicGone && log(in: stream) != nil
+    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic? {
+        guard !isTopicGone, streamID == Self.shadowID, !shadows.isEmpty else {
+            return nil
+        }
+        return ShadowTopic(id: 0, createdAt: IggyTimestamp(microseconds: createdAt))
     }
 
-    func openShadow(stream: String, topic: String) async throws -> any GeoLogConsumer {
+    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer {
         opened += 1
         if let openFailure {
             throw openFailure
         }
-        guard let log = log(in: stream) else {
-            throw IggyError(.streamNameNotFound)
+        guard let log = shadows.values.first else {
+            throw IggyError(.streamIdNotFound)
         }
         return log
     }
-
-    private func log(in stream: String) -> FakeLog? {
-        shadows.first { Self.stream(of: $0.key) == stream }?.value
-    }
-
-    private static func stream(of origin: String) -> String {
-        "__shadow_\(origin)_orders"
-    }
 }
 
-private func start(_ catalog: FakeCatalog, sources: GeoSources = .both) async throws -> IggyGeoConsumer {
-    let consumer = IggyGeoConsumer(name: "billing", sources: sources, discoveryInterval: discovery, catalog: catalog, logger: testLogger)
+private func start(_ catalog: FakeCatalog, sources: GeoSources = .both, commitsOnRead: Bool = false) async throws -> IggyGeoConsumer {
+    let consumer = IggyGeoConsumer(
+        name: "billing", sources: sources, discoveryInterval: discovery, catalog: catalog, commitsOnRead: commitsOnRead, logger: testLogger)
     try await consumer.initialize()
     return consumer
 }
@@ -266,18 +276,69 @@ struct GeoConsumerTests {
     }
 
     @Test func followsAShadowThatAppearsAndGoesAway() async throws {
+        let local = FakeLog()
         let shadow = FakeLog([.message(1)])
-        let catalog = FakeCatalog()
+        let catalog = FakeCatalog(local: local)
         let consumer = try await start(catalog)
         await catalog.set(shadow: "dc-b", shadow)
         let received = try await receive(consumer)
         #expect(received.origin == .shadow("dc-b"))
 
         await catalog.set(shadow: "dc-b", nil)
+        #expect(await reads(consumer, [.local]))
+        // The application still works on the message, which a shutdown would count.
+        try await consumer.commit(received.checkpoint)
+        #expect(await shadow.shutdowns == 0)
+        await local.push(.message(0))
+        #expect(try await receive(consumer).origin == .local)
 
         #expect(await eventually { await shadow.shutdowns == 1 })
-        #expect(await consumer.origins == [.local])
         await expectCode(.invalidCommand) { try await consumer.commit(received.checkpoint) }
+        await consumer.shutdown()
+    }
+
+    @Test func shutdownShutsDownADroppedTopicWhoseMessageWasTheLast() async throws {
+        let shadow = FakeLog([.message(1)])
+        let catalog = FakeCatalog(shadows: ["dc-b": shadow])
+        let consumer = try await start(catalog)
+        _ = try await receive(consumer)
+        await catalog.set(shadow: "dc-b", nil)
+        #expect(await reads(consumer, [.local]))
+
+        await consumer.shutdown()
+
+        #expect(await shadow.shutdowns == 1)
+    }
+
+    @Test func reopensATopicThatReturnedUnderTheSameName() async throws {
+        let old = FakeLog()
+        let catalog = FakeCatalog(shadows: ["dc-b": old])
+        let consumer = try await start(catalog)
+        #expect(await reads(consumer, [.local, .shadow("dc-b")]))
+
+        await catalog.replaceTopic(shadow: "dc-b", FakeLog([.message(1)]))
+
+        #expect(try await receive(consumer).origin == .shadow("dc-b"))
+        #expect(await old.shutdowns == 1)
+        await consumer.shutdown()
+    }
+
+    @Test func readsOnDemandOnlyWhenAReadStoresOffsets() async throws {
+        let local = FakeLog()
+        let shadow = FakeLog([.message(1)])
+        let consumer = try await start(FakeCatalog(local: local, shadows: ["dc-b": shadow]), commitsOnRead: true)
+        #expect(await reads(consumer, [.local, .shadow("dc-b")]))
+        try await Task.sleep(for: discovery * 3)
+        #expect(await !shadow.isHeld)
+
+        #expect(try await receive(consumer).origin == .shadow("dc-b"))
+        // The wait of the other topic ends a moment after the message.
+        try await Task.sleep(for: discovery * 3)
+        await local.push(.message(0))
+        try await Task.sleep(for: discovery * 3)
+        #expect(await !local.isHeld)
+
+        #expect(try await receive(consumer).origin == .local)
         await consumer.shutdown()
     }
 

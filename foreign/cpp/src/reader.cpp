@@ -278,7 +278,7 @@ GeoReadException::GeoReadException(const std::string &message, ffi::GeoReadError
 }
 
 GeoReceivedMessage::GeoReceivedMessage(ffi::GeoReceivedMessage &received)
-    : ReceivedMessage(received.received), origin_(received.origin->copy()) {}
+    : received_(received.received), origin_(received.origin->copy()) {}
 
 ffi::GeoConsumerOptions GeoConsumerOptions::ToFfi() const {
     ffi::GeoConsumerOptions options{};
@@ -292,6 +292,8 @@ ffi::GeoConsumerOptions GeoConsumerOptions::ToFfi() const {
         case GeoSources::ShadowsOnly:
             options.sources = ffi::GeoSources::ShadowsOnly;
             break;
+        default:
+            throw IggyException("Invalid geo sources");
     }
     options.has_discovery_interval = discovery_interval_.has_value();
     options.discovery_interval_micros =

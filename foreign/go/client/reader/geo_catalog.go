@@ -39,8 +39,10 @@ type logCatalog interface {
 	findNames(ctx context.Context) (topicNames, error)
 	// shadowStreams returns every shadow stream that the user may list.
 	shadowStreams(ctx context.Context) ([]shadowStream, error)
-	holdsTopic(ctx context.Context, stream, topic string) (bool, error)
-	openShadow(ctx context.Context, stream, topic string) (logConsumer, error)
+	// findTopic returns the topic named topic in a shadow stream, or false when
+	// the stream holds none.
+	findTopic(ctx context.Context, stream uint32, topic string) (shadowTopic, bool, error)
+	openShadow(ctx context.Context, stream, topic uint32) (logConsumer, error)
 }
 
 // logConsumer is what a geo consumer needs of the IggyConsumer of one topic.
@@ -66,7 +68,14 @@ type localTopic struct {
 }
 
 type shadowStream struct {
+	id           uint32
 	name, origin string
+}
+
+// shadowTopic tells a topic from another one that took its name or its id.
+type shadowTopic struct {
+	id        uint32
+	createdAt uint64
 }
 
 type clientCatalog struct {
@@ -80,7 +89,7 @@ type clientCatalog struct {
 }
 
 func (c *clientCatalog) findLocal(ctx context.Context) (localTopic, error) {
-	stream, err := c.client.GetStream(ctx, c.stream)
+	stream, err := c.findStream(ctx)
 	if err != nil {
 		return localTopic{}, err
 	}
@@ -96,6 +105,15 @@ func (c *clientCatalog) findLocal(ctx context.Context) (localTopic, error) {
 	}, nil
 }
 
+// findStream fails for a missing stream, which GetStream answers with nil.
+func (c *clientCatalog) findStream(ctx context.Context) (*iggcon.StreamDetails, error) {
+	stream, err := c.client.GetStream(ctx, c.stream)
+	if err == nil && stream == nil {
+		err = ierror.ErrStreamIdNotFound
+	}
+	return stream, err
+}
+
 func (c *clientCatalog) openLocal(ctx context.Context) (logConsumer, error) {
 	return c.open(ctx, c.stream, c.topic)
 }
@@ -104,7 +122,7 @@ func (c *clientCatalog) findNames(ctx context.Context) (topicNames, error) {
 	var names topicNames
 	var err error
 	if names.stream, err = c.stream.String(); err != nil {
-		stream, err := c.client.GetStream(ctx, c.stream)
+		stream, err := c.findStream(ctx)
 		if err != nil {
 			return topicNames{}, err
 		}
@@ -131,7 +149,7 @@ func (c *clientCatalog) shadowStreams(ctx context.Context) ([]shadowStream, erro
 		}
 		for _, stream := range page.Items {
 			if origin, ok := stream.ShadowOrigin(); ok {
-				shadows = append(shadows, shadowStream{name: stream.Name, origin: origin})
+				shadows = append(shadows, shadowStream{id: stream.Id, name: stream.Name, origin: origin})
 			}
 		}
 		if page.Next == nil {
@@ -141,20 +159,33 @@ func (c *clientCatalog) shadowStreams(ctx context.Context) ([]shadowStream, erro
 	}
 }
 
-func (c *clientCatalog) holdsTopic(ctx context.Context, stream, topic string) (bool, error) {
-	streamId, topicId, err := namedTopic(stream, topic)
+func (c *clientCatalog) findTopic(ctx context.Context, stream uint32, topic string) (shadowTopic, bool, error) {
+	streamId, err := iggcon.NewIdentifier(stream)
 	if err != nil {
-		return false, err
+		return shadowTopic{}, false, err
 	}
-	_, err = c.client.GetTopic(ctx, streamId, topicId)
+	topicId, err := iggcon.NewIdentifier(topic)
+	if err != nil {
+		return shadowTopic{}, false, err
+	}
+	found, err := c.client.GetTopic(ctx, streamId, topicId)
 	if missingLog(err) {
-		return false, nil
+		return shadowTopic{}, false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return shadowTopic{}, false, err
+	}
+	return shadowTopic{id: found.Id, createdAt: found.CreatedAt}, true, nil
 }
 
-func (c *clientCatalog) openShadow(ctx context.Context, stream, topic string) (logConsumer, error) {
-	streamId, topicId, err := namedTopic(stream, topic)
+// openShadow names the stream and the topic by id, so that the reader still
+// leaves its group after the peer renames one of them.
+func (c *clientCatalog) openShadow(ctx context.Context, stream, topic uint32) (logConsumer, error) {
+	streamId, err := iggcon.NewIdentifier(stream)
+	if err != nil {
+		return nil, err
+	}
+	topicId, err := iggcon.NewIdentifier(topic)
 	if err != nil {
 		return nil, err
 	}
@@ -192,14 +223,6 @@ func (c *clientCatalog) createGroup(ctx context.Context, streamId, topicId iggco
 		}
 	}
 	return err
-}
-
-func namedTopic(stream, topic string) (streamId, topicId iggcon.Identifier, err error) {
-	if streamId, err = iggcon.NewIdentifier(stream); err != nil {
-		return streamId, topicId, err
-	}
-	topicId, err = iggcon.NewIdentifier(topic)
-	return streamId, topicId, err
 }
 
 // missingLog reports whether err says that the stream or the topic of a log does not exist.

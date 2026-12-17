@@ -18,20 +18,20 @@
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::ready;
 
-use futures::executor::block_on;
-use futures::future::{BoxFuture, Either, select};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
+use futures::future::{Either, select};
 use iggy::prelude::{
     GeoOrigin as RustGeoOrigin, GeoReadError as RustGeoReadError,
     GeoReceivedMessage as RustGeoReceivedMessage, GeoSources as RustGeoSources,
     IggyGeoConsumer as RustIggyGeoConsumer, IggyGeoConsumerBuilder,
 };
-use pyo3::exceptions::PyStopAsyncIteration;
+use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::prelude::*;
+use pyo3_async_runtimes::tokio::get_runtime;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex, watch};
 
 use crate::client::{to_geo_read_error, to_runtime_error};
 use crate::event_loop::{future_into_py, on_event_loop};
@@ -207,14 +207,20 @@ impl IggyGeoConsumer {
     }
 
     /// Counts a checkpoint that this consumer yielded under `CommitPolicy.Auto`, in the log that
-    /// yielded it, as `IggyConsumer.mark()` does. A running `seek()` finishes first.
+    /// yielded it, as `IggyConsumer.mark()` does. Await it: a running `seek()` finishes first.
     /// Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
     /// checkpoint that no log of this consumer yielded.
-    fn mark(&self, py: Python<'_>, checkpoint: &Checkpoint) -> PyResult<()> {
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    fn mark<'a>(&self, py: Python<'a>, checkpoint: &Checkpoint) -> PyResult<Bound<'a, PyAny>> {
+        let inner = Arc::clone(&self.inner);
         let checkpoint = checkpoint.inner;
-        // The holder of the lock can need the GIL, so this thread must not wait with it.
-        py.detach(|| block_on(self.inner.lock()).mark(checkpoint))
-            .map_err(to_runtime_error)
+        future_into_py(py, async move {
+            inner
+                .lock()
+                .await
+                .mark(checkpoint)
+                .map_err(to_runtime_error)
+        })
     }
 
     /// Sets the next read position of `partition_id` in the log of `origin`, as
@@ -349,28 +355,15 @@ impl GeoReceivedMessageIterator {
 /// The next item of the consumer. It holds the consumer only during a poll, so a commit, a mark
 /// or a seek can run while it waits.
 async fn next_of(
-    consumer: &Arc<Mutex<RustIggyGeoConsumer>>,
+    consumer: &Mutex<RustIggyGeoConsumer>,
 ) -> Option<Result<RustGeoReceivedMessage, RustGeoReadError>> {
-    let mut locking = None;
+    let mut locking = pin!(consumer.lock());
     poll_fn(|cx| {
-        let mut consumer = ready!(poll_lock(consumer, &mut locking, cx));
-        consumer.poll_next_unpin(cx)
+        let mut locked = ready!(locking.as_mut().poll(cx));
+        locking.set(consumer.lock());
+        locked.poll_next_unpin(cx)
     })
     .await
-}
-
-fn poll_lock<T: Send + 'static>(
-    mutex: &Arc<Mutex<T>>,
-    locking: &mut Option<BoxFuture<'static, OwnedMutexGuard<T>>>,
-    cx: &mut Context<'_>,
-) -> Poll<OwnedMutexGuard<T>> {
-    let guard = ready!(
-        locking
-            .get_or_insert_with(|| Arc::clone(mutex).lock_owned().boxed())
-            .poll_unpin(cx)
-    );
-    *locking = None;
-    Poll::Ready(guard)
 }
 
 /// Builds the geo consumer and initializes it on the Rust runtime, which joins the group of the
@@ -379,16 +372,47 @@ pub fn initialized_geo_consumer(
     py: Python<'_>,
     builder: IggyGeoConsumerBuilder,
 ) -> PyResult<Bound<'_, PyAny>> {
-    let mut consumer = builder.build();
+    let mut opening = Opening(Some(builder.build()));
     future_into_py(py, async move {
-        consumer.init().await.map_err(to_runtime_error)?;
-        Ok(IggyGeoConsumer {
-            name: consumer.name().to_owned(),
-            stream: PyIdentifier::try_from(consumer.stream())?,
-            topic: PyIdentifier::try_from(consumer.topic())?,
-            inner: Arc::new(Mutex::new(consumer)),
-            turn: Arc::default(),
-            stopping: Arc::new(watch::Sender::new(false)),
-        })
+        if let Some(consumer) = &mut opening.0 {
+            consumer.init().await.map_err(to_runtime_error)?;
+        }
+        Ok(opening)
     })
+}
+
+/// A consumer that Python does not hold yet. When the caller cancels the open, or it fails, the
+/// drop shuts the consumer down, because it can already be a member of a group.
+struct Opening(Option<RustIggyGeoConsumer>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(mut consumer) = self.0.take() {
+            drop(get_runtime().spawn(async move { consumer.shutdown().await }));
+        }
+    }
+}
+
+impl<'py> IntoPyObject<'py> for Opening {
+    type Target = IggyGeoConsumer;
+    type Output = Bound<'py, IggyGeoConsumer>;
+    type Error = PyErr;
+
+    fn into_pyobject(mut self, py: Python<'py>) -> PyResult<Self::Output> {
+        let consumer = self
+            .0
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("the geo consumer was already handed over"))?;
+        Bound::new(
+            py,
+            IggyGeoConsumer {
+                name: consumer.name().to_owned(),
+                stream: PyIdentifier::try_from(consumer.stream())?,
+                topic: PyIdentifier::try_from(consumer.topic())?,
+                inner: Arc::new(Mutex::new(consumer)),
+                turn: Arc::default(),
+                stopping: Arc::new(watch::Sender::new(false)),
+            },
+        )
+    }
 }

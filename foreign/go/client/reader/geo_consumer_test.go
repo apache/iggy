@@ -158,6 +158,8 @@ type fakeCatalog struct {
 	shadows map[string]*fakeLog
 	// topicGone names the shadow origins whose stream holds no topic.
 	topicGone map[string]bool
+	streamIDs map[string]uint32
+	createdAt map[string]uint64
 	openErr   map[string]error
 	opened    map[string]int
 	listErr   error
@@ -168,6 +170,7 @@ func newFakeCatalog(local *fakeLog, shadows map[string]*fakeLog) *fakeCatalog {
 	return &fakeCatalog{
 		local: localTopic{names: topicNames{stream: "orders", topic: "payments"}, geo: true},
 		log:   local, shadows: shadows,
+		streamIDs: make(map[string]uint32), createdAt: make(map[string]uint64),
 		topicGone: make(map[string]bool), openErr: make(map[string]error), opened: make(map[string]int),
 	}
 }
@@ -193,29 +196,29 @@ func (c *fakeCatalog) shadowStreams(context.Context) ([]shadowStream, error) {
 	if c.listErr != nil {
 		return nil, c.listErr
 	}
-	shadows := []shadowStream{{name: "__shadow_dc-z_invoices", origin: "dc-z"}}
+	shadows := []shadowStream{{id: 99, name: "__shadow_dc-z_invoices", origin: "dc-z"}}
 	for origin := range c.shadows {
-		shadows = append(shadows, shadowStream{name: shadowOf(origin), origin: origin})
+		shadows = append(shadows, shadowStream{id: c.streamIDs[origin], name: shadowOf(origin), origin: origin})
 	}
 	return shadows, nil
 }
 
-func (c *fakeCatalog) holdsTopic(_ context.Context, stream, _ string) (bool, error) {
+func (c *fakeCatalog) findTopic(_ context.Context, stream uint32, _ string) (shadowTopic, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for origin := range c.shadows {
-		if shadowOf(origin) == stream {
-			return !c.topicGone[origin], nil
+		if c.streamIDs[origin] == stream {
+			return shadowTopic{createdAt: c.createdAt[origin]}, !c.topicGone[origin], nil
 		}
 	}
-	return false, nil
+	return shadowTopic{}, false, nil
 }
 
-func (c *fakeCatalog) openShadow(_ context.Context, stream, _ string) (logConsumer, error) {
+func (c *fakeCatalog) openShadow(_ context.Context, stream, _ uint32) (logConsumer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for origin, log := range c.shadows {
-		if shadowOf(origin) == stream {
+		if c.streamIDs[origin] == stream {
 			c.opened[origin]++
 			if err := c.openErr[origin]; err != nil {
 				return nil, err
@@ -231,7 +234,7 @@ func shadowOf(origin string) string { return shadowStreamPrefix + origin + "_ord
 func startGeo(t *testing.T, catalog *fakeCatalog, sources GeoSources) *IggyGeoConsumer {
 	t.Helper()
 	consumer, err := startGeoConsumer(context.Background(), "billing",
-		GeoOptions{Sources: sources, DiscoveryInterval: testDiscovery}, catalog, slog.New(slog.DiscardHandler))
+		GeoOptions{Sources: sources, DiscoveryInterval: testDiscovery}, catalog, false, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = consumer.Shutdown(context.Background()) })
 	return consumer
@@ -297,7 +300,7 @@ func TestIggyGeoConsumer_RefusesAnOrdinaryTopicAndAShadowStream(t *testing.T) {
 	} {
 		catalog := newFakeCatalog(newFakeLog(), nil)
 		change(&catalog.local)
-		_, err := startGeoConsumer(context.Background(), "billing", GeoOptions{}, catalog, slog.New(slog.DiscardHandler))
+		_, err := startGeoConsumer(context.Background(), "billing", GeoOptions{}, catalog, false, slog.New(slog.DiscardHandler))
 		require.ErrorIs(t, err, ierror.ErrInvalidConfiguration)
 	}
 }
@@ -321,8 +324,8 @@ func TestNewIggyGeoConsumer_RefusesAConsumerWithoutAGroupNameAndABadInterval(t *
 }
 
 func TestIggyGeoConsumer_FollowsShadowsThatAppearAndGoAway(t *testing.T) {
-	appeared := newFakeLog(1)
-	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{})
+	local, appeared := newFakeLog(), newFakeLog(1)
+	catalog := newFakeCatalog(local, map[string]*fakeLog{})
 	consumer := startGeo(t, catalog, GeoSourcesBoth)
 	awaitOrigins(t, consumer, "local")
 
@@ -335,6 +338,12 @@ func TestIggyGeoConsumer_FollowsShadowsThatAppearAndGoAway(t *testing.T) {
 
 	catalog.change(func() { delete(catalog.shadows, "dc-b") })
 	awaitOrigins(t, consumer, "local")
+	require.NoError(t, consumer.Commit(context.Background(), message.Checkpoint), "the application still works on the message")
+	_, _, _, shutdowns := appeared.counts()
+	assert.Zero(t, shutdowns, "the shutdown would count the message")
+	local.push(uint32(0))
+	_, err = nextGeo(t, consumer)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, _, _, shutdowns := appeared.counts(); return shutdowns == 1 }, testTimeout, time.Millisecond)
 	assert.ErrorIs(t, consumer.Commit(context.Background(), message.Checkpoint), ierror.ErrInvalidCommand)
 }
@@ -551,4 +560,93 @@ func TestIggyGeoConsumer_MessagesGoesOnAfterAnErrorOfATopicAndEndsAtShutdown(t *
 	}
 
 	assert.Equal(t, []int{1, 1}, []int{failures, messages})
+}
+
+func TestIggyGeoConsumer_ShutdownShutsDownADroppedTopicWhoseMessageWasTheLast(t *testing.T) {
+	shadow := newFakeLog(1)
+	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": shadow})
+	consumer := startGeo(t, catalog, GeoSourcesBoth)
+	_, err := nextGeo(t, consumer)
+	require.NoError(t, err)
+	catalog.change(func() { delete(catalog.shadows, "dc-b") })
+	awaitOrigins(t, consumer, "local")
+
+	require.NoError(t, consumer.Shutdown(context.Background()))
+
+	_, _, _, shutdowns := shadow.counts()
+	assert.Equal(t, 1, shutdowns)
+}
+
+func TestIggyGeoConsumer_ReopensATopicThatReturnedUnderTheSameName(t *testing.T) {
+	old := newFakeLog()
+	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": old})
+	consumer := startGeo(t, catalog, GeoSourcesBoth)
+	awaitOrigins(t, consumer, "local", "dc-b")
+
+	catalog.change(func() {
+		catalog.createdAt["dc-b"] = 1
+		catalog.shadows["dc-b"] = newFakeLog(1)
+	})
+
+	message, err := nextGeo(t, consumer)
+	require.NoError(t, err)
+	assert.Equal(t, "dc-b", message.Origin.String())
+	_, _, _, shutdowns := old.counts()
+	assert.Equal(t, 1, shutdowns)
+}
+
+func TestIggyGeoConsumer_ReadsOnDemandOnlyWhenAReadStoresOffsets(t *testing.T) {
+	local, shadow := newFakeLog(), newFakeLog(1)
+	consumer, err := startGeoConsumer(context.Background(), "billing", GeoOptions{DiscoveryInterval: testDiscovery},
+		newFakeCatalog(local, map[string]*fakeLog{"dc-b": shadow}), true, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = consumer.Shutdown(context.Background()) })
+	awaitOrigins(t, consumer, "local", "dc-b")
+	time.Sleep(3 * testDiscovery)
+	holds := func(log *fakeLog) bool { log.mu.Lock(); defer log.mu.Unlock(); return log.held }
+	assert.False(t, holds(shadow), "nothing reads before the first Next")
+
+	message, err := nextGeo(t, consumer)
+	require.NoError(t, err)
+	assert.Equal(t, "dc-b", message.Origin.String())
+	require.Eventually(t, func() bool {
+		consumer.mu.Lock()
+		defer consumer.mu.Unlock()
+		return consumer.logs[0].parked
+	}, testTimeout, time.Millisecond, "the wait of the other topic ends with Next")
+	local.push(uint32(0))
+	time.Sleep(3 * testDiscovery)
+	assert.False(t, holds(local), "nothing reads between two calls of Next")
+
+	message, err = nextGeo(t, consumer)
+	require.NoError(t, err)
+	assert.True(t, message.Origin.IsLocal())
+}
+
+func TestIggyGeoConsumer_ACancelledNextLeavesAHeldMessage(t *testing.T) {
+	local := newFakeLog(0)
+	consumer := startGeo(t, newFakeCatalog(local, nil), GeoSourcesLocalOnly)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := consumer.Next(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = nextGeo(t, consumer)
+	require.NoError(t, err)
+}
+
+func TestClientCatalog_FailsForAMissingStream(t *testing.T) {
+	catalog := &clientCatalog{client: nilStreamClient{}, stream: identifier(t, 1), topic: identifier(t, 2)}
+	_, err := catalog.findNames(context.Background())
+	require.ErrorIs(t, err, ierror.ErrStreamIdNotFound)
+	_, err = catalog.findLocal(context.Background())
+	require.ErrorIs(t, err, ierror.ErrStreamIdNotFound)
+}
+
+// nilStreamClient answers a missing stream as the TCP client does.
+type nilStreamClient struct{ iggcon.Client }
+
+func (nilStreamClient) GetStream(context.Context, iggcon.Identifier) (*iggcon.StreamDetails, error) {
+	return nil, nil
 }

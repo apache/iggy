@@ -429,22 +429,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
   static async open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
-    pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
+    PartitionReader.validate(request);
     const group = request.consumer.kind === ConsumerKind.Group;
     const partitions = request.partitions ?? [];
-    if (group ? partitions.length > 0 : partitions.length === 0)
-      throw responseError(0, INVALID_COMMAND, group
-        ? 'a consumer group reads the partitions of its assignment' : 'a standalone reader needs partitions');
-    if (request.start && (request.start as Partial<Continuation>).partitionId !== undefined)
-      throw responseError(0, INVALID_COMMAND, 'a continuation belongs to one partition and cannot start a reader');
-    for (const name of ['prefetchBytes', 'prefetchMessages'] as const) {
-      const budget = request[name];
-      if (budget != null && !(Number.isFinite(budget) && budget >= 0))
-        throw responseError(0, INVALID_COMMAND, `${name} must be a finite number of at least 0, not ${budget}`);
-    }
-    const { retryInterval } = request;
-    if (retryInterval != null && !(Number.isFinite(retryInterval) && retryInterval > 0))
-      throw responseError(0, INVALID_COMMAND, `retryInterval must be a finite number above 0, not ${retryInterval}`);
     const client = await getClient();
     if (group) {
       try {
@@ -473,6 +460,26 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     client.on('sessionReset', onSessionReset);
     reader.detachFromClient = () => client.off?.('sessionReset', onSessionReset);
     return reader;
+  }
+
+  /** @internal The checks of `open`, which need no server. */
+  static validate(request: PartitionReaderRequest): void {
+    pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
+    const group = request.consumer.kind === ConsumerKind.Group;
+    const partitions = request.partitions ?? [];
+    if (group ? partitions.length > 0 : partitions.length === 0)
+      throw responseError(0, INVALID_COMMAND, group
+        ? 'a consumer group reads the partitions of its assignment' : 'a standalone reader needs partitions');
+    if (request.start && (request.start as Partial<Continuation>).partitionId !== undefined)
+      throw responseError(0, INVALID_COMMAND, 'a continuation belongs to one partition and cannot start a reader');
+    for (const name of ['prefetchBytes', 'prefetchMessages'] as const) {
+      const budget = request[name];
+      if (budget != null && !(Number.isFinite(budget) && budget >= 0))
+        throw responseError(0, INVALID_COMMAND, `${name} must be a finite number of at least 0, not ${budget}`);
+    }
+    const { retryInterval } = request;
+    if (retryInterval != null && !(Number.isFinite(retryInterval) && retryInterval > 0))
+      throw responseError(0, INVALID_COMMAND, `retryInterval must be a finite number above 0, not ${retryInterval}`);
   }
 
   /**

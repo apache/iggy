@@ -85,9 +85,14 @@ func (o GeoOrigin) String() string {
 type GeoCheckpoint struct {
 	checkpoint iggcon.Checkpoint
 	// log keeps the checkpoint off the topics of another consumer and off the
-	// new reader of a shadow topic that was dropped and joined again.
-	log *geoLog
+	// new reader of a shadow topic that was dropped and joined again. It does
+	// not keep that reader alive.
+	log *geoToken
 }
+
+// geoToken is the identity of one topic that a geo consumer reads. It is not
+// empty, because pointers to empty values may be equal.
+type geoToken struct{ _ byte }
 
 // Checkpoint returns the position in the topic of the message.
 func (c GeoCheckpoint) Checkpoint() iggcon.Checkpoint { return c.checkpoint }
@@ -156,6 +161,9 @@ type IggyGeoConsumer struct {
 	discovery time.Duration
 	catalog   logCatalog
 	logger    *slog.Logger
+	// onRead marks that a read stores the offset of its batch, so the topics
+	// read only while a Next waits.
+	onRead bool
 
 	// run ends at the start of Shutdown. It ends the searches, the checks and
 	// the waits for messages, and no join, whose outcome would stay unknown.
@@ -170,16 +178,20 @@ type IggyGeoConsumer struct {
 	closed   chan struct{}
 	closeErr error
 	names    topicNames
-	// listed holds the shadow streams of the latest listing.
-	listed map[string]bool
+	// listed holds the shadow streams of the latest listing. The maps of shadow
+	// streams have their ids as keys, because a peer can rename a stream.
+	listed map[uint32]bool
 	logs   []*geoLog
 	// turn is the index in logs of the log that gets the next turn.
-	turn          int
-	errors        []error
+	turn   int
+	errors []error
+	// lastYielded is the log of the message that the application works on. When
+	// it is dropped, its shutdown waits for the next Next or Shutdown, because
+	// the shutdown counts that message.
 	lastYielded   *geoLog
-	joining       map[string]bool
-	refused       map[string]*refusedShadow
-	removing      map[string]bool
+	joining       map[uint32]bool
+	refused       map[uint32]*refusedShadow
+	removing      map[uint32]bool
 	listingFailed bool
 	// closeFailures are the failed shutdowns of logs once Shutdown started.
 	closeFailures []*GeoReadError
@@ -188,18 +200,26 @@ type IggyGeoConsumer struct {
 // geoLog is one topic that the geo consumer reads, through its own consumer.
 // The mutex of the geo consumer guards the fields below consumer.
 type geoLog struct {
-	owner    *IggyGeoConsumer
+	token    *geoToken
 	origin   GeoOrigin
 	consumer logConsumer
-	// refill lets the wait for messages of the log go on.
-	refill chan struct{}
+	// shadow is the topic that a shadow was opened with.
+	shadow shadowTopic
+	// refill lets the wait for messages of the log go on, until its context ends.
+	refill chan context.Context
+	run    context.Context
 	stop   context.CancelFunc
 
-	// stream and topic are the names that the log was opened under. The local
-	// stream follows a rename.
-	stream string
-	topic  string
-	// parked marks that the log holds a message or an error, and waits for refill.
+	// stream names the stream in errors, and topic is the name that the log was
+	// opened under. Both streams follow a rename.
+	stream   string
+	streamID uint32
+	topic    string
+	// pause ends a wait for messages under CommitOnRead.
+	pause   context.CancelFunc
+	dropped bool
+	// parked marks that the log waits for refill, with a message, an error or
+	// nothing.
 	parked  bool
 	failure *GeoReadError
 	// missing is the error of a shadow whose stream or topic was missing. The
@@ -252,10 +272,12 @@ func NewIggyGeoConsumer(
 		client: client, stream: streamId, topic: topicId, consumer: consumer, group: group,
 		options: slices.Clone(options), logger: cfg.logger,
 	}
-	return startGeoConsumer(ctx, group, geo, catalog, cfg.logger)
+	return startGeoConsumer(ctx, group, geo, catalog, cfg.options.Commit.Kind == iggcon.CommitOnRead, cfg.logger)
 }
 
-func startGeoConsumer(ctx context.Context, name string, geo GeoOptions, catalog logCatalog, logger *slog.Logger) (*IggyGeoConsumer, error) {
+func startGeoConsumer(
+	ctx context.Context, name string, geo GeoOptions, catalog logCatalog, onRead bool, logger *slog.Logger,
+) (*IggyGeoConsumer, error) {
 	if geo.DiscoveryInterval == 0 {
 		geo.DiscoveryInterval = DefaultDiscoveryInterval
 	}
@@ -266,9 +288,9 @@ func startGeoConsumer(ctx context.Context, name string, geo GeoOptions, catalog 
 	}
 	run, stop := context.WithCancel(context.WithoutCancel(ctx))
 	g := &IggyGeoConsumer{
-		name: name, sources: geo.Sources, discovery: geo.DiscoveryInterval, catalog: catalog, logger: logger,
+		name: name, sources: geo.Sources, discovery: geo.DiscoveryInterval, catalog: catalog, logger: logger, onRead: onRead,
 		run: run, stop: stop, changed: make(chan struct{}), closed: make(chan struct{}),
-		joining: make(map[string]bool), refused: make(map[string]*refusedShadow), removing: make(map[string]bool),
+		joining: make(map[uint32]bool), refused: make(map[uint32]*refusedShadow), removing: make(map[uint32]bool),
 	}
 	if err := g.start(ctx); err != nil {
 		stop()
@@ -298,25 +320,31 @@ func (g *IggyGeoConsumer) Origins() []GeoOrigin {
 // cancelled call loses no message.
 func (g *IggyGeoConsumer) Next(ctx context.Context) (GeoReceivedMessage, error) {
 	g.mu.Lock()
-	if g.lastYielded != nil {
-		g.lastYielded.consumer.countUncounted()
+	defer g.mu.Unlock()
+	if last := g.lastYielded; last != nil {
 		g.lastYielded = nil
+		last.consumer.countUncounted()
+		if last.dropped {
+			g.retireLocked(last.origin, last.stream, last.streamID, last.consumer)
+		}
 	}
+	defer g.pauseLocked()
 	for {
 		if g.closing {
-			g.mu.Unlock()
 			return GeoReceivedMessage{}, ierror.ErrClientShutdown
 		}
+		if err := ctx.Err(); err != nil {
+			return GeoReceivedMessage{}, err
+		}
 		if message, err, ok := g.takeLocked(); ok {
-			g.mu.Unlock()
 			return message, err
 		}
+		g.demandLocked()
 		changed := g.changed
 		g.mu.Unlock()
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return GeoReceivedMessage{}, ctx.Err()
 		}
 		g.mu.Lock()
 	}
@@ -346,19 +374,21 @@ func (g *IggyGeoConsumer) Messages(ctx context.Context) iter.Seq2[GeoReceivedMes
 // see PartitionReader.Commit. It fails with ierror.ErrInvalidCommand for a
 // checkpoint of another consumer and of a shadow topic that is gone.
 func (g *IggyGeoConsumer) Commit(ctx context.Context, checkpoint GeoCheckpoint) error {
-	if !g.reads(checkpoint.log) {
+	consumer := g.consumerOf(checkpoint.log)
+	if consumer == nil {
 		return ierror.ErrInvalidCommand
 	}
-	return checkpoint.log.consumer.Commit(ctx, checkpoint.checkpoint)
+	return consumer.Commit(ctx, checkpoint.checkpoint)
 }
 
 // Mark counts a checkpoint in the topic that handed it over, see
 // PartitionReader.Mark. It refuses the checkpoints that Commit refuses.
 func (g *IggyGeoConsumer) Mark(checkpoint GeoCheckpoint) error {
-	if !g.reads(checkpoint.log) {
+	consumer := g.consumerOf(checkpoint.log)
+	if consumer == nil {
 		return ierror.ErrInvalidCommand
 	}
-	return checkpoint.log.consumer.Mark(checkpoint.checkpoint)
+	return consumer.Mark(checkpoint.checkpoint)
 }
 
 // Seek sets the next position of a partition in the topic of origin, see
@@ -394,6 +424,9 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 		g.closing = true
 		g.stop()
 		logs := g.logs
+		if last := g.lastYielded; last != nil && last.dropped {
+			logs = append(logs, last)
+		}
 		g.logs = nil
 		g.lastYielded = nil
 		g.broadcastLocked()
@@ -401,7 +434,7 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 			g.work.Add(1)
 			go func() {
 				defer g.work.Done()
-				g.shutDown(context.WithoutCancel(ctx), log.origin, log.stream, log.consumer)
+				g.shutDown(context.WithoutCancel(ctx), log.origin, log.stream, log.streamID, log.consumer)
 			}()
 		}
 		go func() {
@@ -445,7 +478,7 @@ func (g *IggyGeoConsumer) start(ctx context.Context) error {
 		}
 		g.mu.Lock()
 		g.names = found.names
-		g.addLogLocked(GeoOrigin{}, found.names.stream, found.names.topic, consumer)
+		g.addLogLocked(&geoLog{stream: found.names.stream, topic: found.names.topic, consumer: consumer})
 		g.mu.Unlock()
 	} else {
 		names, err := g.catalog.findNames(ctx)
@@ -504,39 +537,44 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 	shadows = slices.DeleteFunc(shadows, func(shadow shadowStream) bool {
 		return shadow.name != shadowStreamPrefix+shadow.origin+"_"+names.stream
 	})
-	g.listed = make(map[string]bool, len(shadows))
+	g.listed = make(map[uint32]bool, len(shadows))
+	listed := make(map[uint32]shadowStream, len(shadows))
 	for _, shadow := range shadows {
-		g.listed[shadow.name] = true
+		g.listed[shadow.id] = true
+		listed[shadow.id] = shadow
 	}
-	for name := range g.refused {
-		if !g.listed[name] {
-			delete(g.refused, name)
+	for id := range g.refused {
+		if !g.listed[id] {
+			delete(g.refused, id)
 		}
 	}
-	opened := make(map[string]bool)
+	opened := make(map[uint32]bool)
 	for _, log := range slices.Clone(g.logs) {
-		switch {
-		case log.origin.IsLocal():
-		case !g.listed[log.stream]:
+		if log.origin.IsLocal() {
+			continue
+		}
+		shadow := listed[log.streamID]
+		if shadow.origin != log.origin.name {
 			g.dropLocked(log)
-		default:
-			opened[log.stream] = true
-			// A reader that owns no partition never reads, so only a check finds
-			// that its topic is gone while another topic keeps the shadow stream.
-			if !log.checking {
-				log.checking = true
-				go g.check(log, log.missing)
-			}
+			continue
+		}
+		log.stream = shadow.name
+		opened[log.streamID] = true
+		// A reader that owns no partition never reads, so only a check finds
+		// that its topic is gone while another topic keeps the shadow stream.
+		if !log.checking {
+			log.checking = true
+			go g.check(log, log.missing)
 		}
 	}
 	now := time.Now()
 	for _, shadow := range shadows {
-		refused := g.refused[shadow.name]
-		if opened[shadow.name] || g.joining[shadow.name] || g.removing[shadow.name] ||
+		refused := g.refused[shadow.id]
+		if opened[shadow.id] || g.joining[shadow.id] || g.removing[shadow.id] ||
 			(refused != nil && now.Before(refused.retryAt)) {
 			continue
 		}
-		g.joining[shadow.name] = true
+		g.joining[shadow.id] = true
 		g.work.Add(1)
 		go g.join(shadow, names.topic)
 	}
@@ -566,24 +604,26 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 	// An end of the join in the middle would leave a member that nobody owns.
 	ctx := context.WithoutCancel(g.run)
 	var consumer logConsumer
-	holds, err := g.catalog.holdsTopic(g.run, shadow.name, topic)
+	found, holds, err := g.catalog.findTopic(g.run, shadow.id, topic)
 	if err == nil && holds && g.run.Err() == nil {
-		consumer, err = g.catalog.openShadow(ctx, shadow.name, topic)
+		consumer, err = g.catalog.openShadow(ctx, shadow.id, found.id)
 	}
 	origin := GeoOrigin{name: shadow.origin}
 	g.mu.Lock()
-	delete(g.joining, shadow.name)
+	delete(g.joining, shadow.id)
 	switch {
 	case g.closing && consumer != nil:
 		g.mu.Unlock()
-		g.shutDown(ctx, origin, shadow.name, consumer)
+		g.shutDown(ctx, origin, shadow.name, shadow.id, consumer)
 		return
 	case g.closing:
-	case consumer != nil && (!g.listed[shadow.name] || topic != g.names.topic):
-		g.retireLocked(origin, shadow.name, consumer)
+	case consumer != nil && (!g.listed[shadow.id] || topic != g.names.topic):
+		g.retireLocked(origin, shadow.name, shadow.id, consumer)
 	case consumer != nil:
-		delete(g.refused, shadow.name)
-		g.addLogLocked(origin, shadow.name, topic, consumer)
+		delete(g.refused, shadow.id)
+		g.addLogLocked(&geoLog{
+			origin: origin, stream: shadow.name, streamID: shadow.id, topic: topic, shadow: found, consumer: consumer,
+		})
 	case err != nil && !missingLog(err):
 		g.refuseLocked(shadow, err)
 	}
@@ -593,10 +633,10 @@ func (g *IggyGeoConsumer) join(shadow shadowStream, topic string) {
 // refuseLocked reports the first refusal of shadow, and tries the shadow again
 // after a wait that grows with each refusal.
 func (g *IggyGeoConsumer) refuseLocked(shadow shadowStream, err error) {
-	refused := g.refused[shadow.name]
+	refused := g.refused[shadow.id]
 	if refused == nil {
 		refused = &refusedShadow{}
-		g.refused[shadow.name] = refused
+		g.refused[shadow.id] = refused
 		g.logger.Warn("A geo consumer cannot read a shadow stream", "consumer", g.name, "stream", shadow.name, "error", err)
 		g.reportLocked(&GeoReadError{Origin: &GeoOrigin{name: shadow.origin}, Stream: shadow.name, Err: err})
 	}
@@ -604,13 +644,16 @@ func (g *IggyGeoConsumer) refuseLocked(shadow shadowStream, err error) {
 	refused.attempts++
 }
 
-// check drops log when its shadow stream no longer holds its topic. An error
+// check drops log when its shadow stream no longer holds its topic, or holds
+// another one under its name, which has no group of this consumer. An error
 // other than a missing one counts as holding it. reported is the error that
 // made the log wait for this check, if there was one.
 func (g *IggyGeoConsumer) check(log *geoLog, reported *GeoReadError) {
-	holds, err := g.catalog.holdsTopic(g.run, log.stream, log.topic)
+	found, holds, err := g.catalog.findTopic(g.run, log.streamID, log.topic)
 	if err != nil {
 		holds = !missingLog(err)
+	} else {
+		holds = holds && found == log.shadow
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -623,31 +666,39 @@ func (g *IggyGeoConsumer) check(log *geoLog, reported *GeoReadError) {
 	} else if reported != nil {
 		log.missing = nil
 		g.reportLocked(reported)
-		log.resumeLocked()
+		g.resumeLocked(log)
 	}
 }
 
-func (g *IggyGeoConsumer) addLogLocked(origin GeoOrigin, stream, topic string, consumer logConsumer) {
-	ctx, stop := context.WithCancel(g.run)
-	log := &geoLog{
-		owner: g, origin: origin, stream: stream, topic: topic, consumer: consumer,
-		refill: make(chan struct{}, 1), stop: stop,
-	}
+func (g *IggyGeoConsumer) addLogLocked(log *geoLog) {
+	log.token = new(geoToken)
+	log.run, log.stop = context.WithCancel(g.run)
+	log.refill = make(chan context.Context, 1)
+	log.parked = true
 	g.logs = append(g.logs, log)
-	go g.hold(ctx, log)
+	go g.hold(log)
+	g.resumeLocked(log)
+	// A Next that waits demands messages of a new topic too.
+	g.broadcastLocked()
 }
 
-// hold keeps one message of log ready for Next, and waits after it, or after
-// an error, until Next needs more of the log.
-func (g *IggyGeoConsumer) hold(ctx context.Context, log *geoLog) {
+// hold keeps one message of log ready for Next. Before each wait for messages,
+// and after a message or an error, it waits until Next needs more of the log.
+func (g *IggyGeoConsumer) hold(log *geoLog) {
 	for {
+		var ctx context.Context
+		select {
+		case ctx = <-log.refill:
+		case <-log.run.Done():
+			return
+		}
 		err := log.consumer.hold(ctx)
-		if ctx.Err() != nil {
+		if log.run.Err() != nil {
 			return
 		}
 		g.mu.Lock()
 		log.parked = true
-		if err != nil {
+		if err != nil && (ctx.Err() == nil || !errors.Is(err, ctx.Err())) {
 			origin := log.origin
 			failure := &GeoReadError{Origin: &origin, Stream: log.stream, Err: err}
 			// A node that did not apply a new shadow yet answers not found too, so
@@ -660,10 +711,41 @@ func (g *IggyGeoConsumer) hold(ctx context.Context, log *geoLog) {
 		}
 		g.broadcastLocked()
 		g.mu.Unlock()
-		select {
-		case <-log.refill:
-		case <-ctx.Done():
-			return
+	}
+}
+
+// resumeLocked lets a log that waits for Next read on. Under CommitOnRead it
+// stays parked until a Next waits.
+func (g *IggyGeoConsumer) resumeLocked(log *geoLog) {
+	if log.parked && !g.onRead {
+		log.parked = false
+		log.refill <- log.run
+	}
+}
+
+// demandLocked lets every log read until pauseLocked, under CommitOnRead. No
+// log holds a message or an error when a Next starts to wait.
+func (g *IggyGeoConsumer) demandLocked() {
+	if !g.onRead {
+		return
+	}
+	for _, log := range g.logs {
+		if log.parked && log.missing == nil {
+			log.parked = false
+			var demand context.Context
+			demand, log.pause = context.WithCancel(log.run)
+			log.refill <- demand
+		}
+	}
+}
+
+// pauseLocked ends the waits that demandLocked started. Without it a read could
+// store offsets after the Next that asked for messages returned.
+func (g *IggyGeoConsumer) pauseLocked() {
+	for _, log := range g.logs {
+		if log.pause != nil {
+			log.pause()
+			log.pause = nil
 		}
 	}
 }
@@ -680,25 +762,25 @@ func (g *IggyGeoConsumer) takeLocked() (GeoReceivedMessage, error, bool) {
 	for step := range count {
 		index := (g.turn + step) % count
 		log := g.logs[index]
-		if log.missing != nil {
+		if !log.parked || log.missing != nil {
 			continue
 		}
 		if failure := log.failure; failure != nil {
 			g.turn = index + 1
 			log.failure = nil
-			log.resumeLocked()
+			g.resumeLocked(log)
 			return GeoReceivedMessage{}, failure, true
 		}
 		received, ok := log.consumer.takeHeld()
 		if !ok {
-			log.resumeLocked()
+			g.resumeLocked(log)
 			continue
 		}
 		g.turn = index + 1
 		g.lastYielded = log
 		return GeoReceivedMessage{
 			Origin: log.origin, PartitionID: received.PartitionID, Message: received.Message,
-			Checkpoint: GeoCheckpoint{checkpoint: received.Checkpoint, log: log}, EndsBatch: received.EndsBatch,
+			Checkpoint: GeoCheckpoint{checkpoint: received.Checkpoint, log: log.token}, EndsBatch: received.EndsBatch,
 		}, nil, true
 	}
 	return GeoReceivedMessage{}, nil, false
@@ -714,32 +796,34 @@ func (g *IggyGeoConsumer) dropLocked(log *geoLog) {
 	if index < g.turn {
 		g.turn--
 	}
-	if g.lastYielded == log {
-		g.lastYielded = nil
-	}
+	log.dropped = true
 	log.stop()
-	g.retireLocked(log.origin, log.stream, log.consumer)
+	if g.lastYielded == log {
+		g.removing[log.streamID] = true
+		return
+	}
+	g.retireLocked(log.origin, log.stream, log.streamID, log.consumer)
 }
 
 // retireLocked shuts down the consumer of a shadow stream, which is not joined
 // again before this consumer has left its group.
-func (g *IggyGeoConsumer) retireLocked(origin GeoOrigin, stream string, consumer logConsumer) {
+func (g *IggyGeoConsumer) retireLocked(origin GeoOrigin, stream string, streamID uint32, consumer logConsumer) {
 	g.logger.Info("A geo consumer stops reading a shadow stream", "consumer", g.name, "stream", stream)
-	g.removing[stream] = true
+	g.removing[streamID] = true
 	g.work.Add(1)
 	go func() {
 		defer g.work.Done()
-		g.shutDown(context.WithoutCancel(g.run), origin, stream, consumer)
+		g.shutDown(context.WithoutCancel(g.run), origin, stream, streamID, consumer)
 	}()
 }
 
 // shutDown shuts down consumer and reports its failure: to Next, or to
 // Shutdown once that started.
-func (g *IggyGeoConsumer) shutDown(ctx context.Context, origin GeoOrigin, stream string, consumer logConsumer) {
+func (g *IggyGeoConsumer) shutDown(ctx context.Context, origin GeoOrigin, stream string, streamID uint32, consumer logConsumer) {
 	err := consumer.Shutdown(ctx)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.removing, stream)
+	delete(g.removing, streamID)
 	if err == nil {
 		return
 	}
@@ -752,10 +836,24 @@ func (g *IggyGeoConsumer) shutDown(ctx context.Context, origin GeoOrigin, stream
 	}
 }
 
-func (g *IggyGeoConsumer) reads(log *geoLog) bool {
+// consumerOf returns the consumer of the topic that token names, or nil when
+// the consumer reads no such topic. A dropped topic still takes the checkpoint
+// of the message that the application works on.
+func (g *IggyGeoConsumer) consumerOf(token *geoToken) logConsumer {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return log != nil && log.owner == g && slices.Contains(g.logs, log)
+	if token == nil {
+		return nil
+	}
+	if last := g.lastYielded; last != nil && last.token == token {
+		return last.consumer
+	}
+	for _, log := range g.logs {
+		if log.token == token {
+			return log.consumer
+		}
+	}
+	return nil
 }
 
 func (g *IggyGeoConsumer) reportLocked(err error) {
@@ -766,12 +864,4 @@ func (g *IggyGeoConsumer) reportLocked(err error) {
 func (g *IggyGeoConsumer) broadcastLocked() {
 	close(g.changed)
 	g.changed = make(chan struct{})
-}
-
-// resumeLocked lets a log that waits for Next read on.
-func (l *geoLog) resumeLocked() {
-	if l.parked {
-		l.parked = false
-		l.refill <- struct{}{}
-	}
 }

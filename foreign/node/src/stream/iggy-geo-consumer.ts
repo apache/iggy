@@ -20,6 +20,7 @@ import { debug } from '../client/client.debug.js';
 import type { Checkpoint } from '../wire/message/checkpoint.js';
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
 import type { Id } from '../wire/identifier.utils.js';
+import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { ResponseError, responseError } from '../wire/error.utils.js';
 import { MAX_PAGE_LIMIT, type PageCursor } from '../wire/page.utils.js';
 import { getStream } from '../wire/stream/get-stream.command.js';
@@ -27,7 +28,7 @@ import { getStreamsPage } from '../wire/stream/get-streams.command.js';
 import { getTopic } from '../wire/topic/get-topic.command.js';
 import { TopicType } from '../wire/topic/topic.utils.js';
 import { isRetried, openConsumerGroup, type ConsumerGroupRequest, type ConsumerMessage } from './iggy-consumer.js';
-import { ReadError, resolvers } from './partition-reader.js';
+import { PartitionReader, ReadError, resolvers } from './partition-reader.js';
 
 /** How often a geo consumer looks for shadow topics by default, in milliseconds. */
 const DEFAULT_DISCOVERY_INTERVAL_MS = 5_000;
@@ -121,7 +122,7 @@ export class GeoReadError extends Error {
 
 /** @internal What a geo consumer needs of the `IggyConsumer` of one topic. */
 export type GeoLogConsumer = {
-  hold(): Promise<boolean>,
+  hold(options?: { signal?: AbortSignal }): Promise<boolean>,
   takeHeld(): ConsumerMessage | undefined,
   countProcessed(): void,
   commit(checkpoint: Checkpoint, options: { signal?: AbortSignal }): Promise<void>,
@@ -131,7 +132,9 @@ export type GeoLogConsumer = {
 };
 
 type TopicNames = { stream: string, topic: string };
-type ShadowStream = { name: string, origin: string };
+type ShadowStream = { id: number, name: string, origin: string };
+/** Tells a topic from another one that took its name or its id. */
+type ShadowTopic = { id: number, createdAt: number };
 
 /** @internal Finds and opens the topics of a geo consumer. */
 export type GeoCatalog = {
@@ -141,21 +144,28 @@ export type GeoCatalog = {
   findNames(): Promise<TopicNames>,
   /** Every shadow stream that the user may list. */
   shadowStreams(): Promise<ShadowStream[]>,
-  holdsTopic(stream: string, topic: string): Promise<boolean>,
-  openShadow(stream: string, topic: string): Promise<GeoLogConsumer>
+  /** The topic named `topic` in a shadow stream, undefined when the stream holds none. */
+  findTopic(streamId: number, topic: string): Promise<ShadowTopic | undefined>,
+  openShadow(streamId: number, topicId: number): Promise<GeoLogConsumer>
 };
 
 /** One topic that a geo consumer reads, through its own consumer. */
 type GeoLog = {
+  /** The identity of the log, which a checkpoint refers to without keeping the consumer alive. */
+  readonly token: object,
   readonly origin: GeoOrigin,
-  /** The stream that the log was opened under. The one of the topic in this cluster follows a rename. */
+  /** The name of the stream, which follows a rename. */
   stream: string,
+  /** The id of a shadow stream and its topic, undefined for the topic in this cluster. */
+  readonly shadow?: { readonly streamId: number, readonly topic: ShadowTopic },
   readonly topic: string,
   readonly consumer: GeoLogConsumer,
   dropped: boolean,
   checking: boolean,
-  /** Set while the log waits, with a message or an error, until the loop needs more of it. */
-  resume?: () => void,
+  /** Set while the log waits, with a message, an error or nothing, until the loop needs more of it. */
+  resume?: (signal?: AbortSignal) => void,
+  /** Ends a wait for messages whose reads store offsets. */
+  pause?: () => void,
   /** An error that ends the next loop. */
   failure?: GeoReadError,
   /**
@@ -186,19 +196,24 @@ type GeoLog = {
  */
 export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private readonly logs: GeoLog[] = [];
-  /** The log of each checkpoint, which keeps a checkpoint off another consumer and off a topic that was joined again. */
-  private readonly handed = new WeakMap<GeoCheckpoint, GeoLog>();
-  private readonly joining = new Set<string>();
-  private readonly removing = new Set<string>();
-  private readonly refused = new Map<string, { attempts: number, retryAt: number }>();
+  /** The token of the log of each checkpoint, which keeps a checkpoint off another consumer and off a topic that was joined again. */
+  private readonly handed = new WeakMap<GeoCheckpoint, object>();
+  /** The shadow streams that join, leave or refused, by id, because a peer can rename a stream. */
+  private readonly joining = new Set<number>();
+  private readonly removing = new Set<number>();
+  private readonly refused = new Map<number, { attempts: number, retryAt: number }>();
   /** The joins and the shutdowns of topics, which the shutdown waits for. */
   private readonly work = new Set<Promise<void>>();
   /** The failed shutdowns of topics once the shutdown of this consumer started. */
   private readonly closeFailures: GeoReadError[] = [];
   private names: TopicNames = { stream: '', topic: '' };
-  /** The shadow streams of the latest listing. */
-  private listed = new Set<string>();
+  /** The ids of the shadow streams of the latest listing. */
+  private listed = new Set<number>();
   private listingFailed = false;
+  /**
+   * The log of the message that the application works on. When it is dropped, its shutdown waits for the next message or
+   * the shutdown of this consumer, because the shutdown counts that message.
+   */
   private lastHanded?: GeoLog;
   /** The index of the log that gets the next turn. */
   private turn = 0;
@@ -210,6 +225,8 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private constructor(
     private readonly catalog: GeoCatalog,
     private readonly discoveryInterval: number,
+    /** A read stores the offset of its batch, so the topics read only while the loop waits. */
+    private readonly onRead: boolean,
     private readonly onError?: (error: GeoReadError) => void
   ) {}
 
@@ -219,15 +236,15 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
    */
   static async open(
     catalog: GeoCatalog,
-    { sources = GeoSources.Both, discoveryInterval = DEFAULT_DISCOVERY_INTERVAL_MS, onError }:
-      Pick<GeoConsumerGroupRequest, 'sources' | 'discoveryInterval' | 'onError'> = {}
+    { sources = GeoSources.Both, discoveryInterval = DEFAULT_DISCOVERY_INTERVAL_MS, options, onError }:
+      Pick<GeoConsumerGroupRequest, 'sources' | 'discoveryInterval' | 'options' | 'onError'> = {}
   ): Promise<IggyGeoConsumer> {
     if (!Object.values(GeoSources).includes(sources))
       throw responseError(0, INVALID_CONFIGURATION, `unknown sources ${String(sources)}`);
     if (!(discoveryInterval >= 1 && discoveryInterval <= MAX_DISCOVERY_INTERVAL_MS))
       throw responseError(0, INVALID_CONFIGURATION,
         `discoveryInterval must be 1 to ${MAX_DISCOVERY_INTERVAL_MS} ms, not ${discoveryInterval}`);
-    const consumer = new IggyGeoConsumer(catalog, discoveryInterval, onError);
+    const consumer = new IggyGeoConsumer(catalog, discoveryInterval, options?.commit?.kind === 'onRead', onError);
     if (sources === GeoSources.ShadowsOnly) {
       consumer.names = await catalog.findNames();
     } else {
@@ -235,7 +252,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       if (shadowOrigin !== null) throw responseError(0, INVALID_CONFIGURATION, `stream ${stream} is a shadow stream`);
       if (!geo) throw responseError(0, INVALID_CONFIGURATION, `topic ${topic} is not a geo topic`);
       consumer.names = { stream, topic };
-      consumer.addLog({ kind: 'local' }, stream, topic, await catalog.openLocal());
+      consumer.addLog({ origin: { kind: 'local' }, stream, topic, consumer: await catalog.openLocal() });
     }
     if (sources !== GeoSources.LocalOnly) await consumer.search();
     return consumer;
@@ -248,10 +265,17 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<GeoConsumerMessage> {
     while (true) {
-      this.lastHanded?.consumer.countProcessed();
-      this.lastHanded = undefined;
+      this.settleLastHanded();
       let message: GeoConsumerMessage | undefined;
-      while (!this.closing && !(message = this.take())) await this.changed.promise;
+      try {
+        while (!this.closing && !(message = this.take())) {
+          this.demand();
+          await this.changed.promise;
+        }
+      } finally {
+        // Otherwise a read could store offsets after the loop got its message.
+        for (const log of this.logs) log.pause?.();
+      }
       if (!message) return;
       yield message;
     }
@@ -300,11 +324,13 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
 
   private async shutdownOnce(): Promise<void> {
     clearTimeout(this.timer);
+    const logs = this.logs.splice(0);
+    if (this.lastHanded?.dropped) logs.push(this.lastHanded);
     this.lastHanded = undefined;
-    for (const log of this.logs.splice(0)) {
+    for (const log of logs) {
       log.dropped = true;
       log.resume?.();
-      this.track(this.shutDown(log.origin, log.stream, log.consumer));
+      this.track(this.shutDown(log));
     }
     while (this.work.size > 0) await Promise.all(this.work);
     const failure = this.closeFailures.find(({ origin }) => origin?.kind === 'local') ?? this.closeFailures[0];
@@ -329,20 +355,28 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   private follow(names: TopicNames, found: ShadowStream[]): void {
     this.rename(names);
     const shadows = found.filter(({ name, origin }) => name === `${SHADOW_STREAM_PREFIX}${origin}_${names.stream}`);
-    this.listed = new Set(shadows.map(({ name }) => name));
-    for (const name of [...this.refused.keys()]) if (!this.listed.has(name)) this.refused.delete(name);
-    for (const log of this.logs.filter(({ origin }) => origin.kind === 'shadow')) {
+    const listed = new Map(shadows.map((shadow) => [shadow.id, shadow]));
+    this.listed = new Set(listed.keys());
+    for (const id of [...this.refused.keys()]) if (!this.listed.has(id)) this.refused.delete(id);
+    const opened = new Set<number>();
+    for (const log of [...this.logs]) {
+      if (!log.shadow) continue;
+      const shadow = listed.get(log.shadow.streamId);
+      if (shadow?.origin !== nameOf(log.origin)) {
+        this.drop(log);
+        continue;
+      }
+      log.stream = shadow.name;
+      opened.add(shadow.id);
       // A reader that owns no partition never reads, so only a check finds that its topic is gone while another topic
       // keeps the shadow stream.
-      if (!this.listed.has(log.stream)) this.drop(log);
-      else if (!log.checking) void this.check(log, log.missing !== undefined);
+      if (!log.checking) void this.check(log, log.shadow, log.missing !== undefined);
     }
-    const opened = new Set(this.logs.map(({ stream }) => stream));
     for (const shadow of shadows) {
-      const { name } = shadow;
-      if (opened.has(name) || this.joining.has(name) || this.removing.has(name)
-        || Date.now() < (this.refused.get(name)?.retryAt ?? 0)) continue;
-      this.joining.add(name);
+      const { id } = shadow;
+      if (opened.has(id) || this.joining.has(id) || this.removing.has(id)
+        || Date.now() < (this.refused.get(id)?.retryAt ?? 0)) continue;
+      this.joining.add(id);
       this.track(this.join(shadow, names.topic));
     }
   }
@@ -363,42 +397,46 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
 
   /** Opens the consumer of the topic in `shadow` when the stream holds it. */
   private async join(shadow: ShadowStream, topic: string): Promise<void> {
-    const { name } = shadow;
+    const { id, name } = shadow;
     const origin: GeoOrigin = { kind: 'shadow', name: shadow.origin };
     try {
-      if (!await this.catalog.holdsTopic(name, topic) || this.closing) return;
-      const consumer = await this.catalog.openShadow(name, topic);
-      if (this.closing || !this.listed.has(name) || topic !== this.names.topic) {
-        this.retire(origin, name, consumer);
+      const found = await this.catalog.findTopic(id, topic);
+      if (!found || this.closing) return;
+      const consumer = await this.catalog.openShadow(id, found.id);
+      const log = { origin, stream: name, topic, consumer, shadow: { streamId: id, topic: found } };
+      if (this.closing || !this.listed.has(id) || topic !== this.names.topic) {
+        this.retire(log);
       } else {
-        this.refused.delete(name);
-        this.addLog(origin, name, topic, consumer);
+        this.refused.delete(id);
+        this.addLog(log);
       }
     } catch (error) {
-      if (!this.closing && !isMissing(error)) this.refuse(origin, name, error);
+      if (!this.closing && !isMissing(error)) this.refuse(origin, shadow, error);
     } finally {
-      this.joining.delete(name);
+      this.joining.delete(id);
     }
   }
 
   /** Reports the first refusal of a shadow, and tries it again after a wait that grows with each refusal. */
-  private refuse(origin: GeoOrigin, stream: string, error: unknown): void {
-    const attempts = this.refused.get(stream)?.attempts ?? 0;
+  private refuse(origin: GeoOrigin, { id, name }: ShadowStream, error: unknown): void {
+    const attempts = this.refused.get(id)?.attempts ?? 0;
     const wait = this.discoveryInterval * 2 ** Math.min(attempts, MAX_REFUSAL_BACKOFF_SHIFT);
-    this.refused.set(stream, { attempts: attempts + 1, retryAt: Date.now() + wait });
-    if (attempts === 0) this.report(new GeoReadError(error, origin, stream));
+    this.refused.set(id, { attempts: attempts + 1, retryAt: Date.now() + wait });
+    if (attempts === 0) this.report(new GeoReadError(error, origin, name));
   }
 
   /**
-   * Drops `log` when its shadow stream no longer holds its topic. An error
+   * Drops `log` when its shadow stream no longer holds its topic, or holds
+   * another one under its name, which has no group of this consumer. An error
    * other than a missing one counts as holding it. `reports` says that a
    * missing error waited for this check.
    */
-  private async check(log: GeoLog, reports: boolean): Promise<void> {
+  private async check(log: GeoLog, { streamId, topic }: NonNullable<GeoLog['shadow']>, reports: boolean): Promise<void> {
     log.checking = true;
     let holds: boolean;
     try {
-      holds = await this.catalog.holdsTopic(log.stream, log.topic);
+      const found = await this.catalog.findTopic(streamId, log.topic);
+      holds = found?.id === topic.id && found.createdAt === topic.createdAt;
     } catch (error) {
       holds = !isMissing(error);
     }
@@ -414,35 +452,70 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     }
   }
 
-  private addLog(origin: GeoOrigin, stream: string, topic: string, consumer: GeoLogConsumer): void {
-    const log: GeoLog = { origin, stream, topic, consumer, dropped: false, checking: false };
+  private addLog(opened: Pick<GeoLog, 'origin' | 'stream' | 'topic' | 'consumer' | 'shadow'>): void {
+    const log: GeoLog = { ...opened, token: {}, dropped: false, checking: false };
     this.logs.push(log);
     void this.hold(log);
   }
 
   /**
    * Keeps one message of `log` ready for the loop, and waits after it, or after
-   * an error that ends the loop, until the loop needs more of the log.
+   * an error that ends the loop, until the loop needs more of the log. Reads
+   * that store offsets also wait for the loop before the first message.
    */
   private async hold(log: GeoLog): Promise<void> {
+    let waits = this.onRead;
+    let signal: AbortSignal | undefined;
     while (!log.dropped) {
+      if (waits) {
+        const resumed = new Promise<AbortSignal | undefined>((resolve) => { log.resume = resolve; });
+        this.broadcast();
+        signal = await resumed;
+        if (log.dropped) return;
+      }
+      waits = true;
       let failure: GeoReadError | undefined;
       try {
-        if (!await log.consumer.hold()) return;
+        if (!await log.consumer.hold({ signal })) return;
         log.missing = undefined;
       } catch (error) {
+        if (signal?.aborted && error === signal.reason) continue;
         failure = new GeoReadError(error, log.origin, log.stream);
       }
       if (log.dropped) return;
       // A node that did not apply a new shadow yet answers not found too, so a check after the next search decides
       // whether the shadow is gone.
-      if (failure && log.origin.kind === 'shadow' && isMissing(failure.error)) log.missing = failure;
+      if (failure && log.shadow && isMissing(failure.error)) log.missing = failure;
       else if (failure) this.fail(log, failure);
-      if (failure && isRetried(failure.error)) continue;
-      const resumed = new Promise<void>((resolve) => { log.resume = resolve; });
-      this.broadcast();
-      await resumed;
+      if (failure && isRetried(failure.error)) waits = false;
     }
+  }
+
+  /** Lets a log that waits for the loop read on. One whose reads store offsets waits on until `demand`. */
+  private resume(log: GeoLog): void {
+    if (this.onRead) return;
+    log.resume?.();
+    log.resume = undefined;
+  }
+
+  /** Lets every log whose reads store offsets read until the loop has a message. */
+  private demand(): void {
+    if (!this.onRead) return;
+    for (const log of this.logs) {
+      if (!log.resume || log.missing) continue;
+      const controller = new AbortController();
+      log.pause = () => controller.abort();
+      log.resume(controller.signal);
+      log.resume = undefined;
+    }
+  }
+
+  /** Counts the message handed over last, and shuts its log down when that was dropped meanwhile. */
+  private settleLastHanded(): void {
+    const last = this.lastHanded;
+    this.lastHanded = undefined;
+    last?.consumer.countProcessed();
+    if (last?.dropped) this.retire(last);
   }
 
   /** An error that the reader retries goes to `onError`, any other one ends the loop. */
@@ -464,11 +537,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         this.turn = index + 1;
         this.lastHanded = log;
         const checkpoint: GeoCheckpoint = { origin: log.origin, checkpoint: received.checkpoint };
-        this.handed.set(checkpoint, log);
+        this.handed.set(checkpoint, log.token);
         return { origin: log.origin, partitionId: received.partitionId, message: received.message, checkpoint };
       }
-      log.resume();
-      log.resume = undefined;
+      this.resume(log);
       if (failure) {
         this.turn = index + 1;
         log.failure = undefined;
@@ -483,19 +555,22 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     const index = this.logs.indexOf(log);
     this.logs.splice(index, 1);
     if (index < this.turn) this.turn -= 1;
-    if (this.lastHanded === log) this.lastHanded = undefined;
     log.dropped = true;
+    log.pause?.();
     log.resume?.();
-    this.retire(log.origin, log.stream, log.consumer);
+    if (this.lastHanded !== log) this.retire(log);
+    else if (log.shadow) this.removing.add(log.shadow.streamId);
   }
 
   /** Shuts down the consumer of a shadow stream, which is not joined again before this consumer left its group. */
-  private retire(origin: GeoOrigin, stream: string, consumer: GeoLogConsumer): void {
-    this.removing.add(stream);
-    this.track(this.shutDown(origin, stream, consumer));
+  private retire(log: Pick<GeoLog, 'origin' | 'stream' | 'consumer' | 'shadow'>): void {
+    if (log.shadow) this.removing.add(log.shadow.streamId);
+    this.track(this.shutDown(log));
   }
 
-  private async shutDown(origin: GeoOrigin, stream: string, consumer: GeoLogConsumer): Promise<void> {
+  private async shutDown(
+    { origin, stream, consumer, shadow }: Pick<GeoLog, 'origin' | 'stream' | 'consumer' | 'shadow'>
+  ): Promise<void> {
     try {
       await consumer.shutdown({ signal: this.closeSignal });
     } catch (error) {
@@ -503,7 +578,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       if (this.closing) this.closeFailures.push(failure);
       else this.report(failure);
     } finally {
-      this.removing.delete(stream);
+      if (shadow) this.removing.delete(shadow.streamId);
     }
   }
 
@@ -513,8 +588,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   }
 
   private logOf(checkpoint: GeoCheckpoint): GeoLog {
-    const log = this.handed.get(checkpoint);
-    if (!log || log.dropped)
+    const token = this.handed.get(checkpoint);
+    // A dropped log still takes the checkpoint of the message that the application works on.
+    const log = token && [this.lastHanded, ...this.logs].find((candidate) => candidate?.token === token);
+    if (!log)
       throw responseError(0, INVALID_COMMAND,
         'the checkpoint belongs to another consumer or to a topic that this one no longer reads');
     return log;
@@ -570,16 +647,19 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
       let cursor: PageCursor | undefined;
       do {
         const page = await getStreamsPage(getClient)({ name: SHADOW_STREAM_PREFIX, limit: MAX_PAGE_LIMIT, cursor });
-        for (const { name, shadowOrigin } of page.items)
-          if (shadowOrigin !== null) shadows.push({ name, origin: shadowOrigin });
+        for (const { id, name, shadowOrigin } of page.items)
+          if (shadowOrigin !== null) shadows.push({ id, name, origin: shadowOrigin });
         cursor = page.next ?? undefined;
       } while (cursor);
       return shadows;
     },
-    holdsTopic: async (shadow, topicName) =>
-      await getTopic(getClient)({ streamId: shadow, topicId: topicName }) !== null,
-    // An application cannot create the group before the shadow topic appears.
-    openShadow: (shadow, topicName) => open({ name, streamId: shadow, topicId: topicName, start, options })
+    findTopic: async (shadow, topicName) => {
+      const found = await getTopic(getClient)({ streamId: shadow, topicId: topicName });
+      return found ? { id: found.id, createdAt: found.createdAt.getTime() } : undefined;
+    },
+    // An application cannot create the group before the shadow topic appears. The ids let the reader leave its group
+    // after the peer renames the stream or the topic.
+    openShadow: (shadow, shadowTopic) => open({ name, streamId: shadow, topicId: shadowTopic, start, options })
   };
 };
 
@@ -594,5 +674,8 @@ export const openGeoConsumerGroup = (getClient: ClientProvider) =>
   async (request: GeoConsumerGroupRequest): Promise<IggyGeoConsumer> => {
     if (typeof request.name !== 'string' || request.name === '')
       throw responseError(0, INVALID_CONFIGURATION, 'a geo consumer joins a group of the same name on each topic');
+    // Without the topic in this cluster no reader checks the options before the search for shadow topics.
+    const { name, streamId, topicId, start, options } = request;
+    PartitionReader.validate({ streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options });
     return IggyGeoConsumer.open(catalogOf(getClient, request), request);
   };

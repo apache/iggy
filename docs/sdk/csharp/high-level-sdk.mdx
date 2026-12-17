@@ -248,7 +248,7 @@ await foreach (var received in consumer.ReceiveAsync())
 
 The settings made before `WithShadows` apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer creates the group on a shadow topic that has none. `WithConsumerGroup` decides whether it also creates the one on the topic in this cluster.
 
-`CommitAsync` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadException`. Pass its `Origin` to `SeekAsync` to move that partition, and start the loop again. The consumer needs a TCP client and a consumer group. It refuses a topic in this cluster that is not a geo topic, and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+`CommitAsync` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadException`. Pass its `Origin` to `SeekAsync` to move that partition, and start the loop again. The consumer needs a TCP client and a consumer group. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ### Consuming with rented buffers
 

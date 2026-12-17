@@ -178,7 +178,9 @@ impl GeoConsumer {
 
     pub fn close(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
         *error_info = ffi::ErrorInfo::default();
-        let Some(mut consumer) = self.consumer().take() else {
+        // Held until the shutdown ends, so a concurrent close returns only after it.
+        let mut guard = self.consumer();
+        let Some(mut consumer) = guard.take() else {
             return Ok(());
         };
         RUNTIME

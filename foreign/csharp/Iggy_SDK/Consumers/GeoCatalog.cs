@@ -58,14 +58,19 @@ internal interface IGeoCatalog
     /// <summary>Every shadow stream that the user may list.</summary>
     Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token);
 
-    Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token);
-    Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic);
+    /// <summary>The topic of this name in a shadow stream, null when the stream holds none.</summary>
+    Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token);
+
+    Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId);
     Task CloseAsync();
 }
 
 internal readonly record struct GeoTopicNames(string Stream, string Topic);
 
-internal readonly record struct ShadowStream(string Name, string Origin);
+internal readonly record struct ShadowStream(uint Id, string Name, string Origin);
+
+/// <summary>Tells a topic from another one that took its name or its id.</summary>
+internal readonly record struct ShadowTopic(uint Id, DateTimeOffset CreatedAt);
 
 /// <summary><paramref name="ShadowOrigin" /> is set when the stream is a shadow stream.</summary>
 internal readonly record struct LocalGeoTopic(GeoTopicNames Names, string? ShadowOrigin, bool IsGeo);
@@ -134,7 +139,7 @@ internal sealed class ClientGeoCatalog(
             {
                 if (stream.ShadowOrigin is { } origin)
                 {
-                    shadows.Add(new ShadowStream(stream.Name, origin));
+                    shadows.Add(new ShadowStream(stream.Id, stream.Name, origin));
                 }
             }
 
@@ -144,18 +149,20 @@ internal sealed class ClientGeoCatalog(
         return shadows;
     }
 
-    public async Task<bool> HoldsTopicAsync(string stream, string topic, CancellationToken token)
+    public async Task<ShadowTopic?> FindTopicAsync(uint streamId, string topic, CancellationToken token)
     {
-        return await client.GetTopicByIdAsync(Identifier.String(stream), Identifier.String(topic), token) is not null;
+        var found = await client.GetTopicByIdAsync(Identifier.Numeric(streamId), Identifier.String(topic), token);
+        return found is null ? null : new ShadowTopic(found.Id, found.CreatedAt);
     }
 
     /// <summary>
     ///     An application cannot create the group before the shadow topic appears, so a missing one is created here.
     ///     A cancel in the middle would leave a member that nobody owns, so nothing cancels it.
+    ///     The ids let the reader leave its group after the peer renames the stream or the topic.
     /// </summary>
-    public Task<IGeoLogConsumer> OpenShadowAsync(string stream, string topic)
+    public Task<IGeoLogConsumer> OpenShadowAsync(uint streamId, uint topicId)
     {
-        return OpenAsync(Identifier.String(stream), Identifier.String(topic), true, CancellationToken.None);
+        return OpenAsync(Identifier.Numeric(streamId), Identifier.Numeric(topicId), true, CancellationToken.None);
     }
 
     public async Task CloseAsync()

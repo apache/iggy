@@ -62,21 +62,28 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     /// One topic that the consumer reads, through its own consumer.
     private struct Log {
-        let token: GeoLogToken
+        let token = GeoLogToken()
         let origin: GeoOrigin
-        /// The stream that the log was opened under. The one of the topic in
-        /// this cluster follows a rename.
+        /// The name of the stream, which follows a rename.
         var stream: String
         let topic: String
+        /// The id of a shadow stream and its topic, nil for the topic in this
+        /// cluster.
+        let shadow: (streamID: UInt32, topic: ShadowTopic)?
         let consumer: any GeoLogConsumer
-        /// Set while the log waits, with a message or an error, until
+        /// Set while the log waits, with a message, an error or nothing, until
         /// ``next()`` needs more of it.
         var resume: AsyncStream<Void>.Continuation?
+        /// The wait for messages of a log whose reads store offsets.
+        var demand: Task<Bool, any Error>?
         var failure: GeoReadError?
         /// The error of a shadow whose stream or topic was missing. A check
         /// after the next search drops the log or reports the error.
         var missing: GeoReadError?
         var isChecking = false
+        /// No ``next()`` waits for messages.
+        var isPaused = true
+        var isDropped = false
     }
 
     private struct Refusal {
@@ -90,6 +97,9 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     private let discoveryInterval: Duration
     private let catalog: any GeoCatalog
+    /// A read stores the offset of its batch, so the topics read only while
+    /// ``next()`` waits.
+    private let commitsOnRead: Bool
     private let logger: Logger
     private let reading = AsyncMutex()
     private var initialization: Task<Void, any Error>?
@@ -101,24 +111,29 @@ public actor IggyGeoConsumer: AsyncSequence {
     private var work: [UInt64: Task<Void, Never>] = [:]
     private var nextWorkID: UInt64 = 0
     private var names = GeoTopicNames(stream: "", topic: "")
-    /// The shadow streams of the latest listing.
-    private var listed: Set<String> = []
+    /// The ids of the shadow streams of the latest listing. A peer can rename
+    /// a stream, so its id names it here and below.
+    private var listed: Set<UInt32> = []
     private var listingFailed = false
     private var logs: [Log] = []
     /// The index of the log that gets the next turn.
     private var turn = 0
-    private var lastHanded: (any GeoLogConsumer)?
+    /// The log of the message that the application works on. When it is
+    /// dropped, its shutdown waits for the next ``next()`` or ``shutdown()``,
+    /// because the shutdown counts that message.
+    private var lastHanded: Log?
     private var errors: [GeoReadError] = []
-    private var joining: Set<String> = []
-    private var removing: Set<String> = []
-    private var refused: [String: Refusal] = [:]
+    private var joining: Set<UInt32> = []
+    private var removing: Set<UInt32> = []
+    private var refused: [UInt32: Refusal] = [:]
     private var changed: AsyncStream<Void>.Continuation?
 
-    init(name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, logger: Logger) {
+    init(name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool, logger: Logger) {
         self.name = name
         self.sources = sources
         self.discoveryInterval = discoveryInterval
         self.catalog = catalog
+        self.commitsOnRead = commitsOnRead
         self.logger = logger
     }
 
@@ -191,16 +206,15 @@ public actor IggyGeoConsumer: AsyncSequence {
             }
             let consumer = try await catalog.openLocal()
             names = local.names
-            addLog(.local, names: local.names, consumer: consumer)
+            addLog(Log(origin: .local, stream: names.stream, topic: names.topic, shadow: nil, consumer: consumer))
+        }
+        if sources != .localOnly {
+            await search()
+            if !isShutDown {
+                discovery = Task { await self.discover() }
+            }
         }
         isInitialized = true
-        guard sources != .localOnly else {
-            return
-        }
-        await search()
-        if !isShutDown {
-            discovery = Task { await self.discover() }
-        }
     }
 
     /// Shuts down the consumer of each topic, as ``IggyConsumer/shutdown()``
@@ -223,10 +237,14 @@ public actor IggyGeoConsumer: AsyncSequence {
             _ = try? await initialization.value
         }
         discovery?.cancel()
-        let open = logs
+        var open = logs
+        if let lastHanded, lastHanded.isDropped {
+            open.append(lastHanded)
+        }
         logs = []
         lastHanded = nil
         for log in open {
+            log.demand?.cancel()
             log.resume?.yield()
             let consumer = log.consumer
             track { await consumer.shutdown() }
@@ -246,10 +264,15 @@ public actor IggyGeoConsumer: AsyncSequence {
         guard isInitialized || isShutDown else {
             throw IggyError(.invalidCommand, context: "the consumer is not initialized")
         }
-        if let lastHanded {
-            self.lastHanded = nil
-            await lastHanded.countUnprocessed()
+        if let last = lastHanded {
+            // Kept during the wait, so a drop meanwhile still finds it.
+            await last.consumer.countUnprocessed()
+            if let settled = lastHanded, settled.isDropped {
+                retire(settled)
+            }
+            lastHanded = nil
         }
+        defer { pause() }
         while !isShutDown {
             try Task.checkCancellation()
             // Set before the logs are looked at, so no change is lost while
@@ -260,6 +283,7 @@ public actor IggyGeoConsumer: AsyncSequence {
             if let received = try await take() {
                 return received
             }
+            demand()
             for await _ in wakeups {
                 break
             }
@@ -273,9 +297,15 @@ public actor IggyGeoConsumer: AsyncSequence {
         if !errors.isEmpty {
             throw errors.removeFirst()
         }
-        let start = turn < logs.count ? turn : 0
-        for token in (logs[start...] + logs[..<start]).map(\.token) {
-            guard let index = position(of: token), logs[index].resume != nil, logs[index].missing == nil else {
+        var index = turn < logs.count ? turn : 0
+        for _ in 0..<logs.count {
+            // A drop during the last wait can have shortened the list.
+            guard !logs.isEmpty else {
+                return nil
+            }
+            index = index < logs.count ? index : 0
+            guard logs[index].resume != nil, logs[index].missing == nil else {
+                index += 1
                 continue
             }
             if let failure = logs[index].failure {
@@ -285,56 +315,115 @@ public actor IggyGeoConsumer: AsyncSequence {
                 throw failure
             }
             let log = logs[index]
-            guard let received = await log.consumer.takeHeld() else {
-                if let current = position(of: token) {
-                    resume(at: current)
-                }
-                continue
+            turn = index + 1
+            lastHanded = log
+            if let received = await log.consumer.takeHeld() {
+                // Also when a search dropped the log meanwhile: the log then
+                // stays open for the checkpoint of this message.
+                return GeoReceivedMessage(
+                    origin: log.origin, message: received.message, currentOffset: received.currentOffset, partitionID: received.partitionID,
+                    checkpoint: GeoCheckpoint(origin: log.origin, checkpoint: received.checkpoint, log: log.token))
             }
-            if let current = position(of: token) {
-                turn = current + 1
-                lastHanded = log.consumer
+            if let dropped = lastHanded, dropped.isDropped {
+                retire(dropped)
             }
-            return GeoReceivedMessage(
-                origin: log.origin, message: received.message, currentOffset: received.currentOffset, partitionID: received.partitionID,
-                checkpoint: GeoCheckpoint(origin: log.origin, checkpoint: received.checkpoint, log: token))
+            lastHanded = nil
+            // A drop during the wait moves the other logs.
+            let stayed = logs.indices.contains(index) && logs[index].token === log.token
+            if let current = stayed ? index : position(of: log.token) {
+                resume(at: current)
+                index = current + 1
+            }
         }
         return nil
     }
 
-    /// Keeps one message of a log ready for ``next()``, and waits after it,
-    /// or after an error, until ``next()`` needs more of the log.
+    /// Keeps one message of a log ready for ``next()``. Before each wait for
+    /// messages, and after a message or an error, it waits until ``next()``
+    /// needs more of the log.
     private func hold(_ token: GeoLogToken, of consumer: any GeoLogConsumer) async {
+        var waits = commitsOnRead
         while true {
-            var failure: (any Error)?
-            do {
-                guard try await consumer.hold() else {
+            if waits {
+                guard let index = position(of: token) else {
                     return
                 }
-            } catch {
-                failure = error
+                let (resumes, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                logs[index].resume = resume
+                changed?.yield()
+                for await _ in resumes {
+                    break
+                }
             }
+            waits = true
             guard let index = position(of: token) else {
                 return
             }
-            if let failure {
-                let log = logs[index]
+            let holding = Task { try await consumer.hold() }
+            if commitsOnRead {
+                if logs[index].isPaused {
+                    holding.cancel()
+                }
+                logs[index].demand = holding
+            }
+            let result = await holding.result
+            guard let current = position(of: token) else {
+                return
+            }
+            logs[current].demand = nil
+            switch result {
+            case .success(true):
+                break
+            case .success(false):
+                return
+            case .failure(is CancellationError):
+                // ``next()`` returned and no longer needs a message.
+                break
+            case .failure(let failure):
+                let log = logs[current]
                 let error = GeoReadError(origin: log.origin, stream: log.stream, error: failure)
                 // A node that did not apply a new shadow yet answers not found
                 // too, so a check after the next search decides whether the
                 // shadow is gone.
                 if log.origin != .local, Self.isMissing(failure) {
-                    logs[index].missing = error
+                    logs[current].missing = error
                 } else {
-                    logs[index].failure = error
+                    logs[current].failure = error
                 }
             }
-            let (resumes, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            logs[index].resume = resume
-            changed?.yield()
-            for await _ in resumes {
-                break
+        }
+    }
+
+    /// Lets a log that waits for ``next()`` read on. One whose reads store
+    /// offsets waits on until ``demand()``.
+    private func resume(at index: Int) {
+        guard !commitsOnRead else {
+            return
+        }
+        logs[index].resume?.yield()
+        logs[index].resume = nil
+    }
+
+    /// Lets every log whose reads store offsets read until ``pause()``.
+    private func demand() {
+        guard commitsOnRead else {
+            return
+        }
+        for index in logs.indices {
+            logs[index].isPaused = false
+            if logs[index].missing == nil, logs[index].failure == nil, let resume = logs[index].resume {
+                logs[index].resume = nil
+                resume.yield()
             }
+        }
+    }
+
+    /// Ends the waits that ``demand()`` started. Otherwise a read could store
+    /// offsets after ``next()`` returned.
+    private func pause() {
+        for index in logs.indices {
+            logs[index].isPaused = true
+            logs[index].demand?.cancel()
         }
     }
 
@@ -368,6 +457,11 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     private func consumer(of checkpoint: GeoCheckpoint) throws -> any GeoLogConsumer {
+        // A dropped topic still takes the checkpoint of the message that the
+        // application works on.
+        if let lastHanded, lastHanded.token === checkpoint.log {
+            return lastHanded.consumer
+        }
         guard let index = position(of: checkpoint.log) else {
             throw IggyError(.invalidCommand, context: "the checkpoint belongs to another consumer or to a topic that this one no longer reads")
         }
@@ -404,32 +498,41 @@ public actor IggyGeoConsumer: AsyncSequence {
     private func follow(_ names: GeoTopicNames, _ found: [ShadowStream]) {
         rename(names)
         let shadows = found.filter { $0.name == "\(Self.shadowStreamPrefix)\($0.origin)_\(names.stream)" }
-        listed = Set(shadows.map(\.name))
+        listed = Set(shadows.map(\.id))
         refused = refused.filter { listed.contains($0.key) }
-        for log in logs where log.origin != .local {
-            guard listed.contains(log.stream) else {
+        let found = Dictionary(shadows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var opened: Set<UInt32> = []
+        for log in logs {
+            guard let opening = log.shadow else {
+                continue
+            }
+            guard let shadow = found[opening.streamID], log.origin == .shadow(shadow.origin) else {
                 drop(log.token)
                 continue
             }
+            opened.insert(shadow.id)
+            guard let index = position(of: log.token) else {
+                continue
+            }
+            logs[index].stream = shadow.name
             // A reader that owns no partition never reads, so only a check
             // finds that its topic is gone while another topic keeps the
             // shadow stream.
-            if !log.isChecking, let index = position(of: log.token) {
+            if !log.isChecking {
                 logs[index].isChecking = true
                 let reports = log.missing != nil
-                Task { await self.check(log.token, stream: log.stream, topic: log.topic, reports: reports) }
+                Task { await self.check(log.token, streamID: shadow.id, name: log.topic, topic: opening.topic, reports: reports) }
             }
         }
-        let opened = Set(logs.map(\.stream))
         for shadow in shadows {
-            let name = shadow.name
-            if opened.contains(name) || joining.contains(name) || removing.contains(name) {
+            let id = shadow.id
+            if opened.contains(id) || joining.contains(id) || removing.contains(id) {
                 continue
             }
-            if let refusal = refused[name], ContinuousClock.now < refusal.retryAt {
+            if let refusal = refused[id], ContinuousClock.now < refusal.retryAt {
                 continue
             }
-            joining.insert(name)
+            joining.insert(id)
             track { await self.join(shadow, topic: names.topic) }
         }
     }
@@ -456,15 +559,15 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     /// Opens the consumer of the topic in `shadow` when the stream holds it.
     private func join(_ shadow: ShadowStream, topic: String) async {
-        let origin = GeoOrigin.shadow(shadow.origin)
         do {
-            if try await catalog.holdsTopic(stream: shadow.name, topic: topic), !isShutDown {
-                let consumer = try await catalog.openShadow(stream: shadow.name, topic: topic)
-                if isShutDown || !listed.contains(shadow.name) || topic != names.topic {
-                    retire(shadow.name, consumer)
+            if let found = try await catalog.findTopic(streamID: shadow.id, topic: topic), !isShutDown {
+                let consumer = try await catalog.openShadow(streamID: shadow.id, topicID: found.id)
+                let log = Log(origin: .shadow(shadow.origin), stream: shadow.name, topic: topic, shadow: (shadow.id, found), consumer: consumer)
+                if isShutDown || !listed.contains(shadow.id) || topic != names.topic {
+                    retire(log)
                 } else {
-                    refused[shadow.name] = nil
-                    addLog(origin, names: GeoTopicNames(stream: shadow.name, topic: topic), consumer: consumer)
+                    refused[shadow.id] = nil
+                    addLog(log)
                 }
             }
         } catch {
@@ -472,28 +575,29 @@ public actor IggyGeoConsumer: AsyncSequence {
                 refuse(shadow, error)
             }
         }
-        joining.remove(shadow.name)
+        joining.remove(shadow.id)
     }
 
     /// Reports the first refusal of `shadow`, and tries it again after a wait
     /// that grows with each refusal.
     private func refuse(_ shadow: ShadowStream, _ error: any Error) {
-        let attempts = refused[shadow.name]?.attempts ?? 0
+        let attempts = refused[shadow.id]?.attempts ?? 0
         let backoff = 1 << Swift.min(attempts, Self.maxRefusalBackoffShift)
-        refused[shadow.name] = Refusal(attempts: attempts + 1, retryAt: .now + discoveryInterval * backoff)
+        refused[shadow.id] = Refusal(attempts: attempts + 1, retryAt: .now + discoveryInterval * backoff)
         if attempts == 0 {
             logger.warning("A geo consumer cannot read the shadow stream \(shadow.name)", metadata: metadata(error: error))
             report(GeoReadError(origin: .shadow(shadow.origin), stream: shadow.name, error: error))
         }
     }
 
-    /// Drops a log when its shadow stream no longer holds its topic. An error
+    /// Drops a log when its shadow stream no longer holds its topic, or holds
+    /// another one under its name, which has no group of this consumer. An error
     /// other than a missing one counts as holding it. `reports` says that a
     /// missing error waited for this check.
-    private func check(_ token: GeoLogToken, stream: String, topic: String, reports: Bool) async {
+    private func check(_ token: GeoLogToken, streamID: UInt32, name: String, topic: ShadowTopic, reports: Bool) async {
         let holds: Bool
         do {
-            holds = try await catalog.holdsTopic(stream: stream, topic: topic)
+            holds = try await catalog.findTopic(streamID: streamID, topic: name) == topic
         } catch {
             holds = !Self.isMissing(error)
         }
@@ -512,10 +616,9 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     // MARK: Internals
 
-    private func addLog(_ origin: GeoOrigin, names: GeoTopicNames, consumer: any GeoLogConsumer) {
-        let token = GeoLogToken()
-        logs.append(Log(token: token, origin: origin, stream: names.stream, topic: names.topic, consumer: consumer))
-        Task { await self.hold(token, of: consumer) }
+    private func addLog(_ log: Log) {
+        logs.append(log)
+        Task { await self.hold(log.token, of: log.consumer) }
     }
 
     /// Stops reading a shadow whose stream or topic is gone or renamed.
@@ -527,22 +630,34 @@ public actor IggyGeoConsumer: AsyncSequence {
         if index < turn {
             turn -= 1
         }
+        log.demand?.cancel()
         log.resume?.yield()
-        retire(log.stream, log.consumer)
+        if lastHanded?.token === token {
+            lastHanded?.isDropped = true
+            if let shadow = log.shadow {
+                removing.insert(shadow.streamID)
+            }
+        } else {
+            retire(log)
+        }
     }
 
     /// Shuts down the consumer of a shadow stream, which is not joined again
     /// before this consumer left its group.
-    private func retire(_ stream: String, _ consumer: any GeoLogConsumer) {
-        removing.insert(stream)
+    private func retire(_ log: Log) {
+        guard let streamID = log.shadow?.streamID else {
+            return
+        }
+        removing.insert(streamID)
+        let consumer = log.consumer
         track {
             await consumer.shutdown()
-            await self.finishRetiring(stream)
+            await self.finishRetiring(streamID)
         }
     }
 
-    private func finishRetiring(_ stream: String) {
-        removing.remove(stream)
+    private func finishRetiring(_ streamID: UInt32) {
+        removing.remove(streamID)
     }
 
     private func track(_ operation: @escaping @Sendable () async -> Void) {
@@ -556,11 +671,6 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     private func position(of token: GeoLogToken) -> Int? {
         logs.firstIndex { $0.token === token }
-    }
-
-    private func resume(at index: Int) {
-        logs[index].resume?.yield()
-        logs[index].resume = nil
     }
 
     private func report(_ error: GeoReadError) {
@@ -601,6 +711,8 @@ extension IggyClient {
         }
         let local = try consumerGroup(name: name, streamID: streamID, topicID: topicID, configuration: configuration)
         let catalog = ClientGeoCatalog(client: self, local: local, configuration: configuration)
-        return IggyGeoConsumer(name: name, sources: sources, discoveryInterval: discoveryInterval, catalog: catalog, logger: logger)
+        return IggyGeoConsumer(
+            name: name, sources: sources, discoveryInterval: discoveryInterval, catalog: catalog,
+            commitsOnRead: configuration.pollOptions.commitsOnRead, logger: logger)
     }
 }

@@ -66,6 +66,9 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     private readonly SemaphoreSlim _initialization = new(1, 1);
     private readonly ILogger<IggyGeoConsumer> _logger;
 
+    /// <summary>A read stores the offset of its batch, so the topics read only while a receive loop waits.</summary>
+    private readonly bool _onRead;
+
     /// <summary>
     ///     Ends at the start of the shutdown. It ends the searches, the checks and the waits for messages, and no
     ///     join, whose outcome would stay unknown.
@@ -76,9 +79,12 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     private readonly GeoSources _sources;
 
     private readonly object _gate = new();
-    private readonly Dictionary<string, RefusedShadow> _refused = [];
-    private readonly HashSet<string> _joining = [];
-    private readonly HashSet<string> _removing = [];
+
+    /// <summary>The shadow streams that refused, join or leave, by id, because a peer can rename a stream.</summary>
+    private readonly Dictionary<uint, RefusedShadow> _refused = [];
+
+    private readonly HashSet<uint> _joining = [];
+    private readonly HashSet<uint> _removing = [];
     private readonly List<GeoLog> _logs = [];
 
     /// <summary>Errors for the error events, published once the gate is free.</summary>
@@ -92,10 +98,15 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _closing;
+
+    /// <summary>
+    ///     The topic of the message that the application works on. When it is dropped, its shutdown waits for the next
+    ///     message or the shutdown of this consumer, because the shutdown counts that message.
+    /// </summary>
     private GeoLog? _lastHanded;
 
-    /// <summary>The shadow streams of the latest listing.</summary>
-    private HashSet<string> _listed = [];
+    /// <summary>The ids of the shadow streams of the latest listing.</summary>
+    private HashSet<uint> _listed = [];
 
     private bool _listingFailed;
     private GeoTopicNames _names;
@@ -107,9 +118,10 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     private int _turn;
 
     internal IggyGeoConsumer(string name, GeoSources sources, TimeSpan discoveryInterval, IGeoCatalog catalog,
-        ILoggerFactory loggerFactory)
+        bool onRead, ILoggerFactory loggerFactory)
     {
         Name = name;
+        _onRead = onRead;
         _sources = sources;
         _discoveryInterval = discoveryInterval;
         _catalog = catalog;
@@ -226,7 +238,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// </exception>
     public Task CommitAsync(GeoCheckpoint checkpoint, CancellationToken token = default)
     {
-        return LogOf(checkpoint).Consumer.CommitAsync(checkpoint.Checkpoint, token);
+        return ConsumerOf(checkpoint).CommitAsync(checkpoint.Checkpoint, token);
     }
 
     /// <summary>
@@ -235,7 +247,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// <exception cref="IggyInvalidStatusCodeException">As <see cref="CommitAsync" />.</exception>
     public void Mark(GeoCheckpoint checkpoint)
     {
-        LogOf(checkpoint).Consumer.Mark(checkpoint.Checkpoint);
+        ConsumerOf(checkpoint).Mark(checkpoint.Checkpoint);
     }
 
     /// <summary>
@@ -313,7 +325,13 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         {
             foreach (var log in _logs)
             {
-                _work.Add(ShutDownAsync(log.Origin, log.Stream, log.Consumer));
+                log.Parked?.TrySetResult(null);
+                _work.Add(ShutDownAsync(log));
+            }
+
+            if (_lastHanded is { Dropped: true } dropped)
+            {
+                _work.Add(ShutDownAsync(dropped));
             }
 
             _logs.Clear();
@@ -391,7 +409,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             _names = names;
             if (consumer is not null)
             {
-                AddLog(GeoOrigin.Local, names, consumer);
+                AddLog(new GeoLog(GeoOrigin.Local, names, null, default, consumer));
             }
         }
 
@@ -462,36 +480,43 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         var shadows = listed
             .Where(shadow => shadow.Name == $"{SHADOW_STREAM_PREFIX}{shadow.Origin}_{names.Stream}")
             .ToList();
-        _listed = [.. shadows.Select(shadow => shadow.Name)];
-        foreach (var gone in _refused.Keys.Where(name => !_listed.Contains(name)).ToList())
+        var found = shadows.ToDictionary(shadow => shadow.Id);
+        _listed = [.. found.Keys];
+        foreach (var gone in _refused.Keys.Where(id => !_listed.Contains(id)).ToList())
         {
             _refused.Remove(gone);
         }
 
-        var opened = new HashSet<string>();
-        foreach (var log in _logs.Where(log => log.Origin.IsShadow).ToList())
+        var opened = new HashSet<uint>();
+        foreach (var log in _logs.ToList())
         {
-            if (!_listed.Contains(log.Stream))
+            if (log.StreamId is not { } streamId)
+            {
+                continue;
+            }
+
+            if (!found.TryGetValue(streamId, out var shadow) || shadow.Origin != log.Origin.Name)
             {
                 Drop(log);
                 continue;
             }
 
-            opened.Add(log.Stream);
+            log.Stream = shadow.Name;
+            opened.Add(streamId);
             // A reader that owns no partition never reads, so only a check finds that its topic is gone while another
             // topic keeps the shadow stream.
             if (!log.Checking)
             {
                 log.Checking = true;
-                _ = CheckAsync(log, log.Missing is not null);
+                _ = CheckAsync(log, streamId, log.Missing is not null);
             }
         }
 
         foreach (var shadow in shadows)
         {
-            if (opened.Contains(shadow.Name) || _removing.Contains(shadow.Name) ||
-                (_refused.TryGetValue(shadow.Name, out var refused) && Environment.TickCount64 < refused.RetryAt) ||
-                !_joining.Add(shadow.Name))
+            if (opened.Contains(shadow.Id) || _removing.Contains(shadow.Id) ||
+                (_refused.TryGetValue(shadow.Id, out var refused) && Environment.TickCount64 < refused.RetryAt) ||
+                !_joining.Add(shadow.Id))
             {
                 continue;
             }
@@ -531,13 +556,16 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     {
         // The caller holds the gate.
         await Task.Yield();
-        IGeoLogConsumer? consumer = null;
+        GeoLog? log = null;
         Exception? failure = null;
         try
         {
-            if (await _catalog.HoldsTopicAsync(shadow.Name, topic, _run.Token) && !_run.IsCancellationRequested)
+            if (await _catalog.FindTopicAsync(shadow.Id, topic, _run.Token) is { } found &&
+                !_run.IsCancellationRequested)
             {
-                consumer = await _catalog.OpenShadowAsync(shadow.Name, topic);
+                var consumer = await _catalog.OpenShadowAsync(shadow.Id, found.Id);
+                log = new GeoLog(GeoOrigin.Shadow(shadow.Origin), new GeoTopicNames(shadow.Name, topic), shadow.Id,
+                    found, consumer);
             }
         }
         catch (Exception error)
@@ -545,20 +573,19 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             failure = error;
         }
 
-        var origin = GeoOrigin.Shadow(shadow.Origin);
         lock (_gate)
         {
-            _joining.Remove(shadow.Name);
-            if (consumer is not null)
+            _joining.Remove(shadow.Id);
+            if (log is not null)
             {
-                if (_closing || !_listed.Contains(shadow.Name) || topic != _names.Topic)
+                if (_closing || !_listed.Contains(shadow.Id) || topic != _names.Topic)
                 {
-                    Retire(origin, shadow.Name, consumer);
+                    Retire(log);
                 }
                 else
                 {
-                    _refused.Remove(shadow.Name);
-                    AddLog(origin, new GeoTopicNames(shadow.Name, topic), consumer);
+                    _refused.Remove(shadow.Id);
+                    AddLog(log);
                 }
             }
             else if (failure is not null && !_closing && !IsMissing(failure))
@@ -576,10 +603,10 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// </summary>
     private void Refuse(ShadowStream shadow, Exception error)
     {
-        if (!_refused.TryGetValue(shadow.Name, out var refused))
+        if (!_refused.TryGetValue(shadow.Id, out var refused))
         {
             refused = new RefusedShadow();
-            _refused[shadow.Name] = refused;
+            _refused[shadow.Id] = refused;
             _logger.LogWarning(error, "The geo consumer {Consumer} cannot read the shadow stream {Stream}.", Name,
                 shadow.Name);
             _unpublished.Add(new GeoReadException(GeoOrigin.Shadow(shadow.Origin), shadow.Name, error));
@@ -591,17 +618,17 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     }
 
     /// <summary>
-    ///     Drops <paramref name="log" /> when its shadow stream no longer holds its topic. An error other than a missing
-    ///     one counts as holding it. <paramref name="reports" /> says that a missing error waited for this check.
+    ///     Drops <paramref name="log" /> when its shadow stream no longer holds its topic, or holds another one under
+    ///     its name, which has no group of this consumer. An error other than a missing one counts as holding it. <paramref name="reports" /> says that a missing error waited for this check.
     /// </summary>
-    private async Task CheckAsync(GeoLog log, bool reports)
+    private async Task CheckAsync(GeoLog log, uint streamId, bool reports)
     {
         // The caller holds the gate.
         await Task.Yield();
         bool holds;
         try
         {
-            holds = await _catalog.HoldsTopicAsync(log.Stream, log.Topic, _run.Token);
+            holds = await _catalog.FindTopicAsync(streamId, log.Topic, _run.Token) == log.ShadowTopic;
         }
         catch (Exception error)
         {
@@ -645,62 +672,74 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         }
     }
 
-    private void AddLog(GeoOrigin origin, GeoTopicNames names, IGeoLogConsumer consumer)
+    private void AddLog(GeoLog log)
     {
-        var log = new GeoLog(this, origin, names, consumer, CancellationTokenSource.CreateLinkedTokenSource(_run.Token));
+        log.Stop = CancellationTokenSource.CreateLinkedTokenSource(_run.Token);
         _logs.Add(log);
-        _ = HoldAsync(log);
+        _ = HoldAsync(log, log.Park());
+        Resume(log);
+        // A receive loop that waits demands messages of a new topic too.
+        Broadcast();
     }
 
     /// <summary>
-    ///     Keeps one message of <paramref name="log" /> ready for the receive loop, and waits after it, or after an
-    ///     error that ends the loop, until the loop needs more of the log.
+    ///     Keeps one message of <paramref name="log" /> ready for the receive loop. Before each wait for messages, and
+    ///     after a message or an error that ends the loop, it waits until the loop needs more of the log.
     /// </summary>
-    private async Task HoldAsync(GeoLog log)
+    private async Task HoldAsync(GeoLog log, Task<CancellationTokenSource?>? refill)
     {
         // The caller holds the gate.
         await Task.Yield();
-        var token = log.Stop.Token;
-        while (!token.IsCancellationRequested)
+        var stopped = log.Stop!.Token;
+        CancellationTokenSource? demand = null;
+        while (true)
         {
+            if (refill is not null)
+            {
+                demand = await refill;
+                refill = null;
+            }
+
+            if (stopped.IsCancellationRequested)
+            {
+                break;
+            }
+
+            var held = false;
             GeoReadException? failure = null;
             try
             {
-                if (!await log.Consumer.HoldAsync(token))
-                {
-                    return;
-                }
+                held = await log.Consumer.HoldAsync(demand?.Token ?? stopped);
             }
             catch (Exception error)
             {
                 failure = new GeoReadException(log.Origin, log.Stream, error);
             }
 
-            Task? refill = null;
+            if (stopped.IsCancellationRequested ||
+                (!held && failure is null && demand is not { IsCancellationRequested: true }))
+            {
+                break;
+            }
+
             lock (_gate)
             {
-                if (token.IsCancellationRequested)
-                {
-                    return;
-                }
-
                 if (failure is not { ReadError.IsRetried: true })
                 {
-                    log.Parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    refill = log.Parked.Task;
+                    refill = log.Park();
                 }
 
-                if (failure is null)
+                if (held)
                 {
                     log.Missing = null;
                 }
-                else if (log.Origin.IsShadow && IsMissing(failure.InnerException!))
+                else if (failure is not null && log.Origin.IsShadow && IsMissing(failure.InnerException!))
                 {
                     // A node that did not apply a new shadow yet answers not found too, so a check after the next
                     // search decides whether the shadow is gone.
                     log.Missing = failure;
                 }
-                else
+                else if (failure is not null)
                 {
                     Report(log, failure);
                 }
@@ -711,7 +750,96 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             Publish();
             if (refill is not null)
             {
-                await refill;
+                await EndDemandAsync(log, demand);
+                demand = null;
+            }
+        }
+
+        await EndDemandAsync(log, demand);
+        lock (_gate)
+        {
+            log.Stop.Dispose();
+            log.Stop = null;
+        }
+    }
+
+    /// <summary>Disposes the demand of a wait that ended, after a <see cref="Pause" /> that still cancels it.</summary>
+    private async Task EndDemandAsync(GeoLog log, CancellationTokenSource? demand)
+    {
+        if (demand is null)
+        {
+            return;
+        }
+
+        Task? pausing;
+        lock (_gate)
+        {
+            pausing = log.Pausing;
+            log.Pausing = null;
+            if (log.Demand == demand)
+            {
+                log.Demand = null;
+            }
+        }
+
+        if (pausing is not null)
+        {
+            await pausing;
+        }
+
+        demand.Dispose();
+        lock (_gate)
+        {
+            // A receive loop can have skipped this log, whose last demand had not ended.
+            Broadcast();
+        }
+    }
+
+    /// <summary>
+    ///     Lets a log that waits for the receive loop read on. One whose reads store offsets waits on until
+    ///     <see cref="Demand" />.
+    /// </summary>
+    private void Resume(GeoLog log)
+    {
+        if (!_onRead)
+        {
+            log.Parked?.TrySetResult(null);
+            log.Parked = null;
+        }
+    }
+
+    /// <summary>Lets every log whose reads store offsets read until <see cref="Pause" />.</summary>
+    private void Demand()
+    {
+        if (!_onRead)
+        {
+            return;
+        }
+
+        foreach (var log in _logs)
+        {
+            // A log parks a moment before it ends its last demand.
+            if (log is { Parked: { } parked, Missing: null, Demand: null, Pausing: null, Stop: { } stop })
+            {
+                log.Demand = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                log.Parked = null;
+                parked.TrySetResult(log.Demand);
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Ends the waits that <see cref="Demand" /> started. Otherwise a read could store offsets after the receive
+    ///     loop got its message.
+    /// </summary>
+    private void Pause()
+    {
+        foreach (var log in _logs)
+        {
+            if (log.Demand is { } demand)
+            {
+                log.Demand = null;
+                log.Pausing = demand.CancelAsync();
             }
         }
     }
@@ -720,35 +848,47 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     {
         lock (_gate)
         {
-            _lastHanded?.Consumer.CountProcessed();
+            var last = _lastHanded;
             _lastHanded = null;
+            last?.Consumer.CountProcessed();
+            if (last is { Dropped: true })
+            {
+                Retire(last);
+            }
         }
 
-        while (!token.IsCancellationRequested)
+        try
         {
-            Task changed;
-            lock (_gate)
+            while (!token.IsCancellationRequested)
             {
-                if (_closing)
+                Task changed;
+                lock (_gate)
                 {
-                    return null;
+                    if (_closing)
+                    {
+                        return null;
+                    }
+
+                    if (Take() is { } message)
+                    {
+                        return message;
+                    }
+
+                    Demand();
+                    changed = _changed.Task;
                 }
 
-                if (Take() is { } message)
-                {
-                    return message;
-                }
-
-                changed = _changed.Task;
-            }
-
-            try
-            {
                 await changed.WaitAsync(token);
             }
-            catch (OperationCanceledException)
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            lock (_gate)
             {
-                return null;
+                Pause();
             }
         }
 
@@ -771,13 +911,13 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             {
                 _turn = index + 1;
                 log.Failure = null;
-                log.Resume();
+                Resume(log);
                 throw failure;
             }
 
             if (!log.Consumer.TryTakeHeld(out var received))
             {
-                log.Resume();
+                Resume(log);
                 continue;
             }
 
@@ -790,7 +930,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
                 CurrentOffset = received.CurrentOffset,
                 PartitionId = received.PartitionId,
                 Context = received.Context,
-                Checkpoint = new GeoCheckpoint(log, received.Checkpoint!)
+                Checkpoint = new GeoCheckpoint(log.Origin, log.Token, received.Checkpoint!)
             };
         }
 
@@ -807,34 +947,43 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             _turn--;
         }
 
-        if (_lastHanded == log)
+        log.Dropped = true;
+        log.Stop?.Cancel();
+        log.Parked?.TrySetResult(null);
+        log.Parked = null;
+        if (_lastHanded != log)
         {
-            _lastHanded = null;
+            Retire(log);
         }
-
-        log.Stop.Cancel();
-        log.Resume();
-        Retire(log.Origin, log.Stream, log.Consumer);
+        else if (log.StreamId is { } streamId)
+        {
+            _removing.Add(streamId);
+        }
     }
 
     /// <summary>
     ///     Shuts down the consumer of a shadow stream, which is not joined again before this consumer left its group.
     /// </summary>
-    private void Retire(GeoOrigin origin, string stream, IGeoLogConsumer consumer)
+    private void Retire(GeoLog log)
     {
-        _logger.LogInformation("The geo consumer {Consumer} stops reading the shadow stream {Stream}.", Name, stream);
-        _removing.Add(stream);
-        AddWork(ShutDownAsync(origin, stream, consumer));
+        _logger.LogInformation("The geo consumer {Consumer} stops reading the shadow stream {Stream}.", Name,
+            log.Stream);
+        if (log.StreamId is { } streamId)
+        {
+            _removing.Add(streamId);
+        }
+
+        AddWork(ShutDownAsync(log));
     }
 
-    private async Task ShutDownAsync(GeoOrigin origin, string stream, IGeoLogConsumer consumer)
+    private async Task ShutDownAsync(GeoLog log)
     {
         // The caller holds the gate.
         await Task.Yield();
         Exception? failure = null;
         try
         {
-            await consumer.ShutdownAsync(_shutdownToken);
+            await log.Consumer.ShutdownAsync(_shutdownToken);
         }
         catch (Exception error)
         {
@@ -843,12 +992,17 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
         lock (_gate)
         {
-            _removing.Remove(stream);
+            if (log.StreamId is { } streamId)
+            {
+                _removing.Remove(streamId);
+            }
+
             if (failure is not null)
             {
                 _logger.LogWarning(failure, "The geo consumer {Consumer} failed to stop reading the stream {Stream}.",
-                    Name, stream);
-                (_closing ? _shutdownFailures : _unpublished).Add(new GeoReadException(origin, stream, failure));
+                    Name, log.Stream);
+                (_closing ? _shutdownFailures : _unpublished).Add(
+                    new GeoReadException(log.Origin, log.Stream, failure));
             }
         }
 
@@ -861,15 +1015,17 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         _work.Add(work);
     }
 
-    private GeoLog LogOf(GeoCheckpoint checkpoint)
+    private IGeoLogConsumer ConsumerOf(GeoCheckpoint checkpoint)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         lock (_gate)
         {
-            return checkpoint.Log.Owner == this && _logs.Contains(checkpoint.Log)
-                ? checkpoint.Log
-                : throw VsrError.Exception(VsrError.INVALID_COMMAND,
-                    "The checkpoint belongs to another consumer or to a topic that this one no longer reads.");
+            // A dropped topic still takes the checkpoint of the message that the application works on.
+            var log = _lastHanded?.Token == checkpoint.Log
+                ? _lastHanded
+                : _logs.Find(candidate => candidate.Token == checkpoint.Log);
+            return log?.Consumer ?? throw VsrError.Exception(VsrError.INVALID_COMMAND,
+                "The checkpoint belongs to another consumer or to a topic that this one no longer reads.");
         }
     }
 
@@ -914,21 +1070,33 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     }
 }
 
-/// <summary>One topic that a geo consumer reads. The gate of the consumer guards what changes.</summary>
+/// <summary>
+///     One topic that a geo consumer reads. The gate of the consumer guards what changes.
+///     <paramref name="streamId" /> and <paramref name="shadowTopic" /> are set for a shadow.
+/// </summary>
 internal sealed class GeoLog(
-    IggyGeoConsumer owner,
     GeoOrigin origin,
     GeoTopicNames names,
-    IGeoLogConsumer consumer,
-    CancellationTokenSource stop)
+    uint? streamId,
+    ShadowTopic shadowTopic,
+    IGeoLogConsumer consumer)
 {
     internal readonly IGeoLogConsumer Consumer = consumer;
     internal readonly GeoOrigin Origin = origin;
-    internal readonly IggyGeoConsumer Owner = owner;
-    internal readonly CancellationTokenSource Stop = stop;
+    internal readonly ShadowTopic ShadowTopic = shadowTopic;
+    internal readonly uint? StreamId = streamId;
+
+    /// <summary>The identity of the log, which a checkpoint refers to without keeping the consumer alive.</summary>
+    internal readonly object Token = new();
+
     internal readonly string Topic = names.Topic;
 
     internal bool Checking;
+
+    /// <summary>Ends the wait for messages of a log whose reads store offsets.</summary>
+    internal CancellationTokenSource? Demand;
+
+    internal bool Dropped;
 
     /// <summary>An error that ends the next receive loop.</summary>
     internal GeoReadException? Failure;
@@ -939,15 +1107,23 @@ internal sealed class GeoLog(
     /// </summary>
     internal GeoReadException? Missing;
 
-    /// <summary>Set while the log waits, with a message or an error, until the receive loop needs more of it.</summary>
-    internal TaskCompletionSource? Parked;
+    /// <summary>
+    ///     Set while the log waits, with a message, an error or nothing, until the receive loop needs more of it.
+    /// </summary>
+    internal TaskCompletionSource<CancellationTokenSource?>? Parked;
 
-    /// <summary>The stream that the log was opened under. The one of the topic in this cluster follows a rename.</summary>
+    /// <summary>The cancel of the last demand, until the log ended it.</summary>
+    internal Task? Pausing;
+
+    /// <summary>Ends the reading of the log. Null once that ended.</summary>
+    internal CancellationTokenSource? Stop;
+
+    /// <summary>The name of the stream, which follows a rename.</summary>
     internal string Stream = names.Stream;
 
-    internal void Resume()
+    internal Task<CancellationTokenSource?> Park()
     {
-        Parked?.TrySetResult();
-        Parked = null;
+        Parked = new TaskCompletionSource<CancellationTokenSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        return Parked.Task;
     }
 }

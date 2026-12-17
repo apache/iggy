@@ -8060,7 +8060,7 @@ class PartitionReader final {
 /**
  * @brief One message that an IggyConsumer handed over.
  */
-class ReceivedMessage {
+class ReceivedMessage final {
   public:
     [[nodiscard]] std::uint32_t PartitionId() const noexcept { return partition_id_; }
 
@@ -8072,11 +8072,11 @@ class ReceivedMessage {
     /** @return The position after the message, to commit or mark it. */
     [[nodiscard]] const ::iggy::Checkpoint &Checkpoint() const noexcept { return checkpoint_; }
 
-  protected:
+  private:
     // Copies the checkpoint, since a Box cannot leave a rust::Vec.
     explicit ReceivedMessage(ffi::ReceivedMessage &received);
 
-  private:
+    friend class GeoReceivedMessage;
     friend class IggyConsumer;
 
     std::uint32_t partition_id_;
@@ -8315,8 +8315,18 @@ class GeoReadException final : public ReadException {
  * @brief One message that an IggyGeoConsumer handed over. Its offset, its
  *        partition and the order hold within one origin.
  */
-class GeoReceivedMessage final : public ReceivedMessage {
+class GeoReceivedMessage final {
   public:
+    [[nodiscard]] std::uint32_t PartitionId() const noexcept { return received_.PartitionId(); }
+
+    /** @return The offset of the newest message of the partition when it was polled. */
+    [[nodiscard]] std::uint64_t CurrentOffset() const noexcept { return received_.CurrentOffset(); }
+
+    [[nodiscard]] const IggyMessagePolled &Message() const noexcept { return received_.Message(); }
+
+    /** @return The position after the message, to commit or mark it. */
+    [[nodiscard]] const ::iggy::Checkpoint &Checkpoint() const noexcept { return received_.Checkpoint(); }
+
     [[nodiscard]] const GeoOrigin &Origin() const noexcept { return origin_; }
 
   private:
@@ -8324,6 +8334,7 @@ class GeoReceivedMessage final : public ReceivedMessage {
 
     friend class IggyGeoConsumer;
 
+    ReceivedMessage received_;
     GeoOrigin origin_;
 };
 
@@ -9559,11 +9570,13 @@ class IggyBlockingClient final {
      *
      * @p stream and @p topic name the topic in this cluster. @p options apply
      * to the consumer of each topic. The call waits for the group of the topic
-     * in this cluster and not for those of the shadow topics.
+     * in this cluster and not for those of the shadow topics. It always
+     * creates a missing group on a shadow topic.
      *
-     * @throws IggyException with invalid_configuration (2) for a topic that is
-     *         not a geo topic and for a shadow stream, with feature_unavailable
-     *         (5) over HTTP, and for the errors of GroupConsumer().
+     * @throws IggyException with invalid_configuration (2) when the consumer
+     *         reads the topic in this cluster and that is not a geo topic or
+     *         its stream is a shadow stream, with feature_unavailable (5) over
+     *         HTTP, and for the errors of GroupConsumer().
      */
     IggyGeoConsumer GeoGroupConsumer(const std::string &name,
                                      const Identifier &stream,

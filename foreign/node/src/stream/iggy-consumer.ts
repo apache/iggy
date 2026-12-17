@@ -217,13 +217,13 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
 
   /**
    * @internal Waits until the consumer holds a message, and hands nothing over, so the message does not count. False
-   * once the consumer stopped. Rejects with every `ReadError`.
+   * once the consumer stopped. Rejects with every `ReadError`, and with the reason of `signal` once that aborts.
    */
-  async hold(): Promise<boolean> {
+  async hold({ signal }: { signal?: AbortSignal } = {}): Promise<boolean> {
     if (this.holds(this.current)) return true;
     this.current = undefined;
     try {
-      const batch = await this.reader.next();
+      const batch = await this.reader.next({ signal });
       this.index = 0;
       this.current = batch;
       return true;

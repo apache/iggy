@@ -46,21 +46,22 @@ public sealed class GeoReceivedMessage
 /// </summary>
 public sealed class GeoCheckpoint
 {
-    internal GeoCheckpoint(GeoLog log, Checkpoint checkpoint)
+    internal GeoCheckpoint(GeoOrigin origin, object log, Checkpoint checkpoint)
     {
+        Origin = origin;
         Log = log;
         Checkpoint = checkpoint;
     }
 
     /// <summary>The origin of the topic of the position.</summary>
-    public GeoOrigin Origin => Log.Origin;
+    public GeoOrigin Origin { get; }
 
     /// <summary>The position in the topic of <see cref="Origin" />.</summary>
     public Checkpoint Checkpoint { get; }
 
     /// <summary>
     ///     Keeps the checkpoint off the topics of another consumer, and off the new reader of a shadow topic that was
-    ///     dropped and joined again.
+    ///     dropped and joined again. It does not keep that reader alive.
     /// </summary>
-    internal GeoLog Log { get; }
+    internal object Log { get; }
 }

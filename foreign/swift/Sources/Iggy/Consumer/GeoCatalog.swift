@@ -41,8 +41,15 @@ struct LocalGeoTopic: Sendable {
 }
 
 struct ShadowStream: Sendable {
+    let id: UInt32
     let name: String
     let origin: String
+}
+
+/// Tells a topic from another one that took its name or its id.
+struct ShadowTopic: Sendable, Equatable {
+    let id: UInt32
+    let createdAt: IggyTimestamp
 }
 
 /// Finds and opens the topics of a geo consumer.
@@ -53,8 +60,9 @@ protocol GeoCatalog: Sendable {
     func findNames() async throws -> GeoTopicNames
     /// Every shadow stream that the user may list.
     func shadowStreams() async throws -> [ShadowStream]
-    func holdsTopic(stream: String, topic: String) async throws -> Bool
-    func openShadow(stream: String, topic: String) async throws -> any GeoLogConsumer
+    /// The topic named `topic` in a shadow stream, nil when it holds none.
+    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic?
+    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer
 }
 
 struct ClientGeoCatalog: GeoCatalog {
@@ -94,7 +102,7 @@ struct ClientGeoCatalog: GeoCatalog {
             let page = try await client.getStreamsPage(query)
             for stream in page.items {
                 if let origin = stream.shadowOrigin {
-                    shadows.append(ShadowStream(name: stream.name, origin: origin))
+                    shadows.append(ShadowStream(id: stream.id, name: stream.name, origin: origin))
                 }
             }
             guard let next = page.next else {
@@ -104,18 +112,23 @@ struct ClientGeoCatalog: GeoCatalog {
         }
     }
 
-    func holdsTopic(stream: String, topic: String) async throws -> Bool {
-        try await client.getTopic(streamID: Identifier(named: stream), topicID: Identifier(named: topic)) != nil
+    func findTopic(streamID: UInt32, topic: String) async throws -> ShadowTopic? {
+        guard let found = try await client.getTopic(streamID: Identifier(numeric: streamID), topicID: Identifier(named: topic)) else {
+            return nil
+        }
+        return ShadowTopic(id: found.id, createdAt: found.createdAt)
     }
 
-    func openShadow(stream: String, topic: String) async throws -> any GeoLogConsumer {
+    /// The ids let the reader leave its group after the peer renames the
+    /// stream or the topic.
+    func openShadow(streamID: UInt32, topicID: UInt32) async throws -> any GeoLogConsumer {
         var configuration = configuration
         // An application cannot create the group before the shadow topic
         // appears.
         configuration.createConsumerGroupIfNotExists = true
         configuration.initRetries = nil
         let consumer = try client.consumerGroup(
-            name: local.name, streamID: Identifier(named: stream), topicID: Identifier(named: topic), configuration: configuration)
+            name: local.name, streamID: Identifier(numeric: streamID), topicID: Identifier(numeric: topicID), configuration: configuration)
         try await consumer.initialize()
         return consumer
     }

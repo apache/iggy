@@ -187,15 +187,10 @@ func (c *IggyConsumer) take(ctx context.Context) (ReceivedMessage, error) {
 	}
 }
 
-// hold waits until the consumer holds a message. It hands nothing over, so the
-// message neither counts nor moves the close point of its partition.
+// hold waits until the consumer, which holds no message, holds one. It hands
+// nothing over, so the message neither counts nor moves the close point of its
+// partition.
 func (c *IggyConsumer) hold(ctx context.Context) error {
-	c.mu.Lock()
-	held := c.batch != nil && c.index < len(c.batch.Messages)
-	c.mu.Unlock()
-	if held {
-		return nil
-	}
 	batch, generation, err := c.reader.next(ctx, false)
 	if err != nil {
 		return err

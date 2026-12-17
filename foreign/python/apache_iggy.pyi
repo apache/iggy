@@ -4424,11 +4424,14 @@ class IggyClient:
         `discovery_interval` how often it looks for shadow topics that appeared or went away,
         five seconds by default. The other arguments are those of `consumer_group()` and apply to
         the consumer of each topic. The call waits for the group of the topic in this cluster and
-        not for those of the shadow topics: each is read from the moment its consumer joins.
+        not for those of the shadow topics: each is read from the moment its consumer joins. It
+        always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+        decides about the one on the topic in this cluster.
         Call `shutdown()` before dropping the consumer.
 
-        Raises `IggyError` with `InvalidConfiguration` (2) for a topic that is not a geo topic
-        and for a shadow stream, `FeatureUnavailable` (5) over HTTP, `ValueError` if
+        Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+        cluster and that is not a geo topic or its stream is a shadow stream,
+        `FeatureUnavailable` (5) over HTTP, `ValueError` if
         `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
         """
     def consumer(
@@ -4756,10 +4759,10 @@ class IggyGeoConsumer:
         yielded, also one of a shadow topic that is gone, and the errors of
         `IggyConsumer.commit()`.
         """
-    def mark(self, checkpoint: Checkpoint) -> None:
+    def mark(self, checkpoint: Checkpoint) -> collections.abc.Awaitable[None]:
         r"""
         Counts a checkpoint that this consumer yielded under `CommitPolicy.Auto`, in the log that
-        yielded it, as `IggyConsumer.mark()` does. A running `seek()` finishes first.
+        yielded it, as `IggyConsumer.mark()` does. Await it: a running `seek()` finishes first.
         Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
         checkpoint that no log of this consumer yielded.
         """

@@ -3423,11 +3423,14 @@ impl IggyClient {
     /// `discovery_interval` how often it looks for shadow topics that appeared or went away,
     /// five seconds by default. The other arguments are those of `consumer_group()` and apply to
     /// the consumer of each topic. The call waits for the group of the topic in this cluster and
-    /// not for those of the shadow topics: each is read from the moment its consumer joins.
+    /// not for those of the shadow topics: each is read from the moment its consumer joins. It
+    /// always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+    /// decides about the one on the topic in this cluster.
     /// Call `shutdown()` before dropping the consumer.
     ///
-    /// Raises `IggyError` with `InvalidConfiguration` (2) for a topic that is not a geo topic
-    /// and for a shadow stream, `FeatureUnavailable` (5) over HTTP, `ValueError` if
+    /// Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+    /// cluster and that is not a geo topic or its stream is a shadow stream,
+    /// `FeatureUnavailable` (5) over HTTP, `ValueError` if
     /// `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
     #[expect(
         clippy::too_many_arguments,

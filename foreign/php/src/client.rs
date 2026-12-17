@@ -1671,10 +1671,12 @@ impl IggyClient {
     /// when null, and `discovery_interval_micros` how often it looks for shadow topics that
     /// appeared or went away, 5 seconds when null. The other arguments are those of
     /// `consumerGroup()` and apply to the consumer of each topic. The call waits for the group of
-    /// the topic in this cluster and not for those of the shadow topics.
+    /// the topic in this cluster and not for those of the shadow topics. It always creates a
+    /// missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the
+    /// one on the topic in this cluster.
     ///
-    /// It throws `InvalidConfiguration` (2) for a topic that is not a geo topic and for a shadow
-    /// stream, and `FeatureUnavailable` (5) over HTTP.
+    /// It throws `InvalidConfiguration` (2) when it reads the topic in this cluster and that is
+    /// not a geo topic or its stream is a shadow stream, and `FeatureUnavailable` (5) over HTTP.
     #[expect(
         clippy::too_many_arguments,
         reason = "the PHP method exposes these arguments separately"

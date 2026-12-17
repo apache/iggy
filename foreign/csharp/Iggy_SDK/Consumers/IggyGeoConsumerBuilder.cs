@@ -67,7 +67,8 @@ public sealed class IggyGeoConsumerBuilder
     /// <summary>Builds the consumer. <see cref="IggyGeoConsumer.InitAsync" /> starts it.</summary>
     /// <exception cref="InvalidOperationException">
     ///     The configuration is invalid, the consumer is standalone or its group has no name, the sources are unknown,
-    ///     or the discovery interval is below one millisecond or too long for a timer.
+    ///     the discovery interval is below one millisecond or too long for a timer, or the start is the continuation
+    ///     of one partition.
     /// </exception>
     public IggyGeoConsumer Build()
     {

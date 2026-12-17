@@ -289,6 +289,13 @@ public class IggyConsumerBuilder
             throw new InvalidOperationException("Only a consumer group reads a geo topic with its shadow topics.");
         }
 
+        // Without the topic in this cluster no reader checks this before the search for shadow topics.
+        if (Config.PollingStrategy.PartitionId is not null)
+        {
+            throw new InvalidOperationException(
+                "A continuation belongs to one partition, so a geo consumer cannot start from it.");
+        }
+
         var name = IggyConsumer.GroupName(Config);
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -299,7 +306,8 @@ public class IggyConsumerBuilder
         var loggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance;
         var client = Config.CreateIggyClient ? CreateClient() : IggyClient!;
         var consumer = new IggyGeoConsumer(name, sources, discoveryInterval,
-            new ClientGeoCatalog(client, Config, name, loggerFactory), loggerFactory);
+            new ClientGeoCatalog(client, Config, name, loggerFactory),
+            Config.PollOptions.Commit.Mode == CommitMode.OnRead, loggerFactory);
         if ((onError ?? OnPollingError) is { } handler)
         {
             consumer.SubscribeToErrorEvents(handler);
