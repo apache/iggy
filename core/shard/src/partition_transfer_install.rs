@@ -1404,18 +1404,23 @@ where
                  be unable to serve at all -- check its logs before intervening"
             );
         }
+        let previous = if !rotate && refusals > 1 {
+            partition.take_transfer().map(|session| session.slot)
+        } else {
+            None
+        };
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
-        // A transient refusal can also mean the donor has nothing committed.
-        // Yield to the oldest waiter after a full window without an offer.
-        if !rotate
-            && !refusals.is_multiple_of(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
-            && let Some(rearm) = &mut partition.transfer_rearm
-        {
+        // Count full intervals after exclusivity starts. The last retry must
+        // outlive a competing reservation renewed just before this turn.
+        if let Some(previous) = previous {
+            self.plane.partitions().reserve_recovery_retry(
+                partition,
+                &previous,
+                STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE,
+            );
+        } else if !rotate && let Some(rearm) = &mut partition.transfer_rearm {
             rearm.priority = true;
-            if refusals > 1 {
-                self.plane.partitions().reserve_recovery_retry(partition);
-            }
         }
     }
 

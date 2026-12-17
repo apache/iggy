@@ -63,8 +63,9 @@ async fn given_repeated_refusals_when_capacity_returns_should_yield_after_a_rese
     for namespace in [reserved, waiting] {
         arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
     }
-    for refusal in 1..=crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
-        let expected = if refusal == crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+    let yield_after = 2 + crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE;
+    for refusal in 1..=yield_after {
+        let expected = if refusal == yield_after {
             waiting
         } else {
             reserved
@@ -105,39 +106,72 @@ async fn given_repeated_refusals_when_capacity_returns_should_yield_after_a_rese
 #[compio::test]
 async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
-    Box::pin(claim_free_slot(groups, 1, false)).await;
+    Box::pin(claim_free_slot(groups, 1, 1, 1, false)).await;
 }
 
 #[compio::test]
 async fn given_a_group_with_nothing_committed_when_others_have_data_should_yield_the_reservation() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
-    Box::pin(claim_free_slot(groups, 1, true)).await;
+    Box::pin(claim_free_slot(groups, 1, 1, 1, true)).await;
 }
 
 #[compio::test]
 async fn given_a_faster_donor_when_two_groups_retry_should_break_alternating_reservations() {
     const DONOR_TICKS: usize = 6;
-    Box::pin(claim_free_slot(2, DONOR_TICKS, false)).await;
+    Box::pin(claim_free_slot(2, 1, 1, DONOR_TICKS, false)).await;
 }
 
-async fn claim_free_slot(groups: usize, donor_ticks: usize, first_empty: bool) {
+#[compio::test]
+async fn given_three_groups_when_retrying_at_the_default_interval_should_outlive_the_previous_reservation()
+ {
+    Box::pin(claim_free_slot(
+        3,
+        1,
+        partitions::REPAIR_RETRY_TICKS,
+        1,
+        false,
+    ))
+    .await;
+}
+
+#[compio::test]
+async fn given_two_receivers_sharing_one_slot_when_the_donor_ticks_faster_should_claim_the_slot() {
+    const DONOR_TICKS: usize = 6;
+    Box::pin(claim_free_slot(2, 2, 1, DONOR_TICKS, false)).await;
+}
+
+async fn claim_free_slot(
+    groups: usize,
+    receivers: usize,
+    retry: u32,
+    donor_ticks: usize,
+    first_empty: bool,
+) {
     let bus = Rc::new(IggyMessageBus::new(0));
-    let (owner, _sender) = test_owner(&bus, None);
+    let slots = partitions::TransferSlots::new(1);
+    let owners: Vec<_> = (0..receivers)
+        .map(|_| {
+            let (owner, sender) =
+                test_owner_with_slots(&bus, None, (None, None), |_| {}, Some(slots.clone()));
+            owner.set_repair_retry_ticks(retry);
+            (owner, sender)
+        })
+        .collect();
     let (source, _source_sender) = one_transfer_slot_owner(&bus);
-    owner.set_repair_retry_ticks(1);
-    source.set_repair_retry_ticks(1);
+    source.set_repair_retry_ticks(retry);
     let directory = tempfile::tempdir().unwrap();
     let voters: Vec<_> = (1..=groups)
         .rev()
-        .map(|id| IggyNamespace::new(0, 0, id))
+        .enumerate()
+        .map(|(index, id)| (&owners[index % receivers].0, IggyNamespace::new(0, 0, id)))
         .collect();
-    for &namespace in &voters {
-        arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
+    for &(owner, namespace) in &voters {
+        arm_missing_voter(owner, &bus, directory.path(), namespace).await;
     }
-    let release = groups * 5;
-    let window = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize;
+    let window = (crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE * retry) as usize;
+    let release = groups * window / 2;
     let mut refused_empty = false;
-    for tick in 0..release + 2 * window + groups * 2 {
+    for tick in 0..release + 3 * window + groups * 2 {
         if tick < release && !(first_empty && tick == 0) {
             serve_partition_offer(&source, IggyNamespace::new(0, 0, 0).inner(), false);
         } else {
@@ -146,12 +180,12 @@ async fn claim_free_slot(groups: usize, donor_ticks: usize, first_empty: bool) {
         for _ in 0..donor_ticks {
             source.expire_idle_state_transfer_offers();
         }
-        if let Some((namespace, nonce)) = voters.iter().find_map(|&ns| {
+        if let Some((owner, namespace, nonce)) = voters.iter().find_map(|&(owner, ns)| {
             let partition = owner.plane.partitions().peek_by_ns(&ns)?;
-            Some((ns, partition.transfer()?.nonce))
+            Some((owner, ns, partition.transfer()?.nonce))
         }) {
             if source.admit_partition_transfer(namespace.inner()) {
-                if first_empty && namespace == voters[0] {
+                if first_empty && namespace == voters[0].1 {
                     refused_empty = true;
                 } else {
                     assert!(tick >= release);
@@ -166,7 +200,9 @@ async fn claim_free_slot(groups: usize, donor_ticks: usize, first_empty: bool) {
                 ))
                 .await;
         }
-        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        for (owner, _) in &owners {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
     }
     panic!("no group with data claimed the free transfer slot");
 }

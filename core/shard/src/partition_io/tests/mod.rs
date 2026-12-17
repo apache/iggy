@@ -460,11 +460,24 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
 fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
+    budgets: (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+) -> (IoTestShard<B>, TaggedSender) {
+    test_owner_with_slots(bus, store, budgets, shape, None)
+}
+
+fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
     (repair_memory, repair_rings): (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut StreamsInner),
+    slots: Option<partitions::TransferSlots>,
 ) -> (IoTestShard<B>, TaggedSender) {
     let shard_id = ShardId::new(0);
     let config = PartitionsConfig {
@@ -478,6 +491,9 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
         path_layout: PartitionPathLayout::default(),
     };
     let mut partitions = IggyPartitions::new(shard_id, config);
+    if let Some(slots) = slots {
+        partitions = partitions.with_transfer_slots(slots);
+    }
     if let Some(budget) = repair_memory {
         partitions = partitions.with_repair_memory(budget);
     }

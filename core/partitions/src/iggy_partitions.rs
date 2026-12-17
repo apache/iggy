@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::free_space::{TransferLease, TransferSlots};
+use crate::free_space::{DonorTurn, TransferLease, TransferSlots};
 use crate::iggy_partition::ReliefFlush;
 use crate::poll_plan::{PollPlan, PollReadResult};
 use crate::primary_flow::PrimaryFlows;
@@ -193,6 +193,7 @@ where
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
     transfer_sources: RefCell<BTreeMap<u8, TransferSource>>,
+    transfer_waiters: RefCell<BTreeMap<IggyNamespace, TransferWaiter>>,
     recovering_partitions: Cell<usize>,
     transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     transfer_slots: Option<TransferSlots>,
@@ -225,7 +226,6 @@ where
     partition: Box<UnsafeCell<IggyPartition<B, SB>>>,
     sent_report: Cell<SentReport>,
     gauge_share: Cell<GaugeShare>,
-    queued_transfer: Cell<Option<TransferWaiter>>,
     /// The first-op stamp of the partition that the reload order last got,
     /// held as tick + 1, so that `None` takes no more than 8 B.
     reload_stamp: Cell<Option<NonZeroU64>>,
@@ -246,13 +246,13 @@ struct TransferSource {
     active: Weak<TransferLease>,
     waiting: BTreeSet<(u64, IggyNamespace)>,
     reserved: Option<(u64, IggyNamespace)>,
-    exclusive: bool,
+    exclusive: Option<Rc<DonorTurn>>,
 }
 
 impl TransferSource {
     fn next(&self, now: u64) -> Option<(u64, IggyNamespace)> {
         self.reserved
-            .filter(|&(retry_at, _)| self.exclusive || retry_at <= now)
+            .filter(|&(retry_at, _)| self.exclusive.is_some() || retry_at <= now)
             .or_else(|| {
                 self.waiting
                     .first()
@@ -508,6 +508,7 @@ where
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
             transfer_sources: RefCell::default(),
+            transfer_waiters: RefCell::default(),
             recovering_partitions: Cell::default(),
             transfer_space: None,
             transfer_slots: None,
@@ -586,7 +587,11 @@ where
         {
             return None;
         }
-        let slot = self.try_transfer_slot(cap)?;
+        let mut slot = self.try_transfer_slot(cap)?;
+        slot.donor = Some(match source.exclusive.take() {
+            Some(turn) => turn,
+            None => DonorTurn::acquire(self.transfer_slots.as_ref(), node)?,
+        });
         source.active = Rc::downgrade(&slot.lease);
         Some(slot)
     }
@@ -599,8 +604,13 @@ where
         }
         let now = self.tick_clock.now();
         let mut oldest = None;
-        for source in self.transfer_sources.borrow().values() {
+        for (&node, source) in self.transfer_sources.borrow().iter() {
             if source.active.strong_count() == 0
+                && (source.exclusive.is_some()
+                    || self
+                        .transfer_slots
+                        .as_ref()
+                        .is_none_or(|slots| !slots.donor_busy(node)))
                 && let Some(key @ (retry_at, namespace)) = source.next(now)
                 && retry_at <= now
             {
@@ -615,41 +625,52 @@ where
 
     /// Register a repeated refusal before the next sweep. Alternating groups
     /// during backoff can keep each other's donor reservations alive forever.
-    pub fn reserve_recovery_retry(&self, partition: &IggyPartition<B, SB>) {
-        let namespace = partition.namespace();
-        if let Some(slot) = self.slot(namespace)
+    pub fn reserve_recovery_retry(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        previous: &TransferSlot,
+        retry_limit: u32,
+    ) {
+        if let Some(turn) = &previous.donor
+            && turn.retries.get() < retry_limit
             && let Some(waiter) = self.transfer_waiter(partition)
+            && waiter.node == turn.node
         {
-            self.update_transfer_waiter(slot, Some(waiter), true);
+            turn.retries.set(turn.retries.get() + 1);
+            self.update_transfer_waiter(partition.namespace(), Some(waiter), Some(Rc::clone(turn)));
         }
     }
 
     fn update_transfer_waiter(
         &self,
-        slot: &Slot<B, SB>,
+        namespace: IggyNamespace,
         next: Option<TransferWaiter>,
-        exclusive: bool,
+        exclusive: Option<Rc<DonorTurn>>,
     ) {
-        let previous = slot.queued_transfer.replace(next);
-        if previous == next {
+        let mut waiters = self.transfer_waiters.borrow_mut();
+        if waiters.get(&namespace) == next.as_ref() && exclusive.is_none() {
             return;
         }
+        let previous = match next {
+            Some(waiter) => waiters.insert(namespace, waiter),
+            None => waiters.remove(&namespace),
+        };
         let mut sources = self.transfer_sources.borrow_mut();
         if let Some(old) = previous {
             let source = sources.entry(old.node).or_default();
-            let key = (old.retry_at, slot.namespace);
+            let key = (old.retry_at, namespace);
             let _: bool = source.waiting.remove(&key);
             if source.reserved == Some(key) {
                 source.reserved = None;
-                source.exclusive = false;
+                source.exclusive = None;
             }
         }
         if let Some(waiter) = next {
             let source = sources.entry(waiter.node).or_default();
-            let key = (waiter.retry_at, slot.namespace);
+            let key = (waiter.retry_at, namespace);
             let _: bool = source.waiting.insert(key);
             // The first refusal still lets others use the source during backoff.
-            if exclusive || (waiter.priority && source.reserved.is_none()) {
+            if exclusive.is_some() || (waiter.priority && source.reserved.is_none()) {
                 source.reserved = Some(key);
                 source.exclusive = exclusive;
             }
@@ -1725,7 +1746,6 @@ where
             partition: Box::new(UnsafeCell::new(partition)),
             sent_report: Cell::default(),
             gauge_share: Cell::default(),
-            queued_transfer: Cell::default(),
             reload_stamp: Cell::default(),
         });
         // SAFETY: see the `slots` field doc: pump-only, outside any walk, so
@@ -1935,7 +1955,7 @@ where
             .and_then(Option::take)
             .expect("IggyPartitions invariant: a namespace maps to no live slot");
         self.wake_at.borrow()[*local_idx].set(WAKE_NEVER);
-        self.update_transfer_waiter(&slot, None, false);
+        self.update_transfer_waiter(*namespace, None, None);
         self.gauge_sums.set(
             self.gauge_sums
                 .get()
@@ -2039,7 +2059,7 @@ where
             return;
         };
         let partition = slot.partition();
-        self.update_transfer_waiter(slot, self.transfer_waiter(partition), false);
+        self.update_transfer_waiter(*namespace, self.transfer_waiter(partition), None);
         let share = partition.gauge_share();
         let old = slot.gauge_share.replace(share);
         self.gauge_sums

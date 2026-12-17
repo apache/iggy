@@ -897,6 +897,23 @@ fn given_shards_sharing_one_receive_slot_when_a_session_ends_should_admit_the_ot
     assert!(!first.recovery_at_capacity(4));
 }
 
+#[test]
+fn given_two_shards_when_install_holds_a_slot_should_block_only_its_donor() {
+    const CAPACITY: usize = 2;
+    let slots = TransferSlots::new(CAPACITY);
+    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots.clone());
+    let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let other = IggyNamespace::new(1, 1, 1);
+    let session = first.try_recovery_slot(CAPACITY, 0, namespace).unwrap();
+    let install = session.clone();
+    drop(session);
+    assert!(second.try_recovery_slot(CAPACITY, 0, other).is_none());
+    assert!(second.try_recovery_slot(CAPACITY, 1, other).is_some());
+    drop(install);
+    assert!(second.try_recovery_slot(CAPACITY, 0, other).is_some());
+}
+
 #[compio::test]
 async fn given_many_replicated_partitions_with_small_prepares_when_shedding_should_reduce_the_allocated_charge()
  {
