@@ -60,7 +60,7 @@ use upgrade::rolling::{
 use upgrade::selection::{self, FileSelectors, SelectionError};
 use upgrade::staging::{self, StagingError, StagingRequest};
 use upgrade::supervisor::{
-    LocalExecutor, SelectedExecutable, Supervisor, SupervisorError, digest_file,
+    ExecutorError, LocalExecutor, SelectedExecutable, Supervisor, SupervisorError, digest_file,
 };
 
 static VERSION: LazyLock<String> = LazyLock::new(|| {
@@ -179,6 +179,28 @@ struct RestartArguments {
 }
 
 impl RestartArguments {
+    fn backup_settings(
+        &self,
+        root: PathBuf,
+        rehearsal: PathBuf,
+        executor: &LocalRestartExecutor,
+        source: &PinnedBuild,
+        target: &PinnedBuild,
+    ) -> Result<BackupSettings, CommandError> {
+        let stores = self
+            .object_stores
+            .iter()
+            .map(|path| absolute_path(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(BackupSettings {
+            root,
+            rehearsal,
+            object_stores: executor.backup_stores(source, target, &stores)?,
+            reserve: self.reserve,
+            growth_allowance: self.growth_allowance,
+        })
+    }
+
     fn paths(&self) -> Result<(PathBuf, PathBuf, PathBuf), CommandError> {
         let (Some(target), Some(backup), Some(rehearsal)) = (
             self.target.as_deref(),
@@ -235,7 +257,7 @@ struct RestoreArguments {
     /// The directory of backup generations.
     #[arg(conflicts_with = "resume", long, required_unless_present = "resume")]
     backup: Option<PathBuf>,
-    /// The restart plan generation whose backup to restore, the newest when absent.
+    /// Required when a slot is running. With every slot stopped, defaults to the newest generation.
     #[arg(conflicts_with = "resume", long)]
     generation: Option<u64>,
     /// Bytes the staged copies leave free on their volumes.
@@ -286,11 +308,44 @@ enum CommandError {
     UnknownRelease(ReleaseKey),
     #[error("{0} holds no recovery record")]
     NoRecoveryRecord(PathBuf),
+    #[error(
+        "restore would stop {slot} and discard later writes. Check the recovery record and specify --generation {generation}"
+    )]
+    GenerationRequired { slot: NodeSlot, generation: u64 },
 }
 
 impl From<RestartError> for CommandError {
     fn from(error: RestartError) -> Self {
         Self::Restart(Box::new(error))
+    }
+}
+
+impl CommandError {
+    fn exit_code(&self) -> ExitCode {
+        let refusal = matches!(
+            self,
+            Self::GenerationRequired { .. }
+                | Self::PlanOpen(_)
+                | Self::CoordinatedPlanOpen(_)
+                | Self::MixedSource
+                | Self::NoSlots
+                | Self::UnknownRelease(_)
+                | Self::NoRecoveryRecord(_)
+                | Self::Selection(SelectionError::Contradiction(_))
+                | Self::Staging(StagingError::InsufficientSpace { .. })
+        ) || matches!(self, Self::Restart(error) if matches!(error.as_ref(),
+            RestartError::InvalidPlan(_) | RestartError::Slot { .. } | RestartError::ForeignBuild { .. }
+            | RestartError::RestorePathChanged { .. } | RestartError::PlanOpen(_)
+            | RestartError::CancelAfterSelection(_) | RestartError::CancelAfterStop(_) | RestartError::CancelAfterHalt(_)
+            | RestartError::Observation(ExecutorError::Refused { .. })
+            | RestartError::Staging(StagingError::InsufficientSpace { .. })
+            | RestartError::Selection(SelectionError::Contradiction(_))
+        ));
+        if refusal {
+            ExitCode::from(REFUSED)
+        } else {
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -311,7 +366,7 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             eprintln!("The upgrade command failed: {error}");
-            ExitCode::FAILURE
+            error.exit_code()
         }
     }
 }
@@ -433,7 +488,7 @@ async fn finish_roll(
 
 async fn restart(
     deployment: &Deployment,
-    arguments: RestartArguments,
+    mut arguments: RestartArguments,
 ) -> Result<ExitCode, CommandError> {
     let (rolling, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
     if let Some(open) = rolling.state().open_plan() {
@@ -468,19 +523,15 @@ async fn restart(
     let target = pinned(
         &target,
         arguments.target_release.as_ref(),
-        arguments.target_configuration,
+        arguments.target_configuration.take(),
     )?;
-    let backup = BackupSettings {
-        root: backup,
+    let backup = arguments.backup_settings(
+        backup,
         rehearsal,
-        object_stores: arguments
-            .object_stores
-            .iter()
-            .map(|path| absolute_path(path))
-            .collect::<Result<_, _>>()?,
-        reserve: arguments.reserve,
-        growth_allowance: arguments.growth_allowance,
-    };
+        controller.executor_mut(),
+        &source,
+        &target,
+    )?;
     let slots = controller.executor_mut().planned_slots(&source, &target)?;
     let (cluster, _) = actuators(deployment)?;
     let observation = controller
@@ -499,18 +550,15 @@ async fn restart(
         target: target.identity.key.clone(),
         profile: deployment.profile(&[StepMode::CoordinatedRestart]),
     };
-    let assessment = assess(&compiled_matrix()?, &request, &observation, &control)?;
+    let mut assessment = assess(&compiled_matrix()?, &request, &observation, &control)?;
     if !CoordinatedPlan::can_start(&assessment) {
-        if assessment
-            .selected
-            .as_ref()
-            .is_some_and(|route| route.steps.len() > 1)
-        {
-            print("Restart one qualified step at a time.")?;
-        }
-        print(&assessment.explain())?;
+        explain_restart_refusal(&mut assessment)?;
         return Ok(ExitCode::from(REFUSED));
     }
+    controller
+        .executor_mut()
+        .validate_canaries(&arguments.canaries)
+        .await?;
     print(&format!("Assessment digest {}.", assessment.digest))?;
     let plan = CoordinatedPlan {
         kind: CoordinatedKind::Restart,
@@ -519,17 +567,34 @@ async fn restart(
         slots,
         backup,
         canaries: arguments.canaries,
-        assessment: Some(AssessmentInputs {
-            request,
-            observation,
-            control,
-        }),
+        assessment: Some(
+            AssessmentInputs {
+                request,
+                observation,
+                control,
+            }
+            .into(),
+        ),
         recovery: None,
     };
     let _: PlanGeneration = controller.accept(assessment.digest, plan)?;
     let outcome = controller.run().await?;
     drop(rolling);
     coordinated_report(outcome, &controller, false)
+}
+
+fn explain_restart_refusal(assessment: &mut Assessment) -> Result<(), CommandError> {
+    if assessment
+        .selected
+        .as_ref()
+        .is_some_and(|route| route.steps.len() > 1)
+    {
+        print("Restart one qualified step at a time.")?;
+    }
+    assessment
+        .blockers
+        .retain(|blocker| blocker.kind != BlockerKind::NoRecoveryPoint);
+    print(&assessment.explain())
 }
 
 fn stage(arguments: &StageArguments) -> Result<ExitCode, CommandError> {
@@ -678,14 +743,72 @@ async fn restore(
         None => newest_recovery_record(&backup)?,
     };
     let recovery = RecoveryRecord::load(&path)?;
+    if path != recovery_record_path(&backup, recovery.generation) {
+        return Err(RestartError::DamagedRecord(path).into());
+    }
+    describe_recovery(&path, &recovery)?;
     selection::check_directories(&recovery.slots, &deployment_directories(deployment))
         .map_err(SelectionError::from)?;
+    let generation = recovery.generation;
     let digest = recovery.backup.recovery_point;
     let plan = controller.restore_plan(&backup, recovery, arguments.reserve)?;
+    check_generation(
+        arguments.generation,
+        plan.slots
+            .values()
+            .find_map(|planned| planned.process.map(|process| process.slot)),
+        generation,
+    )?;
     let _generation = controller.accept(digest, plan)?;
     let outcome = controller.run().await?;
     drop(rolling);
     coordinated_report(outcome, &controller, false)
+}
+
+fn check_generation(
+    requested: Option<u64>,
+    running: Option<NodeSlot>,
+    generation: PlanGeneration,
+) -> Result<(), CommandError> {
+    if let Some(slot) = running
+        && requested != Some(generation.0)
+    {
+        return Err(CommandError::GenerationRequired {
+            slot,
+            generation: generation.0,
+        });
+    }
+    Ok(())
+}
+
+fn describe_recovery(path: &Path, recovery: &RecoveryRecord) -> Result<(), CommandError> {
+    let modified = fs::metadata(path)
+        .and_then(|entry| entry.modified())
+        .map_err(|source| RestartError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    let age = modified.elapsed().map_or_else(
+        |_| "modification time is in the future".to_owned(),
+        |age| format!("modified {} seconds ago", age.as_secs()),
+    );
+    print(&format!(
+        "Restore generation {} from {} ({age}). Recovery point {}.",
+        recovery.generation.0,
+        path.display(),
+        recovery.backup.recovery_point
+    ))?;
+    if recovery.cutoff.partitions.is_empty() {
+        print("No canaries were recorded. The message cutoff is unknown.")?;
+    }
+    for partition in &recovery.cutoff.partitions {
+        let cutoff = partition.entries.last().map_or_else(
+            || "empty".to_owned(),
+            |entry| format!("through offset {}", entry.offset),
+        );
+        print(&format!("Canary {} is {cutoff}.", partition.canary))?;
+    }
+    print("Restoring discards writes after the backup cutoff.")
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, CommandError> {
@@ -704,18 +827,13 @@ fn status_json<R: Serialize, C: Serialize>(
 ) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     struct Plans<'a, R, C> {
-        rolling: &'a R,
-        coordinated: &'a C,
+        rolling: Option<&'a R>,
+        coordinated: Option<&'a C>,
     }
-    match (rolling, coordinated) {
-        (None, None) => Ok("null".to_owned()),
-        (Some(plan), None) => serde_json::to_string_pretty(plan),
-        (None, Some(plan)) => serde_json::to_string_pretty(plan),
-        (Some(rolling), Some(coordinated)) => serde_json::to_string_pretty(&Plans {
-            rolling,
-            coordinated,
-        }),
-    }
+    serde_json::to_string_pretty(&Plans {
+        rolling,
+        coordinated,
+    })
 }
 
 fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
@@ -825,7 +943,7 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         let (_lock, _report) = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
             Ok(journal) => journal,
             Err(JournalError::Locked { .. }) => {
-                print("A coordinated controller is active. Stop it and use restart --cancel.")?;
+                print("A coordinated controller is active. Stop it before running cancel.")?;
                 return Ok(ExitCode::from(REFUSED));
             }
             Err(error) => return Err(error.into()),
@@ -1128,9 +1246,7 @@ fn coordinated_report(
             Ok(ExitCode::SUCCESS)
         }
         RunOutcome::Cancelled(generation) => {
-            print(&format!(
-                "Coordinated plan {generation} was cancelled. Every slot it stopped runs the source build on its own disk."
-            ))?;
+            print(&format!("Coordinated plan {generation} was cancelled."))?;
             if let Some(plan) = controller.journal().state().latest_plan() {
                 let backup = plan.plan.backup.root.join(format!("g{}", generation.0));
                 if backup.try_exists()? {
@@ -1286,6 +1402,30 @@ mod restart_tests {
         assert_eq!(declared_release("1.2.3/17").unwrap().wire.0, 17);
     }
     #[test]
+    fn given_a_running_slot_when_restoring_should_require_the_selected_generation() {
+        let selected = PlanGeneration(9);
+        let running = Some(NodeSlot(2));
+        for requested in [None, Some(1)] {
+            let error = check_generation(requested, running, selected).unwrap_err();
+            assert_eq!(error.exit_code(), ExitCode::from(REFUSED));
+            assert!(error.to_string().contains("--generation 9"));
+        }
+        check_generation(Some(9), running, selected).unwrap();
+        check_generation(None, None, selected).unwrap();
+    }
+
+    #[test]
+    fn given_a_plan_refusal_when_exiting_should_distinguish_io_failure() {
+        let refused = CommandError::from(RestartError::InvalidPlan("disk mismatch"));
+        assert_eq!(refused.exit_code(), ExitCode::from(REFUSED));
+        let failed = CommandError::from(RestartError::Io {
+            path: "/backup".into(),
+            source: io::ErrorKind::PermissionDenied.into(),
+        });
+        assert_eq!(failed.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
     fn given_multiple_backups_when_choosing_should_use_the_highest_numeric_generation() {
         let root = tempdir().unwrap();
         for entry in [
@@ -1304,17 +1444,18 @@ mod restart_tests {
     #[test]
     fn given_large_boot_ids_when_printing_status_should_preserve_each_value() {
         let boot = u128::MAX;
-        assert_eq!(
-            status_json::<u128, u128>(Some(&boot), None).unwrap(),
-            boot.to_string()
-        );
-        assert_eq!(
-            status_json(Some(&boot), Some(&boot))
-                .unwrap()
-                .matches(&boot.to_string())
-                .count(),
-            2
-        );
+        for (rolling, coordinated) in [
+            (None, None),
+            (Some(&boot), None),
+            (None, Some(&boot)),
+            (Some(&boot), Some(&boot)),
+        ] {
+            let encoded = status_json(rolling, coordinated).unwrap();
+            let plans: BTreeMap<String, Option<u128>> = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans["rolling"].as_ref(), rolling);
+            assert_eq!(plans["coordinated"].as_ref(), coordinated);
+        }
     }
 
     #[test]

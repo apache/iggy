@@ -375,6 +375,47 @@ fn given_a_full_history_when_beginning_should_drop_the_oldest_finished_attempt()
 }
 
 #[test]
+fn given_a_full_group_budget_when_beginning_should_evict_finished_exports_before_the_count_limit() {
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 1, 1, op);
+    op += 1;
+    let abort = decide_request(2, &inner, first, WireMigrationDecision::Abort);
+    committed(&apply_at(&mut inner, &abort, checksummed(op)));
+    for key in frozen_groups(&inner, first) {
+        op += 1;
+        assert_eq!(report(&mut inner, unseal(first, key, op), op).code, 0);
+    }
+    let previous = inner.cluster.migration.operations.get_mut(&first).unwrap();
+    let MigrationRole::Export(export) = &mut previous.role else {
+        panic!("export")
+    };
+    let (&key, group) = export.groups.first_key_value().unwrap();
+    let group = group.clone();
+    export.groups = (0..MAX_FROZEN_GROUPS)
+        .map(|index| {
+            (
+                ActivationGroupKey {
+                    namespace: IggyNamespace::new(0, 0, index).inner(),
+                    ..key
+                },
+                group.clone(),
+            )
+        })
+        .collect();
+    export.unsealed_groups = export.groups.len();
+    let mut over_budget = inner.cluster.migration.clone();
+    let second = begin(&mut inner, 3, 2, op + 1);
+    let next = inner.cluster.migration.operation(second).unwrap().clone();
+    assert!(inner.cluster.migration.operation(first).is_none());
+    assert_eq!(inner.cluster.migration.generation_floor(), 1);
+    assert_eq!(inner.cluster.migration.active(), Some(&next));
+    assert!(inner.cluster.validate().is_ok());
+    over_budget.active = Some(second);
+    let _old = over_budget.operations.insert(second, next);
+    assert!(over_budget.validate(op + 1).is_err());
+}
+
+#[test]
 fn given_partial_seal_receipts_when_recovering_should_count_each_group_once() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
@@ -1022,6 +1063,7 @@ const fn sealed(
         disk,
         seal_op,
         seal_checksum: SEAL_CHECKSUM,
+        start_offset: 0,
         end_offset: 0,
     }
 }

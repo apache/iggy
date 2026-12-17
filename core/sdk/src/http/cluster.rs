@@ -289,7 +289,8 @@ mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};
     use iggy_common::{
-        ClusterNodeEndpoint, ClusterNodeId, ClusterRequestId, IggyTimestamp, JoinGrantSecret,
+        ClusterMigrationBlockerReason, ClusterNodeEndpoint, ClusterNodeId, ClusterRequestId,
+        IggyTimestamp, JoinGrantSecret,
     };
 
     const MUTATION: &str = r#"{"operation_id":12,"revision":12,"node_id":3,"existing":false}"#;
@@ -427,7 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn given_a_migration_begin_and_an_attestation_when_sending_should_post_to_their_routes() {
-        let attestation = r#"{"operation_id":12,"node_id":1,"disk":"0000000000000000000000000000000a","boot":"0000000000000000000000000000000b","decision_op":40,"decision_checksum":"0000000000000000000000000000000c","configuration_epoch":3,"decision_digest":"0101010101010101010101010101010101010101010101010101010101010101","challenge":"0202020202020202020202020202020202020202020202020202020202020202","mac":"0303030303030303030303030303030303030303030303030303030303030303"}"#;
+        let attestation = r#"{"operation_id":12,"node_id":1,"storage_incarnation":"0000000000000000000000000000000a","boot":"0000000000000000000000000000000b","decision_op":40,"decision_checksum":"0000000000000000000000000000000c","configuration_epoch":3,"decision_digest":"0101010101010101010101010101010101010101010101010101010101010101","challenge":"0202020202020202020202020202020202020202020202020202020202020202","mac":"0303030303030303030303030303030303030303030303030303030303030303"}"#;
         let server = ScriptedServer::start(vec![
             Reply::text(200, MUTATION),
             Reply::text(200, attestation),
@@ -529,7 +530,12 @@ mod tests {
                     "configuration_epoch":1,"node_id":1,"storage_incarnation":disk}
             }
         });
-        let mut replies = vec![Reply::text(200, &status.to_string())];
+        let mut newer = status.clone();
+        newer["migration"]["blocker"]["reason"] = serde_json::json!("future_reason");
+        let mut replies = vec![
+            Reply::text(200, &status.to_string()),
+            Reply::text(200, &newer.to_string()),
+        ];
         for (path, value) in [
             ("/migration/phase", serde_json::json!("opened")),
             ("/kind", serde_json::json!("migration_import")),
@@ -553,8 +559,18 @@ mod tests {
             let result = client
                 .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
                 .await;
-            if index == 0 {
-                result.expect("valid export");
+            if index < 2 {
+                let migration = result.expect("valid export").migration.unwrap();
+                let blocker = migration.blocker.unwrap();
+                assert_eq!(
+                    blocker.reason,
+                    if index == 0 {
+                        ClusterMigrationBlockerReason::Seal
+                    } else {
+                        ClusterMigrationBlockerReason::Unknown
+                    }
+                );
+                assert!(blocker.storage_incarnation.is_bound());
             } else {
                 assert_eq!(result, Err(IggyError::InvalidJsonResponse), "case {index}");
             }

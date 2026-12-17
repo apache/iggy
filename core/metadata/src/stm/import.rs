@@ -519,6 +519,11 @@ fn installed_topic(state: &StreamsInner, step: &WireImportTopic) -> Result<bool,
     if &*existing.name == step.request.name.as_str()
         && existing.created_at.as_micros() == step.created_at_us
         && existing.partitions.len() == step.request.partitions_count as usize
+        && existing
+            .partitions
+            .iter()
+            .map(|partition| partition.deleted_up_to_offset)
+            .eq(step.deleted_up_to_offsets.iter().copied())
         && existing.options == options
     {
         Ok(true)
@@ -552,7 +557,15 @@ fn install_topic(
         return Err(ImportRefusal::DuplicateName);
     }
     // The primary assigns the partitions, so an unassigned step never commits.
-    if step.partitions.len() != step.request.partitions_count as usize {
+    if step.partitions.len() != step.request.partitions_count as usize
+        || step.deleted_up_to_offsets.len() != step.partitions.len()
+        || step.deleted_up_to_offsets.contains(&u64::MAX)
+        || step
+            .partitions
+            .iter()
+            .enumerate()
+            .any(|(id, partition)| partition.partition_id as usize != id)
+    {
         return Err(ImportRefusal::Malformed);
     }
     let create = topic_request(step);
@@ -568,7 +581,10 @@ fn install_topic(
     let reply = create_topic(
         state,
         stream_id,
-        Some(FixedTopic::Imported { topic_id }),
+        Some(FixedTopic::Imported {
+            topic_id,
+            deleted_up_to_offsets: &step.deleted_up_to_offsets,
+        }),
         &create,
         IggyTimestamp::from(step.created_at_us),
     );

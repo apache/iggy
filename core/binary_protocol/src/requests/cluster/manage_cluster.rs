@@ -20,9 +20,9 @@ use crate::codec::{
     WireDecode, WireEncode, read_array, read_u8, read_u32_le, read_u64_le, read_u128_le,
 };
 use crate::primitives::cluster::{
-    ANY_NODE_SLOT, CLUSTER_NODE_SLOTS, JOIN_GRANT_VERIFIER_SIZE, WireClusterActionKind,
-    WireNodeEndpoint, check_node_id, optional_wire_name_size, put_optional_name,
-    read_optional_name,
+    ANY_NODE_SLOT, CLUSTER_NODE_SLOTS, JOIN_GRANT_VERIFIER_SIZE, MIGRATION_DIGEST_SIZE,
+    WireClusterActionKind, WireNodeEndpoint, check_node_id, optional_wire_name_size,
+    put_optional_name, read_digest, read_optional_name,
 };
 use crate::primitives::identifier::WireName;
 use crate::requests::cluster::import_catalog::WireImportCatalog;
@@ -175,9 +175,6 @@ pub enum WireClusterAction {
     ImportCatalog(WireImportCatalog),
 }
 
-/// Bytes of every migration digest on the wire.
-pub const MIGRATION_DIGEST_SIZE: usize = 32;
-
 /// The decision a `DecideMigration` action commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireMigrationDecision {
@@ -326,14 +323,6 @@ impl WireMigrationDecision {
             }),
         }
     }
-}
-
-/// A 32-byte digest at `offset`.
-///
-/// # Errors
-/// `UnexpectedEof` when fewer than 32 bytes follow `offset`.
-pub fn read_digest(buf: &[u8], offset: usize) -> Result<[u8; MIGRATION_DIGEST_SIZE], WireError> {
-    read_array(buf, offset)
 }
 
 /// `[node_count:1][nodes:node_count]`, 1 to [`CLUSTER_NODE_SLOTS`] node ids.

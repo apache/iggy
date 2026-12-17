@@ -82,9 +82,8 @@ impl StateHandler for ImportUsersRequest {
 /// The step goes to `Users` alone, and only root proposes it. Each user
 /// takes its own id, never the slot of the bootstrap root, and the step
 /// installs nothing when one of its users conflicts with a held slot or
-/// name. A step whose users are all installed with the same name, status
-/// and grants is a resend and changes nothing: its passwords were hashed
-/// again with a new salt, so they are not compared.
+/// name. The primary reuses a stored hash only after checking the password.
+/// A different hash at apply means a concurrent step occupied the slot.
 ///
 /// # Errors
 /// What [`Users::import_users`] returns.
@@ -238,10 +237,10 @@ fn fresh_users(state: &UsersInner, users: &[WireImportUser]) -> Result<Vec<usize
     Ok(fresh)
 }
 
-/// Whether `held` is the user `imported` installs: same name, status and
-/// grants.
+/// Whether `held` matches the imported credentials, status and grants.
 fn holds(held: &User, imported: &WireImportUser) -> bool {
     *held.username == *imported.user.username.as_str()
+        && *held.password_hash == *imported.user.password
         && held.status.as_code() == imported.user.status
         && held.permissions.as_deref()
             == imported

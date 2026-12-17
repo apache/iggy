@@ -16,10 +16,11 @@
 // under the License.
 
 use super::*;
+use crate::dispatch::migration::write_placement;
 use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
 use iggy_binary_protocol::requests::cluster::{
-    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedMessage,
-    WireStoredOffset, WireStoredOffsets,
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedBatches,
+    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
 };
 use metadata::stm::migration::{
     ImportPhase, ImportRecord, MigrationOperation, MigrationRequest, MigrationRole,
@@ -1032,6 +1033,7 @@ fn import_shard(bus: &SpyBus) -> (Rc<TestShard>, Receiver<ShardFrame>) {
         0,
     );
     partition.created_op = 2;
+    partition.deleted_up_to_offset = 7;
     topic.partitions.push(partition);
     topic.next_consumer_group_id = 12;
     stream.topics.insert(topic);
@@ -1068,6 +1070,62 @@ fn import_shard(bus: &SpyBus) -> (Rc<TestShard>, Receiver<ShardFrame>) {
     (Rc::new(shard), inbox)
 }
 
+#[test]
+fn given_a_closed_import_when_resolving_local_placement_should_block_every_partition_write() {
+    let bus = SpyBus::default();
+    let (shard, _inbox) = import_shard(&bus);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for operation in [
+        Operation::SendMessages,
+        Operation::StoreConsumerOffset,
+        Operation::DeleteConsumerOffset,
+    ] {
+        let placement = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| write_placement(state, namespace, 0, operation, &[]));
+        assert_eq!(placement, Err(IggyError::ClusterImportClosed));
+    }
+}
+
+#[compio::test]
+async fn given_an_owed_trim_when_importing_a_deleted_message_should_refuse_before_forwarding() {
+    let bus = SpyBus::default();
+    let (shard, inbox) = import_shard(&bus);
+    let messages = [WireImportedMessage {
+        offset: 7,
+        id: 1,
+        timestamp: 2,
+        origin_timestamp: 3,
+        user_headers: Bytes::new(),
+        payload: Bytes::from_static(b"deleted"),
+    }];
+    let body = ImportPartitionRequest {
+        operation_id: 1,
+        generation: 1,
+        stream_id: 0,
+        topic_id: 0,
+        partition_id: 0,
+        step: WireImportPartitionStep::Messages(WireImportedBatches::new(0, &messages).unwrap()),
+    }
+    .to_bytes();
+    let request = request_message(
+        Operation::NonReplicated,
+        ROOT_CLIENT,
+        ROOT_SESSION,
+        1,
+        &body,
+    );
+    let mut result = Box::pin(crate::dispatch::import::import_partition(&shard, request));
+    assert!(matches!(
+        futures::poll!(result.as_mut()),
+        std::task::Poll::Ready(Err(IggyError::ClusterRequestMismatch))
+    ));
+    assert!(inbox.try_recv().is_err());
+}
+
 #[compio::test]
 async fn given_import_replies_when_the_cap_is_one_byte_short_should_refuse_and_keep_the_connection()
 {
@@ -1091,8 +1149,15 @@ async fn given_import_replies_when_the_cap_is_one_byte_short_should_refuse_and_k
         ),
         (
             WireImportPartitionStep::ReadEnd,
-            Some(MigrationImportReply::End { next_offset: 11 }),
-            ImportPartitionResponse::End { next_offset: 11 },
+            Some(MigrationImportReply::End {
+                start_offset: 3,
+                next_offset: 11,
+            }),
+            ImportPartitionResponse::End {
+                start_offset: 8,
+                next_offset: 11,
+                deleted_up_to_offset: 7,
+            },
         ),
         (
             WireImportPartitionStep::ReadGroupCounter,
@@ -1107,7 +1172,7 @@ async fn given_import_replies_when_the_cap_is_one_byte_short_should_refuse_and_k
             ImportPartitionResponse::Installed { stored: 1 },
         ),
         (
-            WireImportPartitionStep::Messages(messages),
+            WireImportPartitionStep::Messages(WireImportedBatches::new(0, &messages).unwrap()),
             Some(MigrationImportReply::Appended {
                 next_offset: 11,
                 appended: 1,

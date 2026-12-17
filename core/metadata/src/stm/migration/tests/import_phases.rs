@@ -98,6 +98,30 @@ fn given_an_opened_import_when_recovering_should_reject_an_altered_authorization
 }
 
 #[test]
+fn given_an_opened_import_when_recovering_should_reject_an_altered_start_offset() {
+    let (mut inner, op, import) = closed_import();
+    let op = prepare_and_fence(&mut inner, import, op);
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    let streams: Streams = inner.into();
+    let mut snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    snapshot.snapshot_mut().change_log.log_id = Some(LOCAL_CLUSTER);
+    let mut decoded =
+        MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
+    let migration = &mut decoded.streams.as_mut().expect("streams").cluster.migration;
+    let operation = migration.operations.get_mut(&import).expect("import");
+    let MigrationRole::Import(record) = &mut operation.role else {
+        panic!("expected import")
+    };
+    let group = record.groups.values_mut().next().expect("fenced group");
+    group.seal.as_mut().expect("receipt").start_offset = 1;
+    assert!(matches!(
+        MetadataSnapshot::decode(&decoded.encode().expect("encode")),
+        Err(SnapshotError::InvalidState(_))
+    ));
+}
+
+#[test]
 fn given_a_closed_import_when_root_creates_a_stream_outside_import_catalog_should_refuse_it() {
     let (inner, op, _) = closed_import();
     let users = Users::default();
@@ -393,6 +417,17 @@ fn given_a_fence_receipt_when_the_import_is_closed_or_the_receipt_diverges_shoul
         0
     );
     let other = group.participants[1];
+    let mut missing_head = fenced(import, key, other.slot, u128::from(other.disk), NEXT_OFFSET);
+    let ReportClusterTransitionRequest::MigrationSealed { start_offset, .. } = &mut missing_head
+    else {
+        panic!("a seal receipt");
+    };
+    *start_offset = 1;
+    op += 1;
+    assert_eq!(
+        report(&mut inner, missing_head, op).code,
+        u32::from(ReportClusterTransitionResult::TransitionMismatch)
+    );
     let diverging = fenced(
         import,
         key,
@@ -471,7 +506,7 @@ fn signed_statement(
         fence_root: MigrationOpening::fence_root(
             import_groups(inner, import)
                 .keys()
-                .map(|key| (key.namespace, NEXT_OFFSET)),
+                .map(|key| (key.namespace, 0, NEXT_OFFSET)),
         ),
         ..opening(import, evidence)
     }
@@ -513,6 +548,7 @@ const fn fenced(
         disk,
         seal_op: 9,
         seal_checksum: SEAL_CHECKSUM,
+        start_offset: 0,
         end_offset,
     }
 }

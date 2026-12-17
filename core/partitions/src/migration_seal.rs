@@ -124,6 +124,8 @@ pub struct MigrationUnsealRecord {
 pub struct MigrationSealReceipt {
     /// The seal and its prepare.
     pub record: MigrationSealRecord,
+    /// First offset retained on this replica.
+    pub start_offset: u64,
     /// One past the highest committed offset under the seal.
     pub end_offset: u64,
 }
@@ -356,6 +358,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         }
         Some(MigrationSealReceipt {
             record,
+            start_offset: self.migration_start_offset(),
             end_offset: self.migration_end_offset(),
         })
     }
@@ -385,6 +388,28 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
 
     pub(crate) fn migration_sealing(&self) -> bool {
         self.migration_seal().is_some() || self.command_in_flight(MIGRATION_SEAL)
+    }
+
+    /// First local offset retained for migration, including an earlier imported gap.
+    #[must_use]
+    pub fn migration_start_offset(&self) -> u64 {
+        let end = self.migration_end_offset();
+        let resident = || {
+            self.log
+                .journal()
+                .inner
+                .oldest_resident_offset()
+                .unwrap_or(end)
+        };
+        let physical = match self.log.segments().first() {
+            Some(segment) if segment.size.as_bytes_u64() > 0 => segment.start_offset,
+            Some(segment) => resident().max(segment.start_offset),
+            None => resident(),
+        };
+        let inherited = self
+            .import_fence()
+            .map_or(0, |fence| fence.target.start_offset);
+        physical.max(inherited).min(end)
     }
 
     /// The next client offset, including a gap inherited from an earlier import.

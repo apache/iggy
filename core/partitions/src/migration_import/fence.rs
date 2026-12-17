@@ -35,7 +35,7 @@ use server_common::sharding::METADATA_GROUP;
 /// offset its log continues at.
 pub const MIGRATION_IMPORT_FENCE: CommandKind = CommandKind(15);
 const MIGRATION_IMPORT_FENCE_MACHINE: MachineId = MachineId(8);
-const TARGET_BYTES: usize = 5 * size_of::<u64>();
+const TARGET_BYTES: usize = 6 * size_of::<u64>();
 const STATE_BYTES: usize = TARGET_BYTES + size_of::<u64>() + size_of::<u128>();
 
 /// The partition configuration an import fences, and where its log goes on.
@@ -49,6 +49,8 @@ pub struct ImportFenceTarget {
     pub incarnation: u64,
     /// Configuration epoch of the partition group.
     pub configuration_epoch: u64,
+    /// First retained source offset, or the end when the source has no records.
+    pub start_offset: u64,
     /// The offset the source would have assigned next.
     pub next_offset: u64,
 }
@@ -72,9 +74,13 @@ impl ImportFenceTarget {
             namespace: reader.u64().ok()?,
             incarnation: reader.u64().ok()?,
             configuration_epoch: reader.u64().ok()?,
+            start_offset: reader.u64().ok()?,
             next_offset: reader.u64().ok()?,
         };
-        (target.operation_id != 0 && target.namespace != METADATA_GROUP).then_some(target)
+        (target.operation_id != 0
+            && target.namespace != METADATA_GROUP
+            && target.start_offset <= target.next_offset)
+            .then_some(target)
     }
 
     fn encode(self) -> [u8; TARGET_BYTES] {
@@ -84,6 +90,7 @@ impl ImportFenceTarget {
             self.namespace,
             self.incarnation,
             self.configuration_epoch,
+            self.start_offset,
             self.next_offset,
         ]) {
             slot.copy_from_slice(&word.to_le_bytes());
@@ -279,7 +286,11 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             return Some("migration import of the partition is fenced already");
         }
         let end = self.mint_frontier();
-        if end != 0 && target.next_offset != end {
+        if (end == 0 && target.start_offset != target.next_offset)
+            || (end != 0
+                && (target.next_offset != end
+                    || target.start_offset != self.migration_start_offset()))
+        {
             return Some("migration import fence differs from the imported log");
         }
         if [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup]
@@ -346,4 +357,28 @@ pub fn mark_import_resumption(
     decode_prepare_batch_trusted(message.as_slice())
         .map(|batch| batch.header)
         .map_err(|_| IggyError::CannotAppendMessage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_inverted_import_bounds_when_decoding_should_refuse_the_command_and_checkpoint() {
+        let target = ImportFenceTarget {
+            operation_id: 1,
+            namespace: 2,
+            incarnation: 3,
+            configuration_epoch: 4,
+            start_offset: 10,
+            next_offset: 9,
+        };
+        let mut bytes = target.encode().to_vec();
+        assert_eq!(ImportFenceTarget::decode(&bytes), None);
+        bytes.extend_from_slice(&5_u64.to_le_bytes());
+        bytes.extend_from_slice(&6_u128.to_le_bytes());
+        let mut state = ImportFence::default();
+        assert!(state.restore(&bytes).is_err());
+        assert!(!state.holds_state());
+    }
 }

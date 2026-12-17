@@ -262,6 +262,7 @@ fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_re
                     partitions_count: count,
                     options: WireOptions::empty(),
                 },
+                deleted_up_to_offsets: vec![0; count as usize],
                 derived_options: WireOptions::empty(),
                 partitions: Vec::new(),
             }),
