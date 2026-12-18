@@ -3,7 +3,7 @@ title: Upgrading Apache Iggy
 description: "Plan a server upgrade, inspect stopped replicas and protect the data you need for recovery."
 ---
 
-For an existing 0.10 cluster, start with [Release compatibility](#release-compatibility). To add, remove or replace a node within the same cluster, follow [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster). For transfers between independent clusters, see [Export a cluster](/docs/sdk/cluster-membership#export-a-cluster).
+For an existing 0.10 cluster, start with [Release compatibility](#release-compatibility). To add, remove or replace a node within the same cluster, follow [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster). To move data to a different cluster, see [Move to an independent cluster](#move-to-an-independent-cluster).
 
 ## Upgrade from 0.9 to 0.10
 
@@ -380,7 +380,10 @@ A successful command exits with 0. A command failure returns 1, argument errors 
 | `stage --source <dir> --into <dir>` | Copies a stopped tree byte for byte into a new generation directory with a manifest. |
 | `select` | Reconciles every slot's selector with the journal. With `--check --slot N --executable <path>` it only answers whether a service manager may start that executable now. |
 | `restore --backup <dir> --generation <N>` | Stops every slot, returns all of them to one coordinated backup and starts the build that wrote it. It reports the restored cutoff for each selected canary and a lower bound on observed losses. Unobserved writes can also be lost. |
-| `status [--json]`, `resume`, `cancel` | Show the open or latest plan and its steps for each journal, continue the open plan after recovery, or cancel it where that is still legal. `restart` takes `--resume` and `--cancel` for its own plan. |
+| `migrate --config <path>`, `migrate --abort` | Start a transfer to an independent destination or abort before recording a grant request. Run both commands against the source deployment. |
+| `retire` | Verify the destination after the recovery window, stop the source voters and archive their disks. |
+| `status [--json [--json-version 2]]` | Show the open or latest plans. Plain `--json` includes `rolling` and `coordinated`. Add `--json-version 2` to include `migration`. A missing plan has a `null` value. |
+| `resume`, `cancel` | Continue an unfinished plan or cancel a rolling or coordinated plan where that is still legal. Use `migrate --abort` for transfers. |
 
 Pass `--json` to `assess` or `status` for machine-readable output. The status object always contains `rolling` and `coordinated`. Each field is the open or latest plan for that journal, or `null` when it has no plans. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
 
@@ -457,6 +460,92 @@ A cancellation retains the backup directory. If no recovery record exists, inspe
 Before the first coordinated selection, the start gate accepts configured slots with no selector. An orphan selector blocks startup. A completed roll on a selected deployment records the new executable and reconciles every selector before reporting success. If the controller exits between those steps, use `resume` to finish selection from the recorded process starts, even if a process has since exited.
 
 After a successful switch, update the deployment file and any service unit to name the selected executable and configuration before enabling normal restarts. Use `select --check` with both the slot and the executable. It refuses starts during a partially installed restore. If a coordinated controller is still running, stop it before using `cancel`. The `restart --cancel` form applies only to a restart. Once the new target has been selected, repair forward or restore the coordinated backup.
+
+## Move to an independent cluster
+
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run revision 19 at activation level 2 and use authenticated replica links between three voters. Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
+
+Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).
+
+The source can have local partitions with three replicas and persisted durability for both messages and consumer offsets. Set `enabled = false` under `[encryption]` on both deployments. The supervisor rejects server-side encryption, tiered storage, geo replication and topics with a finite size or message expiry. Keep retention disabled throughout the transfer so neither cluster can trim the copied prefix.
+
+Enable `partition.validate_checksum` on every source voter. Keep the saved launch settings consistent with the running configuration. The supervisor cannot transfer stored user options. If any account has them, the source refuses capture.
+
+Producer continuity is unsupported. Drain idempotent producers before starting. Existing producer state can prevent a seal. Stop connectors and gateways and arrange the client switch separately. Allow room for the entire retained history, new writes during the copy, the manifests and the journal.
+
+Give each source voter its own nonzero, random 32-byte attestation key in a file containing 64 hexadecimal characters. Restrict access to the voter and supervisor. In that voter's `[[slots]]` table set `environment = { IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE = "/etc/iggy/voter-0.key" }`, using a different absolute path for each voter.
+
+Specify the absolute path in the slot even if the server reads it from TOML or an environment file. The server reads the key once at startup. Keep the original key files for recovery. Set `replica_auth = true` and `activation_level = 2` under `[cluster]` in both deployment files.
+
+Create a migration file with the destination deployment, the recovery window in seconds and one mapping per source username. Use absolute paths for `destination` and every `password_file`.
+
+Give each user a distinct nonzero ID and a unique target username of 3 to 50 bytes. Map the source root to a separate account and leave the destination bootstrap username free. Follow the [user ID and offset limits](/docs/sdk/cluster-membership#import-a-cluster). Tokens and sessions do not move.
+
+Give each target user a new password of 3 to 100 bytes in an owner-only file. Use one line with an optional trailing newline. The supervisor checks the user mappings and files before it accepts the plan.
+
+```toml
+destination = "/etc/iggy-upgrade/destination.toml"
+recovery_window_seconds = 86400
+max_copy_lag_messages = 1000
+
+[users.iggy]
+id = 100
+username = "original-root"
+password_file = "/etc/iggy-upgrade/original-root-password"
+```
+
+Run `iggy-upgrade --deployment /etc/iggy-upgrade/source.toml migrate --config /etc/iggy-upgrade/migration.toml`. Keep the source deployment file byte for byte unchanged through retirement. Leave the migration and destination settings unchanged until the transfer is verified. Keep both deployment files, the migration file, the destination password source and the journals available through retirement. The supervisor reads them again for `retire`.
+
+The supervisor reserves both deployments before capture. It creates a private signing key for this transfer in the migration journal directory and registers the public key when the destination closes. Restrict that directory to the supervisor and keep the key available for recovery.
+
+Before recording a grant request, the supervisor checks that the private key still matches the registered public key. If that check fails, restore the original key and run `resume`, or use `migrate --abort` while the journal still has no grant request.
+
+A crash while accepting a plan can leave a private `<migration-id>.key` file before the journal records the plan. Keep it until you have checked the journal. Removing a key for an accepted transfer can prevent the destination from opening.
+
+The source freezes catalog changes and continues to accept ordinary sends during the initial copy. The supervisor checks that the catalog covers every source partition before starting the copy. It skips each deleted prefix even when a lagging consumer has delayed local trimming. If writes arrive faster than the copy can catch up, the supervisor leaves the source writable. The destination stays closed.
+
+The supervisor copies up to four partitions together. It checkpoints each partition after at most 16 confirmed chunks, including the next offset, chunk number, digest, byte count and running message hash. A restart can resend a batch. The destination checks the stored messages before accepting the rest.
+
+Set `max_copy_lag_messages` to the largest total backlog you will accept before sealing. The supervisor sums the remaining messages across all partitions. The default is 1,000. Zero requires the copy to catch up completely. New writes between this check and the seal join the remaining suffix. After four passes above this limit the supervisor reports the remaining message count and exits with code 3. Reduce the producer rate and run `resume`.
+
+Sealing pauses writes. The supervisor copies the suffix and final offsets for consumers, consumer groups and external groups. It uses the message hashes saved during the copy to finish the source root. It requests every destination fence before waiting for missing receipts. The supervisor requests a grant only after it verifies the fenced destination's catalog, messages and offsets against the sealed source.
+
+Budget for one full read of the fenced destination while writes are paused. Divide retained bytes by the sustained number of bytes read and hashed per second across all partitions. Measure with the expected message sizes and partition distribution. Add time for the final copy, offset and catalog checks, fencing, grant verification and opening the destination.
+
+Once the journal records the final manifest, the supervisor can prepare and fence the import without the copy progress file. Preserve both the original and final manifests with the journal for recovery.
+
+Use `status` with the source deployment to inspect the journal. After an interruption use `resume` with that same deployment. A lost grant reply leaves the decision unknown. Resume reconciles the recorded request.
+
+### Recover an interrupted transfer
+
+Use the source deployment and its journal for recovery. Keep the destination isolated while the decision is unknown. A timeout, a missing operation or an authorization error cannot prove that capture never started.
+
+| Last known state | Action |
+| --- | --- |
+| Capture request pending | Use `migrate --abort` to settle the original request. If the source has no record, the supervisor resends the same request and aborts any resulting capture. Restore access to the source if the outcome stays uncertain. |
+| Capture refused | The supervisor records the refusal, releases both reservations and exits with code 4. Correct the reported condition before starting another transfer. |
+| Capture, copy or seal in progress | Use `resume` to continue. To stop before the journal records the grant request, use `migrate --abort`. The destination can be offline. |
+| Abort committed | Run `resume` or `migrate --abort` to verify the decision with two voters and release both reservations. Wait for the source to unseal before resuming writes. Keep the abandoned destination isolated and provision an empty destination before another attempt. |
+| Grant request recorded or grant committed | Use `resume` to reconcile the original request and finish the transfer. The supervisor refuses an abort from this point. |
+| Destination opened | Run `resume` to verify the destination before directing clients there. Never return writes to the source. |
+
+The supervisor releases both reservations after it proves that capture never started or verifies the abort. There is no destination abort.
+
+A restore is refused on both sides while the reservation is unresolved. Use `migrate --abort` for a migration and `cancel` for a rolling upgrade. While a transfer is open, `select --check` can admit a voter on its original disk for recovery. The selector checks still apply.
+
+After a grant the source stays sealed, including after retirement. Its guard blocks rolling upgrades, coordinated restarts, selection, restore and another migration.
+
+For a grant, the supervisor verifies two source voters' replies with their distinct keys and archives the certificate before selecting the destination. It signs the opening with Ed25519. The signature covers both cluster UIDs, the migration ID, generation, manifest, destination operation, prepared root, retained partition ranges from the sealed source and verified grant digest.
+
+If the certificate is missing, recover two source voters with their original disks and attestation keys. After a grant request, a missing disk, lost key or invalid reply on the third voter does not prevent verification. An archived certificate permits forward recovery without the source. If the destination still needs to open, you also need the original private signing key. A replacement key cannot sign for that import. Never start a restored source after a grant.
+
+Once `status` shows the verified destination, reconnect clients there and check the cluster identity, group assignments and next offsets. The verified destination records its own release and can be supervised independently of the source journal.
+
+### Retire the source
+
+Keep the source through the recovery window. Run `retire` with the source deployment after that window. The destination can change its voter set or replace disks. Keep the destination endpoints current so the supervisor can check its cluster identity, opened operation, target root and grant evidence. Retire the source before retiring its destination in a chain of transfers.
+
+A source data directory cannot be a mount point. Retirement checks this and confirms the handover with the destination before stopping any source voter. Once verified, the supervisor stops the source voters and renames their recorded data directories with a `.retired-<migration-id>` suffix. Keep the control journal and its decision evidence.
 
 ## Check the cutover
 

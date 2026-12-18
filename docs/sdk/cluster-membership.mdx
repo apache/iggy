@@ -115,7 +115,7 @@ The Rust binary client returns `FeatureUnavailable` before sending migration req
 
 ## Export a cluster
 
-A migration export transfers authority over the source cluster's data to the destination. It requires release level 2, three metadata voters and authenticated replica links. Each topic needs three replicas and persisted message and offset durability.
+A migration export transfers authority over the source cluster's data to the destination. It requires release level 2, three metadata voters and authenticated replica links. Each topic needs three replicas and persisted message and offset durability. Enable `partition.validate_checksum` on every source voter before capture. The supervisor checks the launch settings and the running configuration before it starts a transfer.
 
 Finish scaling before capture. Keep the original voter slots, disk identities, configuration epoch and voter keys for the decision. The source refuses capture if a user has stored options that the transfer cannot preserve.
 
@@ -149,6 +149,10 @@ Select new user IDs in ascending order. At most 65,536 lower IDs can be vacant. 
 
 Each partition can transfer up to 262,144 offsets for each of consumers, consumer groups and external groups. Check all three tables after sealing. A transfer that exceeds a table or reply limit cannot safely continue with a partial table.
 
+For a supervised transfer, follow [Move to an independent cluster](/docs/server/upgrading#move-to-an-independent-cluster) from the start. `iggy-upgrade` verifies the grant and signs the opening only for a transfer recorded in its own journal.
+
+For a manual transfer, keep the signing key with the independent verifier throughout the following steps.
+
 1. Call `begin_import` or `POST /cluster/imports` with the migration ID, generation, source UID, manifest and verification key.
 2. Read each source partition with `ReadEnd`. Install streams, topics and consumer groups at their original IDs with `ImportCatalog`. Include each topic's `deleted_up_to_offset` values in partition ID order. Map users to free IDs and names. Send new passwords over a protected connection and reuse the same passwords on retries. The destination hashes them before replication. Tokens and sessions do not transfer.
 3. Copy messages with `ImportPartition` starting at `start_offset`. Once the source reports `Sealed`, repeat `ReadEnd` on every **source** partition and save its range. Finish copying up to but excluding `next_offset`. Copy all three offset tables from the sealed source. If an `Offsets` request installs only a prefix, advance by `stored` entries in consumer, consumer group and external group order. A retry with changed offsets fails with `ClusterRequestMismatch`.
@@ -157,7 +161,7 @@ Each partition can transfer up to 262,144 offsets for each of consumers, consume
 6. Set `source_cluster` and `target_cluster` in `MigrationOpening` to the original source and destination UIDs. Include the migration ID, generation, manifest digest, destination operation ID, prepared target root, fence root and verified grant digest. Compute `MigrationOpening::fence_root` from the saved sealed source ranges. Destination receipts alone cannot detect missing data. Use `MigrationOpening::sign` with the private key matching the public key from `begin_import`. Never sign after an abort.
 7. Call `open_import` or `POST /cluster/imports/open` with the destination operation, verified grant digest and signature. The destination trusts the signer to verify the source decision and does not contact the source. A signature mismatch returns `ClusterImportSignatureInvalid` (15064) and leaves the destination closed.
 
-Arrange an independent verifier and signer before you grant the export. This version of `iggy-upgrade` cannot verify the certificate or sign the opening. See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the attestation, decision digest, fence root and signed statement.
+See [Migration status and requests](/docs/binary-protocol/commands#migration-status-and-requests) for the attestation, decision digest, fence root and signed statement.
 
 There is no destination abort. Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.
 

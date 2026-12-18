@@ -71,6 +71,9 @@ pub const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_vot
 /// The test that restarts revision 15 voters onto 16 together and restores the 15 backup.
 pub const COORDINATED_RESTORE_EVIDENCE: &str =
     include_str!("coordinated_restore.txt").trim_ascii_end();
+/// The test that hands one cluster's application state to an independent cluster.
+pub const ONLINE_TRANSFER_EVIDENCE: &str =
+    "cluster::migration::given_two_clusters_when_handing_over_should_open_the_destination_once";
 
 /// The candidate build as this source tree defines it.
 ///
@@ -223,7 +226,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     ));
     steps.push(MigrationStep {
         from: candidate_key.clone(),
-        to: candidate_key,
+        to: candidate_key.clone(),
         mode: StepMode::Rolling,
         conditions: StepConditions {
             requires_replica_auth: false,
@@ -235,6 +238,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             evidence: vec![SAME_BUILD_ROLL_EVIDENCE.to_owned()],
         },
     });
+    steps.push(online_transfer(candidate_key));
     let mut identities = historical;
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);
@@ -292,6 +296,23 @@ fn coordinated_restart(
             Qualification::Qualified {
                 evidence: evidence.iter().map(|&test| test.to_owned()).collect(),
             }
+        },
+    }
+}
+
+fn online_transfer(candidate_key: ReleaseKey) -> MigrationStep {
+    MigrationStep {
+        from: candidate_key.clone(),
+        to: candidate_key,
+        mode: StepMode::OnlineTransfer,
+        conditions: StepConditions {
+            requires_replica_auth: true,
+            max_source_level: CANDIDATE_ACTIVATION_LEVEL,
+            interruption: Interruption::FinalPause,
+            rollback: Rollback::ForwardOnly,
+        },
+        qualification: Qualification::Qualified {
+            evidence: vec![ONLINE_TRANSFER_EVIDENCE.to_owned()],
         },
     }
 }

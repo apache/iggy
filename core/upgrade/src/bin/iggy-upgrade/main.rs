@@ -43,9 +43,10 @@ use upgrade::cluster_control::{ClusterControl, ControlError, ControlFailure, Sdk
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{
-    ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence, RecoveryChoice,
+    ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence, RecoveryChoice, Terminal,
 };
 use upgrade::matrix::StepMode;
+use upgrade::migrate::{self, Action, MigrationError};
 use upgrade::release::ReleaseKey;
 use upgrade::restart::{
     AssessmentInputs, BackupSettings, COORDINATED_JOURNAL, Canary, CoordinatedKind,
@@ -109,6 +110,20 @@ enum Command {
     Select(SelectArguments),
     /// Pause clients first. Stop every slot and return all of them to a coordinated backup.
     Restore(RestoreArguments),
+    /// Hand over to an independent destination or abort before grant.
+    Migrate(MigrateArguments),
+    /// Stop the source and archive its disks after the recovery window.
+    Retire,
+}
+
+#[derive(Debug, Args)]
+struct MigrateArguments {
+    /// Transfer file naming the destination, recovery window and user mapping.
+    #[arg(long, required_unless_present = "abort", conflicts_with = "abort")]
+    config: Option<PathBuf>,
+    /// Retain the source before a grant, even when the destination is unavailable.
+    #[arg(long)]
+    abort: bool,
 }
 
 #[derive(Debug, Args)]
@@ -131,11 +146,14 @@ struct RollArguments {
     order: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 struct StatusArguments {
     /// Print the plan as JSON.
     #[arg(long)]
     json: bool,
+    /// Use version 2 to include all three plans. The default keeps the original response shape.
+    #[arg(long, requires = "json", value_parser = clap::value_parser!(u8).range(1..=2))]
+    json_version: Option<u8>,
 }
 
 #[derive(Debug, Args)]
@@ -271,6 +289,8 @@ struct RestoreArguments {
 #[derive(Debug, thiserror::Error)]
 enum CommandError {
     #[error(transparent)]
+    Migration(Box<MigrationError>),
+    #[error(transparent)]
     Deployment(#[from] DeploymentError),
     #[error(transparent)]
     Journal(#[from] JournalError),
@@ -314,6 +334,12 @@ enum CommandError {
     GenerationRequired { slot: NodeSlot, generation: u64 },
 }
 
+impl From<MigrationError> for CommandError {
+    fn from(error: MigrationError) -> Self {
+        Self::Migration(Box::new(error))
+    }
+}
+
 impl From<RestartError> for CommandError {
     fn from(error: RestartError) -> Self {
         Self::Restart(Box::new(error))
@@ -322,6 +348,48 @@ impl From<RestartError> for CommandError {
 
 impl CommandError {
     fn exit_code(&self) -> ExitCode {
+        if let Self::Migration(error) = self {
+            return match error.as_ref() {
+                MigrationError::Pending | MigrationError::CopyLagging { .. } => {
+                    ExitCode::from(HALTED)
+                }
+                MigrationError::Window { .. }
+                | MigrationError::CaptureRejected(_)
+                | MigrationError::GrantRequested
+                | MigrationError::Reserved
+                | MigrationError::GuardHeld { .. }
+                | MigrationError::Occupied
+                | MigrationError::InputChanged(_)
+                | MigrationError::SourceGranted(_)
+                | MigrationError::PlanOpen { .. }
+                | MigrationError::Configuration { .. }
+                | MigrationError::InvalidProfile(_)
+                | MigrationError::Key { .. }
+                | MigrationError::Password(_)
+                | MigrationError::Tiered { .. }
+                | MigrationError::Retention { .. }
+                | MigrationError::UnsupportedTopic { .. }
+                | MigrationError::Encrypted(_)
+                | MigrationError::ChecksumValidation(_)
+                | MigrationError::Missing
+                | MigrationError::Order(_) => ExitCode::from(REFUSED),
+                MigrationError::Journal(_)
+                | MigrationError::Deployment(_)
+                | MigrationError::Control(_)
+                | MigrationError::Transfer(_)
+                | MigrationError::Record(_)
+                | MigrationError::Client(_)
+                | MigrationError::Random(_)
+                | MigrationError::Selection(_)
+                | MigrationError::Supervisor(_)
+                | MigrationError::Io { .. }
+                | MigrationError::Clock(_)
+                | MigrationError::Codec(_)
+                | MigrationError::Unreachable { .. }
+                | MigrationError::Changed(_)
+                | MigrationError::Certificate { .. } => ExitCode::FAILURE,
+            };
+        }
         let refusal = matches!(
             self,
             Self::GenerationRequired { .. }
@@ -374,9 +442,23 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
     let deployment = Deployment::load(&cli.deployment)?;
     match cli.command {
+        Command::Migrate(MigrateArguments { config, .. }) => {
+            let action = config.map_or(Action::Abort, Action::Start);
+            let _outcome = migrate::execute(&cli.deployment, action).await?;
+            status(&deployment, &StatusArguments::default())
+        }
+        Command::Retire => {
+            let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
+            status(&deployment, &StatusArguments::default())
+        }
+        Command::Resume if migrate::pending(&deployment)? => {
+            let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
+            let _reported = status(&deployment, &StatusArguments::default())?;
+            Ok(migration_exit(outcome))
+        }
         Command::Assess(arguments) => assess_target(&deployment, &arguments).await,
         Command::Roll(arguments) => roll(&deployment, arguments).await,
-        Command::Status(arguments) => status(&deployment, arguments.json),
+        Command::Status(arguments) => status(&deployment, &arguments),
         Command::Resume => resume(&deployment).await,
         Command::Cancel => cancel(&deployment).await,
         Command::Restart(arguments) => restart(&deployment, *arguments).await,
@@ -430,6 +512,7 @@ async fn assess_target(
 
 async fn roll(deployment: &Deployment, arguments: RollArguments) -> Result<ExitCode, CommandError> {
     let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+    migrate::ensure_available(deployment)?;
     if let Some(open) = journal.state().open_plan() {
         return Err(CommandError::PlanOpen(open.generation.0));
     }
@@ -491,6 +574,7 @@ async fn restart(
     mut arguments: RestartArguments,
 ) -> Result<ExitCode, CommandError> {
     let (rolling, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+    migrate::ensure_available(deployment)?;
     if let Some(open) = rolling.state().open_plan() {
         return Err(CommandError::PlanOpen(open.generation.0));
     }
@@ -625,6 +709,7 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
     if let (true, Some(slot), Some(executable)) =
         (arguments.check, arguments.slot, &arguments.executable)
     {
+        migrate::ensure_voter_start(deployment, NodeSlot(slot))?;
         let state = if directory.try_exists().map_err(CommandError::Output)? {
             Some(ControlJournal::<CoordinatedPlan>::inspect(&directory)?)
         } else {
@@ -677,6 +762,7 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
         };
     }
     let (_rolling, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+    migrate::ensure_available(deployment)?;
     let (journal, _) = ControlJournal::<CoordinatedPlan>::open(&directory)?;
     let directories = deployment_directories(deployment);
     match selection::reconcile(
@@ -723,6 +809,7 @@ async fn restore(
     arguments: &RestoreArguments,
 ) -> Result<ExitCode, CommandError> {
     let (rolling, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+    migrate::ensure_available(deployment)?;
     if let Some(open) = rolling.state().open_plan() {
         return Err(CommandError::PlanOpen(open.generation.0));
     }
@@ -836,24 +923,48 @@ fn status_json<R: Serialize, C: Serialize>(
     })
 }
 
-fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
-    if !json {
+#[derive(Serialize)]
+struct JournalStatus<'a, M> {
+    rolling: Option<&'a PlanState<RollingPlan>>,
+    coordinated: Option<&'a PlanState<CoordinatedPlan>>,
+    migration: Option<M>,
+}
+
+fn migration_exit(outcome: Terminal) -> ExitCode {
+    match outcome {
+        Terminal::Completed => ExitCode::SUCCESS,
+        Terminal::Cancelled => ExitCode::from(REFUSED),
+    }
+}
+
+fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCode, CommandError> {
+    if !arguments.json && arguments.json_version.is_none() {
         print(&format!("Journal {}", deployment.journal.display()))?;
     }
-    let rolls = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
+    let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
+    let rolling = state.open_plan().or_else(|| state.latest_plan());
     let restarts = ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?;
-    let rolling = rolls.open_plan().or_else(|| rolls.latest_plan());
     let coordinated = restarts.open_plan().or_else(|| restarts.latest_plan());
-    if json {
+    if arguments.json_version == Some(2) {
+        let migration = migrate::status(deployment)?;
+        print(&serde_json::to_string_pretty(&JournalStatus {
+            rolling,
+            coordinated,
+            migration,
+        })?)?;
+    } else if arguments.json {
         print(&status_json(rolling, coordinated)?)?;
     } else {
+        let migration = migrate::summary(deployment)?;
         if let Some(plan) = rolling {
             print(&describe(plan))?;
         }
         if let Some(plan) = coordinated {
             print(&describe_restart(plan))?;
         }
-        if rolling.is_none() && coordinated.is_none() {
+        if let Some(text) = migration {
+            print(&text)?;
+        } else if rolling.is_none() && coordinated.is_none() {
             print("No plan was ever accepted.")?;
         }
     }
@@ -926,16 +1037,33 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         .is_some()
     {
         let (_lock, _report) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+        migrate::ensure_available(deployment)?;
         let mut controller = coordinated_controller(deployment, None)?;
         controller.resume()?;
         return coordinated_report(controller.run().await?, &controller, false);
     }
     let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+    migrate::ensure_available(deployment)?;
     let mut controller = controller(deployment, journal)?;
     finish_roll(deployment, &mut controller, true).await
 }
 
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
+    let held = match migrate::ensure_available(deployment) {
+        Ok(()) => false,
+        Err(error @ MigrationError::SourceGranted(_)) => {
+            print(&error.to_string())?;
+            return Ok(ExitCode::from(REFUSED));
+        }
+        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. }) => true,
+        Err(error) => return Err(error.into()),
+    };
+    if held || migrate::pending(deployment)? {
+        print(
+            "A migration holds this deployment. Use migrate --abort on its source before a grant, or resume the migration.",
+        )?;
+        return Ok(ExitCode::from(REFUSED));
+    }
     if ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?
         .open_plan()
         .is_some()
@@ -1344,6 +1472,204 @@ fn print(text: &str) -> Result<(), CommandError> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iggy::prelude::IggyError;
+    use tempfile::tempdir;
+    use upgrade::ids::Digest;
+    use upgrade::journal::{Absent, PlanPayload};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+    struct MigrationFixture(serde_json::Value);
+
+    impl PlanPayload for MigrationFixture {
+        type Effect = Absent;
+        type Selection = Absent;
+    }
+
+    #[tokio::test]
+    async fn given_a_pending_migration_cancellation_when_resuming_should_close_it_and_exit_refused()
+    {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("source.toml");
+        let source = format!(
+            r#"journal="{0}/journal"
+restart_policies_disabled=true
+[cluster]
+username="iggy"
+activation_level=2
+password={{source="environment",variable="TEST_MIGRATION"}}
+[[slots]]
+slot=0
+executable="{0}/server"
+data_directory="{0}/data"
+log_file="{0}/log"
+tcp="127.0.0.1:8090"
+http="http://127.0.0.1:3000"
+"#,
+            root.display()
+        );
+        fs::write(&path, &source).unwrap();
+        let deployment = Deployment::load(&path).unwrap();
+        let digest = Digest::of(source.as_bytes());
+        let plan = MigrationFixture(serde_json::json!({
+            "id": "01".repeat(16),
+            "verification_key": digest,
+            "source": {"uid": 1, "epoch": 1, "voters": {"0": 1}},
+            "target": {"uid": 2, "epoch": 1, "voters": {"0": 2}},
+            "target_journal": root.join("destination"),
+            "keys": {"0": digest},
+            "config": root.join("migration.toml"),
+            "inputs": digest,
+            "source_input": digest,
+            "window": 0
+        }));
+        let (mut journal, _) = ControlJournal::open(&deployment.journal.join("migration")).unwrap();
+        let generation = journal.accept_plan(digest, plan).unwrap();
+        let _sequence = journal
+            .append(JournalEntry::CancelRequested { generation })
+            .unwrap();
+        drop(journal);
+
+        let command = |command| Cli {
+            command,
+            deployment: path.clone(),
+        };
+        assert!(migrate::pending(&deployment).unwrap());
+        assert_eq!(
+            run(command(Command::Status(StatusArguments::default())))
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(migrate::pending(&deployment).unwrap());
+        assert_eq!(
+            run(command(Command::Resume)).await.unwrap(),
+            ExitCode::from(REFUSED)
+        );
+        assert!(!migrate::pending(&deployment).unwrap());
+        assert_eq!(migration_exit(Terminal::Completed), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn given_a_status_query_when_requesting_migration_json_should_require_version_two() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["iggy-upgrade", "--deployment", "cluster.toml", "status"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--json-version", "2"]).is_err());
+        assert!(parse(&["--json", "--json-version", "3"]).is_err());
+        assert!(matches!(
+            parse(&["--json", "--json-version", "2"]).unwrap().command,
+            Command::Status(StatusArguments {
+                json: true,
+                json_version: Some(2)
+            })
+        ));
+        assert!(matches!(
+            parse(&["--json"]).unwrap().command,
+            Command::Status(StatusArguments {
+                json: true,
+                json_version: None
+            })
+        ));
+    }
+
+    #[test]
+    fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
+        for (error, code) in [
+            (MigrationError::Pending, HALTED),
+            (
+                MigrationError::Window {
+                    remaining_seconds: 1,
+                },
+                REFUSED,
+            ),
+            (
+                MigrationError::CaptureRejected(IggyError::ClusterRevisionChanged),
+                REFUSED,
+            ),
+            (MigrationError::GrantRequested, REFUSED),
+            (MigrationError::Occupied, REFUSED),
+            (
+                MigrationError::Certificate {
+                    failures: BTreeMap::from([(1, "invalid signature")]),
+                },
+                1,
+            ),
+            (
+                MigrationError::CopyLagging {
+                    remaining: 1099,
+                    limit: 1000,
+                },
+                HALTED,
+            ),
+        ] {
+            assert_eq!(CommandError::from(error).exit_code(), ExitCode::from(code));
+        }
+    }
+
+    #[test]
+    fn given_migration_arguments_when_parsing_should_require_config_or_abort() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["iggy-upgrade", "--deployment", "cluster.toml", "migrate"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--abort", "--config", "migration.toml"]).is_err());
+        assert!(matches!(
+            parse(&["--abort"]).unwrap().command,
+            Command::Migrate(MigrateArguments {
+                abort: true,
+                config: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["--config", "migration.toml"]).unwrap().command,
+            Command::Migrate(MigrateArguments {
+                abort: false,
+                config: Some(_)
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_a_migration_guard_when_cancelling_should_never_signal_the_next_roll() {
+        let root = tempdir().unwrap();
+        let data = format!(
+            r#"journal="{}"
+restart_policies_disabled=true
+slots=[]
+[cluster]
+username="iggy"
+activation_level=2
+password={{source="environment",variable="TEST_MIGRATION"}}"#,
+            root.path().display()
+        );
+        let deployment: Deployment = toml::from_str(&data).unwrap();
+        let (mut owner, _) = ControlJournal::<RollingPlan>::open(root.path()).unwrap();
+        let _reservation = owner
+            .append(JournalEntry::MigrationGuard(Digest::of(b"guard")))
+            .unwrap();
+        assert_eq!(cancel(&deployment).await.unwrap(), ExitCode::from(REFUSED));
+        assert!(!root.path().read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(upgrade::rolling::CANCEL_MARKER)
+        }));
+    }
 }
 
 #[cfg(test)]

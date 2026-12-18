@@ -20,8 +20,9 @@ use super::{
     NodeSlot, PlanGeneration, PlannedSlot, RestartError, StagingError, StagingRequest, Supervisor,
     recorded_manifest, refused, staging, unavailable,
 };
+use crate::deployment::is_mount_point;
 #[cfg(target_os = "linux")]
-use rustix::fs::{AtFlags, CWD, RenameFlags, StatxFlags, renameat_with, statx};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
@@ -108,19 +109,11 @@ impl RestoreParents {
         let resolved = parent.canonicalize().map_err(problem)?;
         if live.try_exists().map_err(problem)? {
             let _live = identity(live)?;
-            #[cfg(target_os = "linux")]
-            {
-                let mount = |path: &Path| {
-                    statx(CWD, path, AtFlags::empty(), StatxFlags::MNT_ID)
-                        .map(|info| info.stx_mnt_id)
-                        .map_err(|error| problem(error.into()))
-                };
-                if mount(live)? != mount(parent)? {
-                    return Err(unavailable(format!(
-                        "cannot swap mount point {}",
-                        live.display()
-                    )));
-                }
+            if is_mount_point(live).map_err(problem)? {
+                return Err(unavailable(format!(
+                    "cannot swap mount point {}",
+                    live.display()
+                )));
             }
         }
         if self.0.insert(resolved) {

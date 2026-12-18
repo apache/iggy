@@ -5928,7 +5928,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.8"
+version = "0.12.1-edge.9"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -12083,10 +12083,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "bytes",
  "clap",
  "dotenvy",
  "fs2",
  "futures-util",
+ "getrandom 0.4.4",
+ "hex",
  "iggy",
  "iggy_binary_protocol",
  "iggy_common",
@@ -12104,6 +12107,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

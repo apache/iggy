@@ -21,6 +21,8 @@ use crate::matrix::{ClientProtocol, DeploymentProfile, StepMode};
 use crate::release::ActivationLevel;
 use crate::rolling::RollingPolicy;
 use crate::supervisor::SlotLaunch;
+#[cfg(target_os = "linux")]
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -345,39 +347,11 @@ impl Deployment {
         let password = match &self.cluster.password {
             CredentialSource::Environment { variable } => env::var(variable)
                 .map_err(|_| DeploymentError::MissingPassword(format!("variable {variable}")))?,
-            CredentialSource::File { path } => {
-                let file = fs::File::open(path).map_err(|source| DeploymentError::Read {
-                    path: path.clone(),
-                    source,
-                })?;
-                if file
-                    .metadata()
-                    .map_err(|source| DeploymentError::Read {
-                        path: path.clone(),
-                        source,
-                    })?
-                    .mode()
-                    & 0o077
-                    != 0
-                {
-                    return Err(DeploymentError::Read {
-                        path: path.clone(),
-                        source: io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "password file must be private",
-                        ),
-                    });
-                }
-                std::io::read_to_string(file)
-                    .map_err(|source| DeploymentError::Read {
-                        path: path.clone(),
-                        source,
-                    })?
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            }
+            CredentialSource::File { path } => read_password_file(path)?
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
         };
         if password.is_empty() {
             return Err(DeploymentError::MissingPassword(
@@ -553,6 +527,21 @@ impl fmt::Debug for SlotSettings {
     }
 }
 
+pub(crate) fn read_password_file(path: &Path) -> Result<String, DeploymentError> {
+    let failed = |source| DeploymentError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.mode() & 0o077 != 0 {
+        return Err(failed(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "password file must be private",
+        )));
+    }
+    io::read_to_string(file).map_err(failed)
+}
+
 impl fmt::Display for CredentialSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -570,9 +559,32 @@ const fn default_call_timeout_ms() -> u64 {
     10_000
 }
 
+pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(true);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mount = |directory: &Path| -> io::Result<u64> {
+            let info = statx(CWD, directory, AtFlags::empty(), StatxFlags::MNT_ID)?;
+            if info.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+                return Err(io::Error::other(
+                    "the filesystem did not report its mount ID",
+                ));
+            }
+            Ok(info.stx_mnt_id)
+        };
+        Ok(mount(path)? != mount(parent)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(fs::metadata(path)?.dev() != fs::metadata(parent)?.dev())
+    }
+}
+
 /// Whether one path lies inside the other once links and dot segments are
 /// resolved, or reaches the other's directory through another mount of it.
-fn shares_tree(journal: &Path, volume: &Path) -> bool {
+pub(crate) fn shares_tree(journal: &Path, volume: &Path) -> bool {
     let (journal, volume) = (resolve(journal), resolve(volume));
     journal.starts_with(&volume)
         || volume.starts_with(&journal)

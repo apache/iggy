@@ -33,6 +33,10 @@ pub mod ids;
 pub mod journal;
 /// The directed support matrix and its route search.
 pub mod matrix;
+/// The journaled handover of one deployment's state to another and the source's retirement.
+pub mod migrate;
+/// Transfer records, logical roots, export and import of a migration.
+pub mod migration;
 /// Build identities and the replica link rule between them.
 pub mod release;
 /// Coordinated restarts and restores of every slot at one recovery point.
