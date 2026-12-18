@@ -21,6 +21,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use tempfile::TempDir;
 use upgrade::assessment::{AssessmentRequest, ControlProof, Supervision, assess};
 use upgrade::catalog::{candidate_identity, compiled_matrix};
@@ -36,6 +37,7 @@ use upgrade::rolling::{
 use upgrade::supervisor::SelectedExecutable;
 
 use super::{Cluster, ORDERS, Patience, ROLLING_SEEDS, SETTLE_STEPS, Topology, metadata_primary};
+use crate::storage::{Crash, SimStorage};
 
 const IMAGE: Digest = Digest([7; 32]);
 type Controller = RollingController<FakeWorld, FakeWorld>;
@@ -355,5 +357,136 @@ async fn given_a_pending_stop_when_pid_is_reused_or_window_is_revoked_should_kee
         ));
         assert_eq!(resumed.world.snapshot().events, Vec::<Event>::new());
         assert_eq!(resumed.world.snapshot().most_down, 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writeback {
+    Unsynced,
+    Dropped,
+    Cached,
+    Synced,
+}
+
+async fn lose_writeback(prefix: &[u8], records: &[u8], writeback: Writeback) -> Vec<u8> {
+    let path = Path::new("/records.0");
+    let storage = SimStorage::default();
+    let mut file = storage.open(path, OpenMode::Create).await.unwrap();
+    file.write(0, prefix.to_vec()).await.unwrap();
+    file.sync().await.unwrap();
+    storage.sync_directory(Path::new("/")).await.unwrap();
+    let tail = records.strip_prefix(prefix).expect("append-only journal");
+    assert!(
+        records.len() > prefix.len(),
+        "the interrupted result must append at least one frame"
+    );
+    file.write(prefix.len() as u64, tail.to_vec())
+        .await
+        .unwrap();
+    match writeback {
+        Writeback::Unsynced => {}
+        Writeback::Dropped => {
+            storage.fail_writeback(path).unwrap();
+            assert!(file.sync().await.is_err());
+        }
+        Writeback::Cached => {
+            storage.fail_writeback_keeping_cache();
+            assert!(file.sync().await.is_err());
+        }
+        Writeback::Synced => file.sync().await.unwrap(),
+    }
+    storage.crash(Crash::Process);
+    let reopened = storage.open(path, OpenMode::Read).await.unwrap();
+    let visible = if writeback == Writeback::Dropped {
+        prefix
+    } else {
+        records
+    };
+    assert_eq!(reopened.length().await.unwrap(), visible.len() as u64);
+    assert_eq!(reopened.read(0, visible.len()).await.unwrap(), visible);
+    storage.crash(Crash::PowerLoss);
+    assert!(reopened.length().await.is_err());
+    let disk = storage.open(path, OpenMode::Read).await.unwrap();
+    let length = usize::try_from(disk.length().await.unwrap()).unwrap();
+    let bytes = disk.read(0, length).await.unwrap();
+    assert_eq!(
+        bytes,
+        if writeback == Writeback::Synced {
+            records
+        } else {
+            prefix
+        }
+    );
+    bytes
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_completed_stop_when_writeback_loses_the_owner_or_outcome_should_reconcile_once() {
+    for mode in [
+        Writeback::Unsynced,
+        Writeback::Dropped,
+        Writeback::Cached,
+        Writeback::Synced,
+    ] {
+        for owner_synced in [false, true] {
+            let mut recovery = Recovery::new([1, 2, 0]).await;
+            recovery.world.fault(Call::Stop, 1, Fault::CrashAfter);
+            let stop = recovery.interrupt(false).await;
+            assert_eq!(stop.effect, IntendedEffect::StopProcess);
+            let records = recovery.directory.path().join("records.0");
+            let before = fs::read(&records).unwrap();
+            let original = recovery.controller.journal().term();
+            recovery = recovery.reopen();
+            let claimed = recovery.controller.journal().term();
+            let owner = fs::read(&records).unwrap();
+            let expected = recovery.controller.drive(false).await.unwrap();
+            assert!(
+                matches!(&expected,RollProgress::Halted(reason) if reason.cause==RecoveryCause::StopOutcomeUnknown)
+            );
+            let Recovery {
+                world,
+                controller: old,
+                directory,
+            } = recovery;
+            let resolved = fs::read(&records).unwrap();
+            drop(old);
+            let prefix = if owner_synced { &owner } else { &before };
+            let survives = lose_writeback(prefix, &resolved, mode).await;
+            fs::write(&records, survives).unwrap();
+            let observed = ControlJournal::<RollingPlan>::inspect(directory.path()).unwrap();
+            let outcome_synced = mode == Writeback::Synced;
+            assert_eq!(
+                observed.term,
+                if owner_synced || outcome_synced {
+                    claimed
+                } else {
+                    original
+                }
+            );
+            let plan = observed.open_plan().unwrap();
+            assert_eq!(plan.outstanding(), (!outcome_synced).then_some(&stop));
+            assert_eq!(plan.recovery.is_some(), outcome_synced);
+            let (journal, _) = ControlJournal::open(directory.path()).unwrap();
+            assert_eq!(journal.term().0, observed.term.0 + 1);
+            let mut resumed = controller(&world, journal);
+            assert_eq!(resumed.drive(false).await.unwrap(), expected);
+            assert_eq!(world.snapshot().events.len(), 1);
+            assert_eq!(resumed.drive(true).await.unwrap(), RollProgress::Completed);
+            let state = world.snapshot();
+            assert_eq!(state.most_down, 1);
+            assert_eq!(state.events.len(), 6);
+            assert_eq!(state.operations.len(), 3);
+            assert!(state.active.is_none());
+            assert_eq!(
+                state
+                    .events
+                    .iter()
+                    .filter(
+                        |event| matches!(event,Event::Stopped(slot,_) if *slot==stop.target.slot)
+                    )
+                    .count(),
+                1
+            );
+        }
     }
 }

@@ -1332,8 +1332,35 @@ where
     /// `RepairDone` (prefixed by `RangeEvicted` when the front of the range
     /// is no longer retained). `held_below_hole` is the highest op that a
     /// partition holds below the hole of its unproven proof walk.
-    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
     pub(super) async fn send_request_prepares<P>(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        mut request: PreparesRequest,
+    ) where
+        B: MessageBus,
+        P: Pipeline<Entry = consensus::PipelineEntry>,
+    {
+        // Proof walks backward. End the chunk at its hole instead of re-serving
+        // the already held suffix for every missing predecessor.
+        if let Some(missing) = consensus.view_log_repair_op() {
+            if consensus.view_log_entry_proven(missing) {
+                request.from_op = missing;
+                request.to_op = request.to_op.max(missing);
+            } else {
+                request.from_op = missing
+                    .saturating_sub(self.repair_chunk_max.get() - 1)
+                    .max(consensus.commit_min() + 1)
+                    .max(request.held_below_hole.map_or(0, |held| held + 1));
+                request.to_op = missing;
+            }
+        }
+        self.send_exact_prepares_request(consensus, request).await;
+    }
+
+    /// The cut repair exchange binds each nonce to exactly one op. Ordinary
+    /// repair can expand its range to bridge holes before calling this.
+    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
+    pub(super) async fn send_exact_prepares_request<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
         PreparesRequest {
@@ -1343,29 +1370,12 @@ where
             to_op,
             namespace,
             partition_incarnation,
-            held_below_hole,
+            ..
         }: PreparesRequest,
     ) where
         B: MessageBus,
         P: Pipeline<Entry = consensus::PipelineEntry>,
     {
-        // Proof walks backward. End the chunk at its hole instead of re-serving
-        // the already held suffix for every missing predecessor, and start it
-        // above the ops held below the hole, which the donor would serve first.
-        let (from_op, to_op) = consensus
-            .view_log_repair_op()
-            .map_or((from_op, to_op), |missing| {
-                if consensus.view_log_entry_proven(missing) {
-                    return (missing, to_op.max(missing));
-                }
-                (
-                    missing
-                        .saturating_sub(self.repair_chunk_max.get() - 1)
-                        .max(consensus.commit_min() + 1)
-                        .max(held_below_hole.map_or(0, |held| held + 1)),
-                    missing,
-                )
-            });
         if from_op == 0 || from_op > to_op {
             return;
         }

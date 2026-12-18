@@ -25,6 +25,7 @@ use iggy::prelude::{
     TopicCreateOptions, TopicDetails, UserClient,
 };
 use integration::harness::{ClusterPortReserver, IpAddrKind, TestServerConfig, cargo_bin_path};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, date_time_ymd};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
@@ -308,7 +309,7 @@ async fn given_private_tls_roots_when_surveying_should_verify_the_tcp_and_http_n
         server_name: "localhost".to_owned(),
         ca_file: Some(certificate("iggy_ca_cert.pem")),
     };
-    let mut cluster = Cluster::start_with_tls(&server, Some(tls.clone())).await;
+    let mut cluster = Cluster::start_with_tls(&server, Some(&tls)).await;
     let observed = ready_survey(&mut cluster).await;
     assert!(observed.missing_evidence.is_empty());
     assert_eq!(observed.processes.len(), usize::from(VOTERS));
@@ -334,6 +335,74 @@ async fn given_private_tls_roots_when_surveying_should_verify_the_tcp_and_http_n
         .expect("client");
         assert!(refused.members().await.is_err());
         assert!(refused.node_evidence(NodeSlot(0)).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_an_expired_server_certificate_when_surveying_should_refuse_tcp_and_https() {
+    let server = cargo_bin_path("iggy-server").expect("prebuilt server");
+    let directory = TempDir::new().expect("certificate directory");
+    let mut authority = CertificateParams::default();
+    authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    authority
+        .distinguished_name
+        .push(DnType::CommonName, "rolling test CA");
+    let signing = KeyPair::generate().expect("signing key");
+    let ca = authority.self_signed(&signing).expect("CA");
+    let ca_path = directory.path().join("ca.pem");
+    fs::write(&ca_path, ca.pem()).expect("write CA");
+    let issuer = Issuer::new(authority, signing);
+    let key = KeyPair::generate().expect("listener key");
+    let key_path = directory.path().join("listener.key");
+    fs::write(&key_path, key.serialize_pem()).expect("write listener key");
+    let leaf_path = directory.path().join("listener.pem");
+    let tls = TlsSettings {
+        server_name: "localhost".to_owned(),
+        ca_file: Some(ca_path.display().to_string()),
+    };
+    for expired in [false, true] {
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("DNS name");
+        params.not_before = date_time_ymd(2018, 1, 1);
+        params.not_after = date_time_ymd(if expired { 2019 } else { 2099 }, 1, 1);
+        let leaf = params
+            .signed_by(&key, &issuer)
+            .expect("listener certificate");
+        fs::write(&leaf_path, leaf.pem()).expect("write listener certificate");
+        let cluster = Cluster::launch_cluster(
+            &server,
+            Some(&tls),
+            &leaf_path.display().to_string(),
+            &key_path.display().to_string(),
+        );
+        if expired {
+            for endpoint in &cluster.endpoints {
+                let base = endpoint
+                    .http
+                    .as_ref()
+                    .unwrap()
+                    .strip_prefix("https://")
+                    .unwrap();
+                for address in [endpoint.tcp.as_str(), base] {
+                    tokio::time::timeout(BOOT_BUDGET, async {
+                        while tokio::net::TcpStream::connect(address).await.is_err() {
+                            sleep(POLL).await;
+                        }
+                    })
+                    .await
+                    .expect("TLS listener bound");
+                }
+            }
+            assert!(cluster.control.members().await.is_err());
+            assert!(cluster.control.node_evidence(NodeSlot(0)).await.is_err());
+        } else {
+            cluster.await_ready().await;
+            let evidence = cluster
+                .control
+                .node_evidence(NodeSlot(0))
+                .await
+                .expect("trusted HTTPS certificate");
+            assert!(evidence.process_id > 0);
+        }
     }
 }
 
@@ -369,7 +438,23 @@ impl Cluster {
         Self::start_with_tls(server, None).await
     }
 
-    async fn start_with_tls(server: &Path, tls: Option<TlsSettings>) -> Self {
+    async fn start_with_tls(server: &Path, tls: Option<&TlsSettings>) -> Self {
+        let cluster = Self::launch_cluster(
+            server,
+            tls,
+            &certificate("iggy_cert.pem"),
+            &certificate("iggy_key.pem"),
+        );
+        cluster.await_ready().await;
+        cluster
+    }
+
+    fn launch_cluster(
+        server: &Path,
+        tls: Option<&TlsSettings>,
+        cert_path: &str,
+        key_path: &str,
+    ) -> Self {
         let root = TempDir::new().expect("cluster root");
         let config = TestServerConfig::builder()
             .quic_enabled(false)
@@ -395,8 +480,8 @@ impl Cluster {
                 for protocol in ["HTTP", "TCP"] {
                     for (field, value) in [
                         ("ENABLED", "true".to_owned()),
-                        ("CERT_FILE", certificate("iggy_cert.pem")),
-                        ("KEY_FILE", certificate("iggy_key.pem")),
+                        ("CERT_FILE", cert_path.to_owned()),
+                        ("KEY_FILE", key_path.to_owned()),
                     ] {
                         let _old = entry
                             .environment
@@ -416,8 +501,8 @@ impl Cluster {
             .iter()
             .zip(0..)
             .map(|(node, slot)| ClusterEndpoint {
-                tcp_tls: tls.clone(),
-                http_tls: tls.clone(),
+                tcp_tls: tls.cloned(),
+                http_tls: tls.cloned(),
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
                 http: Some(format!("{scheme}://{}", node.http)),
@@ -448,7 +533,6 @@ impl Cluster {
                 .start(slot, server, digest)
                 .expect("start a voter");
         }
-        cluster.await_ready().await;
         cluster
     }
 

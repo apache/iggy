@@ -266,7 +266,7 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
 
-Revision 20 writes metadata snapshot format 28 before activation, 29 after activation and 30 once the cluster holds a migration record. It reads earlier metadata snapshots back to format 21. Partition checkpoints use format 11 before activation and 12 after activation. Revisions 17 and 18 read formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
+Revision 20 keeps metadata snapshot format 25 for a cluster without move or membership transition records. Those records require format 28. Activation requires format 29 and migration records require format 30. Revision 20 reads metadata snapshots back to format 21. Partition checkpoints use format 9 for ordinary state, 11 for handover state and 12 after activation. Revisions 17 and 18 read formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
 
 Before granting an export, verify that your signer uses the opening statement from Rust SDK 0.12.1-edge.8. It includes the fence root derived from the sealed source ranges. A signature from 0.12.1-edge.7 omits that field and leaves the destination closed. The grant is permanent.
 

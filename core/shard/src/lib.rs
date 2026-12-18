@@ -109,7 +109,7 @@ pub use poll::{ConsumerAttachment, PollCompleted};
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{
     MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
-    SHED_PASS_INTERVAL,
+    SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
 };
 
 pub use retirement::{RetirementChanges, node_bit, nodes_in};

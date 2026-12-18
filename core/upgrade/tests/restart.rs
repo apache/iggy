@@ -25,7 +25,10 @@
 )]
 
 use iggy::binary::BinaryTransport;
-use iggy::prelude::{ClusterNodeId, RemoveMetadataVoter};
+use iggy::prelude::{
+    AdmitClusterNode, ClusterCommittedRole, ClusterNodeEndpoint, ClusterNodeId, IggyTimestamp,
+    JoinGrantSecret, PromoteMetadataVoters, RemoveMetadataVoter, ReplaceClusterNode,
+};
 use upgrade::rolling::{deployment_observation, survey};
 use upgrade::supervisor::LocalExecutor;
 
@@ -1447,4 +1450,235 @@ async fn given_completed_voter_removal_when_planning_restart_should_support_surv
         expected(&[(0, "before"), (1, "after")])
     );
     cluster.stop_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_a_promoted_voter_when_rehearsing_should_restart_every_original_and_joined_disk() {
+    restart_after_admission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_a_replacement_voter_when_rehearsing_should_restart_only_the_surviving_disks() {
+    restart_after_admission(true).await;
+}
+
+async fn restart_after_admission(replace: bool) {
+    let build = reported(&server_executable());
+    let mut cluster = Cluster::start_with_auth(&build, None, true);
+    write_round(&cluster, 0, "before").await;
+    let settings = cluster.settings();
+    let control = SdkClusterControl::new(
+        settings.endpoints,
+        settings.credentials,
+        settings.call_timeout,
+    )
+    .expect("cluster control");
+    let before = control.members().await.expect("members");
+    let primary = before.observer.0;
+    let client = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: cluster.endpoints[usize::from(primary)].tcp.clone(),
+        ..TcpClientConfig::default()
+    }))
+    .expect("client");
+    client.connect().await.expect("connect");
+    let _identity = client.login_user(ROOT, ROOT).await.expect("login");
+    bind_new_disk(&mut cluster, &client, &build).await;
+    let removed = (primary + 1) % VOTERS;
+    complete_change(&client, primary, replace.then_some(removed)).await;
+    if replace {
+        cluster.endpoints.retain(|entry| entry.slot.0 != removed);
+        cluster.launches.retain(|entry| entry.slot.0 != removed);
+    }
+    drop(client);
+    drop(control);
+    let joined = cluster
+        .launches
+        .last()
+        .expect("joined launch")
+        .data_directory
+        .join("join.record");
+    let stored = fs::read(&joined).expect("join record");
+    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
+    let (_, report) = cluster.restart(&mut controller, &build, &build).await;
+    assert_eq!(report.verified.ledger, expected(&[(0, "before")]));
+    assert_eq!(report.verified.processes.len(), cluster.launches.len());
+    assert_eq!(fs::read(joined).expect("join record after restart"), stored);
+    write_round(&cluster, 1, "after").await;
+    assert_eq!(
+        cluster.ledger(&mut controller).await,
+        expected(&[(0, "before"), (1, "after")])
+    );
+    cluster.stop_all();
+}
+
+async fn bind_new_disk(cluster: &mut Cluster, client: &TcpClient, build: &PinnedBuild) {
+    let before = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("members page");
+    let addresses = reserve_addresses().remove(0);
+    let slot = ClusterNodeId::try_from(VOTERS).expect("spare slot");
+    let secret = JoinGrantSecret::generate().expect("join secret");
+    let admission = AdmitClusterNode {
+        request_id: ClusterRequestId::generate().expect("request id"),
+        expected_revision: before.revision,
+        requested_slot: Some(slot),
+        endpoint: ClusterNodeEndpoint {
+            name: format!("node-{VOTERS}"),
+            ip: "127.0.0.1".into(),
+            tcp: addresses.tcp.port(),
+            http: addresses.http.port(),
+            quic: 0,
+            websocket: 0,
+            replica: addresses.replica.port(),
+        },
+        rack: None,
+        grant_verifier: secret.verifier(before.cluster_id),
+        expires_at: IggyTimestamp::from(IggyTimestamp::now().as_micros() + 3_600_000_000),
+    };
+    let committed = client
+        .admit_cluster_node(&admission)
+        .await
+        .expect("admission");
+    let seeds = before
+        .members
+        .items
+        .iter()
+        .map(|member| {
+            member
+                .endpoint
+                .replica_target()
+                .expect("replica target")
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut launch = cluster.launches[0].clone();
+    launch.slot = NodeSlot(VOTERS);
+    launch.arguments = vec!["--replica-id".into(), VOTERS.to_string()];
+    launch.data_directory = cluster.root.path().join(format!("node-{VOTERS}"));
+    launch.working_directory.clone_from(&launch.data_directory);
+    launch.log_file = cluster.root.path().join(format!("node-{VOTERS}.log"));
+    fs::create_dir(&launch.data_directory).expect("data directory");
+    launch.environment.extend([
+        (
+            "IGGY_PATH".into(),
+            launch.data_directory.display().to_string(),
+        ),
+        ("IGGY_TCP_ADDRESS".into(), addresses.tcp.to_string()),
+        ("IGGY_HTTP_ADDRESS".into(), addresses.http.to_string()),
+        ("IGGY_CLUSTER_JOIN_ENABLED".into(), "true".into()),
+        (
+            "IGGY_CLUSTER_JOIN_ENDPOINT".into(),
+            addresses.replica.to_string(),
+        ),
+        (
+            "IGGY_CLUSTER_JOIN_OPERATION_ID".into(),
+            committed.operation_id.to_string(),
+        ),
+        ("IGGY_CLUSTER_JOIN_SEEDS".into(), format!("[{seeds}]")),
+        ("IGGY_CLUSTER_JOIN_SECRET".into(), secret.expose_hex()),
+    ]);
+    let mut supervisor = Supervisor::new([launch.clone()]).expect("supervisor");
+    let joined = supervisor
+        .start(launch.slot, &build.executable, build.digest)
+        .expect("start joined disk");
+    await_bound_learner(client, &launch.data_directory, slot).await;
+    let stopped = supervisor
+        .stop(&joined, STOP_GRACE)
+        .expect("close initial admission");
+    assert!(!stopped.forced);
+    let _secret = launch.environment.remove("IGGY_CLUSTER_JOIN_SECRET");
+    let _reopened = Supervisor::new([launch.clone()])
+        .expect("supervisor")
+        .start(launch.slot, &build.executable, build.digest)
+        .expect("restart on the admitted disk without a join secret");
+    cluster.launches.push(launch);
+    cluster.endpoints.push(ClusterEndpoint {
+        slot: NodeSlot(VOTERS),
+        tcp: addresses.tcp.to_string(),
+        http: Some(format!("http://{}", addresses.http)),
+        metrics_path: "/metrics".to_owned(),
+        tcp_tls: None,
+        http_tls: None,
+    });
+}
+
+async fn await_bound_learner(client: &TcpClient, data_directory: &Path, slot: ClusterNodeId) {
+    let deadline = Instant::now() + BOOT_BUDGET;
+    loop {
+        let current = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("members page");
+        if data_directory.join("join.record").is_file()
+            && current.members.items.iter().any(|member| {
+                member.node_id == slot && member.committed_role == ClusterCommittedRole::Learner
+            })
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the new disk did not bind");
+        sleep(POLL).await;
+    }
+}
+
+async fn complete_change(client: &TcpClient, primary: u8, removed: Option<u8>) {
+    let deadline = Instant::now() + BOOT_BUDGET;
+    let request_id = ClusterRequestId::generate().expect("request id");
+    let spare = ClusterNodeId::try_from(VOTERS).expect("spare slot");
+    let change = loop {
+        let expected_revision = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("members page")
+            .revision;
+        let result = if let Some(departing) = removed {
+            client
+                .replace_cluster_node(&ReplaceClusterNode {
+                    request_id,
+                    expected_revision,
+                    node_id: ClusterNodeId::try_from(departing).expect("departing slot"),
+                    spare_node_id: spare,
+                })
+                .await
+        } else {
+            client
+                .promote_metadata_voters(&PromoteMetadataVoters {
+                    request_id,
+                    expected_revision,
+                    nodes: vec![spare],
+                    primary_node: ClusterNodeId::try_from(primary).expect("primary slot"),
+                })
+                .await
+        };
+        match result {
+            Ok(change) => break change,
+            Err(
+                IggyError::ClusterNodeStorageUnknown
+                | IggyError::ClusterAdmissionRefused
+                | IggyError::ClusterRevisionChanged,
+            ) if Instant::now() < deadline => sleep(POLL).await,
+            Err(error) => panic!("membership change failed: {error}"),
+        }
+    };
+    loop {
+        let state = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(change.operation_id),
+                &PageQuery::default(),
+            )
+            .await;
+        if state
+            .as_ref()
+            .is_ok_and(|operation| operation.state == ClusterOperationState::Completed)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "membership change did not complete: {state:?}"
+        );
+        sleep(POLL).await;
+    }
 }

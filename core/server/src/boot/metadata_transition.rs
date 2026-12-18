@@ -786,6 +786,7 @@ impl MetadataTransitionDriver {
                             })
                             .map(|peer| (peer.endpoint.clone(), peer.certificate))
                     })?;
+                let endpoint = super::rehearsal::replica(slot, endpoint)?;
                 Some(BootstrapEndpoint {
                     slot,
                     endpoint,
