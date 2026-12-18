@@ -152,19 +152,29 @@ impl Incarnations {
     /// commit less than `observed_op`, and every read that asks for it then
     /// waits until the peer catches up. After a few failures in a row, a
     /// fresh sign-in tells, and a lower op starts the reads anew.
-    async fn note_stall(&mut self, catalog: &impl PeerCatalog, origin: &str) {
+    async fn note_stall(
+        &mut self,
+        catalog: &impl PeerCatalog,
+        origin: &str,
+    ) -> Result<(), LinkListError> {
         self.stalls += 1;
         if self.stalls < STALLS_BEFORE_CHECK {
-            return;
+            return Ok(());
         }
         self.stalls = 0;
-        if let Ok(committed) = catalog.committed_op(self.cluster_uid, origin).await
-            && committed < self.observed_op
-        {
-            *self = Self {
-                cluster_uid: self.cluster_uid,
-                ..Self::default()
-            };
+        match catalog.committed_op(self.cluster_uid, origin).await {
+            Ok(committed) if committed < self.observed_op => {
+                *self = Self {
+                    cluster_uid: self.cluster_uid,
+                    ..Self::default()
+                };
+                Ok(())
+            }
+            Ok(_)
+            | Err(
+                LinkListError::Link(_) | LinkListError::Unusable(_) | LinkListError::SessionChanged,
+            ) => Ok(()),
+            Err(error @ LinkListError::OtherCluster(_)) => Err(error),
         }
     }
 
@@ -562,7 +572,7 @@ pub async fn list(
                 }
                 Err(error) => {
                     if error.is_retryable() {
-                        incarnations.note_stall(catalog, origin).await;
+                        incarnations.note_stall(catalog, origin).await?;
                     }
                     return Err(error.into());
                 }
@@ -602,6 +612,7 @@ async fn list_once(
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<(LinkListing, Doubts), LinkError> {
+    let known_ids: BTreeSet<(u32, u32)> = known.keys().filter_map(wire_ids).collect();
     let mut listing = LinkListing {
         cluster_uid,
         ..LinkListing::default()
@@ -636,6 +647,7 @@ async fn list_once(
             listing.other_mode.extend(
                 read.other_mode
                     .iter()
+                    .filter(|topic_id| known_ids.contains(&(stream.id, **topic_id)))
                     .map(|topic_id| (u64::from(stream.id), u64::from(*topic_id))),
             );
             for (topic, revision) in read.found {
@@ -673,6 +685,7 @@ async fn list_once(
             continue;
         }
         if listing.other_mode.contains(&(key.stream_id, key.topic_id)) {
+            doubts.uncovered_miss |= !incarnations.covered.contains(key);
             listing.gone.push(*key);
             continue;
         }

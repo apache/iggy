@@ -67,7 +67,9 @@ struct FakePeer {
     committed_op: Cell<u64>,
     committed_op_reads: Cell<usize>,
     /// The identity of another cluster that answers the sign-in instead.
-    other_cluster: Option<ClusterIdentityResponse>,
+    other_cluster: RefCell<Option<ClusterIdentityResponse>>,
+    /// `committed_op` fails with a link error, as when the probe sign-in fails.
+    fail_committed_op: Cell<bool>,
     /// What `GetStream` calls a stream that took the id since the page.
     renamed: BTreeMap<u32, WireName>,
     partition_reads: Cell<usize>,
@@ -86,8 +88,14 @@ impl PeerCatalog for FakePeer {
     fn committed_op(&self, _: u128, _: &str) -> impl Future<Output = Result<u64, LinkListError>> {
         self.committed_op_reads
             .set(self.committed_op_reads.get() + 1);
-        ready(self.other_cluster.clone().map_or_else(
-            || Ok(self.committed_op.get()),
+        ready(self.other_cluster.borrow().clone().map_or_else(
+            || {
+                if self.fail_committed_op.get() {
+                    Err(LinkListError::Link(LinkError::Unreachable))
+                } else {
+                    Ok(self.committed_op.get())
+                }
+            },
             |identity| Err(LinkListError::OtherCluster(identity)),
         ))
     }
@@ -989,11 +997,104 @@ fn given_a_sign_in_that_reaches_another_cluster_when_listing_should_report_its_i
         predecessors: Vec::new(),
     };
     let peer = FakePeer {
-        other_cluster: Some(other.clone()),
+        other_cluster: RefCell::new(Some(other.clone())),
         ..FakePeer::default()
     };
 
     let listed = run(&peer, &[], &mut Incarnations::default());
 
     assert!(matches!(listed, Err(LinkListError::OtherCluster(found)) if found == other));
+}
+
+#[test]
+fn given_a_lagging_replica_that_lists_a_normal_topic_when_an_uncovered_geo_link_topic_is_known_should_repeat_and_keep_it()
+ {
+    let leader = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 2)],
+    );
+    leader.committed_op.set(20);
+    let lagging = FakePeer {
+        current: Some((20, Box::new(leader))),
+        ..FakePeer::default().with_stream(
+            1,
+            "orders",
+            vec![(topic(1, "a", &TopicCreateOptions::default()), 1)],
+        )
+    };
+    lagging.committed_op.set(20);
+    let mut incarnations = Incarnations::default();
+    let empty = FakePeer::default();
+    empty.committed_op.set(10);
+    run(&empty, &[], &mut incarnations).unwrap();
+
+    let listing = run(&lagging, &[key(1, 1, 2)], &mut incarnations).unwrap();
+
+    assert!(listing.gone.is_empty(), "{:?}", listing.gone);
+    assert_eq!(listing.topics.len(), 1);
+    assert_eq!(listing.topics[0].key, key(1, 1, 2));
+}
+
+#[test]
+fn given_stalled_listings_when_the_probe_reaches_another_cluster_or_fails_should_propagate_other_cluster_and_preserve_link_error()
+ {
+    let mut incarnations = Incarnations::default();
+    let peer = FakePeer::default();
+    peer.committed_op.set(10);
+    run(&peer, &[], &mut incarnations).unwrap();
+    peer.fail_streams.set(true);
+
+    for _ in 0..STALLS_BEFORE_CHECK - 1 {
+        assert!(matches!(
+            run(&peer, &[], &mut incarnations),
+            Err(LinkListError::Link(LinkError::Timeout))
+        ));
+    }
+    let other = ClusterIdentityResponse {
+        name: "other".to_owned(),
+        geo_origin: ORIGIN.to_owned(),
+        cluster_uid: Some(CLUSTER + 1),
+        predecessors: Vec::new(),
+    };
+    *peer.other_cluster.borrow_mut() = Some(other.clone());
+    assert!(matches!(
+        run(&peer, &[], &mut incarnations),
+        Err(LinkListError::OtherCluster(found)) if found == other
+    ));
+
+    *peer.other_cluster.borrow_mut() = None;
+    peer.fail_committed_op.set(true);
+    for _ in 0..STALLS_BEFORE_CHECK {
+        assert!(matches!(
+            run(&peer, &[], &mut incarnations),
+            Err(LinkListError::Link(LinkError::Timeout))
+        ));
+    }
+}
+
+#[test]
+fn given_ordinary_topics_when_listing_should_index_only_ids_matching_linked_shadows() {
+    let peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![
+            (topic(1, "unlinked", &TopicCreateOptions::default()), 1),
+            (topic(2, "predecessor", &TopicCreateOptions::default()), 1),
+            (topic(3, "current", &TopicCreateOptions::default()), 1),
+        ],
+    );
+    let known = KnownTopics::from([(key(1, 2, 9), CLUSTER + 1), (key(1, 3, 9), CLUSTER)]);
+
+    let listing = block_on(list(
+        &peer,
+        ORIGIN,
+        CLUSTER,
+        &known,
+        &mut Incarnations::default(),
+        NOW,
+    ))
+    .unwrap();
+
+    assert_eq!(listing.other_mode, BTreeSet::from([(1, 2), (1, 3)]));
 }
