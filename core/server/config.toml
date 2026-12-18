@@ -741,6 +741,14 @@ endpoint = ""
 # on disk.
 secret = ""
 
+# Migration of this cluster's state to an independent cluster.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.migration]
+# Path to a file containing 64 hexadecimal characters (32 bytes).
+# Each node reads its own key once at boot. An empty path disables attestation.
+attestation_key_file = ""
+
 # When this node counts as too slow to lead partitions. Each shard measures how
 # late the consensus ticks of its message pump run, for example when a CPU quota
 # or a noisy neighbour starves the process. The CPU time of the password checks

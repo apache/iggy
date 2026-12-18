@@ -1442,6 +1442,10 @@ class ClusterOperationKind:
     Maintenance: typing.ClassVar[ClusterOperationKind]
     MetadataMembership: typing.ClassVar[ClusterOperationKind]
     ReleaseActivation: typing.ClassVar[ClusterOperationKind]
+    Unknown: typing.ClassVar[ClusterOperationKind]
+    r"""
+    A kind this SDK does not model, such as a migration export or import.
+    """
     def __str__(self) -> builtins.str: ...
 
 class ClusterOperationSelector:

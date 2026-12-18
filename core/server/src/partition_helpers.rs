@@ -68,6 +68,7 @@ use partitions::{
     load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
     read_gap_start, rebuild_front, recover_consumer_offsets,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::sharding::IggyNamespace;
@@ -135,7 +136,7 @@ pub async fn open_partition_superblock(
     Ok((Rc::new(superblock), recovered_state))
 }
 
-fn decode_partition_superblock(
+pub fn decode_partition_superblock(
     latest: SuperblockContents,
     partition_dir: &str,
     identity: ReplicaIdentity,
@@ -406,7 +407,7 @@ impl GroupPlacement {
         }
     }
 
-    fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
+    pub(crate) fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
         self.replica_count() == 1
             && !self.stages(node)
             && (!first_initialization
@@ -445,7 +446,7 @@ impl ResolvedGroup {
 /// The committed assignment is the independent source: the record cannot
 /// vouch for its own member order. Returns the configuration this node runs
 /// and the first view it starts from, `None` for the creation view.
-fn validate_recorded_group(
+pub fn validate_recorded_group(
     partition_dir: &str,
     state: Option<&VsrState>,
     namespace: IggyNamespace,
@@ -612,7 +613,7 @@ impl StorageDates {
             .is_some_and(|epoch| created_at_us.saturating_add(STORAGE_EPOCH_SKEW_US) < epoch)
     }
 
-    fn missing_copy_needs_recovery(
+    pub(crate) fn missing_copy_needs_recovery(
         self,
         created_op: u64,
         created_at_us: u64,
@@ -633,7 +634,7 @@ pub struct PartitionLoad<'a> {
     pub namespace: IggyNamespace,
     pub partition_stats: Arc<PartitionStats>,
     pub partition_metadata: &'a Partition,
-    pub topic_runtime: TopicRuntimeOptions,
+    pub topic_runtime: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -751,8 +752,11 @@ async fn load_or_fence(
             partitions.config(),
         )
         .await?;
-        if topic_runtime.durability.is_persisted()
-            || topic_runtime.consumer_offset_durability.is_persisted()
+        if topic_runtime.topic.durability.is_persisted()
+            || topic_runtime
+                .topic
+                .consumer_offset_durability
+                .is_persisted()
         {
             persist_partition_hierarchy(&partition_path, &config.get_system_path()).await?;
         }
@@ -1226,10 +1230,11 @@ impl LoadScope<'_> {
             })) => self.rebuild_refused_chain(dir, reason, bus, chain).await,
             // No guess about a damaged history mark is safe. One lets a copy that
             // lost its history acknowledge, the other lets its group start empty.
-            Err(ref error @ ServerError::PartitionCreatedRevisionIo { ref source, .. })
-                if source.kind() == std::io::ErrorKind::InvalidData =>
-            {
-                error!(%error, namespace_raw = namespace.inner(), "unreadable history mark; refusing partition");
+            Err(
+                ref error @ (ServerError::PartitionCreatedRevisionIo { ref source, .. }
+                | ServerError::PartitionHistoryIo { ref source, .. }),
+            ) if source.kind() == std::io::ErrorKind::InvalidData => {
+                error!(%error, %source, namespace_raw = namespace.inner(), "unreadable history mark, refusing partition");
                 self.load.partition_stats.zero_out_all();
                 self.refuse().await?;
                 Ok(None)
@@ -1643,7 +1648,7 @@ async fn check_loaded_history(
     // Before the prepare WAL opens and recreates the `.log` its frontier ends
     // in: the refusal holds only while no `.log` stands in the directory, and
     // the store may extend a local log backwards but never stands in for one.
-    if keeps_chain(load.topic_runtime)
+    if keeps_chain(load.topic_runtime.topic)
         && !first_initialization
         && !unbuilt_learner
         && holds_neither_chain_nor_log(partitions_config, namespace).await?
@@ -1815,6 +1820,7 @@ async fn recover_prepare_wal(
         partitions::WalStorage::new(config.partition.disk_io),
         config.partition.wal_bytes_max.as_bytes_u64(),
         runtime_options
+            .topic
             .preallocate_segments
             .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
     )
@@ -1833,38 +1839,43 @@ async fn recover_prepare_wal(
     Ok((persistence, prepares))
 }
 
+/// Boot can quarantine a replica with missing or malformed WAL history.
+/// A filesystem error leaves the files in place for another attempt.
+#[must_use]
+pub const fn prepare_history_missing(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound
+    )
+}
+
 /// The error of the prepare WAL in `wal_directory` that failed with
 /// `source`: a refusal of the recovery when the WAL holds bad or missing
 /// data, an I/O error otherwise.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "io::ErrorKind is non-exhaustive, and every kind not named here is an I/O failure of the prepare WAL"
-)]
 fn prepare_wal_error(
     partition_dir: &str,
     namespace: IggyNamespace,
     wal_directory: &Path,
     source: std::io::Error,
 ) -> ServerError {
-    match source.kind() {
-        std::io::ErrorKind::InvalidData
-        | std::io::ErrorKind::UnexpectedEof
-        | std::io::ErrorKind::NotFound => {
-            ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
-                dir: PathBuf::from(partition_dir),
-                stream_id: namespace.stream_id(),
-                topic_id: namespace.topic_id(),
-                partition_id: namespace.partition_id(),
-                reason: PartitionRecoveryRefusal::PrepareWal {
-                    directory: wal_directory.to_path_buf(),
-                    source,
-                },
-            })
-        }
-        _ => ServerError::PartitionPrepareWalIo {
+    if prepare_history_missing(source.kind()) {
+        ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
+            dir: PathBuf::from(partition_dir),
+            stream_id: namespace.stream_id(),
+            topic_id: namespace.topic_id(),
+            partition_id: namespace.partition_id(),
+            reason: PartitionRecoveryRefusal::PrepareWal {
+                directory: wal_directory.to_path_buf(),
+                source,
+            },
+        })
+    } else {
+        ServerError::PartitionPrepareWalIo {
             dir: wal_directory.to_path_buf(),
             source,
-        },
+        }
     }
 }
 
@@ -1892,7 +1903,7 @@ fn new_loaded_partition(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(
             namespace,
             partition_metadata.created_revision,
@@ -1929,27 +1940,26 @@ async fn recover_loaded_log(
     let recovered = recover_partition_segments(
         partitions_config,
         namespace,
-        runtime_options,
+        runtime_options.topic,
         &load.partition_stats,
         segment_checkpoint,
     )
     .await?;
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
-    let lost_chain = (keeps_chain(runtime_options)
-        && recovered.chain.is_none()
-        && history_published)
-        .then(|| LostChain {
-            front: recovered
-                .segments
-                .first()
-                .map(|recovered| recovered.segment.start_offset),
-            stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.delete_watermark(),
-            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
-            namespace,
-            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
-        });
+    let lost_chain =
+        (keeps_chain(runtime_options.topic) && recovered.chain.is_none() && history_published)
+            .then(|| LostChain {
+                front: recovered
+                    .segments
+                    .first()
+                    .map(|recovered| recovered.segment.start_offset),
+                stems_without_log: recovered.stems_without_log.clone(),
+                watermark: partition_metadata.delete_watermark(),
+                checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
+                namespace,
+                prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+            });
     hydrate_partition_log(
         partition,
         partition_dir,
@@ -2012,7 +2022,7 @@ async fn settle_lost_chain(
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
 /// that lists their evicted segments. A partition that keeps the long-term
 /// log keeps that instead.
-const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
+pub const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
     runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
@@ -2156,7 +2166,7 @@ async fn rebuild_lost_chain(
 
 /// The anchors beside the segments starting at `stems` and at `front`, by
 /// the start offset of the segment each stands beside.
-async fn read_anchors(
+pub async fn read_anchors(
     partition_dir: &str,
     stems: &[u64],
     front: u64,
@@ -2354,7 +2364,7 @@ pub struct FreshPartition {
     pub created_revision: u64,
     pub created_op: u64,
     pub created_at_us: u64,
-    pub runtime_options: TopicRuntimeOptions,
+    pub runtime_options: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -2419,7 +2429,7 @@ pub async fn build_partition_fresh(
         partitions_config,
         namespace,
         created_revision,
-        runtime_options,
+        runtime_options.topic,
         placement.requires_singleton_frontier(self_replica_id, history.first_initialization),
     )
     .await?;
@@ -2493,7 +2503,7 @@ pub async fn build_partition_fresh(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(namespace, created_revision));
     }
     partition.set_superblock(superblock, recovered_state.as_ref());
@@ -2842,7 +2852,7 @@ async fn mark_history_pending(
 }
 
 /// Whether a lost build marked this incarnation's copy and the mark stands.
-async fn history_record_pending(
+pub async fn history_record_pending(
     config: &ServerConfig,
     namespace: IggyNamespace,
     created_revision: u64,
@@ -2851,7 +2861,7 @@ async fn history_record_pending(
     partitions::read_revision_record(&directory, HISTORY_PENDING_FILE)
         .await
         .map(|marked| marked.is_some_and(|marked| marked.revision == created_revision))
-        .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+        .map_err(|source| ServerError::PartitionHistoryIo {
             dir: PathBuf::from(directory),
             source,
         })
@@ -2882,7 +2892,7 @@ pub async fn clear_history_pending(
         .map_err(io_error)
 }
 
-fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
+pub fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
     format!(
         "{system_path}/{PARTITION_INITIALIZATION_DIR}/{}",
         namespace.inner()

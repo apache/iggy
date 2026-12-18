@@ -149,6 +149,7 @@ pub struct CommitReplyEntry {
     /// [`Self::ACKS_FENCED`]: the sender voted in a higher view and
     /// acknowledges nothing in this one, so it keeps no write quorum alive.
     /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
+    /// Bit 3, [`Self::COPY_UNAVAILABLE`], excludes a partition copy from in-sync reports.
     pub flags: u8,
     /// Zero: [`Self::validate`] refuses a nonzero byte.
     pub reserved: [u8; 2],
@@ -165,8 +166,10 @@ impl CommitReplyEntry {
     pub const STORAGE_RECOVERING: u8 = 1;
     /// See [`Self::flags`].
     pub const ACKS_FENCED: u8 = 1 << 1;
-    /// The sender is leaving and cannot accept a handoff.
+    /// The sender declines a handoff, including under overload or primary probation.
     pub const LEAVING: u8 = 1 << 2;
+    /// The partition copy cannot confirm its history or its node is shutting down.
+    pub const COPY_UNAVAILABLE: u8 = 1 << 3;
 
     /// Build an entry with no flags and zero reserved bytes.
     #[must_use]
@@ -191,9 +194,16 @@ impl CommitReplyEntry {
     }
 
     /// Every flag bit this build understands.
-    pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
+    pub const FLAGS_KNOWN: u8 =
+        Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING | Self::COPY_UNAVAILABLE;
 
-    /// Whether the sender is leaving the cluster. See [`Self::flags`].
+    /// Whether the partition copy is unavailable. See [`Self::flags`].
+    #[must_use]
+    pub const fn copy_unavailable(&self) -> bool {
+        self.flags & Self::COPY_UNAVAILABLE != 0
+    }
+
+    /// Whether the sender declines handoff. See [`Self::flags`].
     #[must_use]
     pub const fn leaving(&self) -> bool {
         self.flags & Self::LEAVING != 0
@@ -261,7 +271,7 @@ mod tests {
             ..valid
         };
         assert_eq!(flagged.validate(), Ok(()));
-        for bit in 3..u8::BITS {
+        for bit in 4..u8::BITS {
             let unknown = CommitReplyEntry {
                 flags: 1 << bit,
                 ..valid
@@ -273,27 +283,27 @@ mod tests {
         }
     }
 
-    /// The flags byte is on the wire: bit 0 storage recovering, bit 1 acks
-    /// fenced, bit 2 leaving.
     #[test]
     fn given_one_flag_bit_when_reading_a_commit_reply_entry_should_report_only_that_flag() {
         let entry = CommitReplyEntry::new(7, 1, 2, 3, 1, 0);
         for (flags, expected) in [
-            (0b001, (true, false, false)),
-            (0b010, (false, true, false)),
-            (0b100, (false, false, true)),
+            (0b0001, (true, false, false, false)),
+            (0b0010, (false, true, false, false)),
+            (0b0100, (false, false, true, false)),
+            (0b1000, (false, false, false, true)),
         ] {
             let flagged = CommitReplyEntry { flags, ..entry };
             assert_eq!(
                 (
                     flagged.storage_recovering(),
                     flagged.acks_fenced(),
-                    flagged.leaving()
+                    flagged.leaving(),
+                    flagged.copy_unavailable()
                 ),
                 expected,
-                "flags {flags:#05b}"
+                "flags {flags:#06b}"
             );
-            assert_eq!(flagged.validate(), Ok(()), "flags {flags:#05b}");
+            assert_eq!(flagged.validate(), Ok(()), "flags {flags:#06b}");
         }
     }
 

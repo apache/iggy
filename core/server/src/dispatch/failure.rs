@@ -362,18 +362,11 @@ pub(in crate::dispatch) async fn send_non_replicated_deny<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let commit = current_metadata_commit(shard);
-    let reply = build_deny_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-        status,
-    );
-    send_host_frame(
+    send_non_replicated_result(
         shard,
+        request.header(),
         origin,
-        reply.into_generic().into_frozen(),
+        Err(status),
         FrameChannel::TypedDeny,
         "non_replicated_denial",
     )
@@ -524,13 +517,39 @@ pub(in crate::dispatch) async fn send_non_replicated_bytes<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    send_non_replicated_result(shard, request.header(), origin, Ok(bytes), channel, context).await;
+}
+
+pub(in crate::dispatch) async fn send_non_replicated_result<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    header: &RoutedRequestHeader,
+    origin: ClientOrigin,
+    result: Result<Bytes, u32>,
+    channel: FrameChannel,
+    context: &'static str,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let commit = current_metadata_commit(shard);
-    let reply = NonReplicatedResponse::Bytes(bytes).into_reply(
-        request.header(),
-        request.header().client,
-        request.header().session,
-        commit,
-    );
+    let (reply, channel) = match result {
+        Ok(bytes) => (
+            NonReplicatedResponse::Bytes(bytes).into_reply(
+                header,
+                header.client,
+                header.session,
+                commit,
+            ),
+            channel,
+        ),
+        Err(status) => (
+            build_deny_reply(header, header.client, header.session, commit, status),
+            FrameChannel::TypedDeny,
+        ),
+    };
     send_host_frame(
         shard,
         origin,

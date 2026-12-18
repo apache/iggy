@@ -24,6 +24,9 @@ use crate::stm::stream::{
 use ahash::AHashMap;
 use consensus::{ReplicaSet, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode};
@@ -243,6 +246,14 @@ impl PlacementState {
                     }
                     self.track(namespace, previous, -1);
                 }
+                if observed.report.view > partition.view_floor() {
+                    inner.stats_registry.directory().require_view(
+                        namespace.inner(),
+                        report.created_revision,
+                        report.configuration_epoch,
+                        observed.report.view,
+                    );
+                }
                 self.track(namespace, observed, 1);
                 let _: Option<ObservedView> = self.observations.insert(namespace, observed);
                 self.observed_generation += 1;
@@ -459,7 +470,7 @@ impl PlacementState {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only the three `Operation`s named here add partitions, and every other \
+        reason = "only the `Operation`s named here add partitions, and every other \
                   operation of the protocol reserves nothing"
     )]
     pub(super) fn remember(
@@ -468,6 +479,18 @@ impl PlacementState {
         replicas: u8,
     ) -> Result<Option<u64>, IggyError> {
         let partitions = match prepare.header().operation {
+            Operation::ManageClusterResolved => {
+                let request = ManageClusterResolvedRequest::decode_from(prepare.body())
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                let WireClusterAction::ImportCatalog(WireImportCatalog {
+                    step: WireImportStep::Topic(topic),
+                    ..
+                }) = request.request.action
+                else {
+                    return Ok(None);
+                };
+                topic.partitions
+            }
             Operation::CreateTopicWithAssignments => {
                 CreateTopicWithAssignmentsRequest::decode_from(prepare.body())
                     .map_err(|_| IggyError::InvalidCommand)?

@@ -16,14 +16,19 @@
 // under the License.
 
 use crate::shard_allocator::ShardingError;
-use consensus::{ConfigurationInstallError, VsrStateError};
+use consensus::{ConfigurationError, ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
+use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
-use partitions::{PartitionRecoveryError, StoreViewRequest};
+use partitions::{
+    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, StoreViewRequest,
+};
 use server_common::log::LogError;
+use server_common::sharding::IggyNamespace;
 use shard::ShardCtorError;
 use std::error::Error as _;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -96,6 +101,44 @@ pub enum ServerError {
         /// The incarnation read from the local disk.
         found: iggy_common::StorageIncarnation,
     },
+    /// Committed metadata retired the local disk from its replica slot.
+    #[error(
+        "local storage preflight at {path} found disk {disk} in replica slot {node}, which metadata operation {operation_id} retired from slot {node}: {reason}. Keep this disk offline and admit a new empty disk or follow the lost voter retirement procedure"
+    )]
+    StoragePreflightDiskRetired {
+        /// The local data directory.
+        path: PathBuf,
+        /// The replica slot under inspection.
+        node: u8,
+        /// The incarnation read from the local disk.
+        disk: iggy_common::StorageIncarnation,
+        /// The metadata operation that retired the disk.
+        operation_id: u64,
+        /// How the operation retired the disk.
+        reason: &'static str,
+    },
+    /// The placement was pruned, but the original admission records the release.
+    #[error(
+        "local storage preflight at {path} found disk {disk} in replica slot {node}, retired at metadata op {retired_at}, admitted by operation {admission_id}. Keep this disk offline and admit a new empty disk or follow the lost voter retirement procedure"
+    )]
+    StoragePreflightReleasedAdmission {
+        /// The local data directory.
+        path: PathBuf,
+        /// The replica slot under inspection.
+        node: u8,
+        /// The incarnation read from the local disk.
+        disk: iggy_common::StorageIncarnation,
+        /// The committed metadata position that released this admission.
+        retired_at: u64,
+        /// The identifier for looking up the original admission.
+        admission_id: u64,
+    },
+    /// Partition copies assigned to the local replica that boot cannot serve as they are.
+    #[error("local storage preflight refused {refusals}")]
+    StoragePreflightPartitions {
+        /// Every refused copy and why.
+        refusals: PartitionRefusals,
+    },
     /// Neither the checkpoint nor the committed WAL supplied a cluster identity.
     #[error(
         "local storage preflight requires the cluster identity from the metadata checkpoint or committed WAL to verify the configured filesystem store"
@@ -167,6 +210,9 @@ pub enum ServerError {
         #[source]
         source: Box<iggy_common::IggyError>,
     },
+    /// The migration attestation key could not be loaded.
+    #[error(transparent)]
+    AttestationKey(#[from] AttestationKeyError),
     /// A partition load could not register the state machines of the partition.
     #[error("cannot register the partition state machines")]
     PartitionStateMachines(#[source] partitions::state_machine::RegistrationError),
@@ -433,6 +479,15 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// The pending partition history marker could not be read.
+    #[error("cannot read history.pending in {dir}")]
+    PartitionHistoryIo {
+        /// Directory containing the history record.
+        dir: PathBuf,
+        /// The underlying read failure.
+        #[source]
+        source: std::io::Error,
+    },
     /// A partition load could not read or write the record of the revision
     /// that created the partition directory.
     #[error("failed to read or write the created revision of partition directory {dir}: {source}")]
@@ -521,10 +576,7 @@ pub enum ServerError {
     },
     /// A partition load found a superblock whose checksum passes and whose
     /// content does not decode.
-    #[error(
-        "partition superblock at {dir} was checksum-clean but did not decode; \
-         tombstoning this partition rather than inferring a stale view"
-    )]
+    #[error("partition superblock at {dir} was checksum-clean but did not decode")]
     PartitionSuperblockUndecodable {
         /// The partition directory.
         dir: PathBuf,
@@ -1093,6 +1145,24 @@ pub enum ServerError {
     },
 }
 
+/// Why boot could not load the attestation key.
+#[derive(Debug, Error)]
+pub enum AttestationKeyError {
+    /// The key file could not be read.
+    #[error("cannot read the configured migration attestation key file: {source}")]
+    Read {
+        /// The read failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The key file does not hold 64 hex characters.
+    #[error("the migration attestation key file must contain 64 hex characters")]
+    Format,
+    /// The decoded key consists entirely of zero bytes.
+    #[error("the migration attestation key must not be all zeroes")]
+    Zero,
+}
+
 /// A storage format marker as a refusal prints it, `None` for no marker
 /// file. A marker file can hold any bytes, so they print lossy and escaped:
 /// no control byte reaches the terminal of the operator.
@@ -1104,6 +1174,173 @@ impl fmt::Display for StorageMarkerText<'_> {
             Some(marker) => write!(formatter, "{:?}", String::from_utf8_lossy(marker)),
             None => formatter.write_str("absent"),
         }
+    }
+}
+
+/// Every partition copy a stopped replica would refuse at boot.
+#[derive(Debug)]
+pub struct PartitionRefusals(pub(crate) Vec<PartitionRefusal>);
+
+/// One partition copy boot cannot serve as it is.
+#[derive(Debug)]
+pub(crate) struct PartitionRefusal {
+    /// The partition.
+    pub namespace: IggyNamespace,
+    /// Its directory.
+    pub path: PathBuf,
+    /// Why.
+    pub reason: RefusalReason,
+}
+
+/// Why a partition copy cannot be served as it is.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefusalReason {
+    /// The record that retires the copy cannot be read.
+    #[error("its retirement fence does not read: {0}")]
+    RetirementFence(Box<ServerError>),
+    /// The record that marks the copy initialized cannot be read.
+    #[error("its initialization record does not read: {0}")]
+    InitializationRecord(io::Error),
+    /// The incarnation the directory records cannot be read.
+    #[error("its created.revision does not read: {0}")]
+    CreatedRevision(io::Error),
+    /// The disk initialized the copy, and its directory is gone.
+    #[error("the expected partition directory is missing")]
+    MissingCopy,
+    #[error(
+        "its directory holds deleted incarnation {found}, and incarnation {required} needs its history"
+    )]
+    DeletedIncarnation { found: u64, required: u64 },
+    #[error(transparent)]
+    HistoryRecord(Box<ServerError>),
+    #[error("history.pending records that this copy has not established its history")]
+    HistoryPending,
+    #[error("materialization.missing requires replacement of the local files")]
+    MaterializationMissing,
+    #[error("cannot read materialization.missing: {0}")]
+    MaterializationRecord(io::Error),
+    #[error("the prepare WAL has no certificate covering log view {required}")]
+    UncertifiedHistory { required: u32 },
+    #[error("unexpected symbolic link at {0}")]
+    SymbolicLink(PathBuf),
+    #[error("unexpected special file at {0}")]
+    SpecialFile(PathBuf),
+    #[error("cannot inspect its storage layout: {0}")]
+    Layout(io::Error),
+    #[error("its committed partition configuration is invalid")]
+    Configuration(#[source] ConfigurationError),
+    #[error("WAL recovery changes the verified prefix of {} through byte {bytes}", path.display())]
+    VerifiedPrefix { path: PathBuf, bytes: u64 },
+    #[error(
+        "its persisted singleton superblock commit_max {commit_max} exceeds the recovered WAL head {head}"
+    )]
+    MissingCommits { commit_max: u64, head: u64 },
+    #[error(transparent)]
+    Replay(partitions::inspection::ReplayError),
+    /// An interrupted install cannot be rolled back to its backup.
+    #[error("its interrupted install does not roll back: {0}")]
+    InstallBackup(io::Error),
+    /// The superblock does not verify or names another replica.
+    #[error(transparent)]
+    Superblock(Box<ServerError>),
+    /// The disk initialized the copy, and its prepare WAL has no frontier.
+    #[error("the disk requires history but its prepare WAL has no frontier")]
+    MissingFrontier,
+    /// The prepare WAL does not recover.
+    #[error("its prepare WAL does not recover: {0}")]
+    PrepareWal(io::Error),
+    /// The prepare WAL certifies a view from before the partition was created.
+    #[error("its prepare WAL certifies view {log_view}, below creation view {created_view}")]
+    WalViewBelowCreation {
+        /// The certified view.
+        log_view: u32,
+        /// The view metadata created the partition in.
+        created_view: u32,
+    },
+    /// The receipt checkpoint the WAL names does not restore.
+    #[error("its receipt checkpoint at op {op} does not restore")]
+    RetryCheckpoint {
+        /// The op the checkpoint covers.
+        op: u64,
+        /// Why.
+        source: io::Error,
+    },
+    /// A recovered command belongs to no state machine of this release.
+    #[error("op {op} is a state machine command of kind {}, which this release does not run", .kind.map_or_else(||"undecodable".to_owned(),|kind|kind.0.to_string()))]
+    UnsupportedCommand {
+        /// The op.
+        op: u64,
+        /// The kind, or `undecodable`.
+        kind: Option<partitions::state_machine::CommandKind>,
+    },
+    /// The segments do not recover or do not verify.
+    #[error("{0}")]
+    Segments(SegmentInspectionError),
+    /// The stored offsets do not load.
+    #[error("its stored offsets do not load: {0}")]
+    Offsets(IggyError),
+    #[error("the initialized tiered partition has neither remote.chain nor a local log")]
+    MissingChain,
+    #[error(transparent)]
+    ChainLost(PartitionRecoveryRefusal),
+    #[error("the chain rebuild could not read local anchors")]
+    ChainAnchors(#[source] Box<ServerError>),
+    #[error("the required remote objects were not inspected")]
+    StoreUnverified,
+    #[error("the chain rebuild could not read the store")]
+    StoreRead(#[source] iggy_object_store::ObjectStoreError),
+    #[error("the store could not verify the segment at offset {start}: {error}")]
+    SegmentUnread { start: u64, error: String },
+    /// A remote segment differs from what the filesystem store holds.
+    #[error(transparent)]
+    RemoteSegment(partitions::inspection::RemoteMismatch),
+}
+
+impl RefusalReason {
+    pub(crate) fn write_chain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")?;
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            write!(f, ": {error}")?;
+            cause = error.source();
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for PartitionRefusals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} partition copies that boot cannot serve as they are:",
+            self.0.len()
+        )?;
+        for refusal in &self.0 {
+            write!(
+                f,
+                "\n  {} in {}: ",
+                PartitionCopy(refusal.namespace),
+                refusal.path.display()
+            )?;
+            refusal.reason.write_chain(f)?;
+        }
+        Ok(())
+    }
+}
+
+/// A partition copy named for an operator.
+pub(crate) struct PartitionCopy(pub(crate) IggyNamespace);
+
+impl fmt::Display for PartitionCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "stream {} topic {} partition {} (namespace {})",
+            self.0.stream_id(),
+            self.0.topic_id(),
+            self.0.partition_id(),
+            self.0.inner()
+        )
     }
 }
 

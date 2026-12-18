@@ -447,7 +447,8 @@ class RuntimeSelection(unittest.TestCase):
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
         plan = json.loads(outputs["rust_plan"])
-        self.assertIn("miri", [entry["task"] for entry in plan["checks"]])
+        miri = [entry for entry in plan["checks"] if entry["task"] == "miri"]
+        self.assertEqual([(entry["partition"], entry["partitions"]) for entry in miri], [(1, 2), (2, 2)])
 
     def test_runtime_restore_change_exercises_real_consumers(self):
         outputs = self.select(["scripts/ci/restore-runtime.sh"])
@@ -470,7 +471,14 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
-        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+        self.assert_scaling_partitions(plan)
+
+    def assert_scaling_partitions(self, plan):
+        self.assertEqual(
+            [entry for entry in plan["checks"] if entry["task"] == "test-scaling-compat"],
+            [{"component": "rust-scaling-compat", "task": "test-scaling-compat", "partition": part}
+             for part in ("storage", "upgrade")],
+        )
 
     def test_scaling_compatibility_inputs_select_the_check(self):
         for path in (
@@ -480,10 +488,38 @@ class RuntimeSelection(unittest.TestCase):
             "core/integration/tests/server/raw_tcp.rs",
             "core/sdk/src/session_owner.rs",
             "core/object_store/src/lib.rs",
+            "core/upgrade/src/catalog.rs",
+            "core/upgrade/src/stopped_chain.txt",
+            "core/upgrade/src/stopped_revision_10.txt",
+            "core/upgrade/src/coordinated_restore.txt",
+            "core/upgrade/src/protocol_restart.txt",
+            "core/upgrade/src/edge_4_restart.txt",
+            "core/upgrade/src/edge_11_restart.txt",
+            "core/upgrade/src/edge_12_restart.txt",
+            "core/upgrade/src/stopped_voters.txt",
+            "core/integration/tests/cluster/release_chain.rs",
+            "core/integration/tests/cluster/release_chain/ledger.rs",
         ):
             with self.subTest(path=path):
                 plan = json.loads(self.select([path])["rust_plan"])
-                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+                self.assert_scaling_partitions(plan)
+
+    def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
+        identity_plan = json.loads(self.select(["core/upgrade/tests/build_identity.rs"])["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in identity_plan["checks"]])
+        outputs = self.select(["core/upgrade/src/lib.rs"])
+        self.assertEqual(outputs["runtime"], "true")
+        runtime_plan = json.loads(outputs["rust_runtime_plan"])
+        self.assertTrue(runtime_plan["tests"])
+        self.assertEqual(runtime_plan["checks"], [])
+        tasks = {entry["task"] for entry in json.loads(outputs["rust_plan"])["checks"]}
+        self.assertLessEqual({"check", "fmt", "clippy", "sort", "doctest", "machete"}, tasks)
+
+    def test_simulator_change_selects_rust_tests_without_scaling_compatibility(self):
+        outputs = self.select(["core/simulator/src/lib.rs"])
+        self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
+        plan = json.loads(outputs["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in plan["checks"]])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")

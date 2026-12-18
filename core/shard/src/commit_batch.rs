@@ -188,7 +188,7 @@ pub(crate) fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
     commit: &CommitEntry,
-    leaving: bool,
+    flags: u8,
 ) where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
@@ -205,9 +205,7 @@ pub(crate) fn queue_commit_reply<B, P>(
         commit.view,
         commit.timestamp_monotonic,
     );
-    if leaving {
-        reply.flags |= CommitReplyEntry::LEAVING;
-    }
+    reply.flags |= flags;
     outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
 }
 
@@ -389,7 +387,12 @@ mod tests {
                 consensus.begin_storage_recovery();
             }
             let outbox = ReplyOutbox::default();
-            queue_commit_reply(&outbox, &consensus, &entry(7), leaving);
+            let flags = if leaving {
+                CommitReplyEntry::LEAVING
+            } else {
+                0
+            };
+            queue_commit_reply(&outbox, &consensus, &entry(7), flags);
 
             let queued = outbox.take().expect("the reply is queued");
             let replies: Vec<_> = queued.peers.into_values().flatten().collect();

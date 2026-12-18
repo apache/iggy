@@ -135,7 +135,6 @@ impl DurableConsumerOffsets {
         self.emptied_at.set(op);
     }
 
-    #[cfg(any(test, feature = "simulator"))]
     pub(crate) fn committed_entries(&self, kind: ConsumerKind) -> Vec<(u32, u64)> {
         self.entries(kind)
             .borrow()

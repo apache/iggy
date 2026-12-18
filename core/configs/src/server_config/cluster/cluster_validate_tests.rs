@@ -67,6 +67,7 @@ fn cfg(nodes: Vec<ClusterNodeConfig>) -> ClusterConfig {
         coordinator: ClusterCoordinatorConfig::default(),
         overload: ClusterOverloadConfig::default(),
         join: ClusterJoinConfig::default(),
+        migration: ClusterMigrationConfig::default(),
     }
 }
 
