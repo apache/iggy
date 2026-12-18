@@ -29,6 +29,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
+    StateTransferStage,
 };
 use iggy_binary_protocol::{Command, StateChunkHeader, StateTransferTargetHeader};
 use journal::superblock::SuperblockStore;
@@ -71,6 +72,7 @@ where
             return;
         }
         let partitions = self.plane.partitions();
+        let namespace = IggyNamespace::from_raw(partition.consensus().group());
         if partition.transfer_reads_store()
             && !self
                 .plane
@@ -88,7 +90,7 @@ where
                      it before it requests a state transfer"
                 );
             }
-            partitions.yield_receive_turn();
+            partitions.yield_transfer_turn(namespace);
             partition.schedule_transfer_rearm(peer, self.repair_retry_ticks.get());
             return;
         }
@@ -109,11 +111,7 @@ where
                 partition.consensus().begin_view_probe();
                 return;
             };
-            partitions.try_recovery_slot(
-                PARTITION_TRANSFERS_INFLIGHT_MAX,
-                node,
-                IggyNamespace::from_raw(partition.consensus().group()),
-            )
+            partitions.try_recovery_slot(PARTITION_TRANSFERS_INFLIGHT_MAX, node, namespace)
         } else {
             partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX)
         };
@@ -128,6 +126,14 @@ where
                     self.repair_retry_ticks.get()
                 };
                 partition.schedule_transfer_rearm(peer, delay);
+            } else if !partition.requires_state_transfer()
+                && partition.consensus().state_transfer_stage()
+                    == StateTransferStage::AwaitingTarget
+            {
+                // Live prepares can still fill the gap while this retry keeps its turn.
+                partition
+                    .consensus()
+                    .set_state_transfer_stage(StateTransferStage::Idle);
             }
             self.note_transfer_slot_deferral(partition);
             return;

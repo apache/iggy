@@ -398,6 +398,50 @@ async fn given_one_shared_slot_when_two_sources_keep_refusing_should_try_another
 }
 
 #[compio::test]
+async fn given_a_live_gap_when_another_shard_is_first_should_keep_its_retry_and_receive_turn() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
+    let (second, _second_sender) = receiver(&bus, &slots, 1, 1);
+    let held = first.plane.partitions().try_transfer_slot(1).unwrap();
+    let [one, two] = [1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    for (owner, ns) in [(&first, one), (&second, two)] {
+        let mut backup = repairing_backup(&bus, ns, 0, 1);
+        backup.set_repair(None);
+        backup.schedule_transfer_rearm(REPAIR_PRIMARY, 0);
+        owner.plane.partitions().insert(ns, backup);
+        for _ in 0..2 {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+    }
+
+    let waiting = || second.plane.partitions().peek_by_ns(&two).unwrap();
+    let deadline = waiting().transfer_rearm.unwrap().retry_at;
+    drop(held);
+    for _ in 0..3 {
+        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(waiting().transfer_rearm.unwrap().retry_at, deadline);
+        assert_eq!(
+            waiting().consensus().state_transfer_stage(),
+            StateTransferStage::Idle
+        );
+    }
+    assert!(
+        second
+            .metrics()
+            .scrape()
+            .contains("partition_transfer_slot_deferrals_total 1")
+    );
+    assert!(first.tick_partitions(&mut Vec::new()).await.is_none());
+    let partitions = first.plane.partitions();
+    assert!(partitions.peek_by_ns(&one).unwrap().transfer().is_some());
+    drop(partitions.remove(&one));
+    assert!(partitions.try_transfer_slot(1).is_none());
+    assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(waiting().transfer().is_some());
+}
+
+#[compio::test]
 async fn given_one_shared_slot_when_live_repairs_retry_should_admit_another_shards_missing_copy() {
     Box::pin(try_other_shard(
         TransferNeed::JournalGap,
@@ -482,6 +526,12 @@ async fn try_third_source(
 
 #[compio::test]
 async fn given_two_tiered_retries_when_the_store_is_down_should_let_another_shard_recover() {
+    for donor in [REPAIR_PRIMARY, REPAIR_NEXT_PEER] {
+        Box::pin(recover_while_store_is_down(donor)).await;
+    }
+}
+
+async fn recover_while_store_is_down(donor: u8) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let slots = partitions::TransferSlots::new(1);
     let (first, _first_sender) = receiver(&bus, &slots, 0, 1);
@@ -492,10 +542,13 @@ async fn given_two_tiered_retries_when_the_store_is_down_should_let_another_shar
         .applied_frontier()
         .set_tiered_storage_ready(false);
     let directory = tempfile::tempdir().unwrap();
+    let held = first.plane.partitions().try_transfer_slot(1).unwrap();
     let [one, two, local] = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
     for (ns, delay) in [(one, 0), (two, 1)] {
-        let mut backup = repairing_backup(&bus, ns, 0, 0);
+        let mut backup = learner_copy(&bus, ns);
         mark_missing(&mut backup, directory.path()).await;
+        backup.consensus().init();
+        backup.consensus().advance_commit_max(1);
         backup.set_runtime_options(TopicRuntimeOptions {
             tiered_storage: true,
             ..Default::default()
@@ -505,25 +558,27 @@ async fn given_two_tiered_retries_when_the_store_is_down_should_let_another_shar
     }
     let mut backup = repairing_backup(&bus, local, 0, 0);
     mark_missing(&mut backup, directory.path()).await;
-    backup.schedule_transfer_rearm(REPAIR_NEXT_PEER, 0);
+    backup.schedule_transfer_rearm(donor, 0);
     second.plane.partitions().insert(local, backup);
+    for owner in [&first, &second] {
+        for _ in 0..2 {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+    }
+    drop(held);
     assert!(first.tick_partitions(&mut Vec::new()).await.is_none());
-    for _ in 0..4 {
-        assert!(first.tick_partitions(&mut Vec::new()).await.is_none());
-        assert_eq!(first.plane.partitions().transfers_inflight(), 0);
-        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
-        if second
+    assert_eq!(first.plane.partitions().transfers_inflight(), 0);
+    assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(
+        second
             .plane
             .partitions()
             .peek_by_ns(&local)
             .unwrap()
             .transfer()
-            .is_some()
-        {
-            return;
-        }
-    }
-    panic!("tiered retries held a free slot while the store was down");
+            .is_some(),
+        "tiered retries blocked recovery from donor {donor} while the store was down"
+    );
 }
 
 #[compio::test]

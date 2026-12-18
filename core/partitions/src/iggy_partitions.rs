@@ -590,7 +590,7 @@ where
     #[must_use]
     pub fn try_transfer_slot(&self, cap: usize) -> Option<TransferSlot> {
         // Count and take under one lock so two shards cannot both take a spare slot.
-        let receivers = self
+        let mut receivers = self
             .transfer_slots
             .as_ref()
             .map(|slots| slots.receivers.lock());
@@ -606,12 +606,17 @@ where
             self.transfer_slots.as_ref().map(|slots| &slots.available),
             cap,
         )?;
+        if let Some(queue) = &mut receivers
+            && self.queued_for_slot.replace(false)
+        {
+            queue.retain(|&id| id != self.shard_id);
+        }
         drop(receivers);
-        self.yield_receive_turn();
         Some(slot)
     }
 
     /// Only missing materializations also reserve a donor.
+    #[must_use]
     pub fn try_recovery_slot(
         &self,
         cap: usize,
@@ -651,9 +656,18 @@ where
         Some(slot)
     }
 
-    /// Give up this shard's place when its retry cannot use a free slot.
-    pub fn yield_receive_turn(&self) {
+    /// A retry blocked on the store cannot use either the slot or the donor.
+    pub fn yield_transfer_turn(&self, namespace: IggyNamespace) {
         self.queue_for_slot(false);
+        if let Some(slots) = &self.transfer_slots
+            && let Some(waiter) = self.transfer_waiters.borrow().get(&namespace)
+            && let Some(node) = waiter.donor
+            && let Some(source) = self.transfer_sources.borrow_mut().get_mut(&Some(node))
+            && source.queued
+        {
+            slots.donor_waiters(node).set_waiting(self.shard_id, false);
+            source.queued = false;
+        }
     }
 
     fn queue_for_slot(&self, ready: bool) {

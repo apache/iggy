@@ -1640,7 +1640,7 @@ where
                 }
                 Some(pending) => {
                     let retry = partition.transfer().is_none() && !journal_recovered;
-                    if !retry || !partition.requires_state_transfer() {
+                    if !retry {
                         partition.transfer_rearm = None;
                     }
                     retry.then_some(pending.peer)
