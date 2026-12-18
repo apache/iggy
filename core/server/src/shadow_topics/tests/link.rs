@@ -59,6 +59,7 @@ fn link_view(
         stale: false,
         complete: true,
         missing_since: gone.iter().copied().collect(),
+        not_recovered: BTreeSet::new(),
         objects: objects
             .into_iter()
             .map(|object| {
@@ -415,6 +416,29 @@ fn given_an_untiered_linked_shadow_when_only_the_store_is_read_should_keep_it_th
         }),
         "the peer's store held the topic once, though this cluster keeps it on disk"
     );
+}
+
+/// The store beside the link holds the object of a topic that tiers, which
+/// a store read alone after the link is removed needs to know.
+#[test]
+fn given_a_link_and_a_store_that_holds_the_linked_topic_when_planning_should_record_it_published() {
+    let (inner, stream_id) = adopted_over_the_link();
+    let stores = store_view_beside_a_link([linked(key())]);
+    let links = link_view([linked(key())], &[], true);
+
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW),
+        Some(ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+            here: false,
+            published: true,
+        })
+    );
+    let other_cluster = store_view_beside_a_link([TopicObject {
+        cluster_uid: PEER_CLUSTER + 1,
+        ..linked(key())
+    }]);
+    assert_eq!(proposal(&inner, &other_cluster, &links, NOW), None);
 }
 
 #[test]
@@ -923,10 +947,15 @@ fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_o
         proposal(&inner, &stores, &links, NOW),
         Some(growth_to(stream_id, 4))
     );
+    let published = ShadowTopicRequest::StartTiering {
+        target: target(stream_id),
+        here: false,
+        published: true,
+    };
     assert_eq!(
         proposal(&inner, &stores, &link_view([linked(key())], &[], true), NOW),
-        None,
-        "the store of a peer with a link does not grow a linked shadow topic"
+        Some(published.clone()),
+        "the store of a peer with a link does not grow a linked shadow topic, it only shows it published"
     );
     apply_plan(
         &mut inner,
@@ -937,14 +966,13 @@ fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_o
     );
 
     assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
-    assert_eq!(proposal(&inner, &stores, &links, NOW), None);
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW),
+        Some(published.clone())
+    );
     assert_eq!(
         proposal(&inner, &store_only, &NO_VIEWS, NOW),
-        Some(ShadowTopicRequest::StartTiering {
-            target: target(stream_id),
-            here: false,
-            published: true,
-        }),
+        Some(published),
         "the store holds the topic's object, so the topic tiers there"
     );
 }

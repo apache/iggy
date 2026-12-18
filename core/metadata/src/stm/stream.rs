@@ -1724,10 +1724,8 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(TruncatePartitionResult::TopicNotFound);
             };
             let skips_object_deletes = committed_topic.skips_object_deletes();
-            let Some(index) = committed_topic
-                .partitions
-                .iter()
-                .position(|partition| partition.id == self.partition_id as usize)
+            let Some(index) =
+                partition_position(&committed_topic.partitions, self.partition_id as usize)
             else {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };

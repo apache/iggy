@@ -47,6 +47,8 @@ struct FakePeer {
     replaced: BTreeMap<(u32, u32), (TopicResponse, u64)>,
     topic_reads: Cell<usize>,
     fail_topics: Cell<bool>,
+    /// Topics whose `GetTopic` fails.
+    failing: BTreeSet<(u32, u32)>,
     pages: RefCell<Vec<Option<WirePageCursor>>>,
 }
 
@@ -98,7 +100,7 @@ impl PeerCatalog for FakePeer {
         topic_id: u32,
     ) -> LocalBoxFuture<'_, Result<Option<GetTopicResponse>, LinkError>> {
         self.topic_reads.set(self.topic_reads.get() + 1);
-        let answer = if self.fail_topics.get() {
+        let answer = if self.fail_topics.get() || self.failing.contains(&(stream_id, topic_id)) {
             Err(LinkError::Unreachable)
         } else if self.forbidden.contains(&(stream_id, topic_id)) {
             Err(LinkError::Permission(IggyError::Unauthorized))
@@ -210,6 +212,26 @@ fn run(
 ) -> Result<LinkListing, LinkError> {
     let known = known.iter().copied().collect();
     block_on(list(peer, ORIGIN, CLUSTER, &known, incarnations, NOW))
+}
+
+/// [`run`] as a listing of the link runs it, which ran in one session when
+/// `counts`.
+fn run_counted(
+    peer: &FakePeer,
+    known: &[TopicKey],
+    incarnations: &mut Incarnations,
+    counts: bool,
+) -> Result<LinkListing, LinkListError> {
+    let known = known.iter().copied().collect();
+    block_on(list_counted(
+        peer,
+        ORIGIN,
+        (CLUSTER, None),
+        &known,
+        incarnations,
+        NOW,
+        || counts,
+    ))
 }
 
 #[test]
@@ -402,6 +424,40 @@ fn given_a_read_that_fails_when_listed_should_fail_the_whole_listing() {
         run(&peer, &[key(1, 1, 41)], &mut Incarnations::default()),
         Err(LinkError::Unreachable)
     ));
+}
+
+/// A reconnect fails a listing midway, and the reads before it can come
+/// from a cluster that the link no longer reaches.
+#[test]
+fn given_a_listing_that_fails_or_changes_session_after_a_read_when_listed_again_should_not_keep_that_read()
+ {
+    let normal = TopicCreateOptions::default();
+    let mut peer = FakePeer::default().with_stream(1, "orders", vec![(topic(1, "a", &normal), 7)]);
+    peer.hidden.insert(1);
+    peer.failing.insert((1, 2));
+    let known = [key(1, 1, 41), key(1, 2, 42)];
+    let mut incarnations = Incarnations::default();
+
+    assert!(run_counted(&peer, &known, &mut incarnations, true).is_err());
+    assert!(
+        incarnations.missing.is_empty(),
+        "{:?}",
+        incarnations.missing
+    );
+
+    peer.failing.clear();
+    let rejected = run_counted(&peer, &known, &mut incarnations, false);
+    assert!(matches!(rejected, Err(LinkListError::SessionChanged)));
+    assert!(
+        incarnations.missing.is_empty(),
+        "{:?}",
+        incarnations.missing
+    );
+
+    let listing = run_counted(&FakePeer::default(), &known, &mut incarnations, true).unwrap();
+    assert_eq!(listing.gone, known);
+    assert!(listing.reused.is_empty(), "{:?}", listing.reused);
+    assert_eq!(incarnations.missing.len(), known.len());
 }
 
 #[test]

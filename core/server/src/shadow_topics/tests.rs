@@ -77,6 +77,7 @@ fn view(objects: impl IntoIterator<Item = TopicObject>) -> BTreeMap<String, Peer
         stale: false,
         complete: true,
         missing_since: BTreeMap::new(),
+        not_recovered: BTreeSet::new(),
         objects: objects
             .into_iter()
             .map(|object| {

@@ -1365,12 +1365,8 @@ fn follow_successor(
             let Some(restored_revision) = restored_revision else {
                 continue;
             };
-            let topic_ids: Vec<usize> = stream.topics.iter().map(|(id, _)| id).collect();
-            for topic_id in topic_ids {
-                if let Some(topic) = stream.topics.get_mut(topic_id)
-                    && let Some(topic_shadow) =
-                        topic.shadow.as_mut().filter(|held| held.is_linked())
-                {
+            for (_, topic) in &mut stream.topics {
+                if let Some(topic_shadow) = topic.shadow.as_mut().filter(|held| held.is_linked()) {
                     let _: &mut u128 = topic_shadow.proven_from.get_or_insert(source.cluster_uid);
                     topic_shadow.not_restored |= topic_shadow.created_revision > restored_revision;
                 }

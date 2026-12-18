@@ -258,27 +258,53 @@ pub async fn list_peer(
         verified = links.check_again(origin).await?;
     }
     let recovery = verified.recovery();
-    incarnations.answer_from(verified.cluster_uid(), recovery.restored_revision);
-    let mut listing = list(
+    let mut listing = list_counted(
         verified.link(),
         origin,
-        verified.cluster_uid(),
+        (verified.cluster_uid(), recovery.restored_revision),
         &known.topics,
         incarnations,
         now,
+        || verified.is_current(),
     )
     .await
-    .inspect_err(|error| links.note_failure(origin, error))?;
-    if !verified.is_current() {
-        return Err(LinkListError::SessionChanged);
-    }
+    .inspect_err(|error| {
+        if let LinkListError::Link(error) = error {
+            links.note_failure(origin, error);
+        }
+    })?;
     listing.predecessors.clone_from(&recovery.predecessors);
     listing.restored_revision = recovery.restored_revision;
     Ok(listing)
 }
 
+/// [`list`] of the cluster `cluster_uid`, which finished the recovery up to
+/// `restored_revision`, into a copy of `incarnations`. The copy replaces
+/// them only when the whole listing succeeds and `counts` then says that it
+/// ran in one session: a read of another session can come from another
+/// cluster.
+async fn list_counted(
+    catalog: &impl PeerCatalog,
+    origin: &str,
+    (cluster_uid, restored_revision): (u128, Option<u64>),
+    known: &BTreeSet<TopicKey>,
+    incarnations: &mut Incarnations,
+    now: u64,
+    counts: impl FnOnce() -> bool,
+) -> Result<LinkListing, LinkListError> {
+    let mut staged = incarnations.clone();
+    staged.answer_from(cluster_uid, restored_revision);
+    let listing = list(catalog, origin, cluster_uid, known, &mut staged, now).await?;
+    if !counts() {
+        return Err(LinkListError::SessionChanged);
+    }
+    *incarnations = staged;
+    Ok(listing)
+}
+
 /// List the `geo_link` topics of the peer `origin`, whose cluster is
-/// `cluster_uid`, through `catalog`.
+/// `cluster_uid`, through `catalog`. What it read stays in `incarnations`
+/// also when it fails, see [`list_counted`].
 ///
 /// # Errors
 /// The first [`LinkError`] of a read, but for a refused permission to read
