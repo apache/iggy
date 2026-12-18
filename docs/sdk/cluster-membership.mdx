@@ -99,6 +99,24 @@ Each partition reserves one entry plus two per participant. With three metadata 
 
 An inventory too large to fit returns `ClusterHistoryFull` before activation starts. Cancellation releases the partition inventory and preserves the request identities until a later activation needs the space. An evicted request retried with its original revision fails with `ClusterRevisionChanged`.
 
+## Operation kind compatibility
+
+Rust implementations of `ClusterClient` must add `begin_migration`, `seal_migration`, `decide_migration`, `begin_import`, `prepare_import`, `open_import` and `attest_migration`. Add the `migration` field to `ClusterOperation` literals. Set it to `None` for operations outside migration.
+
+Rust signers must set `target_cluster` in `MigrationOpening` to the destination cluster UID. Read both UIDs with `get_cluster_identity`. They must be distinct and nonzero. A new cluster can reuse a name or endpoint.
+
+Client protocol 0.12.6 adds migration export and import operations. The Go, Node.js, C# and Java binary clients negotiate at most 0.12.5. If a binary read selects a migration operation, the server returns `ReplyNeedsNewerProtocol` (99) to those clients.
+
+Over HTTP, Java reports a migration kind as `UNKNOWN` and C# reports it as `Unknown`. Python and C++ expose `Unknown`, PHP returns the string `"unknown"` and Swift exposes `.unknown`. Update exhaustive switches and matches before upgrading those SDKs.
+
+Rust recognizes both migration kinds. It maps an unrecognized HTTP kind to `ClusterOperationKind::Unknown` and an unrecognized migration blocker reason to `ClusterMigrationBlockerReason::Unknown`. Binary decoding rejects unknown kinds and reasons.
+
+## Migration requests
+
+The Rust binary client returns `FeatureUnavailable` before sending migration requests below protocol 0.12.6 or release activation requests below 0.12.5. HTTP has no protocol negotiation. An older server can return HTTP 404 for an unsupported route.
+
+This server checks permissions and returns `FeatureUnavailable` for authorized migration requests. Existing cluster commands remain available. The HTTP and CLI attestation field `storage_incarnation` identifies the responding disk.
+
 ## Retry a membership change
 
 Generate a nonzero 128-bit request ID once for each change. Save the ID, the observed membership revision and all arguments before sending. If the reply is lost, look up the operation by its original request ID. If the SDK reports an uncertain write, the session can block further metadata writes. Resolve that write with its session-local operation ID or log in again before replaying the exact same request. Reconnecting can resume the blocked session. Keep the original revision on a retry. While the request identity is retained, a replay returns the same operation ID with `existing` set. Read the operation by that ID to see its current state.

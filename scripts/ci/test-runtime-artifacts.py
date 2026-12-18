@@ -492,6 +492,7 @@ class RuntimeSelection(unittest.TestCase):
             "core/upgrade/src/stopped_chain.txt",
             "core/upgrade/src/stopped_revision_10.txt",
             "core/upgrade/src/coordinated_restore.txt",
+            "core/upgrade/src/protocol_restart.txt",
             "core/upgrade/src/stopped_voters.txt",
             "core/integration/tests/cluster/release_chain.rs",
             "core/integration/tests/cluster/release_chain/ledger.rs",

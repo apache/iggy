@@ -59,13 +59,14 @@ use consensus::client_table::SessionAttachment;
 use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
-    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
-    GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE,
-    GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+    ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE,
+    FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
+    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
@@ -86,6 +87,7 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -503,6 +505,19 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         }
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
+        }
+        ATTEST_MIGRATION_CODE | IMPORT_PARTITION_CODE => {
+            let error = authorize_attached(attachment, shard.bus.realtime_micros(), || {
+                authorize_uid(shard, user_id, |permissions, user| {
+                    if code == IMPORT_PARTITION_CODE && user != DEFAULT_ROOT_USER_ID {
+                        return Err(IggyError::Unauthorized);
+                    }
+                    permissions.manage_cluster(user)
+                })
+            })
+            .err()
+            .unwrap_or(IggyError::FeatureUnavailable);
+            send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(

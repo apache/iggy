@@ -41,6 +41,19 @@ case "$partition" in
     ;;
 esac
 
+# Pin the source tree, which stays identical when a squash changes only history.
+# Once tagged, use the published tree even if the development commit is gone.
+if [[ "$partition" != storage ]]; then
+  revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
+  if git -C "$repo" show-ref --verify --quiet refs/tags/server-0.10.1-edge.11; then
+    revision_edge_11=$(git -C "$repo" rev-parse 'refs/tags/server-0.10.1-edge.11^{tree}')
+  fi
+  if ! git -C "$repo" cat-file -e "$revision_edge_11^{tree}" 2>/dev/null; then
+    echo "Missing the pinned server 0.10.1-edge.11 source tree. Fetch the release tag or the complete stack history." >&2
+    exit 1
+  fi
+fi
+
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
 pending=()
 cleanup() {
@@ -91,6 +104,7 @@ stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
 chain=$(<"$repo/core/upgrade/src/stopped_chain.txt")
 coordinated_restore=$(<"$repo/core/upgrade/src/coordinated_restore.txt")
 coordinated_restore=${coordinated_restore##*::}
+protocol_restart=$(<"$repo/core/upgrade/src/protocol_restart.txt")
 
 build_server() (
   cd "$1"
@@ -117,8 +131,8 @@ build_restart_tests() (
 )
 
 build_historical() {
-  local revision="${3:-$1}" ref="$2" tree="$scratch/$1"
-  local output="$history/$1" target="$scratch/history-target" version
+  local revision="$1" ref="$2" key="${3:-$1}"
+  local tree="$scratch/$key" output="$history/$key" target="$scratch/history-target" version
   mkdir -p "$tree" "$output"
   if [[ ! -x "$output/iggy-server" ]] ||
     { [[ "$revision" == 10 || "$revision" == 12 ]] && [[ ! -x "$output/integration" ]]; }; then
@@ -353,10 +367,11 @@ if [[ "$partition" != storage ]]; then
   build_historical 15 "$revision_15"
   build_historical 16 "$revision_16"
   build_historical 17 "$revision_17"
-  build_historical edge9 "$revision_edge_9" 17
-  build_historical edge10 "$revision_edge_10" 17
+  build_historical 17 "$revision_edge_9" edge9
+  build_historical 17 "$revision_edge_10" edge10
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
   "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
+  build_historical 18 "$revision_edge_11" edge11
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -397,7 +412,7 @@ select_build() {
   else
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
-    revision="$build"
+    revision="${3:-$build}"
     if [[ "$build" == edge9 || "$build" == edge10 ]]; then
       revision=17
     fi
@@ -517,6 +532,9 @@ if [[ "$partition" == all ]]; then
 fi
 
 
+select_build OLD edge11 18
+select_build NEW candidate
+candidate_case 'Wire 18 edge.11 to edge.12 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
 use_pair 14 15
@@ -538,8 +556,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 9 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 9 cases passed" >&2
+if [[ $evidence_cases != 10 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 10 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (9 exact test executions: one history through revisions 14 to 17 and the candidate, six stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
+report 'Upgrade evidence passed (10 exact test executions: one wire 18 protocol restart, one history through revisions 14 to 17 and the candidate, six stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'

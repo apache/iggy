@@ -17,7 +17,8 @@
 
 use crate::types::cluster::storage_incarnation::parse_hex_u128;
 use crate::types::cluster::{
-    ClusterNodeEndpoint, ClusterNodeId, ClusterObservation, JoinGrantVerifier, StorageIncarnation,
+    ClusterMigrationStatus, ClusterNodeEndpoint, ClusterNodeId, ClusterObservation,
+    JoinGrantVerifier, StorageIncarnation,
 };
 use crate::{IggyDuration, IggyError, IggyTimestamp, Page};
 pub use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
@@ -312,6 +313,9 @@ pub struct ClusterOperation {
     /// Progress of the release activation, when this operation is an activation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ClusterActivationStatus>,
+    /// Progress of a migration export or import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<ClusterMigrationStatus>,
     /// One page of partition group progress, in ascending namespace order.
     pub groups: Page<ClusterGroupProgress>,
 }
@@ -565,6 +569,13 @@ pub enum ClusterOperationKind {
     MetadataMembership,
     /// A coordinated release-level change requested by [`ActivateRelease`].
     ReleaseActivation,
+    /// An export to an independent cluster, started by `BeginMigration`.
+    MigrationExport,
+    /// An import from an independent cluster, started by `BeginImport`.
+    MigrationImport,
+    /// An operation kind added by a newer HTTP server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a cluster operation stands.
@@ -701,6 +712,19 @@ pub enum ClusterOperationBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::primitives::cluster::WireClusterOperationKind;
+
+    #[test]
+    fn given_an_unknown_cluster_operation_kind_over_http_when_reading_should_keep_binary_encoding_closed()
+     {
+        let kind: ClusterOperationKind =
+            serde_json::from_str(r#""future_kind""#).expect("HTTP extension");
+        assert_eq!(kind, ClusterOperationKind::Unknown);
+        assert_eq!(
+            WireClusterOperationKind::try_from(kind),
+            Err(IggyError::InvalidFormat)
+        );
+    }
 
     #[test]
     fn given_a_release_activation_over_http_when_serializing_should_preserve_request_and_blocker_types()

@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::connect_info::Connected;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Version, header::CONNECTION};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
@@ -67,6 +67,7 @@ use iggy_common::{
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
+use metadata::permissioner::Permissioner;
 use send_wrapper::SendWrapper;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{error, info, warn};
@@ -434,6 +435,13 @@ fn router(
         .route("/metadata/changes", get(get_metadata_changes))
         .route("/cluster/metadata", get(get_cluster_metadata))
         .route("/cluster/identity", get(get_cluster_identity))
+        .route("/cluster/migrations", post(migration_unavailable))
+        .route("/cluster/migrations/seal", post(migration_unavailable))
+        .route("/cluster/migrations/decisions", post(migration_unavailable))
+        .route("/cluster/migrations/attest", post(migration_unavailable))
+        .route("/cluster/imports", post(migration_unavailable))
+        .route("/cluster/imports/prepare", post(migration_unavailable))
+        .route("/cluster/imports/open", post(migration_unavailable))
         .route(
             forward::METADATA_FLOOR_PATH,
             get(forward::answer_metadata_floor),
@@ -622,6 +630,19 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
             post(manage_cluster_with::<RemoveMetadataVoter>),
         )
         .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+}
+
+async fn migration_unavailable(
+    State(state): State<HttpState>,
+    identity: extractor::Identity,
+) -> Result<(), error::ReadError> {
+    reads::authorize_read(
+        &state,
+        &identity,
+        error::Consistency::Serializable,
+        Permissioner::manage_cluster,
+    )?;
+    Err(error::ReadError::Rejected(IggyError::FeatureUnavailable))
 }
 
 /// Close the connection after a 413, which rejects its request body unread.

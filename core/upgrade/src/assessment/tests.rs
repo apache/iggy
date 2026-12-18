@@ -1205,3 +1205,41 @@ fn given_an_unreadable_partition_checkpoint_when_planning_a_restart_should_refus
         RouteRefusal::PersistedFormatChanged
     );
 }
+
+#[test]
+fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
+    let source = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.12", 18).unwrap();
+    let matrix = compiled_matrix().unwrap();
+    let from = matrix.identity(&source).unwrap();
+    let to = matrix.identity(&target).unwrap();
+    assert_eq!(
+        from.link(to),
+        crate::release::LinkVerdict::Incompatible(crate::release::LinkRefusal::ClientProtocol)
+    );
+    let rolling = request(target.clone(), &[StepMode::Rolling]);
+    assert_eq!(
+        matrix
+            .routes(&source, &target, &rolling.profile)
+            .feasible
+            .len(),
+        0
+    );
+    let both = request(
+        target.clone(),
+        &[StepMode::Rolling, StepMode::CoordinatedRestart],
+    );
+    let observation = DeploymentObservation {
+        slots: slots(&source),
+        ..observation(17)
+    };
+    let assessment = assess(&matrix, &both, &observation, &exclusive()).unwrap();
+    assert!(assessment.is_executable(), "{}", assessment.explain());
+    let selected = assessment.selected.unwrap();
+    assert_eq!(selected.steps.len(), 1);
+    let step = &selected.steps[0];
+    assert_eq!(step.mode, StepMode::CoordinatedRestart);
+    assert!(
+        matches!(&step.qualification, Qualification::Qualified{evidence} if evidence.iter().any(|test| test == crate::catalog::PROTOCOL_RESTART_EVIDENCE))
+    );
+}

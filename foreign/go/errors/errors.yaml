@@ -1563,3 +1563,7 @@
   code: 15056
   format: "no node claims the store root required for release activation"
   fields: []
+- name: ClusterAttestationMismatch
+  code: 15060
+  format: "migration attestation does not match the requested operation or challenge"
+  fields: []

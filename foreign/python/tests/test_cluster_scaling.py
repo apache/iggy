@@ -27,6 +27,7 @@ from apache_iggy import (
     ClusterMutation,
     ClusterNodeEndpoint,
     ClusterNodeStop,
+    ClusterOperationKind,
     ClusterOperationSelector,
     IggyClient,
     IggyError,
@@ -47,6 +48,12 @@ GRANT = FIXTURE["join_grant"]
 ERRORS = FIXTURE["protocol"]["errors"]
 U64_MAX = (1 << 64) - 1
 FEATURE_UNAVAILABLE = 5
+
+
+@pytest.mark.unit
+def test_given_an_unmodeled_operation_when_rendering_its_kind_should_report_unknown():
+    assert str(ClusterOperationKind.Unknown) == "unknown"
+    assert str(ClusterOperationKind.ReleaseActivation) == "release_activation"
 
 
 @pytest.mark.unit

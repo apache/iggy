@@ -145,3 +145,7 @@ it('reports why release activation or cancellation was refused', () => {
   assert.equal(translateErrorCode(15055), 'Release activation cancellation closed when dispatch was authorized');
   assert.equal(translateErrorCode(15056), 'No node claims the store root required for release activation');
 });
+
+it('explains migration refusals', () => {
+  assert.equal(translateErrorCode(15060), 'Migration attestation does not match the requested operation or challenge');
+});

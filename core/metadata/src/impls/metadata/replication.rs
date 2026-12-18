@@ -27,6 +27,7 @@ use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
 };
+use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::partitions::{
@@ -42,6 +43,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     HeaderKey, IggyError, OptionAdmissionContext, OptionKey, OptionOperation, OptionValue,
@@ -199,6 +201,16 @@ where
         self.mux_stm
             .users()
             .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
+        let (_, _, kind) = ManageClusterRequest::decode_header(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if kind.is_migration() {
+            if kind == WireClusterActionKind::ImportCatalog
+                && header.user_id != DEFAULT_ROOT_USER_ID
+            {
+                return Err(IggyError::Unauthorized);
+            }
+            return Err(IggyError::FeatureUnavailable);
+        }
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =

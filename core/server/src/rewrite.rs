@@ -47,6 +47,7 @@ use crate::wire::{request_body, rewrite_request_body};
 use configs::cluster::ClusterConfig;
 use configs::geo::check_origin;
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, DeletePartitionsRequest,
@@ -618,20 +619,31 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let manage = ManageClusterRequest::decode_from(request_body(request))
-        .map_err(|_| IggyError::InvalidCommand)?;
-    if manage.request_id == 0 {
+    let body = request_body(request);
+    let (request_id, _, kind) =
+        ManageClusterRequest::decode_header(body).map_err(|_| IggyError::InvalidCommand)?;
+    if request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
-    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
-        let users = shard.plane.metadata().mux_stm.users();
-        if !user_id.is_some_and(|user_id| {
-            users
-                .authorize(|permissioner| permissioner.manage_cluster(user_id))
-                .is_ok()
-        }) {
+    let authorize = || {
+        let user_id = user_id.ok_or(IggyError::Unauthorized)?;
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .users()
+            .authorize(|permissions| permissions.manage_cluster(user_id))
+    };
+    if kind.is_migration() {
+        authorize()?;
+        if kind == WireClusterActionKind::ImportCatalog && user_id != Some(DEFAULT_ROOT_USER_ID) {
             return Err(IggyError::Unauthorized);
         }
+        return Err(IggyError::FeatureUnavailable);
+    }
+    let manage = ManageClusterRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
+    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
+        authorize()?;
         if !cluster.enabled {
             return Err(IggyError::FeatureUnavailable);
         }
@@ -645,15 +657,7 @@ where
     };
     let target = ReplicaEndpoint::new(admission.endpoint.ip.as_str(), admission.endpoint.replica)
         .map_err(|_| IggyError::InvalidFormat)?;
-    let users = shard.plane.metadata().mux_stm.users();
-    let authorized = user_id.is_some_and(|user_id| {
-        users
-            .authorize(|permissioner| permissioner.manage_cluster(user_id))
-            .is_ok()
-    });
-    if !authorized {
-        return Err(IggyError::Unauthorized);
-    }
+    authorize()?;
     if !cluster.enabled {
         return Err(IggyError::FeatureUnavailable);
     }
@@ -937,7 +941,9 @@ mod tests {
     use bytes::Bytes;
     use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::cluster::WireAdmitNode;
+    use iggy_binary_protocol::requests::cluster::{
+        WireAdmitNode, WireImportCatalog, WireImportStep, WireImportUsers, WireMigrationDecision,
+    };
     use iggy_binary_protocol::requests::system::WireResetKeys;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicWithAssignmentsRequest, UpdateTopicResolvedRequest,
@@ -1035,6 +1041,59 @@ mod tests {
             request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
         )?;
         Ok(ManageClusterRequest::decode_from(request_body(&bounded)).unwrap())
+    }
+
+    #[test]
+    fn given_a_migration_action_when_bounding_should_refuse_before_replication() {
+        const READER: u32 = 1;
+        let cluster = joining_cluster(true);
+        for action in [
+            WireClusterAction::BeginMigration {
+                migration_id: 1,
+                generation: 1,
+                target_cluster: 2,
+            },
+            WireClusterAction::BeginImport {
+                migration_id: 1,
+                generation: 1,
+                source_cluster: 3,
+                manifest: [1; 32],
+                verification_key: [2; 32],
+            },
+            WireClusterAction::SealMigration { operation_id: 1 },
+            WireClusterAction::DecideMigration {
+                operation_id: 1,
+                decision: WireMigrationDecision::Abort,
+            },
+            WireClusterAction::PrepareImport {
+                operation_id: 1,
+                target_root: [1; 32],
+            },
+            WireClusterAction::OpenImport {
+                operation_id: 1,
+                evidence: [1; 32],
+                signature: [1; 64],
+            },
+            WireClusterAction::ImportCatalog(WireImportCatalog {
+                operation_id: 1,
+                generation: 1,
+                step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+            }),
+        ] {
+            let request = ManageClusterRequest {
+                request_id: 10,
+                expected_revision: 0,
+                action,
+            };
+            assert_eq!(
+                bound(READER, &cluster, &request),
+                Err(IggyError::Unauthorized)
+            );
+            assert_eq!(
+                bound(DEFAULT_ROOT_USER_ID, &cluster, &request),
+                Err(IggyError::FeatureUnavailable)
+            );
+        }
     }
 
     #[test]

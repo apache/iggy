@@ -335,7 +335,14 @@ impl ActivationOperation {
             | WireClusterAction::ReplaceNode { .. }
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => false,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => false,
         }
     }
 

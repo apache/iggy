@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::IggyError;
 use crate::types::cluster::storage_incarnation::parse_hex_u128;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::{Display, Formatter};
+use std::str::FromStr;
 
 /// What tells one cluster apart from every other one, as any of its nodes
 /// reports it.
@@ -81,6 +83,16 @@ impl Display for ClusterUid {
     }
 }
 
+impl FromStr for ClusterUid {
+    type Err = IggyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse_hex_u128(text)
+            .map(Self)
+            .ok_or(IggyError::InvalidFormat)
+    }
+}
+
 impl Serialize for ClusterUid {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
@@ -90,9 +102,8 @@ impl Serialize for ClusterUid {
 impl<'de> Deserialize<'de> for ClusterUid {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        parse_hex_u128(&text)
-            .map(Self)
-            .ok_or_else(|| D::Error::custom("a cluster uid is 32 hex characters"))
+        text.parse()
+            .map_err(|_| D::Error::custom("a cluster uid is 32 hex characters"))
     }
 }
 
@@ -141,6 +152,23 @@ mod tests {
             identity.to_string(),
             "{ name: iggy-cluster, geo_origin: none, cluster_uid: unknown }"
         );
+    }
+
+    #[test]
+    fn given_a_cluster_uid_when_parsing_should_match_the_json_and_display_forms() {
+        for value in [0, 0xab, u128::MAX] {
+            let uid = ClusterUid::from(value);
+            let text = uid.to_string();
+            assert_eq!(text.parse::<ClusterUid>(), Ok(uid));
+            assert_eq!(text.to_ascii_uppercase().parse::<ClusterUid>(), Ok(uid));
+        }
+        for input in [
+            "7",
+            "+0000000000000000000000000000007",
+            "0000000000000000000000000000000g",
+        ] {
+            assert_eq!(input.parse::<ClusterUid>(), Err(IggyError::InvalidFormat));
+        }
     }
 
     #[test]

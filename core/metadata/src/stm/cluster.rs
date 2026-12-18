@@ -449,7 +449,14 @@ impl ClusterState {
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
         let roster = resolved.static_roster;
         let applied = match &request.action {
-            WireClusterAction::ActivateRelease { .. } => Err(ManageClusterResult::InvalidCommand),
+            WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => Err(ManageClusterResult::InvalidCommand),
             WireClusterAction::AdmitNode(admission) => {
                 self.admit(request.request_id, admission, roster, metadata_op, now_us)
             }
@@ -573,7 +580,14 @@ impl ClusterState {
             | WireClusterAction::ReplaceNode { .. }
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => return None,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_) => return None,
         };
         Some(match applied {
             Ok(operation_id) => {
@@ -1179,6 +1193,13 @@ impl ClusterState {
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
+            | WireClusterAction::ImportCatalog(_)
             | WireClusterAction::ActivateRelease { .. } => {}
         }
         Ok(())

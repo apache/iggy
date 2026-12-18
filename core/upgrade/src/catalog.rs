@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.11";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.12";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -58,6 +58,8 @@ pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").tri
 /// The test that restarts stopped revision 10 voters on a later build.
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
     include_str!("stopped_revision_10.txt").trim_ascii_end();
+/// The client protocol change on wire 18 rules out rolling even between two wire-18 builds.
+pub const PROTOCOL_RESTART_EVIDENCE: &str = include_str!("protocol_restart.txt").trim_ascii_end();
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -133,6 +135,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.11", 18, v0_12_5, 25, 26, 2),
     ]
     .into_iter()
     .collect()
@@ -146,6 +149,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
+    let protocol_source = ReleaseKey::parse("0.10.1-edge.11", 18)?;
     let mut steps = Vec::new();
     for identity in &historical {
         let from = &identity.key;
@@ -182,6 +186,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
+            WireRevision(18) if *from == protocol_source => &[PROTOCOL_RESTART_EVIDENCE],
             WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.4", 17)? => {
                 &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE]
             }
