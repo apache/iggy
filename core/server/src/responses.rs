@@ -1226,6 +1226,11 @@ fn partitions_page(
         .partitions_after(after, query.descending)
         .map(|partition| (WirePageCursor::Id(partition.id as u64), partition));
     collect_page(walk, query.limit as usize, PAGE_BUDGET, |partition| {
+        // A snapshot install publishes the partitions before the frontier, and
+        // a caller takes the page's op as one at which they existed.
+        if partition.created_op > metadata_op {
+            return Err(IggyError::TransientNotAccepted);
+        }
         partition_response(streams, stream_id, topic_id, partition, metadata_op, nodes).map(Some)
     })
 }

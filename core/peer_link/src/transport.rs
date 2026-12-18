@@ -34,6 +34,7 @@ use std::sync::Arc;
 const ZEROS: [u8; 4096] = [0; 4096];
 
 /// What every TLS connection of one link shares.
+#[derive(Clone)]
 pub struct TlsContext {
     connector: TlsConnector,
     domain: Option<String>,
