@@ -21,6 +21,7 @@ package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Checkpoint;
@@ -99,5 +100,9 @@ public interface ConsumerOffsetsClient {
      * whose answer is lost or times out on the server is not resent, because the resend could delete a newer offset.
      * It fails with error 57 (transient not committed), and the delete can still take effect later.
      */
-    void deleteConsumerOffset(StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer);
+    default void deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        throw new IggyOperationNotSupportedException(
+                "deleteConsumerOffset", getClass().getSimpleName());
+    }
 }

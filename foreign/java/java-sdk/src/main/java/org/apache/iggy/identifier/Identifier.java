@@ -48,6 +48,10 @@ public abstract class Identifier {
         }
         if (StringUtils.isNotBlank(name)) {
             byte[] encoded = name.getBytes(StandardCharsets.UTF_8);
+            // The UTF-8 encoder turns an unpaired surrogate into '?', which names another resource.
+            if (!name.equals(new String(encoded, StandardCharsets.UTF_8))) {
+                throw new IggyInvalidArgumentException("Name must be valid Unicode");
+            }
             if (encoded.length > MAX_NAME_LENGTH) {
                 throw new IggyInvalidArgumentException(
                         "Name must be at most " + MAX_NAME_LENGTH + " bytes, got " + encoded.length);

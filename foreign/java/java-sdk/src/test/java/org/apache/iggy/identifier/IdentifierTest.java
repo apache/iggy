@@ -92,6 +92,24 @@ public class IdentifierTest {
                 .hasMessageContaining("600");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"team\uD83D", "\uDE00team", "\uDE00\uD83D", "tea\uD83Dam"})
+    void constructorThrowsWhenNameHasUnpairedSurrogates(String name) {
+        assertThatThrownBy(() -> new FakeIdentifier(name, null))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("Name must be valid Unicode");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"team\uD83D\uDE00", "\uD83D\uDE00team", "te\uD83D\uDE00am", "\uD83D\uDE00"})
+    void constructorAcceptsNameOfPairedSurrogates(String name) {
+        ByteBuf bytes = new FakeIdentifier(name, null).toBytes();
+        bytes.skipBytes(1);
+        int length = bytes.readUnsignedByte();
+        assertThat(bytes.readCharSequence(length, StandardCharsets.UTF_8).toString())
+                .isEqualTo(name);
+    }
+
     static class FakeIdentifier extends Identifier {
         protected FakeIdentifier(@Nullable String name, @Nullable Long id) {
             super(name, id);

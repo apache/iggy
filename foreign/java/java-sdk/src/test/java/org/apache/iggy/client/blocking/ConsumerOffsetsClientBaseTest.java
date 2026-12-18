@@ -21,6 +21,7 @@ package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyException;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.message.Message;
@@ -125,6 +126,27 @@ public abstract class ConsumerOffsetsClientBaseTest extends IntegrationTest {
         assertThatThrownBy(() -> consumerOffsetsClient.deleteConsumerOffset(
                         STREAM_NAME, TOPIC_NAME, Optional.of(4294967296L), consumer))
                 .isInstanceOf(IggyException.class);
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isPresent();
+    }
+
+    @Test
+    void shouldRefuseToDeleteConsumerOffsetForUnpairedSurrogateName() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of("team?"));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when / then
+        assertThatThrownBy(() -> consumerOffsetsClient.deleteConsumerOffset(
+                        STREAM_NAME,
+                        TOPIC_NAME,
+                        Optional.of(0L),
+                        new Consumer(Consumer.Kind.Consumer, ConsumerId.of("team\uD83D"))))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("Name must be valid Unicode");
+
         assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
                 .isPresent();
     }
