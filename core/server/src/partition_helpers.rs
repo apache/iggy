@@ -68,6 +68,7 @@ use partitions::{
     load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
     read_gap_start, rebuild_front, recover_consumer_offsets,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::sharding::IggyNamespace;
@@ -633,7 +634,7 @@ pub struct PartitionLoad<'a> {
     pub namespace: IggyNamespace,
     pub partition_stats: Arc<PartitionStats>,
     pub partition_metadata: &'a Partition,
-    pub topic_runtime: TopicRuntimeOptions,
+    pub topic_runtime: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -751,8 +752,11 @@ async fn load_or_fence(
             partitions.config(),
         )
         .await?;
-        if topic_runtime.durability.is_persisted()
-            || topic_runtime.consumer_offset_durability.is_persisted()
+        if topic_runtime.topic.durability.is_persisted()
+            || topic_runtime
+                .topic
+                .consumer_offset_durability
+                .is_persisted()
         {
             persist_partition_hierarchy(&partition_path, &config.get_system_path()).await?;
         }
@@ -1644,7 +1648,7 @@ async fn check_loaded_history(
     // Before the prepare WAL opens and recreates the `.log` its frontier ends
     // in: the refusal holds only while no `.log` stands in the directory, and
     // the store may extend a local log backwards but never stands in for one.
-    if keeps_chain(load.topic_runtime)
+    if keeps_chain(load.topic_runtime.topic)
         && !first_initialization
         && !unbuilt_learner
         && holds_neither_chain_nor_log(partitions_config, namespace).await?
@@ -1816,6 +1820,7 @@ async fn recover_prepare_wal(
         partitions::WalStorage::new(config.partition.disk_io),
         config.partition.wal_bytes_max.as_bytes_u64(),
         runtime_options
+            .topic
             .preallocate_segments
             .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
     )
@@ -1898,7 +1903,7 @@ fn new_loaded_partition(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(
             namespace,
             partition_metadata.created_revision,
@@ -1935,27 +1940,26 @@ async fn recover_loaded_log(
     let recovered = recover_partition_segments(
         partitions_config,
         namespace,
-        runtime_options,
+        runtime_options.topic,
         &load.partition_stats,
         segment_checkpoint,
     )
     .await?;
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
-    let lost_chain = (keeps_chain(runtime_options)
-        && recovered.chain.is_none()
-        && history_published)
-        .then(|| LostChain {
-            front: recovered
-                .segments
-                .first()
-                .map(|recovered| recovered.segment.start_offset),
-            stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.deleted_up_to_offset,
-            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
-            namespace,
-            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
-        });
+    let lost_chain =
+        (keeps_chain(runtime_options.topic) && recovered.chain.is_none() && history_published)
+            .then(|| LostChain {
+                front: recovered
+                    .segments
+                    .first()
+                    .map(|recovered| recovered.segment.start_offset),
+                stems_without_log: recovered.stems_without_log.clone(),
+                watermark: partition_metadata.deleted_up_to_offset,
+                checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
+                namespace,
+                prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+            });
     hydrate_partition_log(
         partition,
         partition_dir,
@@ -2360,7 +2364,7 @@ pub struct FreshPartition {
     pub created_revision: u64,
     pub created_op: u64,
     pub created_at_us: u64,
-    pub runtime_options: TopicRuntimeOptions,
+    pub runtime_options: PartitionRuntimeOptions,
     pub cluster_id: u128,
     pub self_replica_id: u8,
 }
@@ -2425,7 +2429,7 @@ pub async fn build_partition_fresh(
         partitions_config,
         namespace,
         created_revision,
-        runtime_options,
+        runtime_options.topic,
         placement.requires_singleton_frontier(self_replica_id, history.first_initialization),
     )
     .await?;
@@ -2499,7 +2503,7 @@ pub async fn build_partition_fresh(
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
+    if runtime_options.topic.tiered_storage {
         partition.enable_tiering(partitions::object_prefix(namespace, created_revision));
     }
     partition.set_superblock(superblock, recovered_state.as_ref());

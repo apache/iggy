@@ -1281,6 +1281,9 @@ where
                 base_offset: batch_stats.base_offset,
                 timestamp: batch_stats.timestamp,
             });
+            if !self.stats.has_producers() {
+                self.stats.set_has_producers(true);
+            }
         }
         self.read_policy.note_batch(batch_stats.size_bytes);
         let end_offset = batch_stats.end_offset();

@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.12";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.13";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -41,6 +41,7 @@ pub const CANDIDATE_SNAPSHOTS: SnapshotFormats = SnapshotFormats {
     min_readable: 21,
     written: 25,
     activated: 26,
+    migration: 27,
 };
 /// The partition checkpoint formats this build reads and writes.
 pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
@@ -60,6 +61,9 @@ pub const STOPPED_REVISION_10_EVIDENCE: &str =
     include_str!("stopped_revision_10.txt").trim_ascii_end();
 /// The client protocol change on wire 18 rules out rolling even between two wire-18 builds.
 pub const PROTOCOL_RESTART_EVIDENCE: &str = include_str!("protocol_restart.txt").trim_ascii_end();
+const EDGE_4_RESTART_EVIDENCE: &str = include_str!("edge_4_restart.txt").trim_ascii_end();
+const EDGE_11_RESTART_EVIDENCE: &str = include_str!("edge_11_restart.txt").trim_ascii_end();
+const EDGE_12_RESTART_EVIDENCE: &str = include_str!("edge_12_restart.txt").trim_ascii_end();
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -86,8 +90,8 @@ pub fn candidate_identity() -> Result<ReleaseIdentity, semver::Error> {
         client_table_magic: "ICT6".to_owned(),
         state_manifest_magic: "ISM1".to_owned(),
         activation_level: CANDIDATE_ACTIVATION_LEVEL,
-        exporter: false,
-        importer: false,
+        exporter: true,
+        importer: true,
     })
 }
 
@@ -111,6 +115,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
                 min_readable: 21,
                 written,
                 activated,
+                migration: 0,
             },
             checkpoints: CheckpointFormats {
                 min_readable: 8,
@@ -136,6 +141,14 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.11", 18, v0_12_5, 25, 26, 2),
+        historical(
+            "0.10.1-edge.12",
+            18,
+            pack_protocol_version(0, 12, 6),
+            25,
+            26,
+            2,
+        ),
     ]
     .into_iter()
     .collect()
@@ -149,8 +162,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
-    let protocol_source = ReleaseKey::parse("0.10.1-edge.11", 18)?;
-    let mut steps = Vec::new();
+    let mut steps = migration_restarts(&candidate_key)?;
     for identity in &historical {
         let from = &identity.key;
         let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
@@ -186,10 +198,6 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
-            WireRevision(18) if *from == protocol_source => &[PROTOCOL_RESTART_EVIDENCE],
-            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.4", 17)? => {
-                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE]
-            }
             WireRevision(17)
                 if *from == ReleaseKey::parse("0.10.1-edge.9", 17)?
                     || *from == ReleaseKey::parse("0.10.1-edge.10", 17)? =>
@@ -231,6 +239,34 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);
     SupportMatrix::new(steps, identities)
+}
+
+fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, MatrixError> {
+    let mut steps = vec![coordinated_restart(
+        ReleaseKey::parse("0.10.1-edge.11", 18)?,
+        ReleaseKey::parse("0.10.1-edge.12", 18)?,
+        1,
+        &[PROTOCOL_RESTART_EVIDENCE],
+    )];
+    if *candidate_key == ReleaseKey::parse("0.10.1-edge.13", 19)? {
+        for (server, wire, evidence) in [
+            (
+                "0.10.1-edge.4",
+                17,
+                &[STOPPED_CHAIN_EVIDENCE, EDGE_4_RESTART_EVIDENCE][..],
+            ),
+            ("0.10.1-edge.11", 18, &[EDGE_11_RESTART_EVIDENCE][..]),
+            ("0.10.1-edge.12", 18, &[EDGE_12_RESTART_EVIDENCE][..]),
+        ] {
+            steps.push(coordinated_restart(
+                ReleaseKey::parse(server, wire)?,
+                candidate_key.clone(),
+                1,
+                evidence,
+            ));
+        }
+    }
+    Ok(steps)
 }
 
 /// A coordinated restart step, qualified by the tests that ran it when there are any.

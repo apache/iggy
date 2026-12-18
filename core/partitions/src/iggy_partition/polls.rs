@@ -282,6 +282,9 @@ where
         consumer_id: u32,
         offset: u64,
     ) -> Result<Option<PollReplication>, IggyError> {
+        if self.migration_sealing() {
+            return Err(IggyError::ClusterOperationActive);
+        }
         if !self.auto_commit_admission_ready(kind, consumer_id) {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -408,7 +411,7 @@ where
             return Err(request);
         }
         self.consensus.with_pipeline_mut(|pipeline| {
-            let Some(queued) = pipeline.last_request_mut(|queued| {
+            let Some(mut queued) = pipeline.last_request_mut(|queued| {
                 Self::parse_consumer_offset_request(
                     queued.message.header().operation,
                     &queued.message,
@@ -456,7 +459,7 @@ where
         reason = "`prepare_head` and `prepare_tail` read the front and the back of the same \
                   `prepare_queue`, borrowed for the whole closure, so a head means a tail"
     )]
-    pub(super) fn consumer_offset_is_blocked(
+    pub(crate) fn consumer_offset_is_blocked(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
@@ -751,7 +754,7 @@ where
         error.into()
     }
 
-    pub(super) fn build_poll_auto_commit_request(
+    pub(crate) fn build_poll_auto_commit_request(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,

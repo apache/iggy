@@ -175,7 +175,7 @@ pub struct WireMigrationDecisionRecord {
 /// A participant receipt a migration still waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireMigrationBlocker {
-    /// Whether the seal or the unseal is outstanding.
+    /// Why the participant cannot finish the export.
     pub reason: WireMigrationBlockerReason,
     /// Partition group of the participant.
     pub namespace: u64,
@@ -196,6 +196,8 @@ pub enum WireMigrationBlockerReason {
     Seal,
     /// The unseal of the group after an abort.
     Unseal,
+    /// Producer history on this copy cannot cross the migration.
+    ProducerState,
 }
 
 const MIGRATION_HEAD_SIZE: usize = 16 + 8 + 16 + 1 + 8 + 8 * 5 + 3 * MIGRATION_DIGEST_SIZE;
@@ -820,6 +822,7 @@ impl WireEncode for WireMigrationStatus {
             buf.put_u8(match blocker.reason {
                 WireMigrationBlockerReason::Seal => 1,
                 WireMigrationBlockerReason::Unseal => 2,
+                WireMigrationBlockerReason::ProducerState => 3,
             });
             buf.put_u64_le(blocker.namespace);
             buf.put_u64_le(blocker.incarnation);
@@ -884,6 +887,7 @@ impl WireDecode for WireMigrationStatus {
             let reason = match read_u8(buf, at)? {
                 1 => WireMigrationBlockerReason::Seal,
                 2 => WireMigrationBlockerReason::Unseal,
+                3 => WireMigrationBlockerReason::ProducerState,
                 value => {
                     return Err(WireError::UnknownDiscriminant {
                         type_name: "WireMigrationBlockerReason",
@@ -1394,6 +1398,19 @@ mod tests {
             },
             ..response()
         }
+    }
+
+    #[test]
+    fn given_a_producer_state_blocker_when_reading_status_should_preserve_the_reporting_disk() {
+        let mut status = export().migration.expect("migration");
+        status.blocker.as_mut().expect("participant").reason =
+            WireMigrationBlockerReason::ProducerState;
+        let bytes = status.to_bytes();
+        assert_eq!(bytes[bytes.len() - MIGRATION_BLOCKER_SIZE], 3);
+        assert_eq!(
+            WireMigrationStatus::decode_from(&bytes).expect("decode"),
+            status
+        );
     }
 
     #[test]

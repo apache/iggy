@@ -116,6 +116,9 @@ pub struct SnapshotFormats {
     pub written: u32,
     /// The format the build writes once a release level is activated.
     pub activated: u32,
+    /// The format the build writes while it holds a migration record, zero without one.
+    #[serde(default)]
+    pub migration: u32,
 }
 
 impl SnapshotFormats {
@@ -131,6 +134,9 @@ impl SnapshotFormats {
         let mut newest = self.written;
         if self.activated > newest {
             newest = self.activated;
+        }
+        if self.migration > newest {
+            newest = self.migration;
         }
         newest
     }
@@ -264,6 +270,9 @@ pub struct ReportedIdentity {
     pub snapshot_written: u32,
     /// Snapshot format after activation.
     pub snapshot_activated: u32,
+    /// Snapshot format while a migration record is held. Older builds omit it.
+    #[serde(default)]
+    pub snapshot_migration: u32,
     /// Oldest readable partition checkpoint.
     pub checkpoint_min_readable: u8,
     /// Partition checkpoint written before activation.
@@ -278,6 +287,12 @@ pub struct ReportedIdentity {
     pub client_table_magic: String,
     /// State manifest magic.
     pub state_manifest_magic: String,
+    /// Explicit source capability when reported separately.
+    #[serde(default)]
+    pub exporter: bool,
+    /// Explicit destination capability when reported separately.
+    #[serde(default)]
+    pub importer: bool,
 }
 
 /// Why a server's build identity cannot be used.
@@ -304,7 +319,7 @@ impl std::str::FromStr for ReleaseIdentity {
         }
 
         let schema: Schema = serde_json::from_str(line)?;
-        if schema.format != 1 {
+        if !matches!(schema.format, 1 | 2) {
             return Err(IdentityError::Format(schema.format));
         }
         Self::try_from(serde_json::from_str::<ReportedIdentity>(line)?)
@@ -315,7 +330,7 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
     type Error = IdentityError;
 
     fn try_from(reported: ReportedIdentity) -> Result<Self, Self::Error> {
-        if reported.format != 1 {
+        if !matches!(reported.format, 1 | 2) {
             return Err(IdentityError::Format(reported.format));
         }
         Ok(Self {
@@ -330,6 +345,7 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
                 min_readable: reported.snapshot_min_readable,
                 written: reported.snapshot_written,
                 activated: reported.snapshot_activated,
+                migration: reported.snapshot_migration,
             },
             checkpoints: CheckpointFormats {
                 min_readable: reported.checkpoint_min_readable,
@@ -340,8 +356,8 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
             client_table_magic: reported.client_table_magic,
             state_manifest_magic: reported.state_manifest_magic,
             activation_level: ActivationLevel(reported.activation_level),
-            exporter: false,
-            importer: false,
+            exporter: reported.exporter,
+            importer: reported.importer,
         })
     }
 }
@@ -351,9 +367,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn given_an_earlier_journal_identity_when_replaying_should_read_the_original_snapshot_formats()
+    {
+        let identity = stable("0.10.1-edge.4", 17);
+        let mut previous = serde_json::to_value(&identity).expect("journal identity");
+        assert_eq!(
+            previous["snapshots"]
+                .as_object_mut()
+                .expect("formats")
+                .remove("migration"),
+            Some(0.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ReleaseIdentity>(previous).expect("previous identity"),
+            identity
+        );
+    }
+
+    #[test]
+    fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {
+        let line = r#"{"format":2,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"server":"0.10.1-edge.13","replica_wire_revision":19,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
+        let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
+        let identity = ReleaseIdentity::try_from(reported).expect("identity");
+        assert!(identity.exporter);
+        assert!(!identity.importer);
+    }
+
+    #[test]
     fn given_an_unknown_format_when_fields_changed_should_report_the_unsupported_version_first() {
-        let result = r#"{"format":2,"version":"future"}"#.parse::<ReleaseIdentity>();
-        assert!(matches!(result, Err(IdentityError::Format(2))));
+        let result = r#"{"format":3,"version":"future"}"#.parse::<ReleaseIdentity>();
+        assert!(matches!(result, Err(IdentityError::Format(3))));
     }
 
     #[test]
@@ -376,6 +419,7 @@ mod tests {
                     min_readable: 21,
                     written: 25,
                     activated: 26,
+                    migration: 0,
                 },
                 checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
                 compatible_releases: BTreeSet::new(),
@@ -386,6 +430,25 @@ mod tests {
                 importer: false,
             }
         );
+    }
+
+    #[test]
+    fn given_a_build_that_writes_migration_records_when_checking_reads_should_need_that_format() {
+        let previous = SnapshotFormats {
+            min_readable: 21,
+            written: 25,
+            activated: 26,
+            migration: 0,
+        };
+        let migrating = SnapshotFormats {
+            migration: 27,
+            ..previous
+        };
+
+        assert_eq!(previous.newest(), 26);
+        assert_eq!(migrating.newest(), 27);
+        assert!(migrating.reads(27));
+        assert!(!previous.reads(27));
     }
 
     #[test]
@@ -450,6 +513,7 @@ mod tests {
                 min_readable: 21,
                 written: 25,
                 activated: 26,
+                migration: 0,
             },
             checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
             compatible_releases: BTreeSet::new(),
@@ -464,7 +528,7 @@ mod tests {
     #[test]
     fn given_an_unparsable_version_when_converting_should_refuse() {
         let reported = ReportedIdentity {
-            format: 1,
+            format: 2,
             server: "not a version".to_owned(),
             replica_wire_revision: 17,
             protocol_minimum: 0,
@@ -473,6 +537,7 @@ mod tests {
             snapshot_min_readable: 0,
             snapshot_written: 0,
             snapshot_activated: 0,
+            snapshot_migration: 0,
             checkpoint_min_readable: 0,
             checkpoint_written: 0,
             checkpoint_activated: 0,
@@ -480,6 +545,8 @@ mod tests {
             activation_level: 0,
             client_table_magic: String::new(),
             state_manifest_magic: String::new(),
+            exporter: false,
+            importer: false,
         };
 
         assert!(ReleaseIdentity::try_from(reported).is_err());

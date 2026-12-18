@@ -66,6 +66,7 @@ pub(crate) mod shard_allocator;
 // spine: the request path - shell vocabulary, dispatch funnel, per-domain ops.
 pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
+pub use dispatch::migration::init_attestation_key;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
 pub(crate) mod fetch_chains;

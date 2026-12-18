@@ -754,7 +754,14 @@ fn build_fixture() -> Value {
         "activation_level_mismatch": IggyError::ClusterActivationLevelMismatch.as_code(),
         "activation_cancellation_closed": IggyError::ClusterActivationCancellationClosed.as_code(),
         "store_authority_unknown": IggyError::ClusterStoreAuthorityUnknown.as_code(),
-        "attestation_mismatch": IggyError::ClusterAttestationMismatch.as_code()
+        "migrated": IggyError::ClusterMigrated.as_code(),
+        "import_closed": IggyError::ClusterImportClosed.as_code(),
+        "migration_producer_state": IggyError::ClusterMigrationProducerState.as_code(),
+        "attestation_mismatch": IggyError::ClusterAttestationMismatch.as_code(),
+        "migration_unsupported_profile": IggyError::ClusterMigrationUnsupportedProfile.as_code(),
+        "import_not_empty": IggyError::ClusterImportNotEmpty.as_code(),
+        "migration_receipt_mismatch": IggyError::ClusterMigrationReceiptMismatch.as_code(),
+        "import_signature_invalid": IggyError::ClusterImportSignatureInvalid.as_code()
     });
     json!({
         "protocol": {

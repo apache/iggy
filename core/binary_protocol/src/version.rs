@@ -248,7 +248,17 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 ///
 /// Revision 18 separates partition copy health from handoff eligibility.
 /// Earlier replicas reject bit 3 of the `CommitReply` entry flags.
-pub const REPLICA_WIRE_REVISION: u32 = 18;
+///
+/// Revision 19 runs migration actions 19 through 25, including `ImportCatalog`,
+/// and serves `AttestMigration` (703) and `ImportPartition` (704). Revision 18
+/// builds with client protocol 0.12.6 can decode these client requests but
+/// cannot apply the replica transitions 30 through 32 or the new partition commands.
+/// Machine 7 seals and unseals with commands 13 and 14. Machine 8 fences imports
+/// with command 15. Imported logs accept linked batches before the fence and
+/// client batches afterwards. Partition checkpoints preserve both machines.
+/// Migration records require metadata snapshot format 27. Revisions 18 and
+/// 19 refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 19;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

@@ -770,22 +770,14 @@ async fn cleanup_test_resources(client: &IggyClient) {
 }
 
 #[tokio::test]
-async fn given_the_migration_protocol_before_server_support_when_authenticated_should_refuse_both_transports()
- {
+async fn given_a_standalone_server_when_migrating_should_enforce_permissions_on_both_transports() {
     let mut harness = TestHarness::builder()
+        .cluster_nodes(1)
         .default_server()
         .build()
         .expect("server");
     harness.start().await.expect("boot");
     let tcp = harness.tcp_root_client().await.expect("TCP root");
-    let http = harness.http_root_client().await.expect("HTTP root");
-    assert_migration_refusal(
-        &tcp,
-        &http,
-        &IggyError::FeatureUnavailable,
-        &IggyError::FeatureUnavailable,
-    )
-    .await;
     for (username, manage_servers, expected) in [
         (METADATA_READER_USERNAME, false, IggyError::Unauthorized),
         (

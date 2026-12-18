@@ -23,6 +23,8 @@ use crate::stm::activation::{
     ActivationError, ActivationGroupKey, ActivationOperation, ActivationReceipt, ActivationRequest,
     ActivationState,
 };
+use crate::stm::import::apply_import_catalog;
+use crate::stm::migration::MigrationState;
 use crate::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use crate::stm::result::{
     ApplyReply, BindClusterNodeResult, ManageClusterResult, ReportClusterTransitionResult,
@@ -112,6 +114,10 @@ pub struct ClusterState {
     /// Release activation history and the current activation, if any.
     #[serde(default, skip_serializing_if = "ActivationState::is_empty")]
     pub activation: ActivationState,
+    /// Migration exports and imports with the generation floor. Admitted only
+    /// after an activation, so `activation` is never skipped before it.
+    #[serde(default, skip_serializing_if = "MigrationState::is_empty")]
+    pub migration: MigrationState,
 }
 
 /// One admission operation. Its id is the metadata op that created it.
@@ -430,6 +436,9 @@ impl ClusterState {
         if request.request_id == 0 {
             return ApplyReply::err(ManageClusterResult::InvalidCommand);
         }
+        if let Some(reply) = self.manage_migration(resolved, partitions, context, timestamp) {
+            return reply;
+        }
         if let Some(reply) = self.manage_activation(resolved, partitions, context, timestamp) {
             return reply;
         }
@@ -443,7 +452,13 @@ impl ClusterState {
         if request.expected_revision != self.revision {
             return ApplyReply::err(ManageClusterResult::RevisionChanged);
         }
-        if self.metadata_sealed() || self.activation.active().is_some() {
+        if self.migration.granted() {
+            return ApplyReply::err(ManageClusterResult::Migrated);
+        }
+        if self.metadata_sealed()
+            || self.activation.active().is_some()
+            || self.migration.active().is_some()
+        {
             return ApplyReply::err(ManageClusterResult::OperationActive);
         }
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
@@ -555,6 +570,12 @@ impl ClusterState {
         }
         if request.expected_revision != self.revision {
             return Some(ApplyReply::err(ManageClusterResult::RevisionChanged));
+        }
+        if self.migration.granted() {
+            return Some(ApplyReply::err(ManageClusterResult::Migrated));
+        }
+        if self.migration.active().is_some() {
+            return Some(ApplyReply::err(ManageClusterResult::OperationActive));
         }
         let metadata_op = context.metadata_op;
         let applied = match request.action {
@@ -1006,11 +1027,15 @@ impl ClusterState {
         self.validate_metadata_transitions()?;
         self.validate_placements()?;
         self.activation.validate(self.revision)?;
-        if self
-            .requests
-            .keys()
-            .any(|&id| self.activation.operation_of_request(id).is_some())
-        {
+        self.migration.validate(self.revision)?;
+        if self.requests.keys().any(|&id| {
+            self.activation.operation_of_request(id).is_some()
+                || self.migration.operation_of_request(id).is_some()
+        }) || self.migration.operations().any(|operation| {
+            self.activation
+                .operation_of_request(operation.request.request_id)
+                .is_some()
+        }) {
             return Err(SnapshotError::InvalidState(
                 "duplicate activation request identity",
             ));
@@ -1138,6 +1163,7 @@ impl ClusterState {
     pub(crate) fn has_request(&self, request_id: u128) -> bool {
         self.requests.contains_key(&request_id)
             || self.activation.operation_of_request(request_id).is_some()
+            || self.migration.operation_of_request(request_id).is_some()
     }
 
     pub(crate) fn admit_placement(
@@ -1685,7 +1711,7 @@ impl ClusterState {
         nodes.into_iter()
     }
 
-    fn operation_reply(&self, operation_id: u64, existing: bool) -> ApplyReply {
+    pub(crate) fn operation_reply(&self, operation_id: u64, existing: bool) -> ApplyReply {
         let node = self
             .admissions
             .get(&operation_id)
@@ -1709,6 +1735,11 @@ impl ClusterState {
                 self.activation
                     .operation(operation_id)
                     .and_then(ActivationOperation::subject_node)
+            })
+            .or_else(|| {
+                self.migration
+                    .operation(operation_id)
+                    .map(|operation| operation.subject_node)
             });
         let Some(node_id) = node else {
             return ApplyReply::err(ManageClusterResult::OperationNotFound);
@@ -2001,6 +2032,9 @@ impl StateHandler for ManageClusterResolvedRequest {
     type State = StreamsInner;
 
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
+        if let WireClusterAction::ImportCatalog(import) = &self.request.action {
+            return apply_import_catalog(state, import);
+        }
         let context = state.apply_context;
         // A move reads the partition tree while it changes the cluster state.
         let mut cluster = mem::take(&mut state.cluster);
@@ -2290,6 +2324,11 @@ impl StateHandler for ReportClusterTransitionRequest {
                 state
                     .cluster
                     .activation_report(generation, metadata_op, result)
+            }
+            Self::MigrationSealed { .. }
+            | Self::MigrationUnsealed { .. }
+            | Self::MigrationProducerState { .. } => {
+                state.cluster.migration_report(self, metadata_op)
             }
         };
         match applied {

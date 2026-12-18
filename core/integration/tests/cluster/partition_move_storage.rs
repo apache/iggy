@@ -991,7 +991,7 @@ async fn await_stdout(harness: &TestHarness, node: usize, marker: &str, count: u
 #[serial_test::parallel]
 #[ignore = "requires two historical server builds"]
 async fn audit_stopped_three_voter_cluster() {
-    restart_three_voter_cluster(false).await;
+    restart_three_voter_cluster(false, None).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -999,7 +999,7 @@ async fn audit_stopped_three_voter_cluster() {
 #[serial_test::parallel]
 #[ignore = "requires source and destination server builds"]
 async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true).await;
+    restart_three_voter_cluster(true, None).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1008,31 +1008,121 @@ async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() 
 #[ignore = "requires the wire 18 edge.11 and edge.12 server builds"]
 async fn given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reopen_all_three_disks()
 {
-    for (side, expected, maximum) in [
-        ("OLD", "0.10.1-edge.11", 0x3005),
-        ("NEW", "0.10.1-edge.12", 0x3006),
-    ] {
-        let build = ServerBuild::from_env(side);
-        let version = Command::new(&build.executable)
-            .arg("--build-identity")
-            .output()
-            .unwrap();
-        assert!(version.status.success());
-        let identity: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
-        assert_eq!(identity["server"], expected);
-        assert_eq!(identity["replica_wire_revision"], 18);
-        assert_eq!(identity["checkpoint_written"], 9);
-        assert!(identity.get("snapshot_migration").is_none());
-        assert_eq!(identity["protocol_maximum"], maximum);
-    }
-    restart_three_voter_cluster(true).await;
+    restart_three_voter_cluster(true, Some((11, 18))).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn restart_three_voter_cluster(preflight: bool) {
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 17 edge.4 and wire 19 edge.13 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 19))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.11 and wire 19 edge.13 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 19))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.12 and wire 19 edge.13 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 19))).await;
+}
+
+#[cfg(target_os = "linux")]
+struct RestartBuild {
+    wire: u32,
+    executable: blake3::Hash,
+    configuration: String,
+    config_digest: blake3::Hash,
+}
+
+#[cfg(target_os = "linux")]
+impl RestartBuild {
+    fn pin(side: &str, build: &ServerBuild, edge: u32, wire: u32) -> Self {
+        let version = Command::new(&build.executable)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        let release = format!("0.10.1-edge.{edge}");
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout)
+                .split_whitespace()
+                .last(),
+            Some(release.as_str())
+        );
+        if edge != 4 {
+            let output = Command::new(&build.executable)
+                .arg("--build-identity")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(identity["server"], release);
+            assert_eq!(identity["replica_wire_revision"], wire);
+            assert_eq!(identity["checkpoint_written"], 9);
+            assert_eq!(identity.get("snapshot_migration").is_some(), wire == 19);
+            assert_eq!(
+                identity["protocol_maximum"],
+                if edge == 11 { 0x3005 } else { 0x3006 }
+            );
+            assert_eq!(identity["snapshot_written"], 25);
+            assert_eq!(identity["activation_level"], 2);
+        }
+        let configuration = std::env::var(format!("AUDIT_{side}_CONFIG")).unwrap();
+        Self {
+            wire,
+            executable: Self::digest(Path::new(&build.executable)),
+            config_digest: Self::digest(Path::new(&configuration)),
+            configuration,
+        }
+    }
+
+    fn digest(path: &Path) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        let _updated = hasher
+            .update_reader(std::fs::File::open(path).unwrap())
+            .unwrap();
+        hasher.finalize()
+    }
+
+    fn check(&self, node: &integration::harness::ServerHandle) {
+        let pid = node.process_id().expect("a running voter");
+        let root = PathBuf::from(format!("/proc/{pid}"));
+        assert_eq!(Self::digest(&root.join("exe")), self.executable);
+        let config = format!("IGGY_CONFIG_PATH={}", self.configuration);
+        assert!(
+            std::fs::read(root.join("environ"))
+                .unwrap()
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == config.as_bytes())
+        );
+        assert_eq!(
+            Self::digest(Path::new(&self.configuration)),
+            self.config_digest
+        );
+        assert!(node.stdout_contains(&format!("replica_wire_revision={}", self.wire)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_three_voter_cluster(preflight: bool, pair: Option<(u32, u32)>) {
     let old_build = ServerBuild::from_env("OLD");
     let new_build = ServerBuild::from_env("NEW");
     old_build.assert_distinct(&new_build);
+    let pinned = pair.map(|(edge, wire)| {
+        (
+            RestartBuild::pin("OLD", &old_build, edge, if edge == 4 { 17 } else { 18 }),
+            RestartBuild::pin("NEW", &new_build, if wire == 19 { 13 } else { 12 }, wire),
+        )
+    });
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
         ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
@@ -1052,6 +1142,9 @@ async fn restart_three_voter_cluster(preflight: bool) {
     harness.start().await.expect("start the source cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         old_build.assert_running(node, slot);
+        if let Some((source, _)) = &pinned {
+            source.check(node);
+        }
     }
     let old = harness.tcp_root_client().await.unwrap();
     let options = TopicCreateOptions {
@@ -1085,6 +1178,9 @@ async fn restart_three_voter_cluster(preflight: bool) {
     harness.start().await.expect("reopen the stopped cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         new_build.assert_running(node, slot);
+        if let Some((_, target)) = &pinned {
+            target.check(node);
+        }
     }
     for index in 0..3 {
         let reader = harness.root_client_for_node(index).await.unwrap();

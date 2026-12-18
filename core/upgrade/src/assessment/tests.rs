@@ -493,6 +493,7 @@ fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
             min_readable: 21,
             written: 25,
             activated: 26,
+            migration: 0,
         },
         checkpoints: crate::catalog::CANDIDATE_CHECKPOINTS,
         compatible_releases: BTreeSet::new(),
@@ -1242,4 +1243,65 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
     assert!(
         matches!(&step.qualification, Qualification::Qualified{evidence} if evidence.iter().any(|test| test == crate::catalog::PROTOCOL_RESTART_EVIDENCE))
     );
+}
+
+#[test]
+fn given_wire_17_and_18_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
+ {
+    let matrix = compiled_matrix().unwrap();
+    let candidate = ReleaseKey::parse("0.10.1-edge.13", 19).unwrap();
+    for edge in [4, 11, 12] {
+        let wire = if edge == 4 { 17 } else { 18 };
+        let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), wire).unwrap();
+        let direct = matrix
+            .steps()
+            .iter()
+            .find(|step| step.from == source && step.to == candidate)
+            .unwrap();
+        assert_eq!(direct.mode, StepMode::CoordinatedRestart);
+        assert_eq!(direct.conditions.max_source_level, ActivationLevel(1));
+        let Qualification::Qualified { evidence } = &direct.qualification else {
+            panic!("missing evidence for {source}");
+        };
+        let expected = format!(
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks"
+        );
+        assert!(evidence.contains(&expected), "{source}: {evidence:?}");
+        assert_eq!(
+            evidence
+                .iter()
+                .any(|test| test == crate::catalog::STOPPED_CHAIN_EVIDENCE),
+            edge == 4
+        );
+        let mut profile = request(candidate.clone(), &[StepMode::CoordinatedRestart]).profile;
+        assert!(
+            matrix
+                .routes(&source, &candidate, &profile)
+                .feasible
+                .iter()
+                .any(|route| route.steps.len() == 1)
+        );
+        assert_eq!(
+            matrix.routes(&candidate, &source, &profile).feasible.len(),
+            0
+        );
+        profile.activation_level = ActivationLevel(2);
+        assert_eq!(
+            matrix.routes(&source, &candidate, &profile).feasible.len(),
+            0
+        );
+        let rolling = request(candidate.clone(), &[StepMode::Rolling]);
+        assert_eq!(
+            matrix
+                .routes(&source, &candidate, &rolling.profile)
+                .feasible
+                .len(),
+            0
+        );
+    }
+    let earlier = wire_key(14);
+    let stopped = request(candidate.clone(), &[StepMode::CoordinatedRestart]);
+    let routes = matrix.routes(&earlier, &candidate, &stopped.profile);
+    assert!(routes.feasible.iter().any(|route| route.steps.len() == 4));
+    assert!(routes.feasible.iter().all(|route| route.steps.len() > 1));
 }

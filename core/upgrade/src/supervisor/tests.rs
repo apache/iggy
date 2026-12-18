@@ -297,7 +297,7 @@ fn launch(root: &Path, slot: u8) -> SlotLaunch {
 fn reported_candidate() -> ReportedIdentity {
     let candidate = candidate_identity().expect("candidate");
     ReportedIdentity {
-        format: 1,
+        format: 2,
         server: candidate.key.server.to_string(),
         replica_wire_revision: candidate.key.wire.0,
         protocol_minimum: candidate.protocol.minimum,
@@ -306,6 +306,7 @@ fn reported_candidate() -> ReportedIdentity {
         snapshot_min_readable: candidate.snapshots.min_readable,
         snapshot_written: candidate.snapshots.written,
         snapshot_activated: candidate.snapshots.activated,
+        snapshot_migration: candidate.snapshots.migration,
         checkpoint_min_readable: candidate.checkpoints.min_readable,
         checkpoint_written: candidate.checkpoints.written,
         checkpoint_activated: candidate.checkpoints.activated,
@@ -313,6 +314,8 @@ fn reported_candidate() -> ReportedIdentity {
         activation_level: candidate.activation_level.0,
         client_table_magic: candidate.client_table_magic,
         state_manifest_magic: candidate.state_manifest_magic,
+        exporter: candidate.exporter,
+        importer: candidate.importer,
     }
 }
 

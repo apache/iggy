@@ -51,7 +51,7 @@ const OFFSET_SIZE: usize = 4 + 8;
 ///   3 ReadOffsets:      nothing
 ///   4 ReadGroupCounter: nothing
 ///   5 ReadEnd:          nothing
-///   6 Fence:            [next_offset:8]
+///   6 Fence:            [start_offset:8][next_offset:8]
 /// batch: [batch header:256] followed by checksummed message frames
 /// frame: [message header:48][payload][user_headers]
 /// offsets: consumers, groups, external groups
@@ -88,6 +88,8 @@ pub enum WireImportPartitionStep {
     ReadEnd,
     /// Order the last import write before the partition opens.
     Fence {
+        /// The first retained source offset, equal to the end for an empty range.
+        start_offset: u64,
         /// The first client offset after handover.
         next_offset: u64,
     },
@@ -250,7 +252,7 @@ pub struct WireStoredOffset {
 ///   2 Installed:    [stored:4]
 ///   3 Offsets:      offsets
 ///   4 GroupCounter: [next_consumer_group_id:8]
-///   5 End:          [next_offset:8]
+///   5 End:          [start_offset:8][next_offset:8][deleted_up_to_offset:8]
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportPartitionResponse {
@@ -271,8 +273,12 @@ pub enum ImportPartitionResponse {
     Offsets(WireStoredOffsets),
     /// The end of the source log or the accepted fence.
     End {
+        /// The first offset the source retained after committed deletes.
+        start_offset: u64,
         /// The first offset after the transferred log.
         next_offset: u64,
+        /// The inclusive committed delete watermark, or zero when absent.
+        deleted_up_to_offset: u64,
     },
     /// The id the next consumer group of the topic takes, above every live
     /// group even after the highest one was deleted.
@@ -418,7 +424,7 @@ impl WireEncode for ImportPartitionRequest {
             + match &self.step {
                 WireImportPartitionStep::Messages(messages) => 4 + messages.bytes.len(),
                 WireImportPartitionStep::Offsets(offsets) => offsets.encoded_size(),
-                WireImportPartitionStep::Fence { .. } => 8,
+                WireImportPartitionStep::Fence { .. } => 16,
                 WireImportPartitionStep::ReadEnd
                 | WireImportPartitionStep::ReadOffsets
                 | WireImportPartitionStep::ReadGroupCounter => 0,
@@ -441,8 +447,12 @@ impl WireEncode for ImportPartitionRequest {
                 offsets.encode(buf);
             }
             WireImportPartitionStep::ReadEnd => buf.put_u8(READ_END_KIND),
-            WireImportPartitionStep::Fence { next_offset } => {
+            WireImportPartitionStep::Fence {
+                start_offset,
+                next_offset,
+            } => {
                 buf.put_u8(FENCE_KIND);
+                buf.put_u64_le(*start_offset);
                 buf.put_u64_le(*next_offset);
             }
             WireImportPartitionStep::ReadOffsets => buf.put_u8(READ_OFFSETS_KIND),
@@ -481,12 +491,16 @@ impl ImportPartitionRequest {
                 (WireImportPartitionStep::Offsets(offsets), size)
             }
             READ_END_KIND => (WireImportPartitionStep::ReadEnd, 0),
-            FENCE_KIND => (
-                WireImportPartitionStep::Fence {
-                    next_offset: read_u64_le(buf, HEAD_SIZE)?,
-                },
-                8,
-            ),
+            FENCE_KIND => {
+                let (start_offset, next_offset) = decode_range(buf, HEAD_SIZE)?;
+                (
+                    WireImportPartitionStep::Fence {
+                        start_offset,
+                        next_offset,
+                    },
+                    16,
+                )
+            }
             READ_OFFSETS_KIND => (WireImportPartitionStep::ReadOffsets, 0),
             READ_GROUP_COUNTER_KIND => (WireImportPartitionStep::ReadGroupCounter, 0),
             value => {
@@ -513,13 +527,23 @@ impl ImportPartitionRequest {
     }
 }
 
+fn decode_range(buf: &[u8], at: usize) -> Result<(u64, u64), WireError> {
+    let start = read_u64_le(buf, at)?;
+    let end = read_u64_le(buf, at + 8)?;
+    if start > end {
+        return Err(WireError::Validation("retained range is inverted".into()));
+    }
+    Ok((start, end))
+}
+
 impl WireEncode for ImportPartitionResponse {
     fn encoded_size(&self) -> usize {
         1 + match self {
             Self::Appended { .. } => 8 + 4,
             Self::Installed { .. } => 4,
             Self::Offsets(offsets) => offsets.encoded_size(),
-            Self::End { .. } | Self::GroupCounter { .. } => 8,
+            Self::End { .. } => 24,
+            Self::GroupCounter { .. } => 8,
         }
     }
 
@@ -541,9 +565,15 @@ impl WireEncode for ImportPartitionResponse {
                 buf.put_u8(READ_OFFSETS_KIND);
                 offsets.encode(buf);
             }
-            Self::End { next_offset } => {
+            Self::End {
+                start_offset,
+                next_offset,
+                deleted_up_to_offset,
+            } => {
                 buf.put_u8(READ_END_KIND);
+                buf.put_u64_le(*start_offset);
                 buf.put_u64_le(*next_offset);
+                buf.put_u64_le(*deleted_up_to_offset);
             }
             Self::GroupCounter {
                 next_consumer_group_id,
@@ -575,12 +605,23 @@ impl WireDecode for ImportPartitionResponse {
                 let (offsets, size) = WireStoredOffsets::decode(buf, 1)?;
                 Ok((Self::Offsets(offsets), 1 + size))
             }
-            READ_END_KIND => Ok((
-                Self::End {
-                    next_offset: read_u64_le(buf, 1)?,
-                },
-                9,
-            )),
+            READ_END_KIND => {
+                let (start_offset, next_offset) = decode_range(buf, 1)?;
+                let deleted_up_to_offset = read_u64_le(buf, 17)?;
+                if deleted_up_to_offset != 0 && deleted_up_to_offset >= start_offset {
+                    return Err(WireError::Validation(
+                        "retained range includes deleted offsets".into(),
+                    ));
+                }
+                Ok((
+                    Self::End {
+                        start_offset,
+                        next_offset,
+                        deleted_up_to_offset,
+                    },
+                    25,
+                ))
+            }
             READ_GROUP_COUNTER_KIND => Ok((
                 Self::GroupCounter {
                     next_consumer_group_id: read_u64_le(buf, 1)?,
@@ -804,6 +845,36 @@ mod tests {
     }
 
     #[test]
+    fn given_a_retained_range_when_decoding_should_reject_inversion_or_deleted_records() {
+        let inverted = ImportPartitionRequest {
+            step: WireImportPartitionStep::Fence {
+                start_offset: 7,
+                next_offset: 6,
+            },
+            ..requests().remove(0)
+        };
+        assert!(ImportPartitionRequest::decode_from(&inverted.to_bytes()).is_err());
+        for (start_offset, next_offset, deleted_up_to_offset, accepted) in [
+            (0, 0, 0, true),
+            (7, 7, 6, true),
+            (7, 6, 0, false),
+            (7, 9, 7, false),
+        ] {
+            let response = ImportPartitionResponse::End {
+                start_offset,
+                next_offset,
+                deleted_up_to_offset,
+            };
+            let encoded = response.to_bytes();
+            assert_eq!(encoded.len(), 25);
+            assert_eq!(
+                ImportPartitionResponse::decode_from(&encoded).is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn given_every_reply_when_round_tripping_should_decode_what_was_encoded() {
         let replies = [
             ImportPartitionResponse::Appended {
@@ -812,7 +883,9 @@ mod tests {
             },
             ImportPartitionResponse::Installed { stored: 3 },
             ImportPartitionResponse::End {
+                start_offset: 41,
                 next_offset: u64::MAX,
+                deleted_up_to_offset: 40,
             },
             ImportPartitionResponse::Offsets(offsets()),
             ImportPartitionResponse::Offsets(WireStoredOffsets::default()),
@@ -1004,6 +1077,7 @@ mod tests {
             request(WireImportPartitionStep::ReadGroupCounter),
             request(WireImportPartitionStep::ReadEnd),
             request(WireImportPartitionStep::Fence {
+                start_offset: 41,
                 next_offset: u64::MAX,
             }),
         ]

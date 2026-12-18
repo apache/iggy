@@ -210,6 +210,9 @@ pub enum ServerError {
         #[source]
         source: Box<iggy_common::IggyError>,
     },
+    /// The migration attestation key could not be loaded.
+    #[error(transparent)]
+    AttestationKey(#[from] AttestationKeyError),
     /// A partition load could not register the state machines of the partition.
     #[error("cannot register the partition state machines")]
     PartitionStateMachines(#[source] partitions::state_machine::RegistrationError),
@@ -1140,6 +1143,24 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Why boot could not load the attestation key.
+#[derive(Debug, Error)]
+pub enum AttestationKeyError {
+    /// The key file could not be read.
+    #[error("cannot read the configured migration attestation key file: {source}")]
+    Read {
+        /// The read failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The key file does not hold 64 hex characters.
+    #[error("the migration attestation key file must contain 64 hex characters")]
+    Format,
+    /// The decoded key consists entirely of zero bytes.
+    #[error("the migration attestation key must not be all zeroes")]
+    Zero,
 }
 
 /// A storage format marker as a refusal prints it, `None` for no marker

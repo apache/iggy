@@ -573,7 +573,7 @@ async fn expect_messages(cluster: &Cluster, rounds: u32) {
 /// An executable that reports `identity` as its build.
 fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
     let reported = ReportedIdentity {
-        format: 1,
+        format: 2,
         server: identity.key.server.to_string(),
         replica_wire_revision: identity.key.wire.0,
         protocol_minimum: identity.protocol.minimum,
@@ -582,6 +582,7 @@ fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
         snapshot_min_readable: identity.snapshots.min_readable,
         snapshot_written: identity.snapshots.written,
         snapshot_activated: identity.snapshots.activated,
+        snapshot_migration: identity.snapshots.migration,
         checkpoint_min_readable: identity.checkpoints.min_readable,
         checkpoint_written: identity.checkpoints.written,
         checkpoint_activated: identity.checkpoints.activated,
@@ -589,6 +590,8 @@ fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
         activation_level: identity.activation_level.0,
         client_table_magic: identity.client_table_magic.clone(),
         state_manifest_magic: identity.state_manifest_magic.clone(),
+        exporter: identity.exporter,
+        importer: identity.importer,
     };
     let line = serde_json::to_string(&reported).expect("identity");
     let path = directory.join("historical-server");

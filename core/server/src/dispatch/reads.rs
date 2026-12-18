@@ -34,10 +34,12 @@ use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
-    send_non_replicated_deny,
+    send_non_replicated_deny, send_non_replicated_result,
 };
 use crate::dispatch::fetch::fetch_messages;
+use crate::dispatch::import::{ReadEffect, import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
@@ -69,6 +71,7 @@ use iggy_binary_protocol::codes::{
     SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
+use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, GetPartitionRouteRequest,
@@ -506,18 +509,14 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
-        ATTEST_MIGRATION_CODE | IMPORT_PARTITION_CODE => {
-            let error = authorize_attached(attachment, shard.bus.realtime_micros(), || {
-                authorize_uid(shard, user_id, |permissions, user| {
-                    if code == IMPORT_PARTITION_CODE && user != DEFAULT_ROOT_USER_ID {
-                        return Err(IggyError::Unauthorized);
-                    }
-                    permissions.manage_cluster(user)
-                })
-            })
-            .err()
-            .unwrap_or(IggyError::FeatureUnavailable);
-            send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+        ATTEST_MIGRATION_CODE => {
+            serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        IMPORT_PARTITION_CODE => {
+            serve_import_partition(
+                shard, origin, request, user_id, attachment, watermark, reply_cap,
+            )
+            .await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
@@ -1055,6 +1054,114 @@ async fn serve_cluster_read<B, MJ, S, SB>(
     }
 }
 
+/// Attest the export decision this node applied, answered by this node and
+/// never forwarded, so a verifier hears from each node it asks.
+async fn serve_attest_migration<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::manage_cluster);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => match (
+            user_id,
+            AttestMigrationRequest::decode_from(request_body(request)),
+        ) {
+            (Some(user_id), Ok(attest)) => attest_migration_on_owner(shard, user_id, attest)
+                .await
+                .and_then(|attestation| {
+                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+                    Ok(attestation.to_bytes())
+                }),
+            (None, _) => Err(IggyError::Unauthenticated),
+            (Some(_), Err(_)) => Err(IggyError::InvalidCommand),
+        },
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "attest_migration",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Answer an `ImportPartition` request: root runs one step of a closed
+/// migration import on the partition this node leads.
+async fn serve_import_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    user_id: Option<u32>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let header = *request.header();
+    let authorize = || {
+        (user_id == Some(DEFAULT_ROOT_USER_ID))
+            .then_some(())
+            .ok_or(IggyError::Unauthorized)
+    };
+    let result = match authorize_and_hold_read(
+        shard,
+        attachment,
+        IMPORT_PARTITION_CODE,
+        watermark,
+        authorize,
+    )
+    .await
+    {
+        Ok(()) => import_partition(shard, request).await.and_then(|response| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+            if !reply_frame_fits(response.encoded_size(), reply_cap) {
+                return Err(IggyError::ReplyTooLarge);
+            }
+            Ok(response.to_bytes())
+        }),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| error.as_code());
+    send_non_replicated_result(
+        shard,
+        &header,
+        origin,
+        result,
+        FrameChannel::Reply,
+        "import_partition",
+    )
+    .await;
+}
+
 /// Serve a read that no other arm names.
 async fn serve_default_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -1395,6 +1502,7 @@ where
             &wire.stream_id,
             &wire.topic_id,
             acting_user_id,
+            ReadEffect::Route,
             |permissioner, user_id, stream_id, topic_id| {
                 permissioner
                     .append_messages(user_id, stream_id, topic_id)

@@ -55,6 +55,7 @@ use metadata::stm::stream::Streams;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
+use crate::dispatch::import::ReadEffect;
 use crate::shell::{ShellBus, ShellShard};
 
 /// Run a read's `rule` only while the connection's session is still attached.
@@ -238,6 +239,7 @@ pub(in crate::dispatch) fn authorize_partition_read<B, MJ, S, SB>(
     stream_id: &WireIdentifier,
     topic_id: &WireIdentifier,
     user_id: Option<u32>,
+    effect: ReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Option<u32>
 where
@@ -250,12 +252,11 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
-    let (stream_id, topic_id) = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .resolve_topic_ids(stream_id, topic_id)?;
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let (stream_id, topic_id) = match effect.topic(streams, user_id, stream_id, topic_id) {
+        Ok(resolved) => resolved?,
+        Err(error) => return Some(error.as_code()),
+    };
     shard
         .plane
         .metadata()

@@ -19,9 +19,10 @@ use super::{
     CommitPhase, CommitStep, IggyPartition, JournaledMessages, MaterializationPhase,
     MaterializationStep, NoAckPhase, NoAckStep, PartitionShutdownPhase, PendingCheckpoint,
     PendingPartitionTransition, QuarantinePhase, SuperblockIntent, deferred_view_order,
-    prepare_is_placed,
+    prepare_is_linked, prepare_is_placed,
 };
 use crate::PartitionsConfig;
+use crate::migration_import::mark_import_resumption;
 use crate::placed_read::prepare_allocation;
 use crate::poll_plan::PartitionDirResolution;
 use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
@@ -60,7 +61,7 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        if self.linked {
+        if self.linked || (self.migration_import && prepare_is_linked(&message)) {
             return self.append_linked_messages(message).await;
         }
 
@@ -85,9 +86,16 @@ where
         if !self.holds_batches_of(prepare_is_placed(&message)) {
             return Err(IggyError::CannotAppendMessage);
         }
-        let (message, batch, batch_messages_count) =
-            stamp_prepare_for_persistence(message, dirty_offset, batch_timestamp)
-                .map_err(|_| IggyError::CannotAppendMessage)?;
+        let resumes_at = self.import_fence_resumes_at(dirty_offset);
+        let (mut message, mut batch, batch_messages_count) = stamp_prepare_for_persistence(
+            message,
+            resumes_at.unwrap_or(dirty_offset),
+            batch_timestamp,
+        )
+        .map_err(|_| IggyError::CannotAppendMessage)?;
+        if resumes_at.is_some() {
+            batch = mark_import_resumption(&mut message, dirty_offset)?;
+        }
 
         debug_assert_eq!(batch.message_count, batch_messages_count);
         self.append_stamped_messages(message, batch).await

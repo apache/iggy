@@ -42,6 +42,7 @@ use message_bus::{
     ReplicaLinkId, SharedTlsServerConfig,
 };
 use metadata::impls::metadata::PartitionPlacementView;
+use metadata::stm::migration::MigrationGate;
 use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -1530,6 +1531,10 @@ where
             LifecycleFrame::LinkedHandover { ticket } => {
                 self.on_linked_handover(ticket).await;
             }
+            LifecycleFrame::MigrationImport(frame) => {
+                self.on_migration_import(frame.namespace, frame.step, frame.reply)
+                    .await;
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }
@@ -1861,6 +1866,17 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
+        // A fenced partition still belongs to the closed import until this
+        // replica applies the opening for the whole catalog.
+        if self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
+        {
+            return;
+        }
         // Pump-side: the single writer of partition state. The timer
         // task already resolved the retention decision off-pump, so
         // this only mutates, serialized with reads on the same loop.

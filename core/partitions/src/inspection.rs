@@ -18,6 +18,7 @@
 use crate::PartitionsConfig;
 use crate::iggy_partition::{ReplicatedOperation, checked_batch_last_offset};
 use crate::install_backup::BACKUP;
+use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
     load_group_offsets_with_storage,
@@ -31,11 +32,12 @@ use crate::state_machine::{
 };
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, TIERED_FLOOR_MACHINE, TieredFloor};
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{ConsumerKind, IggyError, TopicRuntimeOptions};
+use iggy_common::{ConsumerKind, IggyError};
 use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
+use server_common::PartitionRuntimeOptions;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
@@ -123,18 +125,53 @@ pub fn recovered_tiered_floor(
     commit: u64,
 ) -> Option<u64> {
     let mut floor = *machines.machine::<TieredFloor>(TIERED_FLOOR_MACHINE)?;
+    replay_commands(
+        &mut floor,
+        ADVANCE_TIERED_FLOOR,
+        prepares,
+        checkpoint,
+        commit,
+    );
+    floor.tiered_up_to_offset()
+}
+
+/// The imported offset frontier after replay of committed fence commands.
+#[must_use]
+pub fn recovered_import_end(
+    machines: &StateMachines,
+    prepares: &[Message<PrepareHeader>],
+    checkpoint: u64,
+    commit: u64,
+) -> Option<u64> {
+    let mut fence = ImportFence::from_machines(machines)?;
+    replay_commands(
+        &mut fence,
+        MIGRATION_IMPORT_FENCE,
+        prepares,
+        checkpoint,
+        commit,
+    );
+    fence.next_offset()
+}
+
+fn replay_commands(
+    machine: &mut impl PartitionStateMachine,
+    kind: CommandKind,
+    prepares: &[Message<PrepareHeader>],
+    checkpoint: u64,
+    commit: u64,
+) {
     for prepare in prepares {
         let header = prepare.header();
         if header.op > checkpoint
             && header.op <= commit
             && header.operation == Operation::StateMachineCommand
             && let Ok(command) = MachineCommand::decode(prepare.body())
-            && command.kind == ADVANCE_TIERED_FLOOR
+            && command.kind == kind
         {
-            let _: Applied = floor.apply(header.op, command);
+            let _: Applied = machine.apply_prepared(header, command);
         }
     }
-    floor.tiered_up_to_offset()
 }
 
 /// Every recovered command that no machine in `machines` owns.
@@ -182,7 +219,7 @@ pub fn prepared_data_end(
     namespace: IggyNamespace,
     created_revision: u64,
     checkpoint: u64,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     linked: bool,
 ) -> Result<Option<u64>, ReplayError> {
     let mut end = None;
@@ -204,8 +241,8 @@ pub fn prepared_data_end(
             ReplicatedOperation::Send
         ) {
             let batch = decode_prepare_batch(prepare.as_slice()).map_err(refusal)?;
-            if (batch.placement.is_some() && !runtime.keeps_long_term_log())
-                || batch.linked.is_some() != linked
+            if (batch.placement.is_some() && !runtime.topic.keeps_long_term_log())
+                || (!runtime.migration_import && batch.linked.is_some() != linked)
             {
                 return Err(refusal(IggyError::CannotAppendMessage));
             }

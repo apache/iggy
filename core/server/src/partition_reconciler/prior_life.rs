@@ -25,7 +25,7 @@ use crate::store_identity::own_cluster_uid;
 use ahash::AHashMap;
 use bytes::Bytes;
 use futures::future::LocalBoxFuture;
-use iggy_common::{PartitionStats, TopicRuntimeOptions};
+use iggy_common::PartitionStats;
 use iggy_object_store::{TierJobCancelled, TierScope};
 use journal::superblock::PingPongSuperblock;
 use message_bus::{IggyMessageBus, MessageBus};
@@ -34,6 +34,7 @@ use partitions::{
     IggyPartition, IggyPartitions, LinkRecoveryPlan, StoreView, StoreViewOutcome, StoreViewRequest,
     StoredRecoveryPlan, object_prefix,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -299,7 +300,7 @@ pub(super) struct PriorLife<'a> {
     pub(super) partition_stats: &'a Arc<PartitionStats>,
     pub(super) partition_metadata: &'a Partition,
     pub(super) placement: &'a GroupPlacement,
-    pub(super) topic_runtime: TopicRuntimeOptions,
+    pub(super) topic_runtime: PartitionRuntimeOptions,
     pub(super) partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
 }
 

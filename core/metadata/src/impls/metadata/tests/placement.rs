@@ -21,7 +21,9 @@ use super::*;
 use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
 use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
-use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use iggy_binary_protocol::requests::cluster::{
+    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+};
 use message_bus::{IggyMessageBus, MessageBusConfig};
 
 pub(super) fn placement_request(
@@ -238,6 +240,51 @@ fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive
         .prepare_request(placement_request(3, "returned", 2))
         .unwrap();
     assert_eq!(assigned_views(&returned), [0, 0]);
+}
+
+#[test]
+fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_retries() {
+    let inner = stream_with_one_partition();
+    let existing = inner.items[0].topics[0].created_at.as_micros();
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password");
+    let metadata = primary_with_clients(NoopBus, users, inner, 0, []);
+    let import = |topic_id, name: &str, count| {
+        let action = WireClusterAction::ImportCatalog(WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Topic(WireImportTopic {
+                topic_id,
+                created_at_us: existing,
+                request: WireCreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    name: WireName::new(name).unwrap(),
+                    partitions_count: count,
+                    options: WireOptions::empty(),
+                },
+                deleted_up_to_offsets: vec![0; count as usize],
+                derived_options: WireOptions::empty(),
+                partitions: Vec::new(),
+            }),
+        });
+        let body = resolved_request(1, 0, action).request.to_bytes();
+        metadata.prepare_request(pat_request(1, 1, Operation::ManageCluster, &body))
+    };
+    metadata.set_partitions_max(1);
+    assert!(matches!(
+        import(1, "new", 1),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+    assert!(import(0, "existing", 1).is_ok());
+    metadata.set_partitions_max(3);
+    let first = import(1, "first", 2).unwrap();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    assert_eq!(metadata.pending_partitions().unwrap(), 2);
+    assert!(matches!(
+        import(2, "second", 1),
+        Err(IggyError::TransientNotAccepted)
+    ));
 }
 
 #[test]

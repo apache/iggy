@@ -40,7 +40,8 @@ use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
     builtin_state_machines, inspect_offsets, inspect_retry_checkpoint, install_backup_path,
-    prepared_data_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
+    prepared_data_end, recovered_import_end, recovered_tiered_floor, unowned_commands,
+    verify_remote_segments,
 };
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
@@ -52,6 +53,7 @@ use partitions::{
     SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
     install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
 use std::fmt;
 use std::io;
@@ -132,6 +134,7 @@ struct WalFacts {
     head: u64,
     proven_commit: u64,
     tiered_floor: Option<u64>,
+    import_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
 }
@@ -139,7 +142,7 @@ struct WalFacts {
 struct OwnedCopy {
     namespace: IggyNamespace,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     linked: bool,
     movement: Option<MoveRecord>,
     release_floor: Option<PartitionReleaseFloor>,
@@ -266,7 +269,7 @@ impl Preflight<'_> {
             ControlFlow::Continue(located) => located,
         };
         let state = self.superblock(&located.effective, copy, placement).await?;
-        if initialized && keeps_chain(copy.runtime) {
+        if initialized && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
                 .entries(&located.directory)
@@ -458,6 +461,7 @@ impl Preflight<'_> {
             located.storage.clone(),
             self.config.partition.wal_bytes_max.as_bytes_u64(),
             runtime
+                .topic
                 .preallocate_segments
                 .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
         )
@@ -520,8 +524,8 @@ impl Preflight<'_> {
         let head = persistence.head();
         if replicas == 1 && commit_max > head {
             if metadata.configuration_epoch == 0
-                && runtime.durability.is_persisted()
-                && runtime.consumer_offset_durability.is_persisted()
+                && runtime.topic.durability.is_persisted()
+                && runtime.topic.consumer_offset_durability.is_persisted()
             {
                 return Err(RefusalReason::MissingCommits { commit_max, head });
             }
@@ -535,6 +539,7 @@ impl Preflight<'_> {
             head,
             proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
+            import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
         })
@@ -553,6 +558,7 @@ impl Preflight<'_> {
         let OwnedCopy {
             namespace, runtime, ..
         } = copy;
+        let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
         let files = if runtime.keeps_long_term_log() {
             SegmentFiles::EitherShape
@@ -592,6 +598,7 @@ impl Preflight<'_> {
             wal.segment_checkpoint
                 .map(|checkpoint| checkpoint.next_offset),
             wal.data_end,
+            wal.import_end,
         ]
         .into_iter()
         .flatten()
@@ -600,7 +607,10 @@ impl Preflight<'_> {
         let clamps = offsets
             .positions
             .iter()
-            .filter(|position| position.offset >= frontier)
+            .filter(|position| {
+                (!copy.runtime.migration_import || wal.import_end.is_some())
+                    && position.offset >= frontier
+            })
             .map(|position| {
                 format!(
                     "clamp or remove {} {} stored offset {} at frontier {frontier}",
@@ -915,7 +925,7 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
                                 partition.created_revision,
                             ),
                             metadata: partition.clone(),
-                            runtime: topic.resolved.runtime,
+                            runtime: inner.partition_runtime(topic, partition),
                             linked: topic.shadow.is_some_and(|shadow| shadow.is_linked()),
                             movement: partition
                                 .transition
@@ -1044,7 +1054,7 @@ mod tests {
         let mut copy = OwnedCopy {
             namespace,
             metadata: Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0),
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1140,7 +1150,7 @@ mod tests {
         let copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1196,7 +1206,7 @@ mod tests {
         let copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1285,7 +1295,7 @@ mod tests {
         let copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1364,7 +1374,8 @@ mod tests {
                 durability: Durability::Persisted,
                 consumer_offset_durability: Durability::Persisted,
                 ..TopicRuntimeOptions::default()
-            },
+            }
+            .into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1377,7 +1388,7 @@ mod tests {
                 head: 0
             })
         ));
-        copy.runtime.consumer_offset_durability = Durability::Replicated;
+        copy.runtime.topic.consumer_offset_durability = Durability::Replicated;
         assert!(preflight.inspect_copy(&copy, &mut machines).await.is_ok());
     }
 
@@ -1445,7 +1456,8 @@ mod tests {
             runtime: TopicRuntimeOptions {
                 tiered_storage: true,
                 ..TopicRuntimeOptions::default()
-            },
+            }
+            .into(),
             linked: false,
             movement: None,
             release_floor: None,
@@ -1539,7 +1551,7 @@ mod tests {
         let mut copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
             release_floor: None,

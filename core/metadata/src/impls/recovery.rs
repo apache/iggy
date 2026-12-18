@@ -1450,6 +1450,13 @@ where
     // WAL replay must recompute authorization denials identically to the
     // primary/backup commit paths, so it goes through the same gate.
     let prepared_at = IggyTimestamp::from(header.timestamp);
+    if header.operation == Operation::ManageClusterResolved {
+        mux_stm.bind_migration_log(
+            change_log
+                .read(crate::change_log::ChangeLog::log_id)
+                .flatten(),
+        )?;
+    }
     let mut reply = reject_stale_session(header, client_table, |user_id, token_id| {
         mux_stm.holds_live_token(user_id, token_id, prepared_at)
     })

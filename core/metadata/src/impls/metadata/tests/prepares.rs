@@ -159,8 +159,7 @@ fn given_no_manage_servers_when_preparing_cluster_actions_should_deny_before_che
 }
 
 #[test]
-fn given_a_migration_request_when_preparing_should_check_permission_then_refuse_before_projection()
-{
+fn given_an_import_when_preparing_should_enforce_root_before_catalog_decoding() {
     let metadata = placement_metadata();
     metadata.mux_stm.users().ensure_root_user("root", "hash");
     metadata
@@ -179,15 +178,16 @@ fn given_a_migration_request_when_preparing_should_check_permission_then_refuse_
     }
     .to_bytes();
     for body in [request.as_ref(), &request[..request.len() - 1]] {
-        for (client, error) in [
-            (4, IggyError::Unauthorized),
-            (1, IggyError::FeatureUnavailable),
-        ] {
-            let result =
-                metadata.prepare_request(pat_request(client, 1, Operation::ManageCluster, body));
-            assert_eq!(result.err(), Some(error));
-        }
+        let denied = metadata.prepare_request(pat_request(4, 1, Operation::ManageCluster, body));
+        assert_eq!(denied.err(), Some(IggyError::Unauthorized));
     }
+    let invalid = metadata.prepare_request(pat_request(
+        1,
+        1,
+        Operation::ManageCluster,
+        &request[..request.len() - 1],
+    ));
+    assert_eq!(invalid.err(), Some(IggyError::InvalidCommand));
 }
 
 #[test]

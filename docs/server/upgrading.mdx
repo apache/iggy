@@ -3,7 +3,7 @@ title: Upgrading Apache Iggy
 description: "Plan a server upgrade, inspect stopped replicas and protect the data you need for recovery."
 ---
 
-For an existing 0.10 cluster, start with [Release compatibility](#release-compatibility). To add, remove or replace a node within the same cluster, follow [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster).
+For an existing 0.10 cluster, start with [Release compatibility](#release-compatibility). To add, remove or replace a node within the same cluster, follow [Scale a running cluster](/docs/clustering/deploy#scale-a-running-cluster). For transfers between independent clusters, see [Export a cluster](/docs/sdk/cluster-membership#export-a-cluster).
 
 ## Upgrade from 0.9 to 0.10
 
@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and the protocol-only 0.10.1-edge.12 build use revision 18.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,12 +89,12 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":1,"server":"0.10.1-edge.12","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}
+{"format":2,"server":"0.10.1-edge.13","replica_wire_revision":19,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12294`, is `client_protocol=0.12.6` in the log.
 
-The `checkpoint_*` fields refer to ICO1 partition checkpoints. Adding a compatibility field requires a new `format` number.
+The `checkpoint_*` fields refer to ICO1 partition checkpoints. Adding a compatibility field requires a new `format` number. Format 2 adds the metadata snapshot version for migration and the export and import capabilities.
 
 A coordinated restart qualifies a specific source and target in that order. It does not establish that the builds can run together or that the old build can read new writes. Keep a backup of the whole cluster at one recovery point.
 
@@ -238,13 +238,43 @@ To roll back, stop every replica and restore the coordinated backup before start
 
 ## Restart from client protocol 0.12.5 to 0.12.6
 
-Server 0.10.1-edge.11 and 0.10.1-edge.12 use replica wire revision 18. They advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. `iggy-upgrade` qualifies the coordinated restart from 0.10.1-edge.11 to 0.10.1-edge.12 only at activation level 1.
+The revision 18 builds before and after the migration protocol change advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. `iggy-upgrade` qualifies the coordinated restart from 0.10.1-edge.11 to 0.10.1-edge.12 only at activation level 1.
 
 Finish membership changes, pause clients and stop every voter and learner. Back up every replica and every object store root at the same recovery point. A tiered segment may exist only in the object store. Run [storage preflight](#storage-preflight) on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. For Kubernetes, use the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
 
 Existing clients can keep using the commands supported by their negotiated version.
 
 To roll back, stop every replica and restore all replica directories and object store roots from that recovery point before starting 0.10.1-edge.11.
+
+## Upgrade from replica wire revision 18 to 19
+
+Check the [storage preflight scope](#storage-preflight) for the target release.
+
+Revision 19 adds the replicated records that move a cluster's data to an independent cluster. These include new `ManageCluster` actions, cluster transitions and a partition seal command. Each voter handles the `AttestMigration` read locally. Revision 19 keeps the maximum client protocol at 0.12.6 and still accepts clients from 0.12.3. A client that negotiated an older protocol cannot read a migration operation.
+
+At activation level 1, `iggy-upgrade` supports a direct coordinated restart to 0.10.1-edge.13 on revision 19 from these builds.
+
+| Source version | Replica wire revision | Maximum client protocol |
+| --- | --- | --- |
+| 0.10.1-edge.4 | 17 | 0.12.5 |
+| 0.10.1-edge.9 | 17 | 0.12.5 |
+| 0.10.1-edge.10 | 17 | 0.12.5 |
+| 0.10.1-edge.11 | 18 | 0.12.5 |
+| 0.10.1-edge.12 | 18 | 0.12.6 |
+
+The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
+
+Revision 19 writes metadata snapshot format 27 once the cluster holds a migration record and keeps writing formats 25 and 26 until then. Revisions 17 and 18 read formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
+
+Before granting an export, verify that your signer uses the opening statement from Rust SDK 0.12.1-edge.8. It includes the fence root derived from the sealed source ranges. A signature from 0.12.1-edge.7 omits that field and leaves the destination closed. The grant is permanent.
+
+Revision 19 refuses replica links from revisions 17 and 18. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together.
+
+Run `iggy-server --storage-preflight` from the revision 19 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 19 build and verify reads and writes before resuming traffic.
+
+`iggy-upgrade restart` runs these steps for a deployment it supervises. See [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-19).
+
+To roll back, stop all replicas and restore those copies together before you start the original build. You lose writes after the backup.
 
 ## Plan and run upgrades with iggy-upgrade
 

@@ -705,14 +705,16 @@ decision record: [decision:1][decision_op:8][decision_checksum:16][decision_dige
 blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][disk:16]
 ```
 
-Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1) or unseal receipt (2). Use the sealed export's manifest in the grant.
+Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1), a missing unseal receipt (2) or retained producer state (3). Use the sealed export's manifest in the grant.
 
-The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
+The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means no deletion. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
 
 ```text
 1 Stream: [stream_id:4][created_at_us:8][name:Name][options_len:4][options]
 2 Topic:  [topic_id:4][created_at_us:8][body_len:4][body]
-  body:   [request_len:4][request][derived_len:4][derived_options][assignment_count:4]
+  body:   [request_len:4][request][derived_len:4][derived_options]
+          [watermark_count:4] watermark_count x [deleted_up_to_offset:8]
+          [assignment_count:4]
 3 Groups: [stream_id:4][topic_id:4][next_group_id:8][count:4] count x [group_id:4][name:Name]
 4 Users:  [count:4] count x [user_id:4][create_len:4][CreateUser request]
 ```
@@ -737,27 +739,72 @@ request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4]
 2 Offsets:  [consumers table][groups table][external groups table]
   table:    [count:4] count x [id:4][offset:8]
 3 ReadOffsets, 4 ReadGroupCounter, 5 ReadEnd: empty
-6 Fence:    [next_offset:8]
+6 Fence:    [start_offset:8][next_offset:8]
 
 reply: [kind:1][result]
 1 Appended: [next_offset:8][appended:4]
 2 Installed: [stored:4]
 3 Offsets: [consumers table][groups table][external groups table]
 4 GroupCounter: [next_consumer_group_id:8]
-5 End: [next_offset:8]
+5 End: [start_offset:8][next_offset:8][deleted_up_to_offset:8]
 ```
 
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
-A fence returns the same End reply as ReadEnd. Resume a message copy at `next_offset`. An exact resend can return zero newly appended messages. For offsets, `stored` counts the entries installed from the start of the request in consumer, consumer group and external group order. Invalid layouts return `InvalidCommand`.
+Read the source with `ReadEnd` and copy from `start_offset` through the offset before `next_offset`. The start excludes committed deletions even if a lagging consumer has delayed local trimming. Once the source reaches `Sealed`, read its final ranges again. Resume a message copy at the returned `next_offset`. An exact resend can return zero newly appended messages.
+
+Copy all three offset tables from the sealed source. An `Offsets` request can install only a prefix. Advance by `stored` entries in consumer, consumer group and external group order. A retry must match the installed offsets. Compare the complete tables with `ReadOffsets` before preparing the import.
+
+After `PrepareImport`, send each sealed source range to the destination with `Fence`. An empty range has equal start and end offsets. A fence returns the same `End` reply as `ReadEnd`. Invalid layouts return `InvalidCommand`.
+
+If a session expires while the owner processes a write, the server can refuse the reply after the write commits. Sign in again and compare the stored messages or offsets before retrying. Do the same if the reply is lost. A timeout does not establish how many records committed.
+
+Recompute the decision digest with BLAKE3 in derive-key mode and the context `apache.iggy migration decision v1`. Use the source export operation ID and the UID of the destination. For an abort, set the three 32-byte fields after the decision byte to zero.
+
+```text
+[operation_id:8][migration_id:16][generation:8][target_cluster:16]
+[decision:1][evidence:32][final_manifest:32][target_root:32]
+[decision_op:8][decision_checksum:16]
+```
+
+Before signing, confirm the grant with two distinct voters from the original source configuration. Match the voter slots, disks and configuration epoch. Require a nonzero boot identity and verify each reply with that voter's own key. Both replies must match the request challenge and the committed decision, including its operation, checksum and digest.
 
 The Ed25519 signature for OpenImport covers the ASCII domain `apache.iggy migration opening v1` without a terminator. Append the following fields in order. Encode each integer as unsigned and little-endian.
 
 ```text
 [migration_id:16][generation:8][source_cluster:16][target_cluster:16][manifest:32]
-[operation_id:8][target_root:32][evidence:32]
+[operation_id:8][target_root:32][fence_root:32][evidence:32]
 ```
 
-Use the distinct, nonzero cluster UIDs from GetClusterIdentity (19). The operation ID belongs to the destination import. Here `evidence` is the verified decision digest of the source grant. The OpenImport action still carries only the operation ID, evidence and signature.
+Use the distinct, nonzero cluster UIDs from GetClusterIdentity (19). The operation ID belongs to the destination import. Here `evidence` is the verified decision digest of the source grant. The OpenImport action still carries only the operation ID, evidence and signature. The destination uses its own committed cluster UID to verify the signature.
 
-This server returns `FeatureUnavailable` (5) for migration requests.
+Derive `fence_root` from the sealed **source**. Call `ReadEnd` with the export operation ID and generation for every partition in the frozen catalog. Migration status exposes the manifest digest without the individual ranges. The destination computes its own root from fence receipts. Using destination replies as the signing input would let an incomplete copy pass this check.
+
+Use BLAKE3 in derive-key mode with context `apache.iggy import fence ranges v1`. Sort by packed partition namespace. For each partition, feed the namespace, inclusive `start_offset` and exclusive `next_offset` as three little-endian 64-bit integers. The packed namespace is `(stream_id << 32) | (topic_id << 20) | partition_id`. Rust signers can use `iggy_binary_protocol::namespace::partition_namespace` and `MigrationOpening::fence_root`.
+
+Migration needs authenticated replica links and release level 2. A source topic with more than 1,000 partitions returns `ClusterMigrationUnsupportedProfile` before capture. Import at most two users per step over a protected connection. The destination hashes passwords before replication and rejects a retry with a different password.
+
+| Error | When it occurs |
+| --- | --- |
+| `FeatureUnavailable` (5) | Clustering is disabled, or the voter lacks the key or disk identity required for attestation. |
+| `TransientNotCommitted` (57) | An ImportPartition request timed out after submission. Check what committed before retrying. |
+| `TransientNotAccepted` (58) | A fence awaits durable receipts or the partition changed during a retry. Retry the same step. |
+| `LifecycleBusy` (88) | Pending lifecycle work blocks capture. |
+| `ReplyTooLarge` (97) | The complete reply exceeds the frame limit. The server never truncates an offset table. |
+| `InvalidReplicationFactor` (2018) | A source topic does not have three replicas. |
+| `ClusterRequestMismatch` (15001) | A transfer step disagrees with stored data. |
+| `ClusterOperationActive` (15002) | The voter has no applied decision to attest, the migration blocks a change, or a fence arrived before PrepareImport applied. |
+| `ClusterOperationNotFound` (15003) | The operation is unknown or the destination received a different generation. |
+| `ClusterHistoryFull` (15005) | The migration cannot fit in retained history after evicting finished exports. |
+| `ClusterNodeStorageUnknown` (15011) | A participating node lacks a registered disk identity. |
+| `ClusterOperationFinished` (15034) | The generation was already used or the operation no longer accepts this step. |
+| `ClusterMetadataGroupTooSmall` (15042) | The metadata group has too few voters. |
+| `ClusterActivationRequiresAuth` (15053) | Replica authentication is disabled. |
+| `ClusterActivationLevelMismatch` (15054) | The cluster has yet to reach release level 2. |
+| `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
+| `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |
+| `ClusterMigrationProducerState` (15059) | The export or seal cannot preserve producer state. |
+| `ClusterMigrationUnsupportedProfile` (15061) | The transfer cannot preserve a stream, topic, user option or offset table. |
+| `ClusterImportNotEmpty` (15062) | The destination has existing state or a previous migration. |
+| `ClusterMigrationReceiptMismatch` (15063) | The manifest or receipt differs from the frozen inventory. |
+| `ClusterImportSignatureInvalid` (15064) | The opening signature does not match the prepared import and grant evidence. |

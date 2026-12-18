@@ -45,13 +45,19 @@ esac
 # Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
-  if git -C "$repo" show-ref --verify --quiet refs/tags/server-0.10.1-edge.11; then
-    revision_edge_11=$(git -C "$repo" rev-parse 'refs/tags/server-0.10.1-edge.11^{tree}')
-  fi
-  if ! git -C "$repo" cat-file -e "$revision_edge_11^{tree}" 2>/dev/null; then
-    echo "Missing the pinned server 0.10.1-edge.11 source tree. Fetch the release tag or the complete stack history." >&2
-    exit 1
-  fi
+  revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
+  for edge in 11 12; do
+    tag="refs/tags/server-0.10.1-edge.$edge"
+    pin="revision_edge_$edge"
+    if git -C "$repo" show-ref --verify --quiet "$tag"; then
+      tree=$(git -C "$repo" rev-parse "$tag^{tree}")
+      printf -v "$pin" '%s' "$tree"
+    fi
+    if ! git -C "$repo" cat-file -e "${!pin}^{tree}" 2>/dev/null; then
+      echo "Missing the pinned server 0.10.1-edge.$edge source tree. Fetch the release tag or the complete stack history." >&2
+      exit 1
+    fi
+  done
 fi
 
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
@@ -257,7 +263,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -372,6 +378,7 @@ if [[ "$partition" != storage ]]; then
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
   "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
   build_historical 18 "$revision_edge_11" edge11
+  build_historical 18 "$revision_edge_12" edge12
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -533,7 +540,7 @@ fi
 
 
 select_build OLD edge11 18
-select_build NEW candidate
+select_build NEW edge12 18
 candidate_case 'Wire 18 edge.11 to edge.12 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
@@ -543,8 +550,16 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-use_pair 17 candidate
-candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
+for edge in 4 11 12; do
+  case "$edge" in
+    4) select_build OLD 17 ;;
+    11) select_build OLD edge11 18 ;;
+    12) select_build OLD edge12 18 ;;
+  esac
+  select_build NEW candidate
+  restart=$(<"$repo/core/upgrade/src/edge_${edge}_restart.txt")
+  candidate_case "Edge.$edge to wire 19 edge.13 stopped restart" "$restart" ignored evidence
+done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
 use_pair edge10 candidate
@@ -556,8 +571,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 10 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 10 cases passed" >&2
+if [[ $evidence_cases != 12 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 12 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (10 exact test executions: one wire 18 protocol restart, one history through revisions 14 to 17 and the candidate, six stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
+report 'Upgrade evidence passed (12 exact test executions including the wire 18 protocol change and five stopped builds restarting on wire 19).'

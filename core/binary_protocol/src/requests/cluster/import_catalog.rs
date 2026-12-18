@@ -28,10 +28,12 @@ use crate::requests::topics::CreateTopicRequest;
 use crate::requests::users::CreateUserRequest;
 use bytes::{BufMut, BytesMut};
 
+/// The most vacant slots an imported stream or user may leave below its id.
+pub const MAX_IMPORT_SLOT_GAP: usize = 65_536;
 /// The most consumer groups one step installs.
 pub const MAX_IMPORTED_CONSUMER_GROUPS: usize = 4096;
 /// The most users one step installs.
-pub const MAX_IMPORTED_USERS: usize = 1024;
+pub const MAX_IMPORTED_USERS: usize = 2;
 
 const HEAD_SIZE: usize = 8 + 8 + 1;
 const STREAM_KIND: u8 = 1;
@@ -50,6 +52,7 @@ const USER_MIN_SIZE: usize = 4 + 4;
 ///   1 Stream:         [stream_id:4][created_at_us:8][name][options_len:4][options]
 ///   2 Topic:          [topic_id:4][created_at_us:8][body_len:4]
 ///                     [request_len:4][request][derived_len:4][derived]
+///                     [watermarks:4] watermarks x [deleted_up_to_offset:8]
 ///                     [count:4] count x assignment, then the member lists
 ///   3 ConsumerGroups: [stream_id:4][topic_id:4][next_group_id:8][count:4]
 ///                     count x [group_id:4][name]
@@ -106,6 +109,8 @@ pub struct WireImportTopic {
     pub request: CreateTopicRequest,
     /// The options the source derived for the keys its client did not set.
     pub derived_options: WireOptions,
+    /// Inclusive delete watermarks in partition ID order. Zero means no deletion.
+    pub deleted_up_to_offsets: Vec<u64>,
     /// Empty from a client. One per partition once the primary assigned them.
     pub partitions: Vec<CreatedPartitionAssignment>,
 }
@@ -115,6 +120,8 @@ impl WireImportTopic {
         4 + self.request.encoded_size()
             + 4
             + self.derived_options.encoded_size()
+            + 4
+            + self.deleted_up_to_offsets.len() * size_of::<u64>()
             + 4
             + self.partitions.len() * CreatedPartitionAssignment::ENCODED_SIZE
             + members_encoded_size(&self.partitions)
@@ -227,6 +234,10 @@ impl WireEncode for WireImportCatalog {
                 topic.request.encode(buf);
                 buf.put_u32_le(topic.derived_options.encoded_size() as u32);
                 topic.derived_options.encode(buf);
+                buf.put_u32_le(topic.deleted_up_to_offsets.len() as u32);
+                for &watermark in &topic.deleted_up_to_offsets {
+                    buf.put_u64_le(watermark);
+                }
                 buf.put_u32_le(topic.partitions.len() as u32);
                 for partition in &topic.partitions {
                     partition.encode(buf);
@@ -316,11 +327,31 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
         ));
     }
     let (derived_options, derived_size) = decode_options_prefixed(body, 4 + request_size)?;
-    let count_at = 4 + request_size + derived_size;
+    let watermarks_at = 4 + request_size + derived_size;
+    let watermarks = read_u32_le(body, watermarks_at)?;
+    if watermarks != request.partitions_count || watermarks > crate::MAX_PARTITIONS_PER_REQUEST {
+        return Err(WireError::Validation(
+            "invalid imported watermark count".into(),
+        ));
+    }
+    let mut count_at = watermarks_at + 4;
+    let mut deleted_up_to_offsets = Vec::with_capacity(bounded_capacity(
+        watermarks as usize,
+        body.len().saturating_sub(count_at),
+        size_of::<u64>(),
+    ));
+    for _ in 0..watermarks {
+        let watermark = read_u64_le(body, count_at)?;
+        if watermark == u64::MAX {
+            return Err(WireError::Validation(
+                "invalid imported delete watermark".into(),
+            ));
+        }
+        deleted_up_to_offsets.push(watermark);
+        count_at += size_of::<u64>();
+    }
     let count = read_u32_le(body, count_at)? as usize;
-    if request.partitions_count > crate::MAX_PARTITIONS_PER_REQUEST
-        || (count != 0 && count != request.partitions_count as usize)
-    {
+    if count != 0 && count != request.partitions_count as usize {
         return Err(WireError::Validation(
             "imported topic assignment count mismatch".into(),
         ));
@@ -348,6 +379,7 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
             created_at_us,
             request,
             derived_options,
+            deleted_up_to_offsets,
             partitions,
         }),
         16 + body_size,
@@ -542,6 +574,9 @@ mod tests {
             u32::MAX,
         ] {
             topic.request.partitions_count = count;
+            if count <= crate::MAX_PARTITIONS_PER_REQUEST {
+                topic.deleted_up_to_offsets.resize(count as usize, 0);
+            }
             let input = WireImportCatalog {
                 operation_id: 1,
                 generation: 1,
@@ -553,6 +588,20 @@ mod tests {
             } else {
                 assert!(decoded.is_err());
             }
+        }
+    }
+
+    #[test]
+    fn given_incomplete_or_impossible_delete_watermarks_when_importing_should_refuse_the_topic() {
+        for offsets in [vec![0], vec![0, 1, 2], vec![0, u64::MAX]] {
+            let mut step = topic(Vec::new());
+            step.deleted_up_to_offsets = offsets;
+            let request = WireImportCatalog {
+                operation_id: 1,
+                generation: 1,
+                step: WireImportStep::Topic(step),
+            };
+            assert!(WireImportCatalog::decode_from(&request.to_bytes()).is_err());
         }
     }
 
@@ -673,6 +722,7 @@ mod tests {
                 options: WireOptions::empty(),
             },
             derived_options: WireOptions::empty(),
+            deleted_up_to_offsets: vec![0, 27],
             partitions,
         }
     }

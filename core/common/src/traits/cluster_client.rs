@@ -30,7 +30,7 @@ use async_trait::async_trait;
 /// Every mutation after [`Self::admit_cluster_node`] follows its retry rules
 /// and requires root or the global `manage_servers` permission.
 ///
-/// Migration requests require client protocol 0.12.6 and a server that implements migration. The server in this release recognizes the requests but returns [`IggyError::FeatureUnavailable`] for export, import and attestation.
+/// Migration requests require client protocol 0.12.6 and a server that implements migration. Migration requires release level 2 and authenticated replica links.
 ///
 /// Binary clients return [`IggyError::FeatureUnavailable`] locally when the negotiated protocol predates a requested migration or release activation. HTTP has no protocol negotiation, so an older server can return HTTP 404 for a missing route.
 #[async_trait]
@@ -155,8 +155,6 @@ pub trait ClusterClient {
         request: &RemoveMetadataVoter,
     ) -> Result<ClusterMutation, IggyError>;
     /// Start exporting this cluster to another one. A server with migration support freezes the catalog and refuses idempotent producer batches until the export ends.
-    ///
-    /// The server in this release returns [`IggyError::FeatureUnavailable`] for every migration request.
     async fn begin_migration(&self, request: &BeginMigration)
     -> Result<ClusterMutation, IggyError>;
     /// Seal every partition of an export. Application writes stop on every node.

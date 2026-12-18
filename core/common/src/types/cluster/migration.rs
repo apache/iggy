@@ -278,11 +278,28 @@ pub struct MigrationOpening {
     pub operation_id: u64,
     /// Digest recomputed by the importer from native readback.
     pub target_root: MigrationDigest,
-    /// Digest of the grant evidence.
+    /// Digest of all retained partition ranges from the sealed source.
+    pub fence_root: MigrationDigest,
+    /// Digest of the committed grant verified by the supervisor.
     pub evidence: MigrationDigest,
 }
 
 impl MigrationOpening {
+    /// Bind each packed namespace to the first retained offset and exclusive end, in canonical order.
+    #[must_use]
+    pub fn fence_root(ranges: impl IntoIterator<Item = (u64, u64, u64)>) -> MigrationDigest {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_unstable();
+        let mut digest = blake3::Hasher::new_derive_key("apache.iggy import fence ranges v1");
+        for (namespace, start, end) in ranges {
+            let _: &mut blake3::Hasher = digest
+                .update(&namespace.to_le_bytes())
+                .update(&start.to_le_bytes())
+                .update(&end.to_le_bytes());
+        }
+        (*digest.finalize().as_bytes()).into()
+    }
+
     /// Derive the public key for a single transfer.
     ///
     /// # Errors
@@ -345,6 +362,7 @@ impl MigrationOpening {
             self.manifest.as_bytes(),
             &self.operation_id.to_le_bytes(),
             self.target_root.as_bytes(),
+            self.fence_root.as_bytes(),
             self.evidence.as_bytes(),
         ]
         .concat()
@@ -513,7 +531,7 @@ pub struct ClusterMigrationDecision {
 /// A participant receipt a migration waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMigrationBlocker {
-    /// Whether the seal or the unseal is outstanding.
+    /// Why the participant cannot finish the export.
     pub reason: ClusterMigrationBlockerReason,
     /// Partition group of the participant.
     pub namespace: u64,
@@ -535,6 +553,8 @@ pub enum ClusterMigrationBlockerReason {
     Seal,
     /// The unseal of the group after an abort.
     Unseal,
+    /// Producer history on this copy cannot cross the migration.
+    ProducerState,
     /// A reason added by a newer HTTP server. Binary decoding refuses unrecognized codes.
     #[serde(other)]
     Unknown,
@@ -729,6 +749,9 @@ impl TryFrom<WireMigrationStatus> for ClusterMigrationStatus {
                     reason: match blocker.reason {
                         WireMigrationBlockerReason::Seal => ClusterMigrationBlockerReason::Seal,
                         WireMigrationBlockerReason::Unseal => ClusterMigrationBlockerReason::Unseal,
+                        WireMigrationBlockerReason::ProducerState => {
+                            ClusterMigrationBlockerReason::ProducerState
+                        }
                     },
                     namespace: blocker.namespace,
                     incarnation: blocker.incarnation,
@@ -831,6 +854,7 @@ mod tests {
             manifest: [5; 32].into(),
             operation_id: 3,
             target_root: [4; 32].into(),
+            fence_root: MigrationOpening::fence_root([(0, 1, 5)]),
             evidence: [2; 32].into(),
         };
         let request = OpenImport {
@@ -845,7 +869,7 @@ mod tests {
         assert_eq!(decoded, request);
         assert_eq!(
             hex::encode(statement.statement()),
-            "6170616368652e69676779206d6967726174696f6e206f70656e696e6720763109000000000000000000000000000000010000000000000007000000000000000000000000000000080000000000000000000000000000000505050505050505050505050505050505050505050505050505050505050505030000000000000004040404040404040404040404040404040404040404040404040404040404040202020202020202020202020202020202020202020202020202020202020202"
+            "6170616368652e69676779206d6967726174696f6e206f70656e696e6720763109000000000000000000000000000000010000000000000007000000000000000000000000000000080000000000000000000000000000000505050505050505050505050505050505050505050505050505050505050505030000000000000004040404040404040404040404040404040404040404040404040404040404049d1f6a0b3e18f05a2fa84366b7959698b02c3b16afeda41c2121f579ab5d41610202020202020202020202020202020202020202020202020202020202020202"
         );
         assert!(statement.verify(key, decoded.signature));
         assert!(!statement.verify(
@@ -876,6 +900,14 @@ mod tests {
             },
             MigrationOpening {
                 evidence: [6; 32].into(),
+                ..statement
+            },
+            MigrationOpening {
+                fence_root: MigrationOpening::fence_root([(0, 2, 5)]),
+                ..statement
+            },
+            MigrationOpening {
+                fence_root: MigrationOpening::fence_root([(0, 1, 4)]),
                 ..statement
             },
             MigrationOpening {

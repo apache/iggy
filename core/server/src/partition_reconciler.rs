@@ -216,7 +216,7 @@ use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
 use iggy_common::{
-    EncryptorKind, IggyError, IggyTimestamp, PartitionStats, StreamEncryption, TopicRuntimeOptions,
+    EncryptorKind, IggyError, IggyTimestamp, PartitionStats, StreamEncryption,
     check_critical_options,
 };
 use journal::superblock::SuperblockStore;
@@ -235,6 +235,7 @@ use partitions::{
     delete_partitions_from_disk, read_created_revision,
 };
 use server_common::Message;
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::MetadataSubmit;
 use shard::ReconcileOp;
@@ -2050,7 +2051,7 @@ async fn build_target(
 /// [`checked_build_inputs`].
 struct CheckedBuildInputs {
     stats: Arc<PartitionStats>,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     metadata: Partition,
     placement: GroupPlacement,
     encryptor: Option<Arc<EncryptorKind>>,
@@ -2611,7 +2612,7 @@ struct PartitionBuildInputs {
     stats: Arc<iggy_common::PartitionStats>,
     /// `UnsupportedCriticalOption` when the topic holds critical state this
     /// build cannot read.
-    runtime: Result<iggy_common::TopicRuntimeOptions, IggyError>,
+    runtime: Result<PartitionRuntimeOptions, IggyError>,
     metadata: Partition,
     stream_key: StreamKeyIdentity,
     encryption: StreamEncryption,
@@ -2661,8 +2662,10 @@ fn fetch_partition_build_inputs(
                 topic.stats.clone(),
             ),
             // The resolved view, not the stored options alone: only the
-            // shadow record says that a shadow topic is a linked one.
-            runtime: check_critical_options(&topic.options).map(|()| topic.resolved.runtime),
+            // shadow record says that a shadow topic is a linked one, and
+            // only the import record that a topic holds imported batches.
+            runtime: check_critical_options(&topic.options)
+                .map(|()| inner.partition_runtime(topic, &partition)),
             stream_key: StreamKeyIdentity {
                 stream_id: stream.id,
                 created_op: stream.created_op,
