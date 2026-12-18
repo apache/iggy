@@ -728,14 +728,18 @@ final class InternalHttpClient implements Closeable {
                 .isPresent();
     }
 
-    /** Waits {@code pauseMillis}, unless the wait would end past the deadline or the thread is interrupted. */
+    /**
+     * Waits {@code pauseMillis}, unless the wait would end past the deadline or the thread is interrupted, and
+     * returns whether a resend can still start before the deadline.
+     */
     private static boolean pauseBefore(long deadlineNanos, long pauseMillis) {
         if (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pauseMillis) >= deadlineNanos) {
             return false;
         }
         try {
             Thread.sleep(pauseMillis);
-            return true;
+            // The sleep can end late, and no resend starts past the deadline.
+            return deadlineNanos - System.nanoTime() > 0;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return false;
