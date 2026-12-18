@@ -84,10 +84,11 @@ use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Instant;
 
 #[cfg(unix)]
@@ -1040,10 +1041,11 @@ impl SegmentWalk {
             // seed read, the same yields let the pump run.
             if self.position - unhashed_start >= OFFER_HASH_CHUNK_LEN {
                 if let Some(hasher) = &mut self.hasher {
-                    hasher.update(&bytes[unhashed_start..self.position]);
+                    hash_yielding(hasher, [&bytes[unhashed_start..self.position]]).await;
+                } else {
+                    yield_to_reactor().await;
                 }
                 unhashed_start = self.position;
-                yield_to_reactor().await;
             }
             if self.position == 0 {
                 self.placed = self.long_term && placement::is_placed(bytes);
@@ -1150,9 +1152,24 @@ impl SegmentWalk {
             self.position += stored_len;
         }
         if let Some(hasher) = &mut self.hasher {
-            hasher.update(&bytes[unhashed_start..self.position]);
+            hash_yielding(hasher, [&bytes[unhashed_start..self.position]]).await;
         }
         Ok(())
+    }
+
+    pub(crate) async fn advance_prefix(
+        &mut self,
+        bytes: &[u8],
+        cancelled: &Cell<bool>,
+    ) -> std::io::Result<bool> {
+        let mut walk = std::pin::pin!(self.advance(bytes));
+        poll_fn(|cx| {
+            if let Err(error) = check_prefix_read(cancelled) {
+                return Poll::Ready(Err(error));
+            }
+            walk.as_mut().poll(cx).map(|result| Ok(result.is_ok()))
+        })
+        .await
     }
 
     fn finish(
@@ -1288,6 +1305,7 @@ pub(crate) struct PlannedSegment {
 #[derive(Default)]
 pub(crate) struct StoredFrontCheck {
     held: Rc<RefCell<Option<Vec<SegmentRecord>>>>,
+    scope: iggy_object_store::TierScope,
 }
 
 impl StoredFrontCheck {
@@ -1296,6 +1314,7 @@ impl StoredFrontCheck {
     fn answered_empty() -> Self {
         Self {
             held: Rc::new(RefCell::new(Some(Vec::new()))),
+            scope: iggy_object_store::TierScope::new(),
         }
     }
 
@@ -2579,7 +2598,7 @@ pub async fn load_segment_chunk(
 
 /// Read, hash and walk the first `len` bytes of a local segment file into a
 /// buffer sized for the whole artifact, so the pulled suffix appends in place.
-/// Once `cancelled` is set, the read stops before its next piece or the walk
+/// Once `cancelled` is set, the read stops before its next piece or walk turn
 /// with [`std::io::ErrorKind::Interrupted`] and frees the buffer.
 pub(crate) async fn read_segment_prefix(
     log_path: &str,
@@ -2595,12 +2614,7 @@ pub(crate) async fn read_segment_prefix(
     let mut hasher = Box::<StateArtifactHasher>::default();
     let mut position = 0;
     loop {
-        if cancelled.get() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "the transfer gave up this prefix read",
-            ));
-        }
+        check_prefix_read(cancelled)?;
         if position == len {
             break;
         }
@@ -2617,8 +2631,21 @@ pub(crate) async fn read_segment_prefix(
         position = end;
     }
     let mut walk = SegmentWalk::new(entry.frontier, placed, hash_seals);
-    let walk = walk.advance(&bytes).await.is_ok().then(|| Box::new(walk));
+    let walk = walk
+        .advance_prefix(&bytes, cancelled)
+        .await?
+        .then(|| Box::new(walk));
     Ok((bytes, SeededPrefix { len, hasher, walk }))
+}
+
+fn check_prefix_read(cancelled: &Cell<bool>) -> std::io::Result<()> {
+    if cancelled.get() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the transfer gave up this prefix read",
+        ));
+    }
+    Ok(())
 }
 
 /// Lands the result of local work and wakes the partition. A task that stops

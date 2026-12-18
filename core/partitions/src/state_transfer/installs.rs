@@ -24,7 +24,9 @@ use super::{
     retry_checkpoint_bytes,
 };
 use crate::IggyPartition;
-use crate::iggy_partition::{PendingPartitionTransition, SuperblockIntent};
+use crate::iggy_partition::{
+    PendingPartitionTransition, SuperblockIntent, materialization_batch_meta,
+};
 use crate::repair_memory::InstallFloor;
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentHashes, SegmentRecord, decode_chain};
@@ -355,6 +357,14 @@ where
     }
 
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
+        if install.drain.is_none()
+            && let Some(chain) = &install.chain
+        {
+            // The owner finishes already selected commits and materialization
+            // before driving the install. Select replacements once the local
+            // history is stable, for both preflight and the final recheck.
+            install.remote_replacements = self.remote_replacements(&chain.remote);
+        }
         if let Some(persistence) = &self.persistence {
             if install.drain.is_none() {
                 // Checkpoint syncs may be skipped when the frontier is unchanged.
@@ -495,31 +505,78 @@ where
     }
 
     fn remote_replacements(&self, remote: &[SegmentRecord]) -> Vec<usize> {
-        if remote.is_empty() {
+        let Some((first_remote, last_remote)) = remote.first().zip(remote.last()) else {
             return Vec::new();
-        }
+        };
         let segments = self.log.segments();
         let first_local =
             segments.partition_point(|segment| segment.location == SegmentLocation::Remote);
         let mut local = segments[first_local..]
             .iter()
             .filter(|segment| segment.size.as_bytes_u64() != 0)
+            .map(|segment| (segment.start_offset, segment.end_offset))
             .peekable();
-        let Some(first) = local.peek() else {
+
+        let journal = &self.log.journal().inner;
+        let commit_min = self.consensus().commit_min();
+        let resident = if commit_min != 0
+            && first_remote.start_offset < self.offset_frontier()
+            && journal
+                .oldest_resident_offset()
+                .is_some_and(|offset| offset <= last_remote.end_offset)
+        {
+            journal.resident_message_entries()
+        } else {
+            Vec::new()
+        };
+        // The journal's offset index orders batches even when repair appended
+        // them out of order. Read the applied batches themselves: using just
+        // the frontier would count gaps and using the mint point would also
+        // count prepares that have not committed here.
+        let mut committed = resident
+            .iter()
+            .filter_map(|entry| {
+                let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
+                    entry.as_slice().get(..size_of::<PrepareHeader>())?,
+                )
+                .ok()?;
+                if header.op > commit_min {
+                    return None;
+                }
+                let batch = materialization_batch_meta(entry, None).ok()??;
+                let end = batch.base_offset + (u64::from(batch.message_count) - 1);
+                Some((batch.base_offset, end))
+            })
+            .peekable();
+        let Some(first) = local
+            .peek()
+            .map(|range| range.0)
+            .into_iter()
+            .chain(committed.peek().map(|range| range.0))
+            .min()
+        else {
             return Vec::new();
         };
-        let start = remote.partition_point(|record| record.end_offset < first.start_offset);
+        let first_index = remote.partition_point(|record| record.end_offset < first);
         let mut replacements = Vec::new();
-        // Both lists are ordered, but their segment boundaries can differ.
-        for (i, record) in remote.iter().enumerate().skip(start) {
+        // Each cursor moves forward only; local files, resident batches and
+        // remote records can all have different boundaries.
+        for (i, record) in remote.iter().enumerate().skip(first_index) {
             while local
-                .next_if(|segment| segment.end_offset < record.start_offset)
+                .next_if(|&(_, end)| end < record.start_offset)
                 .is_some()
             {}
-            let Some(segment) = local.peek() else {
+            while committed
+                .next_if(|&(_, end)| end < record.start_offset)
+                .is_some()
+            {}
+            let (file, batch) = (local.peek(), committed.peek());
+            if file.is_none() && batch.is_none() {
                 break;
-            };
-            if segment.start_offset <= record.end_offset {
+            }
+            if file.is_some_and(|&(start, _)| start <= record.end_offset)
+                || batch.is_some_and(|&(start, _)| start <= record.end_offset)
+            {
                 replacements.push(i);
             }
         }
@@ -1801,9 +1858,6 @@ where
             .map(|bytes| self.check_transferred_chain(bytes, &staged, next_offset))
             .transpose()?;
         let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref())?;
-        let remote_replacements = chain
-            .as_ref()
-            .map_or_else(Vec::new, |chain| self.remote_replacements(&chain.remote));
         let size_bytes = Self::checked_install_size(&staged, chain.as_ref())?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
@@ -1826,7 +1880,7 @@ where
             staged,
             size_bytes,
             chain,
-            remote_replacements,
+            remote_replacements: Vec::new(),
             validated_replacements: None,
             remote_proof: None,
             plant_empty_tail,

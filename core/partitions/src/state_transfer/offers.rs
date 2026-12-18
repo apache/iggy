@@ -576,12 +576,16 @@ where
             (Some(remote), Some(prefix)) if !on_disk.is_empty() => {
                 let check = StoredFrontCheck::default();
                 let held = Rc::clone(&check.held);
+                let scope = check.scope.token();
                 let remote = Rc::clone(remote);
-                // Off the frame body: the store's answer takes a network round
-                // trip, and the build's next round reads it.
+                // An abandoned offer must stop reading at the store as well.
                 self.consensus().message_bus().spawn(async move {
-                    let front = remote.stored_front(prefix, on_disk).await;
-                    *held.borrow_mut() = Some(front);
+                    if let Ok(front) = scope
+                        .run_until_cancelled(remote.stored_front(prefix, on_disk))
+                        .await
+                    {
+                        *held.borrow_mut() = Some(front);
+                    }
                 });
                 check
             }

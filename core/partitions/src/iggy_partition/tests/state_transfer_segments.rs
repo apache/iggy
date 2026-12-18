@@ -16,11 +16,47 @@
 // under the License.
 
 use super::*;
-use crate::state_transfer::{PartitionTransferSession, TransferArtifact, TransferSlot};
+use crate::state_transfer::{
+    OFFER_HASH_CHUNK_LEN, PartitionTransferSession, SegmentWalk, TransferArtifact, TransferSlot,
+    walk_segment_payload,
+};
 use crate::{DiskSample, FreeSpaceReserve};
 use server_common::DiskUsage;
 use std::sync::Arc;
 use std::task::Poll;
+
+#[compio::test]
+async fn given_one_large_batch_when_walking_a_chained_segment_should_yield_before_finishing() {
+    let payload = vec![0x5a; 2 * OFFER_HASH_CHUNK_LEN];
+    let record = build_segment_record_with_payload(IggyNamespace::new(1, 1, 0), 0, payload.into());
+    let mut chained = std::pin::pin!(walk_segment_payload(0, &record, false, true));
+    assert!(futures::poll!(chained.as_mut()).is_pending());
+    let (stats, index, hashes) = chained.await.unwrap();
+    let hashes = hashes.unwrap();
+    assert_eq!(hashes.blake3, *blake3::hash(&record).as_bytes());
+    assert_eq!(hashes.crc32c, crc32c::crc32c(&record));
+    let (bare, bare_index, bare_hashes) = walk_segment_payload(0, &record, false, false)
+        .await
+        .unwrap();
+    assert_eq!(bare.end_offset, stats.end_offset);
+    assert_eq!(bare_index, index);
+    assert!(bare_hashes.is_none());
+}
+
+#[compio::test]
+async fn given_a_prefix_walk_yielding_during_seal_hashing_when_cancelled_should_refuse_the_seed() {
+    let payload = vec![0x5a; 2 * OFFER_HASH_CHUNK_LEN];
+    let record = build_segment_record_with_payload(IggyNamespace::new(1, 1, 0), 0, payload.into());
+    let cancelled = Cell::new(false);
+    let mut walk = SegmentWalk::new(0, false, true);
+    let mut advance = std::pin::pin!(walk.advance_prefix(&record, &cancelled));
+    assert!(futures::poll!(advance.as_mut()).is_pending());
+    cancelled.set(true);
+    let Poll::Ready(Err(error)) = futures::poll!(advance.as_mut()) else {
+        panic!("the next poll must stop the cancelled walk");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+}
 
 #[compio::test]
 async fn referenced_prepare_reads_reject_batch_and_payload_corruption_without_body_checksum() {

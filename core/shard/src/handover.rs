@@ -24,6 +24,7 @@ use consensus::{
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
+use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -67,6 +68,7 @@ struct StoreCheck {
     copy: PartitionIncarnation,
     epoch: u64,
     result: Rc<Cell<Option<(Instant, StoreCheckResult)>>>,
+    _scope: TierScope,
 }
 
 impl Handovers {
@@ -104,19 +106,23 @@ impl Handovers {
             }
         }
         let result = Rc::new(Cell::new(None));
+        let scope = TierScope::new();
+        let token = scope.token();
         let _: Option<StoreCheck> = self.store_checks.insert(
             operation,
             StoreCheck {
                 copy,
                 epoch,
                 result: Rc::clone(&result),
+                _scope: scope,
             },
         );
         let probe = partition.handover_store_check();
         let bus = partition.consensus().message_bus().clone();
         partition.consensus().message_bus().spawn(async move {
-            let ready = probe.await;
-            result.set(Some((bus.monotonic_now(), ready)));
+            if let Ok(ready) = token.run_until_cancelled(probe).await {
+                result.set(Some((bus.monotonic_now(), ready)));
+            }
         });
         None
     }
@@ -169,8 +175,11 @@ impl Handovers {
         let namespaces: HashSet<u64> = moves.iter().map(|record| record.namespace).collect();
         self.sent
             .retain(|(operation_id, _), _| active(*operation_id));
-        self.store_checks
-            .retain(|operation_id, _| active(*operation_id));
+        self.store_checks.retain(|operation_id, _| {
+            moves
+                .iter()
+                .any(|record| record.operation_id == *operation_id && store_gates(&record.phase))
+        });
         self.blocked.retain(|operation_id| active(*operation_id));
         self.cut_waits
             .retain(|operation_id, _| active(*operation_id));
@@ -904,6 +913,33 @@ mod tests {
         assert!(store_gates(&MovePhase::Staging));
         assert!(!store_gates(&cut_committed));
         assert!(!store_gates(&confirmed));
+    }
+
+    #[test]
+    fn given_a_store_check_when_the_move_commits_its_cut_should_cancel_it() {
+        let mut record = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+        let mut handovers = Handovers::default();
+        let scope = TierScope::new();
+        let token = scope.token();
+        let _: Option<StoreCheck> = handovers.store_checks.insert(
+            record.operation_id,
+            StoreCheck {
+                copy: PartitionIncarnation::default(),
+                epoch: 0,
+                result: Rc::new(Cell::new(None)),
+                _scope: scope,
+            },
+        );
+        handovers.retain(std::slice::from_ref(&record));
+        assert!(!token.is_cancelled());
+        record.phase = MovePhase::CutCommitted {
+            cut_op: 7,
+            cut_checksum: 9,
+            cut_view: 0,
+            target_view: 3,
+        };
+        handovers.retain(&[record]);
+        assert!(token.is_cancelled());
     }
 
     #[test]

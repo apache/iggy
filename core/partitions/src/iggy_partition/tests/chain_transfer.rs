@@ -39,11 +39,12 @@ use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     MemoryStore, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    SegmentKey, SegmentObject,
+    SegmentKey, SegmentObject, TierScopeToken,
 };
 use std::time::Duration;
 
 mod install_chain_validation;
+mod journal_remote_replacement;
 
 /// Sealed segments of a partition with [`ORIGIN_OPS`] one-message ops.
 const ORIGIN_SEALED: [u64; 3] = [0, 2, 4];
@@ -1932,6 +1933,54 @@ async fn given_an_object_lost_during_an_abandoned_build_when_offering_again_shou
     let offer = Box::pin(serve_offer(&mut origin)).await;
 
     assert_eq!(offered(&offer), [4, 6]);
+}
+
+struct PausedOfferCheck(RefCell<Option<oneshot::Sender<TierScopeToken>>>);
+
+impl RemoteObjects for PausedOfferCheck {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        Unreachable.get_range(key, range)
+    }
+
+    fn eviction_heads<'a>(
+        &'a self,
+        _log: &'a str,
+        _index: &'a str,
+        _size: u64,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.0.borrow_mut().take().unwrap().send(scope).unwrap();
+        futures::future::pending().boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_an_offer_verifying_a_remote_object_when_abandoned_should_cancel_the_read() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let (started, reading) = oneshot::channel();
+    attach(
+        &mut origin,
+        Rc::new(PausedOfferCheck(RefCell::new(Some(started)))),
+    );
+    assert!(matches!(
+        Box::pin(origin.state_transfer_offer(&repair_config())).await,
+        Err(PartitionTransferUnavailable::StoreCheckPending)
+    ));
+    let scope = compio::time::timeout(Duration::from_secs(2), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    origin.clear_state_transfer_offer_cache();
+    compio::time::timeout(Duration::from_secs(2), scope.cancelled())
+        .await
+        .unwrap();
+    attach(&mut origin, store);
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offer), [6]);
 }
 
 /// A rebuilt replica that later leads the partition publishes its manifest.
