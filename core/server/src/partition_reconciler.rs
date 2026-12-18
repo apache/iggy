@@ -1220,8 +1220,11 @@ async fn fold_changes(ctx: &ReconcilerCtx) -> bool {
                 .filter(|change| needs_partition_check(change.kind))
                 .map(|change| {
                     let ns = change.namespace;
-                    // A single batch can delete and recreate the same namespace.
-                    if ctx.unmounted_here(ns) && committed_target(ctx, ns).is_some() {
+                    // A batch can end at the delete, before the next use of these IDs.
+                    if ctx.unmounted_here(ns)
+                        && (change.kind == PartitionChangeKind::Removed
+                            || committed_target(ctx, ns).is_some())
+                    {
                         let _: &mut u64 = unbuilt.entry(ns).or_insert(change.created_revision);
                     }
                     ns
@@ -2548,11 +2551,27 @@ async fn reconcile_ghost(
         // The pump must install the staged copy before teardown can drain its writers.
         return Convergence::Pending;
     }
-    if partitions.contains(&ns)
+    let mut needs_teardown = partitions.contains(&ns)
         || partitions.is_tombstoned(&ns)
-        || unbuilt
-        || ctx.has_failure(ns, FailureCause::Add)
-    {
+        || ctx.has_failure(ns, FailureCause::Add);
+    if unbuilt && !needs_teardown {
+        // Removals reach nodes that never stored the partition. Only a
+        // confirmed absence can skip the fence and the parent directory sync.
+        let directory =
+            ctx.config
+                .get_partition_path(ns.stream_id(), ns.topic_id(), ns.partition_id());
+        if compio::fs::metadata(&directory)
+            .await
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            counters.disk_visits += 1;
+            let _: Option<u64> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
+            settle_partition_stats(ctx, ns);
+        } else {
+            needs_teardown = true;
+        }
+    }
+    if needs_teardown {
         tear_down_owned_partition(ctx, ns, counters).await;
         // From its tombstone on, the teardown carries itself to the end. A
         // teardown refused before it keeps the marks for the next check.

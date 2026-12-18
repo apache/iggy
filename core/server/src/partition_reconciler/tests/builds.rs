@@ -205,11 +205,8 @@ async fn given_an_unbuilt_copy_when_ids_return_before_the_first_visit_should_dis
     assert_unmarked_copy_discarded(&ctx, dates, ns).await;
 }
 
-#[compio::test]
-async fn given_incremental_changes_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
- {
-    let tmp = TempDir::new().unwrap();
-    let config = test_config(&tmp);
+async fn incremental_removal(tmp: &TempDir) -> (Rc<ReconcilerCtx>, IggyNamespace) {
+    let config = test_config(tmp);
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-a");
     let shard = build_test_shard(0, &config, mux);
@@ -218,9 +215,41 @@ async fn given_incremental_changes_when_ids_return_before_the_first_visit_should
     ctx.finish_round();
     let mux = &ctx.shard.plane.metadata().mux_stm;
     let ns = IggyNamespace::new(0, 0, 0);
-    std::fs::create_dir_all(ctx.config.get_partition_path(0, 0, 0)).unwrap();
     seed_topic(mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
     seed_delete_topic(mux, 3, 0, 0);
+    (ctx, ns)
+}
+
+#[compio::test]
+async fn given_a_create_and_delete_in_one_batch_when_reconciling_should_remove_unmarked_files() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(Path::new(&directory).join("log"), b"deleted messages").unwrap();
+    reconcile_pass(&ctx).await;
+    assert!(!Path::new(&directory).exists());
+    assert!(!ctx.shard.plane.partitions().is_tombstoned(&ns));
+    assert!(!ctx.unbuilt_owned.borrow().contains_key(&ns));
+}
+
+#[compio::test]
+async fn given_a_removed_copy_when_no_directory_exists_should_converge_without_a_tombstone() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    reconcile_once(&ctx).await;
+    assert!(!ctx.pending.borrow().contains(&ns));
+    assert!(!ctx.shard.plane.partitions().is_tombstoned(&ns));
+    assert!(!ctx.unbuilt_owned.borrow().contains_key(&ns));
+}
+
+#[compio::test]
+async fn given_incremental_changes_when_ids_return_before_the_first_visit_should_discard_unmarked_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, ns) = incremental_removal(&tmp).await;
+    std::fs::create_dir_all(ctx.config.get_partition_path(0, 0, 0)).unwrap();
+    let mux = &ctx.shard.plane.metadata().mux_stm;
     seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
     assert!(fold_changes(&ctx).await);
     assert!(ctx.full_round.get().is_none());
