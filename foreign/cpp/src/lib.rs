@@ -32,6 +32,7 @@ use cluster::{
     generate_cluster_request_id, generate_join_grant_secret,
 };
 mod consumer;
+mod geo_consumer;
 mod identifier;
 mod messages;
 mod pending_poll;
@@ -47,6 +48,7 @@ use client::{
     validate_metadata_changes_query,
 };
 use consumer::Consumer;
+use geo_consumer::{GeoConsumer, GeoOrigin};
 use messages::{BatchPositions, Checkpoint, Continuation, default_poll_options, make_message};
 use pending_poll::PendingPoll;
 use producer::Producer;
@@ -473,6 +475,32 @@ mod ffi {
         checkpoint: Box<Checkpoint>,
     }
 
+    /// The topics of a geo topic that a geo consumer reads.
+    #[derive(Debug)]
+    enum GeoSources {
+        /// The topic in this cluster and each of its shadow topics.
+        Both,
+        LocalOnly,
+        ShadowsOnly,
+    }
+
+    /// The settings of a geo consumer that an ordinary consumer does not have.
+    /// A zero-initialized value gives the defaults.
+    struct GeoConsumerOptions {
+        sources: GeoSources,
+        /// How often the consumer looks for shadow topics that appeared or went
+        /// away. Default five seconds.
+        has_discovery_interval: bool,
+        discovery_interval_micros: u64,
+    }
+
+    /// One message that a geo consumer handed over.
+    struct GeoReceivedMessage {
+        /// Where the message was written.
+        origin: Box<GeoOrigin>,
+        received: ReceivedMessage,
+    }
+
     /// What a wait for a pending poll found. `batch` is empty and belongs to
     /// no partition while `ready` is false.
     struct PollOutcome {
@@ -503,6 +531,19 @@ mod ffi {
         /// True when the reader stopped the partition after refusals in a row
         /// that a retry does not change. Only a `seek` reads it again.
         lasting_refusal: bool,
+    }
+
+    /// Local to one `next` call of a geo consumer. Read after a bridge
+    /// exception.
+    #[derive(Default)]
+    struct GeoReadErrorInfo {
+        read: ReadErrorInfo,
+        /// The origin of the topic of the error. Empty for an error of the
+        /// search for shadow topics: cxx has no `Option`, and a `Box` is never
+        /// empty.
+        origin: Vec<Box<GeoOrigin>>,
+        /// The stream of that topic. Empty when `origin` is empty.
+        stream: String,
     }
 
     /// Commit confirmation for one partition written by `send_messages`.
@@ -1544,6 +1585,10 @@ mod ffi {
         /// a change of the partition history fails with HistoryUnavailable
         /// (87).
         type Continuation;
+        type GeoConsumer;
+        /// Where a message of a geo consumer was written: the topic in this
+        /// cluster, or the shadow topic of another datacenter.
+        type GeoOrigin;
         type JoinGrantSecret;
         type PartitionReader;
         /// A poll that runs in the background, from `start_poll_messages`.
@@ -2252,6 +2297,62 @@ mod ffi {
         /// Stops the consumer and stores as its commit policy says, as a
         /// reader does. A second call does nothing.
         fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
+
+        /// Builds and initializes a member of the consumer group `name` that
+        /// reads a geo topic together with its shadow topics. `options` apply to
+        /// the consumer of each topic. It fails with InvalidConfiguration (2)
+        /// for a topic that is not a geo topic and for a shadow stream, and with
+        /// FeatureUnavailable (5) over HTTP.
+        fn geo_consumer(
+            self: &Client,
+            name: String,
+            stream_id: Identifier,
+            topic_id: Identifier,
+            geo_options: GeoConsumerOptions,
+            options: ConsumerOptions,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Box<GeoConsumer>>;
+        /// As `next` of a consumer. An error of one topic stops no other topic.
+        fn next(
+            self: &GeoConsumer,
+            timeout_micros: u64,
+            error_info: &mut GeoReadErrorInfo,
+        ) -> Result<Vec<GeoReceivedMessage>>;
+        /// Stores the offset of a checkpoint in the topic that handed it over.
+        fn commit(
+            self: &GeoConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        fn mark(
+            self: &GeoConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        /// Sets the next read position of a partition in the topic of `origin`.
+        fn seek(
+            self: &GeoConsumer,
+            origin: &GeoOrigin,
+            partition_id: u32,
+            start: PollingStrategy,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        #[cxx_name = "seek"]
+        fn seek_to(
+            self: &GeoConsumer,
+            origin: &GeoOrigin,
+            partition_id: u32,
+            continuation: &Continuation,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        /// Stops the consumer of each topic, as `close` of a consumer does.
+        fn close(self: &GeoConsumer, error_info: &mut ErrorInfo) -> Result<()>;
+        fn is_local(self: &GeoOrigin) -> bool;
+        /// The origin of the datacenter that wrote the message. Empty for the
+        /// topic in this cluster.
+        fn name(self: &GeoOrigin) -> &str;
+        fn copy(self: &GeoOrigin) -> Box<GeoOrigin>;
+        fn equals(self: &GeoOrigin, other: &GeoOrigin) -> bool;
 
         // Producer methods
         // fn stream(self: &Producer) -> Result<Identifier>;

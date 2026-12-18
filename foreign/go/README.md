@@ -511,6 +511,33 @@ err = consumer.Consume(ctx, func(ctx context.Context, message reader.ReceivedMes
 err = consumer.Shutdown(ctx)
 ```
 
+### Geo consumer
+
+`reader.NewIggyGeoConsumer` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. The group must exist on the topic in this cluster, and the consumer creates it on the shadow topics. A `reader.GeoReceivedMessage` names the `Origin` of its message, and a `*reader.GeoReadError` the origin and the stream of the topic that failed, after which the consumer reads on.
+
+```go
+consumer, err := reader.NewIggyGeoConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
+    reader.GeoOptions{Sources: reader.GeoSourcesBoth})
+if err != nil {
+    return err
+}
+defer consumer.Shutdown(context.WithoutCancel(ctx))
+for message, err := range consumer.Messages(ctx) {
+    var readError *reader.GeoReadError
+    if errors.As(err, &readError) {
+        // The consumer reads on after an error of one topic.
+        log.Printf("read error: %v", readError)
+        continue
+    }
+    if err != nil {
+        return err
+    }
+    if err := consumer.Commit(ctx, message.Checkpoint); err != nil {
+        return err
+    }
+}
+```
+
 `SendBinaryRequest` sends codes 106 and 109 as they are and refuses code 108. External implementations, wrappers and mocks of `contracts.Client` implement `PollMessages` with its options.
 
 ## Testing

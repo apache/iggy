@@ -256,6 +256,47 @@ The reader joins, refreshes assignments and leaves on `Close`. Its default wait 
 
 > Unreleased: if the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. If the group disappears later, `Next` returns that error in a `reader.ReadError`. `v0.10.0` returns the 5000 alone, so `errors.Is(err, ierror.ErrConsumerGroupIdNotFound)` matches in both versions.
 
+## Geo topics and their shadow topics
+
+> Unreleased: `v0.10.0` has no geo consumer. Build the SDK from source until a later release ships it.
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `reader.NewIggyGeoConsumer` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```go
+group, _ := iggcon.NewIdentifier("billing")
+consumer, err := reader.NewIggyGeoConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
+    reader.GeoOptions{Sources: reader.GeoSourcesBoth})
+if err != nil {
+    return err
+}
+defer consumer.Shutdown(context.WithoutCancel(ctx))
+for {
+    received, err := consumer.Next(ctx)
+    var readError *reader.GeoReadError
+    if errors.As(err, &readError) {
+        // The consumer reads on after an error of one topic.
+        log.Printf("read error: %v", readError)
+        continue
+    }
+    if err != nil {
+        return err
+    }
+    fmt.Printf("from %s: %s\n", received.Origin, received.Message.Payload)
+    if err := consumer.Commit(ctx, received.Checkpoint); err != nil {
+        return err
+    }
+}
+```
+
+| Field of `GeoOptions` | Default | Behavior |
+| --- | --- | --- |
+| `Sources` | `GeoSourcesBoth` | Read the topic in this cluster, its shadow topics, or both |
+| `DiscoveryInterval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
+
+The reader options after `GeoOptions` apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. Create the group on the topic in this cluster first. The consumer creates it on a shadow topic that has none.
+
+`Commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `Origin` of a `GeoReadError` to `Seek` to move a stopped partition. `Origin` is a pointer and is `nil` when the search for shadow topics fails, so check it before you dereference it. The consumer needs a group named by its name. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+
 ## Connection strings and metadata
 
 `client.ParseConnectionString` returns TCP options from a connection string. Pass them to `client.WithTcp` when constructing the client. It accepts credentials, TLS and reconnect options. Use `GetMetadataChanges` to read resource or activity changes without listing the entire catalog. Raw requests can target a replica with `SendBinaryRequestToReplica`. See [Metadata changes](/docs/sdk/metadata-changes) for restart and retention behavior.
