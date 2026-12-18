@@ -110,6 +110,7 @@ final class InternalHttpClient implements Closeable {
 
     private static final String AUTHORIZATION = "Authorization";
     private static final String UNCERTAIN_ATTEMPT = "iggy.uncertain-attempt";
+    private static final String RESPONSE_STATUS = "iggy.response-status";
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
@@ -120,7 +121,14 @@ final class InternalHttpClient implements Closeable {
             IggyErrorCode.HISTORY_UNAVAILABLE,
             IggyErrorCode.LIFECYCLE_BUSY,
             IggyErrorCode.UNAUTHORIZED,
-            IggyErrorCode.UNAUTHENTICATED);
+            IggyErrorCode.UNAUTHENTICATED,
+            IggyErrorCode.FREE_SPACE_RESERVE_REACHED);
+
+    /** How long a send refused below the free-space reserve is sent again when the client has no request timeout. */
+    private static final Duration DEFAULT_FREE_SPACE_RETRY_BUDGET = Duration.ofSeconds(30);
+
+    private static final long FREE_SPACE_FIRST_PAUSE_MILLIS = 50;
+    private static final long FREE_SPACE_MAX_PAUSE_MILLIS = 1000;
 
     /**
      * Deferred requests occupy their connection for the whole readiness wait, so
@@ -148,6 +156,7 @@ final class InternalHttpClient implements Closeable {
     private final AtomicLong lostPolls = new AtomicLong();
     // One lane per partition as calls spell it, which a progress poll holds from before its send to its end.
     private final Map<ProgressKey, ProgressLane> progressLanes = new HashMap<>();
+    private final long freeSpaceRetryBudgetNanos;
     private Optional<String> token = Optional.empty();
 
     InternalHttpClient(
@@ -159,6 +168,11 @@ final class InternalHttpClient implements Closeable {
         this.url = url;
         this.httpClient = createHttpClient(connectionTimeout, requestTimeout, tlsCertificate);
         this.deferredHttpClient = createDeferredHttpClient(connectionTimeout, tlsCertificate);
+        // A timeout of zero disables it, as in Apache HttpClient.
+        this.freeSpaceRetryBudgetNanos = requestTimeout
+                .filter(timeout -> !timeout.isZero())
+                .orElse(DEFAULT_FREE_SPACE_RETRY_BUDGET)
+                .toNanos();
     }
 
     private static CloseableHttpClient createHttpClient(
@@ -411,7 +425,8 @@ final class InternalHttpClient implements Closeable {
             return new IggyMalformedResponseException(unreadable);
         }
         return IggyServerException.fromHttpResponse(
-                textOrNull(error, "id"),
+                // The server sends a numeric id.
+                error.path("id").isIntegralNumber() ? textOrNull(error, "id") : null,
                 textOrNull(error, "code"),
                 textOrNull(error, "reason"),
                 textOrNull(error, "field"));
@@ -482,7 +497,12 @@ final class InternalHttpClient implements Closeable {
     }
 
     String executeWithStringResponse(ClassicHttpRequest request) {
-        return executeRequest(request, response -> {
+        return executeWithStringResponse(request, retryDeadlineNanos());
+    }
+
+    /** Starts no resend of a 507 past {@code deadlineNanos}, so the requests of one call can share a budget. */
+    String executeWithStringResponse(ClassicHttpRequest request, long deadlineNanos) {
+        return executeRequest(request, deadlineNanos, response -> {
             handleErrorResponse(response);
             return new String(response.getEntity().getContent().readAllBytes());
         });
@@ -529,6 +549,11 @@ final class InternalHttpClient implements Closeable {
         return response;
     }
 
+    /** When the budget for the resends of a 507 ends, for a request that starts now. */
+    long retryDeadlineNanos() {
+        return System.nanoTime() + freeSpaceRetryBudgetNanos;
+    }
+
     private static CloseableHttpClient createDeferredHttpClient(
             Optional<Duration> connectionTimeout, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
@@ -558,17 +583,114 @@ final class InternalHttpClient implements Closeable {
     }
 
     private <T> T executeRequest(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
+        return executeRequest(request, retryDeadlineNanos(), responseHandler);
+    }
+
+    /**
+     * Sends a request. A 507 that carries {@code FREE_SPACE_RESERVE_REACHED} proves that the server stored
+     * nothing, so the request is sent again as a new one after a pause that doubles up to one second, until a
+     * retry would start past {@code deadlineNanos}.
+     */
+    private <T> T executeRequest(
+            ClassicHttpRequest request, long deadlineNanos, HttpClientResponseHandler<T> responseHandler) {
+        long pauseMillis = FREE_SPACE_FIRST_PAUSE_MILLIS;
+        while (true) {
+            try {
+                return executeOnce(request, responseHandler);
+            } catch (IggyServerException refusal) {
+                if (refusal.getErrorCode() != IggyErrorCode.FREE_SPACE_RESERVE_REACHED
+                        || !pauseBefore(deadlineNanos, pauseMillis)) {
+                    throw refusal;
+                }
+                pauseMillis = Math.min(pauseMillis * 2, FREE_SPACE_MAX_PAUSE_MILLIS);
+            }
+        }
+    }
+
+    /**
+     * Sends a request once, with the resends of the retry strategy. A write answered with a 507, or with an error
+     * that a send is repeated after, reports an unknown outcome unless the answer is the server's refusal, because a
+     * proxy can send it after the server stored the write.
+     */
+    private <T> T executeOnce(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
         var context = HttpClientContext.create();
         try {
-            return httpClient.execute(request, context, responseHandler);
+            return httpClient.execute(request, context, response -> {
+                context.setAttribute(RESPONSE_STATUS, response.getCode());
+                return responseHandler.handleResponse(response);
+            });
         } catch (IggyServerException refusal) {
-            throw settle(request, context, refusal);
+            throw verifyRefusal(request, context, settle(request, context, refusal));
+        } catch (IggyMalformedResponseException unreadable) {
+            throw mayCommit(request) && insufficientStorage(context) ? unknownOutcome(unreadable) : unreadable;
         } catch (IOException e) {
             if (committingPoll(request) && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
             throw new IggyConnectionException("HTTP request failed", e);
         }
+    }
+
+    /** Only the status and the id that the server sends an error with prove that the answer is its refusal. */
+    private static IggyServerException verifyRefusal(
+            ClassicHttpRequest request, HttpContext context, IggyServerException refusal) {
+        boolean verified = switch (refusal.getErrorCode()) {
+            case FREE_SPACE_RESERVE_REACHED -> insufficientStorage(context) && hasMatchingId(refusal);
+            case HISTORY_UNAVAILABLE -> hasStatus(context, HttpStatus.SC_BAD_REQUEST) && hasMatchingId(refusal);
+            case TRANSIENT_NOT_COMMITTED -> true;
+            default -> !insufficientStorage(context);
+        };
+        if (verified || !mayCommit(request)) {
+            return refusal;
+        }
+        String id = refusal.getErrorId().map(errorId -> "id " + errorId).orElse("no numeric id");
+        return unknownOutcome(
+                "HTTP " + context.getAttribute(RESPONSE_STATUS) + " with error " + refusal.getErrorCode() + " and " + id
+                        + " is not a refusal of the server",
+                refusal);
+    }
+
+    private static boolean hasMatchingId(IggyServerException refusal) {
+        return refusal.getErrorId()
+                .filter(Integer.toString(refusal.getRawErrorCode())::equals)
+                .isPresent();
+    }
+
+    /**
+     * Waits {@code pauseMillis}, unless the wait would end past the deadline or the thread is interrupted, and
+     * returns whether a resend can still start before the deadline.
+     */
+    private static boolean pauseBefore(long deadlineNanos, long pauseMillis) {
+        if (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pauseMillis) >= deadlineNanos) {
+            return false;
+        }
+        try {
+            Thread.sleep(pauseMillis);
+            // The sleep can end late, and no resend starts past the deadline.
+            return deadlineNanos - System.nanoTime() > 0;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static boolean insufficientStorage(HttpContext context) {
+        return hasStatus(context, HttpStatus.SC_INSUFFICIENT_STORAGE);
+    }
+
+    private static boolean hasStatus(HttpContext context, int status) {
+        return Integer.valueOf(status).equals(context.getAttribute(RESPONSE_STATUS));
+    }
+
+    private static IggyServerException unknownOutcome(IggyException cause) {
+        return unknownOutcome("", cause);
+    }
+
+    private static IggyServerException unknownOutcome(String reason, IggyException cause) {
+        var code = IggyErrorCode.TRANSIENT_NOT_COMMITTED;
+        var unknownOutcome = new IggyServerException(code, code.getCode(), reason, Optional.empty(), Optional.empty());
+        unknownOutcome.initCause(cause);
+        return unknownOutcome;
     }
 
     /**
@@ -578,15 +700,16 @@ final class InternalHttpClient implements Closeable {
      */
     private static IggyServerException settle(
             ClassicHttpRequest request, HttpContext context, IggyServerException refusal) {
-        // Reads commit nothing, so only a write or a committing poll can leave an uncertain outcome behind.
-        boolean uncertain = (!Method.GET.isSame(request.getMethod()) || committingPoll(request))
-                && Boolean.TRUE.equals(context.getAttribute(UNCERTAIN_ATTEMPT));
+        boolean uncertain = mayCommit(request) && Boolean.TRUE.equals(context.getAttribute(UNCERTAIN_ATTEMPT));
         if (!uncertain || !SETTLED_REFUSALS.contains(refusal.getErrorCode())) {
             return refusal;
         }
-        var unknownOutcome = new IggyServerException(IggyErrorCode.TRANSIENT_NOT_COMMITTED.getCode());
-        unknownOutcome.initCause(refusal);
-        return unknownOutcome;
+        return unknownOutcome(refusal);
+    }
+
+    /** Reads commit nothing, so only a write or a committing poll can leave an uncertain outcome behind. */
+    private static boolean mayCommit(HttpRequest request) {
+        return !Method.GET.isSame(request.getMethod()) || committingPoll(request);
     }
 
     /** The server stores the offset of a poll with auto-commit when it reads, so such a GET is a write. */

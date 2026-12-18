@@ -1177,8 +1177,8 @@ where
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "data disk is below its free-space reserve",
+                IggyError::FreeSpaceReserveReached.as_code(),
+                "the batch would take the data disk below its free-space reserve",
                 reply.take(),
             )
             .await;
@@ -1718,8 +1718,8 @@ where
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
-                    IggyError::TransientNotAccepted.as_code(),
-                    "data disk fell below its free-space reserve",
+                    IggyError::FreeSpaceReserveReached.as_code(),
+                    "the batch would now take the data disk below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
                 )

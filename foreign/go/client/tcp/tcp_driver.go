@@ -271,6 +271,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
 	committing := storesOnRead(operation.code, operation.frame.data[vsr.HeaderSize:])
 	possiblySent := false
+	// What an operation that runs out of time ends with: the refusal of its
+	// last attempt.
+	var refusal error = ierror.ErrTransientNotAccepted
 	defer func() {
 		if committing && possiblySent && err != nil {
 			err = ticket.retainFetch(ticket.fetch.keys)
@@ -336,7 +339,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			if uncertain {
 				return nil, ierror.ErrTransientNotCommitted
 			}
-			return nil, ierror.ErrTransientNotAccepted
+			return nil, refusal
 		}
 		var link *tcpLink
 		var route pollRoute
@@ -386,6 +389,8 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				return nil, err
 			}
+			// Nothing to send to, so the deadline does not report an older refusal.
+			refusal = ierror.ErrTransientNotAccepted
 			if waitErr := c.pauseUntil(ctx, nextLookupBackoff(&lookupDelay), readyLink); waitErr != nil {
 				if uncertain && mutation {
 					return nil, finishUncertain()
@@ -393,7 +398,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, refusal
 			}
 			if err == nil && operation.query != nil && c.links.routeUnavailable(route.primary) {
 				c.polls.invalidate(route, false)
@@ -419,6 +424,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					}
 					return nil, err
 				}
+				refusal = ierror.ErrTransientNotAccepted
 				if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
 					if uncertain && mutation {
 						return nil, finishUncertain()
@@ -426,7 +432,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					if uncertain {
 						return nil, ierror.ErrTransientNotCommitted
 					}
-					return nil, ierror.ErrTransientNotAccepted
+					return nil, refusal
 				}
 				continue
 			}
@@ -437,13 +443,14 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, err
+				return nil, refusal
 			}
 		}
 		var protocol uint32
 		if operation.replyProtocol != nil {
 			protocol = link.protocolAt(operation.fence)
 		}
+		refusal = ierror.ErrTransientNotAccepted
 		reply, sent := link.exchange(ctx, attempt)
 		possiblySent = possiblySent || sent
 		if attempt != operation.frame {
@@ -492,7 +499,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, refusal
 			}
 			if err = c.pause(ctx, nextLookupBackoff(&lookupDelay)); err != nil {
 				if uncertain && mutation {
@@ -501,7 +508,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, ierror.ErrTransientNotAccepted
+				return nil, refusal
 			}
 			continue
 		}
@@ -588,9 +595,13 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			} else if operation.code != command.GetClusterMetadataCode && operation.replica == nil {
 				_ = c.refreshRoster(ctx, link)
 			}
-		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded):
-			// The primary parks as many deferred requests of the session as it
-			// admits. The route is right, so the same primary is asked again.
+		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded),
+			errors.Is(err, ierror.ErrFreeSpaceReserveReached):
+			// The primary parks no more deferred requests of the session, or
+			// has no room on its data disk, and stored nothing. The route is
+			// right, so the same primary is asked again, and the deadline
+			// reports this refusal, as in the Rust SDK.
+			refusal = err
 		case errors.Is(err, ierror.ErrNotPrimary) && operation.replica != nil:
 			// The caller chose the replica, so its refusal is the answer.
 			return nil, err
@@ -643,7 +654,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			if uncertain {
 				return nil, ierror.ErrTransientNotCommitted
 			}
-			return nil, ierror.ErrTransientNotAccepted
+			return nil, refusal
 		}
 		err = nil
 	}

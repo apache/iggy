@@ -969,6 +969,14 @@ pub enum IggyError {
     /// Only the root user may do that, and it can never make itself inactive.
     #[error("Cannot modify root user")]
     CannotModifyRootUser = 4108,
+    /// The free space on the data disk of the partition primary, minus the
+    /// space this batch needs, would be below `[node] free_space_reserve`, so
+    /// the primary refuses the batch. Nothing was written, so a resend is safe.
+    /// The refusal lasts until space is freed or the reserve is lowered.
+    #[error(
+        "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
+    )]
+    FreeSpaceReserveReached = 4109,
     /// The topic has no consumer group with this id. Holds the group and the
     /// topic identifiers.
     #[error("Consumer group with ID: {0} for topic with ID: {1} was not found.")]
@@ -1503,6 +1511,15 @@ mod tests {
         assert_eq!(error.as_code(), 3024);
         assert_eq!(IggyError::from_code(3024), error);
         assert_eq!(IggyError::from_code_as_string(3024), error.as_string());
+    }
+
+    #[test]
+    fn free_space_reserve_reached_round_trips_by_code() {
+        let error = IggyError::FreeSpaceReserveReached;
+        assert_eq!(error.as_code(), 4109);
+        assert_eq!(IggyError::from_code(4109), error);
+        assert_eq!(error.as_string(), "free_space_reserve_reached");
+        assert_eq!(IggyError::from_code_as_string(4109), error.as_string());
     }
 
     #[test]
