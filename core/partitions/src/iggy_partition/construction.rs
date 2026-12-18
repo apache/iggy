@@ -106,7 +106,7 @@ where
             upload_cursor: None,
             upload_wanted: Cell::new(false),
             long_term_changed: Cell::new(false),
-            committed_truncation: 0,
+            committed_truncation: None,
             object_deletes: ObjectDeletes::default(),
             long_term_deletes: Box::default(),
             object_delete_jobs: 0,

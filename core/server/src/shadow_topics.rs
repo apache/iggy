@@ -119,8 +119,9 @@ use journal::{Journal, JournalHandle};
 use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::{
-    RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys, ShadowRetention, ShadowStream,
-    ShadowTopic, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
+    MAX_PROOFS_PER_REQUEST, ProvenTopic, RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys,
+    ShadowRetention, ShadowStream, ShadowTopic, ShadowTopicRequest, ShadowTopicTarget,
+    shadow_stream_name,
 };
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use partitions::{ExecutorTopicObjects, IggyPartition, TopicObjects};
@@ -129,7 +130,9 @@ use server_common::sharding::IggyNamespace;
 use shard::peer_links::{PeerLinks, accepts_successor};
 use tracing::{debug, error, info, warn};
 
-use crate::link_topics::{self, Incarnations, KnownTopics, LinkListError, LinkListing};
+use crate::link_topics::{
+    self, Incarnations, KnownShadows, KnownTopics, LinkListError, LinkListing,
+};
 use crate::shell::{ShellBus, ShellShard};
 
 /// The shortest time between two passes, each of which lists the topic
@@ -210,6 +213,14 @@ struct State {
     grown_last: Option<(u32, u32)>,
 }
 
+impl State {
+    fn note_can_tier(&mut self, can_tier: bool) {
+        for view in self.peers.values_mut().chain(self.links.values_mut()) {
+            view.can_tier = can_tier;
+        }
+    }
+}
+
 /// The listing over the link of one peer.
 #[derive(Default)]
 struct Listing {
@@ -227,11 +238,22 @@ struct Listing {
 struct PeerView {
     /// The shadow topics of the peer that this view plans.
     share: Share,
+    /// Every node of this cluster can tier topics, as of this pass.
+    can_tier: bool,
+    /// The topics of `objects` that tier in the peer, as a link lists them.
+    /// Empty for a store.
+    tiered: BTreeSet<TopicKey>,
     /// The cluster that owned the store when the pass read it.
     cluster_uid: Option<u128>,
     /// The clusters that the link's cluster names its predecessors. Empty
     /// for a store.
     predecessors: Vec<u128>,
+    /// The highest revision that a topic which the link's cluster restored
+    /// can have. `None` for a store, and when the cluster does not say.
+    restored_revision: Option<u64>,
+    /// The incarnations of `missing_since` whose ids the link's cluster gave
+    /// to another topic. Empty for a store.
+    reused: BTreeSet<TopicKey>,
     /// The successor that the operator named in the peer's
     /// `link.accept_successor_uid`. `None` for a store.
     accepted_successor: Option<u128>,
@@ -245,6 +267,9 @@ struct PeerView {
     /// when one first did, in microseconds since the Unix epoch. A view of
     /// a link holds only those that a listing confirmed gone.
     missing_since: BTreeMap<TopicKey, u64>,
+    /// The incarnations whose absence from a recovered cluster the log
+    /// reported, which the plans report no more.
+    not_recovered: BTreeSet<TopicKey>,
     /// The stream and topic ids that the last listing showed in another mode
     /// than `geo_link`.
     other_mode: BTreeSet<(u64, u64)>,
@@ -335,6 +360,9 @@ enum Report {
     /// not show, and that the peer still has or that the link's user may
     /// not read.
     Unlisted { origin: String, key: TopicKey },
+    /// The link's cluster recovered the peer without a `geo_link` topic that
+    /// did not tier there, so the shadow topic may be its last copy.
+    NotRecovered { origin: String, key: TopicKey },
     /// The live object counts fewer partitions than the shadow topic holds.
     Shrunk {
         origin: String,
@@ -618,12 +646,12 @@ fn start_listings<B, MJ, S, SB>(
         listing.running = true;
         listing.next_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
         let incarnations = mem::take(&mut listing.incarnations);
-        let (known, recorded) = shard
+        let known = shard
             .plane
             .metadata()
             .mux_stm
             .streams()
-            .read(|inner| linked_shadow_keys(inner, origin));
+            .read(|inner| known_shadows(inner, origin));
         let task = ListingTask {
             state: Rc::clone(task_state),
             links: Rc::clone(&links),
@@ -634,24 +662,19 @@ fn start_listings<B, MJ, S, SB>(
             now: now.as_micros(),
         };
         shard.bus.spawn(async move {
-            task.run((known, recorded), incarnations).await;
+            task.run(known, incarnations).await;
         });
     }
 }
 
-/// The incarnations of the shadow topics of the `geo_link` topics of
-/// `origin` that the peer still holds as far as committed metadata knows,
-/// each with the cluster that its stream came from, and every cluster that
-/// a shadow stream of `origin` came from. The origin is not retired, so its
-/// shadow streams record all of its clusters.
-fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> (KnownTopics, BTreeSet<u128>) {
-    let mut known = KnownTopics::new();
-    let mut recorded = BTreeSet::new();
+/// What committed metadata holds of the `geo_link` topics of `origin`.
+fn known_shadows(inner: &StreamsInner, origin: &str) -> KnownShadows {
+    let mut topics = KnownTopics::new();
+    let mut unproven = false;
     for (_, stream) in shadow_streams_of(inner, origin) {
         let Some(source) = stream.shadow.as_ref() else {
             continue;
         };
-        let _: bool = recorded.insert(source.cluster_uid);
         for (topic_id, topic) in &stream.topics {
             let Some(shadow) = topic
                 .shadow
@@ -664,10 +687,15 @@ fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> (KnownTopics, BTree
                 topic_id: topic_id as u64,
                 created_revision: shadow.created_revision,
             };
-            let _: Option<u128> = known.insert(key, source.cluster_uid);
+            unproven |= shadow.is_unproven();
+            let _: Option<u128> = topics.insert(key, source.cluster_uid);
         }
     }
-    (known, recorded)
+    KnownShadows {
+        topics,
+        clusters: inner.recorded_cluster_uids(origin),
+        unproven,
+    }
 }
 
 /// One listing over the link of a peer.
@@ -684,15 +712,11 @@ struct ListingTask {
 }
 
 impl ListingTask {
-    async fn run(
-        self,
-        (known, recorded): (KnownTopics, BTreeSet<u128>),
-        mut incarnations: Incarnations,
-    ) {
+    async fn run(self, known: KnownShadows, mut incarnations: Incarnations) {
         let listed = link_topics::list_peer(
             &self.links,
             &self.origin,
-            (&known, &recorded),
+            &known,
             &mut incarnations,
             self.now,
         )
@@ -756,6 +780,7 @@ fn record_listing(
     if view.cluster_uid != Some(listing.cluster_uid) {
         view.missing_since.clear();
     }
+    view.tiered = listing.tiered;
     view.objects = listing
         .topics
         .into_iter()
@@ -789,6 +814,8 @@ fn record_listing(
     }
     view.cluster_uid = Some(listing.cluster_uid);
     view.predecessors = listing.predecessors;
+    view.restored_revision = listing.restored_revision;
+    view.reused = listing.reused;
     view.other_mode = listing.other_mode;
     view.stale = false;
     view.complete = true;
@@ -1019,7 +1046,10 @@ where
                 return;
             }
             let plan = {
-                let state = self.state.borrow();
+                let mut state = self.state.borrow_mut();
+                // Read again before each proposal: the store can fail its
+                // check while an earlier one commits.
+                state.note_can_tier(metadata.tiered_storage_cluster_ready());
                 metadata.mux_stm.streams().read(|inner| {
                     plan(
                         inner,
@@ -1044,23 +1074,7 @@ where
                     | ShadowTopicRequest::RenameStream { .. }
                     | ShadowTopicRequest::AdoptTopic { .. }
             );
-            let growing = match &proposal {
-                ShadowTopicRequest::AddPartitions { target, .. } => {
-                    Some((target.stream_id, target.topic_id))
-                }
-                ShadowTopicRequest::CreateStream { .. }
-                | ShadowTopicRequest::RenameStream { .. }
-                | ShadowTopicRequest::RemoveStream { .. }
-                | ShadowTopicRequest::AdoptTopic { .. }
-                | ShadowTopicRequest::DetachTopic { .. }
-                | ShadowTopicRequest::RemoveTopic { .. }
-                | ShadowTopicRequest::RestoreStream { .. }
-                | ShadowTopicRequest::RestoreTopic { .. }
-                | ShadowTopicRequest::SetReadCache { .. }
-                | ShadowTopicRequest::FollowSuccessor { .. }
-                | ShadowTopicRequest::SetGeoMode { .. }
-                | ShadowTopicRequest::RestorePartitions { .. } => None,
-            };
+            let growing = grown_topic(&proposal);
             if let Some(grown) = growing {
                 growths.resume_after = Some(grown);
                 self.state.borrow_mut().grown_last = Some(grown);
@@ -1104,7 +1118,13 @@ where
 
     fn report(&self, reports: Vec<Report>) {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         for report in reports {
+            if let Report::NotRecovered { origin, key } = &report
+                && let Some(view) = state.links.get_mut(origin)
+            {
+                let _: bool = view.not_recovered.insert(*key);
+            }
             if !state.reported.insert(report.clone()) {
                 continue;
             }
@@ -1143,6 +1163,11 @@ where
                     successor = format!("{successor:032x}"),
                     to_accept = format!("link.accept_successor_uid = \"{successor:032x}\""),
                     "the link to a geo peer reaches a cluster that names itself the successor of the cluster that the shadow streams came from; they stay as they are until the operator confirms that this cluster recovered the peer and sets to_accept in the peer's [[geo.peers]] entry on every node"
+                ),
+                Report::NotRecovered { origin, key } => warn!(
+                    origin,
+                    ?key,
+                    "the cluster that recovered a geo peer does not hold a geo_link topic of the peer; its shadow topic may be the last copy and stays as it is until the cluster creates a topic under the same id"
                 ),
                 Report::SuccessorStream { origin, stream_id } => warn!(
                     origin,
@@ -1370,11 +1395,16 @@ fn plan<'a>(
             tombstone_grace,
             &mut change,
         ) {
+            plan.reports.append(&mut change.reports);
             plan.proposal = Some(proposal);
             return plan;
         }
     }
     plan.reports.append(&mut change.reports);
+    if let Some((source, topics)) = change.proof.take() {
+        plan.proposal = Some(ShadowTopicRequest::ProveTopics { source, topics });
+        return plan;
+    }
     if adoptions == Adoptions::Propose {
         for (origin, view, sibling) in followed {
             if let Some(proposal) = adopt(inner, origin, (view, sibling), &mut plan.reports) {
@@ -1385,6 +1415,30 @@ fn plan<'a>(
     }
     plan.proposal = change.proposal();
     plan
+}
+
+/// The stream and topic ids of the shadow topic that `proposal` grows.
+const fn grown_topic(proposal: &ShadowTopicRequest) -> Option<(u32, u32)> {
+    match proposal {
+        ShadowTopicRequest::AddPartitions { target, .. } => {
+            Some((target.stream_id, target.topic_id))
+        }
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::AdoptTopic { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::SetReadCache { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+        | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::StartTiering { .. }
+        | ShadowTopicRequest::ProveTopics { .. }
+        | ShadowTopicRequest::FinishRecovery { .. }
+        | ShadowTopicRequest::RestorePartitions { .. } => None,
+    }
 }
 
 /// Where the growths of one pass stand, by the stream and topic ids of the
@@ -1398,10 +1452,10 @@ struct Growths {
     resume_after: Option<(u32, u32)>,
 }
 
-/// The partition growth, read cache change or mode switch of a shadow topic
-/// that the retirement scan found, which the plan proposes only after the adoptions:
-/// the change of the lowest topic after the one that the growths resume
-/// after, or else the first change.
+/// The change of a shadow topic that the retirement scan found, see
+/// [`Self::note`]. The plan proposes it only after the adoptions: the change
+/// of the lowest topic after the one that the growths resume after, or else
+/// the first change.
 struct TopicChange<'a> {
     keys: ShadowReadCacheKeys,
     growths: &'a Growths,
@@ -1409,6 +1463,9 @@ struct TopicChange<'a> {
     /// The change of the lowest topic after `growths.resume_after`, with the
     /// stream and topic ids of the topic.
     resumed: Option<((u32, u32), ShadowTopicRequest)>,
+    /// The proof of the unproven topics of one peer that its cluster lists.
+    /// The plan proposes it ahead of the adoptions.
+    proof: Option<(ShadowStream, Vec<ProvenTopic>)>,
     reports: Vec<Report>,
 }
 
@@ -1419,6 +1476,7 @@ impl<'a> TopicChange<'a> {
             growths,
             first: None,
             resumed: None,
+            proof: None,
             reports: Vec::new(),
         }
     }
@@ -1426,13 +1484,15 @@ impl<'a> TopicChange<'a> {
     /// Keep the change of `topic` to what `object`, the live object of its
     /// incarnation read as `read_as`, publishes, unless another topic's
     /// change comes first. Its partitions grow before its read cache
-    /// changes, and that before its mode follows the peer's.
+    /// changes, and that before its mode follows the peer's. `tiering` says
+    /// whether the topic tiers in the peer, and whether this cluster can, so
+    /// that its shadow topic does too. That comes last and never stops.
     fn note(
         &mut self,
         origin: &str,
         read_as: u128,
         topic: &Topic,
-        object: &TopicObject,
+        (object, tiering): (&TopicObject, Tiering),
         target: impl Fn() -> ShadowTopicTarget,
     ) {
         if !object.is_live() || object.origin != origin || object.cluster_uid != read_as {
@@ -1458,7 +1518,12 @@ impl<'a> TopicChange<'a> {
         let switches = topic.shadow.is_some_and(|shadow| {
             shadow.geo_mode != published_mode && !shadow.is_linked() && !published_mode.is_link()
         });
-        if !grows && !caches && !switches {
+        let starts_tiering = topic.shadow.is_some_and(|shadow| shadow.is_linked())
+            && tiering.in_peer
+            && (!topic.origin_tiers()
+                || (tiering.here && !topic.resolved.tiered_storage)
+                || (tiering.published && topic.shadow.is_some_and(|shadow| !shadow.published)));
+        if !grows && !caches && !switches && !starts_tiering {
             return;
         }
         let target = target();
@@ -1483,6 +1548,12 @@ impl<'a> TopicChange<'a> {
                 target,
                 geo_mode: published_mode,
             }
+        } else if starts_tiering {
+            ShadowTopicRequest::StartTiering {
+                target,
+                here: tiering.here,
+                published: tiering.published,
+            }
         } else {
             return;
         };
@@ -1493,9 +1564,41 @@ impl<'a> TopicChange<'a> {
         }
     }
 
+    /// Prove the shadow topic `topic`, which came from the cluster
+    /// `cluster_uid` of the peer `origin`, with the others of it that fit one
+    /// request. The next plan proves the rest.
+    fn prove(&mut self, (origin, cluster_uid): (&str, u128), topic: ProvenTopic) {
+        let (source, topics) = self.proof.get_or_insert_with(|| {
+            let source = ShadowStream {
+                origin: origin.to_owned(),
+                cluster_uid,
+                stream_id: 0,
+            };
+            (source, Vec::new())
+        });
+        if topics.len() == MAX_PROOFS_PER_REQUEST
+            || source.origin != origin
+            || source.cluster_uid != cluster_uid
+        {
+            return;
+        }
+        topics.push(topic);
+    }
+
     fn proposal(self) -> Option<ShadowTopicRequest> {
         self.resumed.map(|(_, change)| change).or(self.first)
     }
+}
+
+/// Where the topic of a shadow topic tiers.
+#[derive(Debug, Clone, Copy)]
+struct Tiering {
+    /// The topic tiers in the peer.
+    in_peer: bool,
+    /// Every node of this cluster can tier topics.
+    here: bool,
+    /// The peer's store holds the topic's object.
+    published: bool,
 }
 
 /// The growth of the shadow topic `target` from `held` partitions toward
@@ -1615,6 +1718,106 @@ fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, n
     }
 }
 
+impl PeerView {
+    /// Where the topic of `object` tiers. Only a `geo_link` topic has a
+    /// shadow topic that tiers, and its object is in the peer's store only
+    /// once it does. A link learns that from `sibling`, the view of the
+    /// peer's store, when the node reads that too.
+    fn tiering(&self, object: &TopicObject, sibling: Option<&Self>) -> Tiering {
+        let linked = object.geo_mode == TopicGeoMode::GeoLink;
+        let published = linked
+            && (!self.share.is_link() || sibling.is_some_and(|store| store.publishes(object)));
+        Tiering {
+            in_peer: published || (linked && self.tiered.contains(&object.key)),
+            here: self.can_tier,
+            published,
+        }
+    }
+
+    /// Whether the cluster `read_as` of the peer `origin` gave the ids of
+    /// `key` to another topic of any mode, as this view read it. Within one
+    /// cluster the other topic is newer: the object of an older one is what
+    /// the store kept of it. A `succeeded` key came from another cluster,
+    /// whose revisions say nothing of the order.
+    fn reuses_ids(&self, origin: &str, key: &TopicKey, read_as: u128, succeeded: bool) -> bool {
+        if self.stale || self.cluster_uid != Some(read_as) {
+            return false;
+        }
+        if self.reused.contains(key) {
+            return true;
+        }
+        let lowest = TopicKey {
+            created_revision: if succeeded { 0 } else { key.created_revision },
+            ..*key
+        };
+        let highest = TopicKey {
+            created_revision: u64::MAX,
+            ..*key
+        };
+        self.objects.range(lowest..=highest).any(|(found, seen)| {
+            found != key
+                && seen.object.as_ref().is_some_and(|object| {
+                    object.is_live() && object.origin == origin && object.cluster_uid == read_as
+                })
+        })
+    }
+
+    /// The live object of `key` in this view of a store, of `origin` and
+    /// `cluster_uid`.
+    fn published_object(
+        &self,
+        key: &TopicKey,
+        origin: &str,
+        cluster_uid: u128,
+    ) -> Option<&TopicObject> {
+        (!self.share.is_link() && !self.stale)
+            .then(|| self.objects.get(key)?.object.as_ref())
+            .flatten()
+            .filter(|found| {
+                found.is_live() && found.origin == origin && found.cluster_uid == cluster_uid
+            })
+    }
+
+    /// Whether this view of a store read a live object of the incarnation
+    /// of `object`, of its origin and cluster.
+    fn publishes(&self, object: &TopicObject) -> bool {
+        self.published_object(&object.key, &object.origin, object.cluster_uid)
+            .is_some()
+    }
+
+    /// Whether this view read the tombstone of `key`.
+    fn holds_tombstone(&self, key: &TopicKey) -> bool {
+        self.objects
+            .get(key)
+            .and_then(|seen| seen.object.as_ref())
+            .is_some_and(|object| !object.is_live())
+    }
+}
+
+/// Whether `shadow` is a copy of a `geo_link` topic that this cluster never
+/// saw in the peer's store.
+const fn is_unpublished_copy(shadow: &ShadowTopic) -> bool {
+    shadow.is_linked() && !shadow.published
+}
+
+/// Whether the cluster `successor`, which recovered the peer `origin`, may
+/// lack the topic `key` because the store it recovered from never held it. A
+/// topic that tiers is no exception: the peer can lose its disks after it
+/// turned tiering on and before its store held the object. Only a tombstone,
+/// or another topic under the ids in either view of the peer, says that the
+/// topic is gone for good.
+fn may_lack_from_recovery(
+    origin: &str,
+    key: &TopicKey,
+    successor: u128,
+    (view, sibling): (&PeerView, Option<&PeerView>),
+) -> bool {
+    ![Some(view), sibling]
+        .into_iter()
+        .flatten()
+        .any(|seen| seen.holds_tombstone(key) || seen.reuses_ids(origin, key, successor, true))
+}
+
 /// Whether `view` holds a live object of the peer stream `stream_id` among
 /// the topics it plans.
 fn holds_live_stream(view: &PeerView, stream_id: u64) -> bool {
@@ -1623,6 +1826,17 @@ fn holds_live_stream(view: &PeerView, stream_id: u64) -> bool {
             object.is_live() && object.key.stream_id == stream_id && view.share.owns_object(object)
         })
     })
+}
+
+/// Whether the peer holds no live topic of its stream `stream_id`, as far as
+/// `view` plans. The other view of the peer may hold one that it has not
+/// adopted yet.
+fn lacks_stream((view, sibling): (&PeerView, Option<&PeerView>), stream_id: u64) -> bool {
+    view.complete
+        && !holds_live_stream(view, stream_id)
+        && (!view.share.is_paired()
+            || sibling
+                .is_some_and(|sibling| sibling.complete && !holds_live_stream(sibling, stream_id)))
 }
 
 /// The shadow streams of `origin`, by their id in this cluster.
@@ -1751,6 +1965,7 @@ fn follow_successor(
             stream_id: 0,
         },
         successor,
+        restored_revision: view.restored_revision,
     })
 }
 
@@ -1848,23 +2063,28 @@ fn retire(
                 topic_id: topic_id as u64,
                 created_revision: shadow.created_revision,
             };
+            // A cluster that recovered the peer did not prove the topic yet.
+            let succeeded = shadow.is_linked()
+                && (shadow.is_unproven() || source.cluster_uid != lineage.read_as);
+            let may_lack =
+                succeeded && may_lack_from_recovery(origin, &key, lineage.read_as, (view, sibling));
             if view.share.is_link() {
-                if let Some(deleted_at) = view.missing_since.get(&key) {
-                    return Some(ShadowTopicRequest::DetachTopic {
-                        target: target(),
-                        deleted_at: *deleted_at,
-                    });
-                }
-                if let Some(object) = view.objects.get(&key).and_then(|seen| seen.object.as_ref()) {
-                    // A topic of another name took the incarnation, as in
-                    // [`detach_reused`], when the link did not list it then.
-                    if *object.topic_name != *topic.name {
-                        return Some(ShadowTopicRequest::DetachTopic {
-                            target: target(),
-                            deleted_at: now,
-                        });
-                    }
-                    change.note(origin, lineage.read_as, topic, object, target);
+                let linked = LinkedShadow {
+                    topic,
+                    key,
+                    unproven: shadow.is_unproven(),
+                    not_restored: shadow.not_restored,
+                    may_lack,
+                    read_as: lineage.read_as,
+                    proven: ProvenTopic {
+                        stream_id: u32::try_from(stream_id).unwrap_or(u32::MAX),
+                        topic_id: u32::try_from(topic_id).unwrap_or(u32::MAX),
+                        created_revision: shadow.created_revision,
+                    },
+                };
+                if let Some(proposal) = linked.retire(origin, (view, sibling), now, change, target)
+                {
+                    return Some(proposal);
                 }
                 continue;
             }
@@ -1879,31 +2099,33 @@ fn retire(
                     });
                 }
                 // The peer deleted the topic's objects after its grace, or
-                // lost them. Nothing is left to read.
+                // lost them. Nothing is left to read. The store never holds
+                // an object of a `geo_link` topic that does not tier, so its
+                // absence says nothing about such a topic unless another one
+                // took its ids.
                 None if view.complete
                     && !view.objects.contains_key(&key)
+                    && !may_lack
+                    && (succeeded
+                        || !is_unpublished_copy(&shadow)
+                        || view.reuses_ids(origin, &key, lineage.read_as, false))
                     && view.missing_since.get(&key).is_some_and(|since| {
                         now >= since.saturating_add(micros(ABSENCE_CONFIRM))
                     }) =>
                 {
                     return Some(ShadowTopicRequest::RemoveTopic { target: target() });
                 }
-                Some(object) => change.note(origin, lineage.read_as, topic, object, target),
+                Some(object) => change.note(
+                    origin,
+                    lineage.read_as,
+                    topic,
+                    (object, view.tiering(object, sibling)),
+                    target,
+                ),
                 None => {}
             }
         }
-        // The other view of the peer may hold a live object of the stream
-        // that it has not adopted yet.
-        let sibling_clear = !view.share.is_paired()
-            || sibling.is_some_and(|sibling| {
-                sibling.complete && !holds_live_stream(sibling, source.stream_id)
-            });
-        if follows
-            && view.complete
-            && stream.topics.is_empty()
-            && !holds_live_stream(view, source.stream_id)
-            && sibling_clear
-        {
+        if follows && stream.topics.is_empty() && lacks_stream((view, sibling), source.stream_id) {
             return Some(ShadowTopicRequest::RemoveStream {
                 stream_id: u32::try_from(stream_id).unwrap_or(u32::MAX),
                 source: source.clone(),
@@ -1911,6 +2133,78 @@ fn retire(
         }
     }
     None
+}
+
+/// A linked shadow topic that its peer's link plans.
+struct LinkedShadow<'a> {
+    topic: &'a Topic,
+    key: TopicKey,
+    /// See [`ShadowTopic::proven_from`].
+    unproven: bool,
+    /// See [`ShadowTopic::not_restored`].
+    not_restored: bool,
+    /// See [`may_lack_from_recovery`].
+    may_lack: bool,
+    /// The cluster that the link reads the peer as.
+    read_as: u128,
+    /// The shadow topic as a proof names it.
+    proven: ProvenTopic,
+}
+
+impl LinkedShadow<'_> {
+    /// The detach of the shadow topic once the peer does not hold its topic
+    /// any more. It notes in `change` the proof of an unproven topic, or
+    /// else what [`TopicChange::note`] does.
+    fn retire(
+        &self,
+        origin: &str,
+        (view, store): (&PeerView, Option<&PeerView>),
+        now: u64,
+        change: &mut TopicChange,
+        target: impl Fn() -> ShadowTopicTarget,
+    ) -> Option<ShadowTopicRequest> {
+        let detach = |deleted_at| ShadowTopicRequest::DetachTopic {
+            target: target(),
+            deleted_at,
+        };
+        if let Some(deleted_at) = view.missing_since.get(&self.key) {
+            if !self.may_lack {
+                return Some(detach(*deleted_at));
+            }
+            if !view.not_recovered.contains(&self.key) {
+                change.reports.push(Report::NotRecovered {
+                    origin: origin.to_owned(),
+                    key: self.key,
+                });
+            }
+            return None;
+        }
+        let object = view
+            .objects
+            .get(&self.key)
+            .and_then(|seen| seen.object.as_ref())
+            .or_else(|| {
+                (!self.unproven)
+                    .then(|| {
+                        store.and_then(|store| {
+                            store.published_object(&self.key, origin, self.read_as)
+                        })
+                    })
+                    .flatten()
+            })?;
+        if !self.unproven {
+            let tiering = view.tiering(object, store);
+            change.note(origin, self.read_as, self.topic, (object, tiering), target);
+            return None;
+        }
+        if self.not_restored {
+            // Created since the recovery, under the key of a topic that the
+            // recovery did not restore.
+            return Some(detach(now));
+        }
+        change.prove((origin, self.read_as), self.proven);
+        None
+    }
 }
 
 /// A stream create or rename, or a topic adoption, that committed metadata
@@ -2007,6 +2301,7 @@ fn adopt(
             {
                 continue;
             }
+            let tiering = view.tiering(object, sibling);
             return Some(ShadowTopicRequest::AdoptTopic {
                 target: ShadowTopicTarget {
                     stream_id: u32::try_from(stream_id).ok()?,
@@ -2014,9 +2309,11 @@ fn adopt(
                     topic_id: u32::try_from(topic_id).ok()?,
                     created_revision: object.key.created_revision,
                 },
-                create: Box::new(adoption(stream_id, object)?),
+                create: Box::new(adoption(stream_id, object, tiering)?),
                 retention: retention_of(object),
                 geo_mode: geo_mode_of(object.geo_mode),
+                origin_tiers: tiering.in_peer,
+                published: tiering.published,
             });
         }
     }
@@ -2067,7 +2364,11 @@ fn live_objects<'a>(
 /// [`MAX_PARTITIONS_PER_REQUEST`] partitions, as [`growth`] adds, and the
 /// growths that follow add the rest. The metadata stores the
 /// durability that the origin's `geo_mode` fixes when it applies the create.
-fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAssignmentsRequest> {
+fn adoption(
+    stream_id: usize,
+    object: &TopicObject,
+    tiering: Tiering,
+) -> Option<CreateTopicWithAssignmentsRequest> {
     let options = TopicCreateOptions {
         compression_algorithm: Some(match object.compression {
             TopicCompression::None => CompressionAlgorithm::None,
@@ -2077,6 +2378,10 @@ fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAss
             size: object.read_cache_size.map(IggyByteSize::from),
             read_ahead: object.read_ahead.map(IggyByteSize::from),
         },
+        // Named either way: metadata takes an adoption that names no choice
+        // for one of the time when every `geo_link` topic tiered.
+        tiered_storage: (object.geo_mode == TopicGeoMode::GeoLink)
+            .then_some(tiering.in_peer && tiering.here),
         ..TopicCreateOptions::default()
     };
     Some(CreateTopicWithAssignmentsRequest {
@@ -2151,11 +2456,36 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
             "set read_cache_size {:?} and read_ahead {:?} of topic {} of stream {}",
             read_cache.size, read_cache.read_ahead, target.topic_id, target.stream_id
         ),
+        ShadowTopicRequest::StartTiering {
+            target, here: true, ..
+        } => format!(
+            "start tiering topic {} of stream {}",
+            target.topic_id, target.stream_id
+        ),
+        ShadowTopicRequest::StartTiering {
+            target,
+            here: false,
+            ..
+        } => format!(
+            "record that topic {} of stream {} tiers in the peer",
+            target.topic_id, target.stream_id
+        ),
+        ShadowTopicRequest::ProveTopics { source, topics } => format!(
+            "follow {} topics of {}, which the recovered peer restored",
+            topics.len(),
+            source.origin
+        ),
+        ShadowTopicRequest::FinishRecovery { source } => format!(
+            "finish the recovery from cluster {:032x} of {}",
+            source.cluster_uid, source.origin
+        ),
         ShadowTopicRequest::SetGeoMode { target, geo_mode } => format!(
             "set geo_mode {geo_mode} of topic {} of stream {}",
             target.topic_id, target.stream_id
         ),
-        ShadowTopicRequest::FollowSuccessor { source, successor } => format!(
+        ShadowTopicRequest::FollowSuccessor {
+            source, successor, ..
+        } => format!(
             "follow cluster {successor:032x}, the successor of cluster {:032x}, in the shadow \
              streams of {}",
             source.cluster_uid, source.origin

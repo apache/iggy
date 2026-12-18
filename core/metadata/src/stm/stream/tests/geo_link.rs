@@ -81,7 +81,12 @@ fn adopted(inner: &mut StreamsInner, mode: GeoMode) -> u32 {
                 stream_id: WireIdentifier::numeric(stream_id),
                 partitions_count: 2,
                 name: WireName::new("payments").unwrap(),
-                options: WireOptions::empty(),
+                options: TopicCreateOptions {
+                    tiered_storage: mode.is_link().then_some(false),
+                    ..TopicCreateOptions::default()
+                }
+                .to_wire()
+                .unwrap(),
             },
             derived_options: WireOptions::empty(),
             partitions: assignments(2),
@@ -89,6 +94,8 @@ fn adopted(inner: &mut StreamsInner, mode: GeoMode) -> u32 {
         }),
         retention: PEER_RETENTION,
         geo_mode: mode,
+        origin_tiers: false,
+        published: false,
     };
     assert_eq!(apply_at(inner, 2, &adopt), 0);
     stream_id
@@ -123,8 +130,8 @@ fn given_a_linked_shadow_when_asking_for_its_retention_should_give_the_peers_lim
     assert!(
         streams
             .topic_local_retention(stream_id, PEER_TOPIC as usize)
-            .is_some(),
-        "a linked shadow tiers its log"
+            .is_none(),
+        "a linked shadow tiers its log only once told to"
     );
 }
 
@@ -282,6 +289,7 @@ fn given_shadow_partitions_when_asking_where_the_link_pulls_them_from_should_nam
             stream_id: 7,
             topic_id: PEER_TOPIC,
             incarnation: 41,
+            tiers: false,
         })
     );
     assert_eq!(

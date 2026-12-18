@@ -158,6 +158,11 @@ pub struct PartitionSnapshot {
     /// `#[serde(default)]` so older snapshots restore with no move.
     #[serde(default)]
     pub transition: Option<u64>,
+    /// `#[serde(default)]` so older snapshots restore as never trimmed at 0.
+    /// Left out while unset, so a build without the field still reads the
+    /// partition: only a field at the end can be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_offset_deleted: bool,
 }
 
 /// A committed partition of a topic.
@@ -182,7 +187,8 @@ pub struct Partition {
     /// Replicated delete watermark: the reconciler on every replica removes
     /// sealed segments with `end_offset` below this. Advanced monotonically by
     /// `TruncatePartition` (the resolved form of a client `DeleteSegments`).
-    /// `0` means nothing has been trimmed.
+    /// `0` alone does not say whether offset 0 was trimmed, see
+    /// [`Self::delete_watermark`].
     pub deleted_up_to_offset: u64,
     /// The nodes storing this partition. `None` for one created before
     /// replication factors, which every node stores.
@@ -205,9 +211,22 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
+    /// Retention trimmed offset 0 and nothing above it, which
+    /// `deleted_up_to_offset` cannot say.
+    pub first_offset_deleted: bool,
 }
 
 impl Partition {
+    /// The last trimmed offset, `None` while nothing was trimmed.
+    #[must_use]
+    pub const fn delete_watermark(&self) -> Option<u64> {
+        if self.deleted_up_to_offset > 0 || self.first_offset_deleted {
+            Some(self.deleted_up_to_offset)
+        } else {
+            None
+        }
+    }
+
     /// A partition that every node stores, with nothing trimmed and no
     /// retirement debt.
     #[cfg(any(test, feature = "simulator"))]
@@ -233,6 +252,7 @@ impl Partition {
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         }
     }
 
@@ -408,6 +428,7 @@ impl TryFrom<PartitionSnapshot> for Partition {
             incarnations: snapshot.incarnations,
             epoch_view: snapshot.epoch_view,
             transition: snapshot.transition,
+            first_offset_deleted: snapshot.first_offset_deleted,
         })
     }
 }
@@ -737,6 +758,13 @@ impl Topic {
     pub fn skips_object_deletes(&self) -> bool {
         (self.is_geo() && !self.resolved.runtime.geo_link_origin)
             || self.shadow.is_some_and(|shadow| !shadow.is_linked())
+    }
+
+    /// Whether the topic of a linked shadow topic tiers in the peer, as far
+    /// as this cluster learned. A shadow topic tiers only once it does.
+    #[must_use]
+    pub fn origin_tiers(&self) -> bool {
+        self.resolved.tiered_storage || self.shadow.is_some_and(|shadow| shadow.origin_tiers)
     }
 
     /// Whether every partition of the topic carries one incarnation, the
@@ -1461,6 +1489,9 @@ define_state! {
         /// The clusters whose geo topics a recovery restored, kept after
         /// those topics are gone.
         pub predecessors: BTreeSet<u128>,
+        /// The revision that the last origin recovery of this cluster ended
+        /// at. A geo topic above it was created since, not restored.
+        pub restored_revision: Option<u64>,
         /// Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         /// Locations are (stream, topic, group, member); never persisted.
@@ -1687,7 +1718,11 @@ impl StateHandler for TruncatePartitionRequest {
             let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
                 return ApplyReply::err(TruncatePartitionResult::StreamNotFound);
             };
-            if state.refuses_shadow_write(stream_id) {
+            // Retention names the incarnation it decided for, and the server
+            // sends it as no client.
+            let from_retention = self.expected_history.is_some()
+                && state.apply_context.client_id == consensus::RESERVED_CLIENT_ID;
+            if !from_retention && state.refuses_shadow_write(stream_id) {
                 return ApplyReply::err(TruncatePartitionResult::ShadowStreamReadOnly);
             }
             let Some(topic_id) = state.resolve_topic_id(stream_id, &self.topic_id) else {
@@ -1704,10 +1739,8 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(TruncatePartitionResult::TopicNotFound);
             };
             let skips_object_deletes = committed_topic.skips_object_deletes();
-            let Some(index) = committed_topic
-                .partitions
-                .iter()
-                .position(|partition| partition.id == self.partition_id as usize)
+            let Some(index) =
+                partition_position(&committed_topic.partitions, self.partition_id as usize)
             else {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
@@ -1722,8 +1755,11 @@ impl StateHandler for TruncatePartitionRequest {
                 committed_partition.created_revision,
                 skips_object_deletes,
             );
-            // Monotonic within the resolved history.
-            if self.up_to_offset > committed_partition.deleted_up_to_offset
+            // Monotonic within the resolved history. A client's delete that
+            // found nothing to remove names offset 0 as well, so only
+            // retention trims it.
+            if (self.up_to_offset > committed_partition.deleted_up_to_offset
+                || (from_retention && committed_partition.delete_watermark().is_none()))
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1731,6 +1767,7 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
+                partition.first_offset_deleted = from_retention && self.up_to_offset == 0;
             }
             truncated
         };
@@ -2426,6 +2463,11 @@ pub struct StreamsSnapshot {
     /// of it.
     #[serde(default)]
     pub predecessors: BTreeSet<u128>,
+    /// The revision that the last origin recovery ended at, `None` without
+    /// one and in a section of an earlier format. Left out while unset, as
+    /// [`PartitionSnapshot::first_offset_deleted`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_revision: Option<u64>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -2464,6 +2506,7 @@ pub struct StreamsCapture {
     cluster: ClusterState,
     pub(crate) segments: Vec<StreamSegmentRef>,
     predecessors: BTreeSet<u128>,
+    restored_revision: Option<u64>,
 }
 
 impl StreamsInner {
@@ -2491,6 +2534,7 @@ impl StreamsInner {
             cluster: self.cluster.clone(),
             segments: Vec::new(),
             predecessors: self.predecessors.clone(),
+            restored_revision: self.restored_revision,
         }
     }
 
@@ -2526,7 +2570,8 @@ impl Streams {
     }
 }
 
-/// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
+/// The length of the msgpack array a [`StreamsSnapshot`] encodes as without
+/// a restored revision.
 const STREAMS_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
@@ -2539,7 +2584,7 @@ const KEYED_FIELDS: usize = 2;
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
 /// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
-/// membership, the segment list and the predecessors.
+/// membership, the segment list, the predecessors and the restored revision.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2558,6 +2603,7 @@ pub(crate) struct StreamsEncoder {
     /// One entry for each segment file, so the last step writes them whole.
     segments: Vec<StreamSegmentRef>,
     predecessors: BTreeSet<u128>,
+    restored_revision: Option<u64>,
     headers_written: bool,
 }
 
@@ -2572,6 +2618,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             cluster: capture.cluster,
             segments: capture.segments,
             predecessors: capture.predecessors,
+            restored_revision: capture.restored_revision,
             headers_written: false,
         }
     }
@@ -2581,7 +2628,8 @@ impl StreamsEncoder {
     /// Append the next step to `out` and return whether steps remain.
     pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
         if !self.headers_written {
-            encode_array_len(out, STREAMS_SNAPSHOT_FIELDS)?;
+            let restored = usize::from(self.restored_revision.is_some());
+            encode_array_len(out, STREAMS_SNAPSHOT_FIELDS + restored)?;
             encode_array_len(out, self.streams.len())?;
             self.headers_written = true;
             return Ok(true);
@@ -2607,6 +2655,9 @@ impl StreamsEncoder {
         encode_value(out, &self.cluster)?;
         encode_value(out, &self.segments)?;
         encode_value(out, &self.predecessors)?;
+        if let Some(restored_revision) = self.restored_revision {
+            encode_value(out, &restored_revision)?;
+        }
         Ok(false)
     }
 }
@@ -2882,6 +2933,7 @@ impl From<&Partition> for PartitionSnapshot {
             incarnations: partition.incarnations.clone(),
             epoch_view: partition.epoch_view,
             transition: partition.transition,
+            first_offset_deleted: partition.first_offset_deleted,
         }
     }
 }
@@ -2901,6 +2953,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             cluster: capture.cluster,
             segments: capture.segments,
             predecessors: capture.predecessors,
+            restored_revision: capture.restored_revision,
         }
     }
 }
@@ -3222,6 +3275,7 @@ impl StreamsInner {
             retired_origins: snapshot.retired_origins,
             cluster: snapshot.cluster,
             predecessors: snapshot.predecessors,
+            restored_revision: snapshot.restored_revision,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

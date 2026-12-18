@@ -64,7 +64,7 @@ use iggy_common::{
 use iggy_object_store::{TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicState};
 use metadata::stm::shadow::is_shadow_stream_name;
 use peer_link::{LinkError, PeerLink, ReplySource};
-use shard::peer_links::{LinkUnusable, PeerLinks};
+use shard::peer_links::{LinkUnusable, PeerLinks, VerifiedLink};
 use tracing::debug;
 
 /// What one listing of a peer over its link found.
@@ -75,11 +75,19 @@ pub struct LinkListing {
     /// The clusters whose stores that cluster took back in an origin
     /// recovery.
     pub predecessors: Vec<u128>,
+    /// The highest revision that a topic which the last of these recoveries
+    /// restored can have, `None` when the peer does not say.
+    pub restored_revision: Option<u64>,
     /// The live `geo_link` topics of the peer.
     pub topics: Vec<TopicObject>,
+    /// The ones of `topics` that tier in the peer.
+    pub tiered: BTreeSet<TopicKey>,
     /// The incarnations that the caller knew of and that the peer no longer
     /// has.
     pub gone: Vec<TopicKey>,
+    /// The ones of `gone` whose ids the peer gave to another topic, of any
+    /// mode.
+    pub reused: BTreeSet<TopicKey>,
     /// The incarnations that the caller knew of, that the listing does not
     /// show, and that the peer still has or that the link's user may not
     /// read: the user lost a grant. They are neither present nor gone. One
@@ -113,6 +121,31 @@ impl From<LinkError> for LinkListError {
         } else {
             Self::Link(error)
         }
+    }
+}
+
+/// What committed metadata holds of the `geo_link` topics of a peer.
+#[derive(Debug, Clone, Default)]
+pub struct KnownShadows {
+    /// The incarnations that the peer still holds as far as metadata knows,
+    /// each with the cluster that it came from.
+    pub topics: KnownTopics,
+    /// The clusters that the shadow streams of the peer came from.
+    pub clusters: BTreeSet<u128>,
+    /// A shadow topic waits for the proof that a recovery restored it.
+    pub unproven: bool,
+}
+
+impl KnownShadows {
+    /// Whether a recovery that `verified` does not name would change what
+    /// the listing means: the identity is from before it ended.
+    fn may_miss_a_recovery(&self, verified: &VerifiedLink) -> bool {
+        let predecessors = &verified.recovery().predecessors;
+        let followed = self
+            .clusters
+            .iter()
+            .all(|uid| *uid == verified.cluster_uid() || predecessors.contains(uid));
+        !followed || (self.unproven && predecessors.is_empty())
     }
 }
 
@@ -474,8 +507,8 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 }
 
 /// List the `geo_link` topics of the peer `origin` through this shard's
-/// link, once the cluster it reaches proved to be the peer. `recorded` holds
-/// the clusters of the peer that committed metadata records. `now` stamps the
+/// link, once the cluster it reaches proved to be the peer. `known` is what
+/// committed metadata holds of the peer's `geo_link` topics. `now` stamps the
 /// objects, in microseconds since the Unix epoch.
 ///
 /// # Errors
@@ -485,20 +518,21 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 pub async fn list_peer(
     links: &PeerLinks,
     origin: &str,
-    (known, recorded): (&KnownTopics, &BTreeSet<u128>),
+    known: &KnownShadows,
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkListError> {
     let mut verified = links.verified(origin).await?;
-    if names_unknown_cluster(recorded, verified.cluster_uid(), verified.predecessors()) {
+    if known.may_miss_a_recovery(&verified) {
         verified = links.check_again(origin).await?;
     }
+    let recovery = verified.recovery();
     let link = verified.checked_link();
     let mut listing = list(
         &link,
         origin,
         verified.cluster_uid(),
-        known,
+        &known.topics,
         incarnations,
         now,
     )
@@ -521,7 +555,8 @@ pub async fn list_peer(
     if !verified.is_current() {
         return Err(LinkListError::SessionChanged);
     }
-    listing.predecessors = verified.predecessors().to_vec();
+    listing.predecessors.clone_from(&recovery.predecessors);
+    listing.restored_revision = recovery.restored_revision;
     Ok(listing)
 }
 
@@ -530,6 +565,7 @@ pub async fn list_peer(
 /// a topic, which can come after the link checked its identity. A cluster
 /// whose shadows are all detached or read from the store counts too, as the
 /// move of its shadow streams waits for the name.
+#[cfg(test)]
 fn names_unknown_cluster(
     recorded: &BTreeSet<u128>,
     cluster_uid: u128,
@@ -652,9 +688,18 @@ async fn list_once(
             );
             for (topic, revision) in read.found {
                 let _: bool = seen_topics.insert((stream.id, topic.id));
-                if let Some(object) =
-                    topic_object(origin, cluster_uid, &details.stream, topic, revision, now)
-                {
+                if let Some(options) = geo_link_options(topic) {
+                    let object = topic_object(
+                        origin,
+                        cluster_uid,
+                        &details.stream,
+                        (topic, &options),
+                        revision,
+                        now,
+                    );
+                    if options.tiered_storage == Some(true) {
+                        let _: bool = listing.tiered.insert(object.key);
+                    }
                     listing.topics.push(object);
                 }
             }
@@ -665,6 +710,32 @@ async fn list_once(
             _ => break,
         }
     }
+    reconcile_missing(
+        catalog,
+        cluster_uid,
+        known,
+        incarnations,
+        (&seen_topics, &unreadable),
+        &mut listing,
+        &mut doubts,
+    )
+    .await?;
+    Ok((listing, doubts))
+}
+
+type TopicIds = BTreeSet<(u32, u32)>;
+
+/// Classify each `known` topic that `listing.topics` omitted as gone, reused,
+/// or unlisted.
+async fn reconcile_missing(
+    catalog: &impl PeerCatalog,
+    cluster_uid: u128,
+    known: &KnownTopics,
+    incarnations: &mut Incarnations,
+    (seen_topics, unreadable): (&TopicIds, &TopicIds),
+    listing: &mut LinkListing,
+    doubts: &mut Doubts,
+) -> Result<(), LinkError> {
     let listed: BTreeSet<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
     for (key, source) in known.iter().filter(|(key, _)| !listed.contains(key)) {
         // A recovery that still runs restores the topics of the cluster before
@@ -687,6 +758,7 @@ async fn list_once(
         if listing.other_mode.contains(&(key.stream_id, key.topic_id)) {
             doubts.uncovered_miss |= !incarnations.covered.contains(key);
             listing.gone.push(*key);
+            let _: bool = listing.reused.insert(*key);
             continue;
         }
         if unreadable.contains(&(stream_id, topic_id)) {
@@ -697,6 +769,7 @@ async fn list_once(
             // Listed in another incarnation.
             doubts.uncovered_miss |= !incarnations.covered.contains(key);
             listing.gone.push(*key);
+            let _: bool = listing.reused.insert(*key);
             continue;
         }
         match incarnations
@@ -706,7 +779,12 @@ async fn list_once(
             Ok(Some((first, _))) if first.context.incarnation == key.created_revision => {
                 listing.unlisted.push(*key);
             }
-            Ok(_) => {
+            Ok(Some(_)) => {
+                doubts.uncovered_miss |= !incarnations.covered.contains(key);
+                listing.gone.push(*key);
+                let _: bool = listing.reused.insert(*key);
+            }
+            Ok(None) => {
                 doubts.uncovered_miss |= !incarnations.covered.contains(key);
                 listing.gone.push(*key);
             }
@@ -714,7 +792,7 @@ async fn list_once(
             Err(error) => return Err(error),
         }
     }
-    Ok((listing, doubts))
+    Ok(())
 }
 
 /// The `geo_link` topics of one stream, as far as the peer told their
@@ -821,17 +899,16 @@ fn geo_link_options(topic: &TopicResponse) -> Option<TopicCreateOptions> {
 }
 
 /// The object that the peer's store would hold for the live `geo_link`
-/// topic `topic` of `stream`, as the origin builds it.
+/// topic `topic` of `stream` with `options`, as the origin builds it.
 fn topic_object(
     origin: &str,
     cluster_uid: u128,
     stream: &StreamResponse,
-    topic: &TopicResponse,
+    (topic, options): (&TopicResponse, &TopicCreateOptions),
     created_revision: u64,
     now: u64,
-) -> Option<TopicObject> {
-    let options = geo_link_options(topic)?;
-    Some(TopicObject {
+) -> TopicObject {
+    TopicObject {
         key: TopicKey {
             stream_id: u64::from(stream.id),
             topic_id: u64::from(topic.id),
@@ -867,7 +944,7 @@ fn topic_object(
             .read_cache
             .read_ahead
             .map(|bytes| bytes.as_bytes_u64()),
-    })
+    }
 }
 
 #[cfg(test)]

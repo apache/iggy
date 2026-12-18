@@ -2203,7 +2203,7 @@ handshake_grace = "10 s"
 # connects to the TCP listeners that the peer's nodes serve clients on, logs
 # in as a user of the peer, and checks that the cluster it reached has the
 # origin above. Without addresses, the default, the peer has no link: this
-# cluster adopts the geo_link topics it finds in the peer's store and pulls
+# cluster adopts the geo_link topics that tier into the peer's store and pulls
 # nothing into them until a link is set.
 #[geo.peers.link]
 # Where the link first connects: the client TCP listener of some of the peer's

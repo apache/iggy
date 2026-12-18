@@ -66,7 +66,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
@@ -87,7 +87,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) where
         M: StreamsFrontend,
     {
