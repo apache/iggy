@@ -10549,6 +10549,7 @@ dependencies = [
 name = "simulator"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "bytes",
  "clap",
@@ -10576,6 +10577,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twox-hash",
+ "upgrade",
 ]
 
 [[package]]

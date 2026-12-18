@@ -173,6 +173,10 @@ fn given_a_replicated_pair_whose_processes_were_killed_when_restarted_should_kee
     }
     for replica in 0..REPLICAS {
         sim.replica_restart_losing_unsynced_messages(replica);
+        assert_eq!(
+            sim.replicas[usize::from(replica)].partial_wal_resets.get(),
+            0
+        );
     }
     let after: Vec<_> = (0..REPLICAS)
         .map(|replica| held(&sim, replica, namespace, kept_op))
@@ -266,6 +270,10 @@ fn given_a_replicated_pair_that_lost_power_unsynced_when_one_superblock_names_th
     sim.replica_restart_losing_unsynced_messages(first_down);
     sim.replica_restart_losing_unsynced_messages(survivor);
     for replica in [first_down, survivor] {
+        assert_eq!(
+            sim.replicas[usize::from(replica)].partial_wal_resets.get(),
+            0
+        );
         assert!(
             sim.partition_consensus_state(usize::from(replica), namespace)
                 .is_some_and(|state| state.commit_min == 0)

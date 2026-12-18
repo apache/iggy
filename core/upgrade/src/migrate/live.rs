@@ -16,7 +16,10 @@
 // under the License.
 
 use super::control::{self, Inventory, MigrationError, Plan, Result, Settings};
-use super::{MigrationEffect as Effect, MigrationIntent, MigrationOutcome as Outcome};
+use super::{
+    AttestationVerifier, AttestationVoter, MigrationEffect as Effect, MigrationIntent,
+    MigrationOutcome as Outcome,
+};
 use crate::deployment::{Deployment, SlotSettings, is_mount_point, read_password_file};
 use crate::ids::{ClusterLifetime, Digest, DiskIncarnation, NodeSlot};
 use crate::migration::export::{
@@ -874,29 +877,32 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
+    fn verifier(&self, grant: bool) -> Result<AttestationVerifier> {
+        Ok(AttestationVerifier {
+            operation_id: self.source_operation()?,
+            migration_id: u128::from(self.plan.id),
+            generation: self.generation.0,
+            target_cluster: self.plan.target.uid.0,
+            configuration_epoch: self.plan.source.epoch,
+            decision: if grant {
+                MigrationDecision::Grant {
+                    evidence: self.evidence()?,
+                    final_manifest: self.seal()?,
+                    target_root: self.root()?,
+                }
+            } else {
+                MigrationDecision::Abort
+            },
+        })
+    }
+
     pub(super) fn decision_digest(
         &self,
         decision: ClusterMigrationDecision,
     ) -> Result<MigrationDigest> {
-        let mut hash = blake3::Hasher::new_derive_key("apache.iggy migration decision v1");
-        let _: &mut blake3::Hasher = hash
-            .update(&self.source_operation()?.to_le_bytes())
-            .update(&u128::from(self.plan.id).to_le_bytes())
-            .update(&self.generation.0.to_le_bytes())
-            .update(&self.plan.target.uid.0.to_le_bytes());
-        if decision.grant {
-            let _: &mut blake3::Hasher = hash
-                .update(&[1])
-                .update(self.evidence()?.as_bytes())
-                .update(self.seal()?.as_bytes())
-                .update(self.root()?.as_bytes());
-        } else {
-            let _: &mut blake3::Hasher = hash.update(&[2]).update(&[0; 96]);
-        }
-        let _: &mut blake3::Hasher = hash
-            .update(&decision.op.to_le_bytes())
-            .update(&decision.checksum.to_le_bytes());
-        Ok((*hash.finalize().as_bytes()).into())
+        Ok(self
+            .verifier(decision.grant)?
+            .digest(decision.op, decision.checksum))
     }
 
     pub(super) fn verify_signature(
@@ -908,19 +914,25 @@ impl Plan {
         response: &MigrationAttestation,
     ) -> Result<()> {
         let wire = MigrationAttestationResponse::from(*response);
-        if self.plan.keys.get(&slot) != Some(&Digest::of(key))
-            || self.plan.source.voters.get(&slot) != Some(&DiskIncarnation(wire.disk))
-            || wire.slot != slot.0
-            || wire.boot == 0
-            || response.challenge != challenge
-            || wire.operation_id != self.source_operation()?
-            || wire.configuration_epoch != self.plan.source.epoch
-            || wire.decision_op != decision.op
-            || wire.decision_checksum != decision.checksum
-            || response.decision_digest != decision.digest
-            || decision.digest != self.decision_digest(decision)?
-            || blake3::keyed_hash(key, &wire.signed_bytes()) != wire.mac
-        {
+        let verifier = self.verifier(decision.grant)?;
+        let voter = self
+            .plan
+            .keys
+            .get(&slot)
+            .zip(self.plan.source.voters.get(&slot));
+        if !voter.is_some_and(|(&key_digest, &disk)| {
+            verifier.verify(
+                AttestationVoter {
+                    slot,
+                    disk,
+                    key_digest,
+                },
+                key,
+                decision,
+                challenge,
+                &wire,
+            )
+        }) {
             return Err(MigrationError::Changed(
                 "invalid voter identity, decision or attestation signature",
             ));

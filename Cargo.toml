@@ -406,3 +406,7 @@ opt-level = 3
 
 [profile.dev.package.iggy_common]
 opt-level = 3
+
+# The decision model explores over a million states in the test profile.
+[profile.dev.package.upgrade]
+opt-level = 3

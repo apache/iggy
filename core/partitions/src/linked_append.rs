@@ -435,22 +435,19 @@ where
         }
     }
 
-    /// Make the active segment one that starts at `start_offset`, above the
-    /// last offset the log holds, for a log held in memory. A segment with
-    /// messages is sealed first. An empty one holds no offset, so it moves
-    /// there, and no segment is left that names an offset of the gap. A log
-    /// with segment files does the same through a rotation.
-    pub(crate) fn start_segment_after_gap(&mut self, start_offset: u64) {
+    /// Rotate an in-memory log or reuse its empty active segment.
+    /// Only a linked append that skips offsets marks the new segment as a gap.
+    pub(crate) fn start_in_memory_segment(&mut self, start_offset: u64, after_gap: bool) {
         let active = self.log.active_segment_mut();
         if active.size.as_bytes_u64() == 0 {
             active.start_offset = start_offset;
             active.end_offset = start_offset;
-            active.starts_after_gap = true;
+            active.starts_after_gap = after_gap;
             return;
         }
         active.sealed = true;
         let mut planted = Segment::new(start_offset, active.max_size);
-        planted.starts_after_gap = true;
+        planted.starts_after_gap = after_gap;
         self.log
             .add_persisted_segment(planted, SegmentStorage::default(), None, None);
         self.stats.increment_segments_count(1);

@@ -782,6 +782,29 @@ fn given_migration_state_when_snapshotting_should_stamp_format_27_and_round_trip
 }
 
 #[test]
+fn given_a_fixed_attestation_when_authenticating_should_match_the_keyed_blake3_vector() {
+    let proof = MigrationAttestationResponse {
+        operation_id: 9,
+        slot: 2,
+        disk: 3,
+        boot: 4,
+        decision_op: 5,
+        decision_checksum: 6,
+        configuration_epoch: 7,
+        decision_digest: [8; 32],
+        challenge: [31; 32],
+        mac: [
+            199, 2, 228, 221, 238, 131, 163, 85, 241, 210, 169, 188, 26, 173, 153, 22, 200, 45, 46,
+            96, 53, 152, 16, 135, 229, 158, 118, 193, 103, 156, 110, 2,
+        ],
+    };
+    assert_eq!(
+        *blake3::keyed_hash(&[3; 32], &proof.signed_bytes()).as_bytes(),
+        proof.mac
+    );
+}
+
+#[test]
 fn given_an_undecided_export_when_attesting_should_refuse_until_the_decision_applies() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);

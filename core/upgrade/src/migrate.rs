@@ -24,15 +24,104 @@ mod control;
 mod live;
 use self::MigrationEffect as Effect;
 use crate::cluster_control::RequestKey;
-use crate::ids::{Digest, PlanGeneration};
+use crate::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use crate::journal::StepNumber;
 pub use control::{
     Action, MigrationError, ensure_available, ensure_voter_start, execute, opened_operation,
     pending, status, summary,
 };
-use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
+use iggy::prelude::{
+    ClusterMigrationDecision, MigrationAttestation, MigrationDecision, MigrationDigest,
+};
+use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::time::Duration;
+
+/// The expected source decision, retained independently of voter replies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AttestationVerifier {
+    /// Source export operation.
+    pub operation_id: u64,
+    /// Identity of the migration.
+    pub migration_id: u128,
+    /// Generation of this attempt.
+    pub generation: u64,
+    /// Destination cluster UID.
+    pub target_cluster: u128,
+    /// Original source configuration epoch.
+    pub configuration_epoch: u64,
+    /// Grant evidence from the transfer journal, or an abort.
+    pub decision: MigrationDecision,
+}
+
+/// One source voter from the frozen inventory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AttestationVoter {
+    /// Slot expected to answer the challenge.
+    pub slot: NodeSlot,
+    /// Disk bound to the slot at capture.
+    pub disk: DiskIncarnation,
+    /// Digest of the attestation key recorded at capture.
+    pub key_digest: Digest,
+}
+
+impl AttestationVerifier {
+    fn digest(&self, op: u64, checksum: u128) -> MigrationDigest {
+        let mut hash = blake3::Hasher::new_derive_key("apache.iggy migration decision v1");
+        let _: &mut blake3::Hasher = hash
+            .update(&self.operation_id.to_le_bytes())
+            .update(&self.migration_id.to_le_bytes())
+            .update(&self.generation.to_le_bytes())
+            .update(&self.target_cluster.to_le_bytes());
+        match self.decision {
+            MigrationDecision::Grant {
+                evidence,
+                final_manifest,
+                target_root,
+            } => {
+                let _: &mut blake3::Hasher = hash
+                    .update(&[1])
+                    .update(evidence.as_bytes())
+                    .update(final_manifest.as_bytes())
+                    .update(target_root.as_bytes());
+            }
+            MigrationDecision::Abort => {
+                let _: &mut blake3::Hasher = hash.update(&[2]).update(&[0; 96]);
+            }
+        }
+        let _: &mut blake3::Hasher = hash
+            .update(&op.to_le_bytes())
+            .update(&checksum.to_le_bytes());
+        (*hash.finalize().as_bytes()).into()
+    }
+
+    /// Check a single reply against the frozen voter and recomputed decision.
+    /// The caller still needs a second, independent voter for a certificate.
+    #[must_use]
+    pub fn verify(
+        &self,
+        voter: AttestationVoter,
+        key: &[u8; 32],
+        record: ClusterMigrationDecision,
+        challenge: MigrationDigest,
+        reply: &MigrationAttestationResponse,
+    ) -> bool {
+        voter.key_digest == Digest::of(key)
+            && voter.disk.0 == reply.disk
+            && voter.slot.0 == reply.slot
+            && reply.boot != 0
+            && !challenge.is_zero()
+            && reply.challenge == *challenge.as_bytes()
+            && reply.operation_id == self.operation_id
+            && reply.configuration_epoch == self.configuration_epoch
+            && reply.decision_op == record.op
+            && reply.decision_checksum == record.checksum
+            && reply.decision_digest == *record.digest.as_bytes()
+            && record.grant == matches!(self.decision, MigrationDecision::Grant { .. })
+            && record.digest == self.digest(record.op, record.checksum)
+            && blake3::keyed_hash(key, &reply.signed_bytes()) == reply.mac
+    }
+}
 
 /// A migration action durably recorded before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

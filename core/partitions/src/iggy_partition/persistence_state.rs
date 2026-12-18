@@ -826,12 +826,30 @@ where
             return Ok(None);
         };
         match *checkpoint {
+            // In-memory logs have no receipt files to publish or old files to reclaim.
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Reclaim(_) if self.holds_log_in_memory() => {
+                self.maintenance.checkpoint = None;
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Receipts(..) | PendingCheckpoint::Reclaim(_) => self
                 .io_plan(crate::PartitionIoContinuation::Checkpoint)
                 .map(Some),
             PendingCheckpoint::ReceiptsWriting(_)
             | PendingCheckpoint::Syncing(_)
             | PendingCheckpoint::Reclaiming => Ok(Some(crate::PartitionIoStep::Pending)),
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Flush(through) if self.holds_log_in_memory() => {
+                // In-memory logs serve directly from the retained journal. Materializing
+                // without segment writers would discard the only readable message bytes.
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Index(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Flush(through) => {
                 if !self.begin_materialization(
                     through,
