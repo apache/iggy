@@ -337,6 +337,12 @@ impl PartitionReader {
         }
     }
 
+    /// With `OnRead`: nobody waits for a batch any more, so no read starts until the next poll.
+    /// Returns whether a poll had asked for one.
+    pub(crate) fn end_wait(&self) -> bool {
+        self.config.on_read() && self.shared.demand.swap(false, ORDERING)
+    }
+
     /// Records the last message that the application took from its partition. With `OnRead`,
     /// [`close`](Self::close) moves the offset back to it.
     pub(crate) fn delivered(&self, checkpoint: &Checkpoint) {

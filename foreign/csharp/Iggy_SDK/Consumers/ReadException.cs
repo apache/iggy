@@ -61,6 +61,9 @@ public sealed class ReadException(uint? partitionId, Exception error, PollingStr
     /// </summary>
     public OffsetRange? Lost { get; internal init; }
 
+    /// <summary>Whether the reader retries by itself and lost nothing, so a receive loop goes on.</summary>
+    internal bool IsRetried => Skip is null && !StopsPartition && Lost is null;
+
     /// <summary>
     ///     For a message that does not decode: its offset, known when its frame decoded and a later step failed, such
     ///     as its decryption. Null when the framing of the reply is malformed, so no message can be told apart.

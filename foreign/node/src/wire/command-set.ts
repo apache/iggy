@@ -51,6 +51,7 @@ import { deleteOffset } from './offset/delete-offset.command.js';
 import { storePosition, deletePosition } from './offset/position.command.js';
 import { openReader } from '../stream/partition-reader.js';
 import { openConsumer, openConsumerGroup } from '../stream/iggy-consumer.js';
+import { openGeoConsumerGroup } from '../stream/iggy-geo-consumer.js';
 
 import { sendMessages } from './message/send-messages.command.js';
 import { pollMessages } from './message/poll-messages.command.js';
@@ -253,6 +254,8 @@ export abstract class CommandAPI extends AbstractAPI {
   consumer = openConsumer(this.clientProvider);
   /** A member of a consumer group, created when it is missing, one message at a time, on this client. */
   consumerGroup = openConsumerGroup(this.clientProvider);
+  /** A member of a consumer group over a geo topic and its shadow topics, one message at a time, on this client. */
+  geoConsumerGroup = openGeoConsumerGroup(this.clientProvider);
   system: SystemAPI = systemAPI(this.clientProvider);
   cluster: ClusterAPI = clusterAPI(this.clientProvider);
 

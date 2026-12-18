@@ -22,6 +22,7 @@ use Iggy\Client as IggyClient;
 use Iggy\ConsumerGroupMember;
 use Iggy\Exception\IggyException;
 use Iggy\Exception\NotFoundException;
+use Iggy\GeoSources;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use PHPUnit\Framework\TestCase;
@@ -30,6 +31,7 @@ final class ConsumerGroupsTest extends TestCase
 {
     private const TOPIC = 'groups-topic';
     private const PARTITION_COUNT = 2;
+    private const INVALID_CONFIGURATION = 2;
     private const ASSIGNMENT_WAIT_SECONDS = 10.0;
 
     private array $createdStreams = [];
@@ -82,6 +84,33 @@ final class ConsumerGroupsTest extends TestCase
         assert_instance_of(
             NotFoundException::class,
             assert_throws(static fn () => $client->deleteConsumerGroup($streamId, self::TOPIC, $created->id)),
+        );
+    }
+
+    #[TestDox('A geo consumer group refuses a topic that is not a geo topic and creates no group on it')]
+    public function testGivenOrdinaryTopicWhenBuildingGeoConsumerGroupShouldRefuseIt(): void
+    {
+        $client = new_client();
+        $streamId = $this->createStream($client);
+        $name = unique_name('group');
+
+        foreach ([null, GeoSources::Both, GeoSources::LocalOnly] as $sources) {
+            $refused = assert_throws(static fn () => $client->geoConsumerGroup($name, $streamId, self::TOPIC, $sources));
+
+            assert_instance_of(IggyException::class, $refused);
+            assert_same(self::INVALID_CONFIGURATION, $refused->getCode());
+        }
+        assert_null($client->getConsumerGroup($streamId, self::TOPIC, $name));
+    }
+
+    #[TestDox('A geo consumer group refuses a discovery interval of zero')]
+    public function testGivenZeroDiscoveryIntervalWhenBuildingGeoConsumerGroupShouldRefuseIt(): void
+    {
+        $client = new_client();
+
+        assert_throws(
+            static fn () => $client->geoConsumerGroup('billing', 'orders', 'payments', discovery_interval_micros: 0),
+            'discovery_interval_micros',
         );
     }
 

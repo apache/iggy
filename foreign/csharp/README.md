@@ -1385,6 +1385,32 @@ class OrderDeserializer : IDeserializer<OrderEvent>
 }
 ```
 
+### Geo consumer
+
+`IggyConsumerBuilder.WithShadows()` builds an `IggyGeoConsumer`, which reads a
+[geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its
+own group of the same name, with its own offsets. A `GeoReceivedMessage` names the `Origin` of its message, and a
+`GeoReadException` the origin and the stream of the topic that failed:
+
+```c#
+await using var consumer = IggyConsumerBuilder.Create(
+    client,
+    Identifier.String("orders"),
+    Identifier.String("payments"),
+    Consumer.Group("billing")
+)
+.WithShadows()
+.Build();
+
+await consumer.InitAsync();
+
+await foreach (var message in consumer.ReceiveAsync())
+{
+    Console.WriteLine($"{message.Origin}: {message.CurrentOffset}");
+    await consumer.CommitAsync(message.Checkpoint);
+}
+```
+
 ## API Reference
 
 The SDK provides the following main interfaces:
