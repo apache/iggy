@@ -245,6 +245,9 @@ struct PeerView {
     /// when one first did, in microseconds since the Unix epoch. A view of
     /// a link holds only those that a listing confirmed gone.
     missing_since: BTreeMap<TopicKey, u64>,
+    /// The stream and topic ids that the last listing showed in another mode
+    /// than `geo_link`.
+    other_mode: BTreeSet<(u64, u64)>,
 }
 
 /// Which shadow topics of a peer one view plans.
@@ -786,6 +789,7 @@ fn record_listing(
     }
     view.cluster_uid = Some(listing.cluster_uid);
     view.predecessors = listing.predecessors;
+    view.other_mode = listing.other_mode;
     view.stale = false;
     view.complete = true;
 }
@@ -1780,7 +1784,9 @@ fn detach_reused(
                 created_revision: shadow.created_revision,
             };
             let listed = view.objects.get(&key).and_then(|seen| seen.object.as_ref());
-            if listed.is_none_or(|object| *object.topic_name == *topic.name) {
+            let reused = view.other_mode.contains(&(key.stream_id, key.topic_id))
+                || listed.is_some_and(|object| *object.topic_name != *topic.name);
+            if !reused {
                 continue;
             }
             return Some(ShadowTopicRequest::DetachTopic {

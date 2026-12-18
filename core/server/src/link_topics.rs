@@ -85,6 +85,11 @@ pub struct LinkListing {
     /// read: the user lost a grant. They are neither present nor gone. One
     /// that came from a cluster before this one is in no list.
     pub unlisted: Vec<TopicKey>,
+    /// The stream and topic ids of the topics that `GetStream` listed in
+    /// another mode than `geo_link`. A recovered cluster can reuse the ids
+    /// and the revision of partition zero for such a topic, so a shadow at
+    /// those ids holds a log that is no longer there.
+    pub other_mode: BTreeSet<(u64, u64)>,
 }
 
 /// Why a listing found nothing to plan from.
@@ -134,9 +139,35 @@ pub struct Incarnations {
     /// miss names no op, so `observed_op` can be older than the delete and
     /// let a node that lags list the topic again.
     deleted: BTreeMap<(u32, u32), u64>,
+    /// The listings in a row that failed with an error worth a retry.
+    stalls: u32,
 }
 
+/// The failed listings in a row after which a listing checks whether the
+/// peer committed less than `observed_op`.
+const STALLS_BEFORE_CHECK: u32 = 3;
+
 impl Incarnations {
+    /// Count a failed listing. A cluster restored under the same id can
+    /// commit less than `observed_op`, and every read that asks for it then
+    /// waits until the peer catches up. After a few failures in a row, a
+    /// fresh sign-in tells, and a lower op starts the reads anew.
+    async fn note_stall(&mut self, catalog: &impl PeerCatalog, origin: &str) {
+        self.stalls += 1;
+        if self.stalls < STALLS_BEFORE_CHECK {
+            return;
+        }
+        self.stalls = 0;
+        if let Ok(committed) = catalog.committed_op(self.cluster_uid, origin).await
+            && committed < self.observed_op
+        {
+            *self = Self {
+                cluster_uid: self.cluster_uid,
+                ..Self::default()
+            };
+        }
+    }
+
     /// Forget what another cluster told.
     fn enter(&mut self, cluster_uid: u128) {
         if self.cluster_uid != cluster_uid {
@@ -154,15 +185,10 @@ impl Incarnations {
     async fn observe_committed_op(
         &mut self,
         catalog: &impl PeerCatalog,
-        known: &KnownTopics,
+        (origin, known): (&str, &KnownTopics),
         conflicts: &BTreeSet<(u32, u32)>,
     ) -> Result<(), LinkListError> {
-        let committed = match catalog.committed_op(self.cluster_uid).await? {
-            CommittedOp::At(op) => op,
-            CommittedOp::OtherCluster(identity) => {
-                return Err(LinkListError::OtherCluster(identity));
-            }
-        };
+        let committed = catalog.committed_op(self.cluster_uid, origin).await?;
         self.observed_op = self.observed_op.max(committed);
         self.started = true;
         let cluster_uid = self.cluster_uid;
@@ -173,7 +199,9 @@ impl Incarnations {
                 .map(|(key, _)| *key),
         );
         self.deleted.clear();
-        self.known.retain(|ids, _| !conflicts.contains(ids));
+        for ids in conflicts {
+            let _: Option<_> = self.known.remove(ids);
+        }
         Ok(())
     }
 
@@ -275,10 +303,13 @@ pub trait PeerCatalog {
     /// The node that answered a read, as it was then.
     type Source: PartialEq;
 
-    /// A metadata op that the peer, the cluster `cluster_uid`, committed
-    /// after this call started, or the identity of another cluster that
-    /// answered instead.
-    async fn committed_op(&self, cluster_uid: u128) -> Result<CommittedOp, LinkError>;
+    /// A metadata op that the peer, the cluster `cluster_uid` of `origin`,
+    /// committed after this call started.
+    ///
+    /// # Errors
+    /// [`LinkListError::OtherCluster`] when another cluster or origin
+    /// answered, else the [`LinkError`] of the sign-in.
+    async fn committed_op(&self, cluster_uid: u128, origin: &str) -> Result<u64, LinkListError>;
 
     async fn streams(
         &self,
@@ -312,15 +343,6 @@ pub trait PeerCatalog {
     ) -> Result<Option<FirstPartition<Self::Source>>, LinkError>;
 }
 
-/// What [`PeerCatalog::committed_op`] learned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommittedOp {
-    /// An op that the expected cluster committed.
-    At(u64),
-    /// Another cluster answered the sign-in, with this identity.
-    OtherCluster(ClusterIdentityResponse),
-}
-
 impl PeerCatalog for PeerLink {
     type Source = ReplySource;
 
@@ -328,7 +350,7 @@ impl PeerCatalog for PeerLink {
     /// holds for long does not. So this signs in once more, on the side, and
     /// asks the node that signed it in: a backup can sign in while the
     /// leader stalls.
-    async fn committed_op(&self, cluster_uid: u128) -> Result<CommittedOp, LinkError> {
+    async fn committed_op(&self, cluster_uid: u128, origin: &str) -> Result<u64, LinkListError> {
         let (link, registrar) = self.connect_separate().await?;
         let session = link.session().ok_or(LinkError::ConnectionLost)?;
         let link = link.bound_to(session);
@@ -343,11 +365,11 @@ impl PeerCatalog for PeerLink {
             debug!(%error, "a session on the peer stays until the peer expires it");
         }
         let identity = identity?;
-        Ok(if identity.cluster_uid == Some(cluster_uid) {
-            CommittedOp::At(session.registered_op())
+        if identity.cluster_uid == Some(cluster_uid) && identity.geo_origin == origin {
+            Ok(session.registered_op())
         } else {
-            CommittedOp::OtherCluster(identity)
-        })
+            Err(LinkListError::OtherCluster(identity))
+        }
     }
 
     async fn streams(
@@ -398,14 +420,7 @@ impl PeerCatalog for PeerLink {
         topic_id: u32,
         minimum_metadata_op: u64,
     ) -> Result<Option<FirstPartition<ReplySource>>, LinkError> {
-        let request = GetPartitionsRequest {
-            stream_id: WireIdentifier::numeric(stream_id),
-            topic_id: WireIdentifier::numeric(topic_id),
-            page: WirePageQuery {
-                limit: 1,
-                ..WirePageQuery::default()
-            },
-        };
+        let request = first_partition_request(stream_id, topic_id);
         match self
             .call_at_with_source::<_, PageResponse<PartitionResponse>>(
                 GET_PARTITIONS_CODE,
@@ -420,6 +435,19 @@ impl PeerCatalog for PeerLink {
             )) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// One page of one partition: `GetTopic` would read every partition of a
+/// topic that can have thousands.
+fn first_partition_request(stream_id: u32, topic_id: u32) -> GetPartitionsRequest {
+    GetPartitionsRequest {
+        stream_id: WireIdentifier::numeric(stream_id),
+        topic_id: WireIdentifier::numeric(topic_id),
+        page: WirePageQuery {
+            limit: 1,
+            ..WirePageQuery::default()
+        },
     }
 }
 
@@ -522,18 +550,29 @@ pub async fn list(
     let mut is_fresh = !incarnations.started;
     if is_fresh {
         incarnations
-            .observe_committed_op(catalog, known, &BTreeSet::new())
+            .observe_committed_op(catalog, (origin, known), &BTreeSet::new())
             .await?;
     }
     loop {
         let (listing, doubts) =
-            list_once(catalog, origin, cluster_uid, known, incarnations, now).await?;
+            match list_once(catalog, origin, cluster_uid, known, incarnations, now).await {
+                Ok(listed) => {
+                    incarnations.stalls = 0;
+                    listed
+                }
+                Err(error) => {
+                    if error.is_retryable() {
+                        incarnations.note_stall(catalog, origin).await;
+                    }
+                    return Err(error.into());
+                }
+            };
         if is_fresh || !doubts.any() {
             incarnations.settle(known, &listing);
             return Ok(listing);
         }
         incarnations
-            .observe_committed_op(catalog, known, &doubts.conflicts)
+            .observe_committed_op(catalog, (origin, known), &doubts.conflicts)
             .await?;
         is_fresh = true;
     }
@@ -594,6 +633,11 @@ async fn list_once(
             doubts
                 .conflicts
                 .extend(read.conflicts.iter().map(|topic_id| (stream.id, *topic_id)));
+            listing.other_mode.extend(
+                read.other_mode
+                    .iter()
+                    .map(|topic_id| (u64::from(stream.id), u64::from(*topic_id))),
+            );
             for (topic, revision) in read.found {
                 let _: bool = seen_topics.insert((stream.id, topic.id));
                 if let Some(object) =
@@ -625,6 +669,10 @@ async fn list_once(
         // the same revision counts: a recovered cluster reuses ids at lower
         // revisions than one it deleted.
         if incarnations.deleted_exactly((stream_id, topic_id), key.created_revision) {
+            listing.gone.push(*key);
+            continue;
+        }
+        if listing.other_mode.contains(&(key.stream_id, key.topic_id)) {
             listing.gone.push(*key);
             continue;
         }
@@ -669,6 +717,8 @@ struct StreamIncarnations<'a> {
     /// The ids of the topics whose incarnation is older than one that an
     /// earlier read found or proved deleted.
     conflicts: Vec<u32>,
+    /// The ids of the topics in another mode than `geo_link`.
+    other_mode: Vec<u32>,
 }
 
 /// The incarnation of each `geo_link` topic of `stream`, from `incarnations`
@@ -693,7 +743,11 @@ async fn read_incarnations<'a, C: PeerCatalog>(
     let mut read = StreamIncarnations::default();
     let mut unconfirmed: Vec<(C::Source, Vec<ListedTopic<'a>>)> = Vec::new();
     for topic in &stream.topics {
-        if topic.partitions_count == 0 || geo_link_options(topic).is_none() {
+        if geo_link_options(topic).is_none() {
+            read.other_mode.push(topic.id);
+            continue;
+        }
+        if topic.partitions_count == 0 {
             continue;
         }
         if let Some((created_at, revision)) = incarnations.known.get(&(stream_id, topic.id))

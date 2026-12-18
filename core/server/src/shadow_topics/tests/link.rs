@@ -55,6 +55,7 @@ fn link_view(
         stale: false,
         complete: true,
         missing_since: gone.iter().copied().collect(),
+        other_mode: BTreeSet::new(),
         objects: objects
             .into_iter()
             .map(|object| {
@@ -343,6 +344,7 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
             topics: vec![linked(recreated_key())],
             gone,
             unlisted: Vec::new(),
+            other_mode: BTreeSet::new(),
         })
     };
 
@@ -575,6 +577,30 @@ fn given_a_successor_that_reused_an_incarnation_for_another_topic_when_planning_
         proposal(&inner, &NO_VIEWS, &links, NOW),
         Some(ShadowTopicRequest::FollowSuccessor { .. })
     ));
+}
+
+#[test]
+fn given_a_successor_that_reused_the_ids_for_a_topic_of_another_mode_when_planning_should_detach_the_shadow()
+ {
+    let (inner, stream_id) = adopted_over_the_link();
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+    for view in links.values_mut() {
+        let keys: Vec<TopicKey> = view.objects.keys().copied().collect();
+        for key in keys {
+            let _: Option<Seen> = view.objects.remove(&key);
+            let _: bool = view.other_mode.insert((key.stream_id, key.topic_id));
+        }
+    }
+
+    let detach = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert_eq!(
+        detach,
+        Some(ShadowTopicRequest::DetachTopic {
+            target: target(stream_id),
+            deleted_at: NOW,
+        })
+    );
 }
 
 #[test]

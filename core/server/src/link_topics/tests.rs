@@ -73,6 +73,8 @@ struct FakePeer {
     partition_reads: Cell<usize>,
     stream_reads: Cell<usize>,
     fail_partitions: Cell<bool>,
+    /// `GetStreams` times out, as when the peer committed less than asked.
+    fail_streams: Cell<bool>,
     pages: RefCell<Vec<Option<WirePageCursor>>>,
     /// The node that answers reads from this op on, when this one lags.
     current: Option<(u64, Box<Self>)>,
@@ -81,14 +83,13 @@ struct FakePeer {
 impl PeerCatalog for FakePeer {
     type Source = u8;
 
-    fn committed_op(&self, _: u128) -> impl Future<Output = Result<CommittedOp, LinkError>> {
+    fn committed_op(&self, _: u128, _: &str) -> impl Future<Output = Result<u64, LinkListError>> {
         self.committed_op_reads
             .set(self.committed_op_reads.get() + 1);
-        let committed = self.other_cluster.clone().map_or_else(
-            || CommittedOp::At(self.committed_op.get()),
-            CommittedOp::OtherCluster,
-        );
-        ready(Ok(committed))
+        ready(self.other_cluster.clone().map_or_else(
+            || Ok(self.committed_op.get()),
+            |identity| Err(LinkListError::OtherCluster(identity)),
+        ))
     }
 
     async fn streams(
@@ -101,6 +102,9 @@ impl PeerCatalog for FakePeer {
         }
         self.pages.borrow_mut().push(cursor);
         self.page_minimums.borrow_mut().push(minimum_metadata_op);
+        if self.fail_streams.get() {
+            return Err(LinkError::Timeout);
+        }
         // One stream per page, so a listing has to follow the cursor.
         let listed: Vec<&GetStreamResponse> = self
             .streams
@@ -550,6 +554,9 @@ fn given_a_topic_of_the_most_partitions_when_listed_should_count_them_after_one_
     assert_eq!(listing.topics[0].partition_count as usize, MAX_PARTITIONS);
     assert_eq!(peer.partition_reads.get(), 1);
     assert_eq!(peer.stream_reads.get(), 1);
+    let request = first_partition_request(1, 1);
+    assert_eq!(request.page.limit, 1, "the link reads one partition");
+    assert_eq!(request.topic_id, WireIdentifier::numeric(1));
 }
 
 #[test]
@@ -903,6 +910,44 @@ fn given_a_delete_at_a_higher_revision_when_the_reused_ids_go_unlisted_should_ke
 
     assert!(listing.gone.is_empty(), "{:?}", listing.gone);
     assert_eq!(listing.unlisted, vec![key(1, 1, 2)]);
+}
+
+#[test]
+fn given_a_known_topic_whose_ids_a_normal_topic_took_at_the_same_revision_when_listed_should_count_it_gone()
+ {
+    let peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &TopicCreateOptions::default()), 2)],
+    );
+
+    let listing = run(&peer, &[key(1, 1, 2)], &mut Incarnations::default()).unwrap();
+
+    assert_eq!(listing.gone, vec![key(1, 1, 2)]);
+    assert!(listing.other_mode.contains(&(1, 1)));
+}
+
+#[test]
+fn given_a_peer_restored_below_the_observed_op_when_listings_keep_failing_should_read_from_its_lower_op()
+ {
+    let peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
+    );
+    peer.committed_op.set(90);
+    let mut incarnations = Incarnations::default();
+    run(&peer, &[], &mut incarnations).unwrap();
+    peer.committed_op.set(10);
+    peer.fail_streams.set(true);
+
+    for _ in 0..STALLS_BEFORE_CHECK {
+        assert!(run(&peer, &[], &mut incarnations).is_err());
+    }
+    peer.fail_streams.set(false);
+    run(&peer, &[], &mut incarnations).unwrap();
+
+    assert_eq!(peer.page_minimums.borrow().last(), Some(&10));
 }
 
 /// A cluster whose shadows are all detached or read from the store has no
