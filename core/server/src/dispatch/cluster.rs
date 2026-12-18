@@ -20,7 +20,7 @@ use crate::dispatch::authz::authorize_uid;
 use crate::dispatch::migration::migration_operation;
 use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
-use consensus::{Consensus, GroupRole, MetadataHandle};
+use consensus::{BootstrapPhase, Consensus, GroupRole, MetadataHandle};
 use futures::future::{Either, select};
 use iggy_binary_protocol::codes::GET_CLUSTER_MEMBERS_CODE;
 use iggy_binary_protocol::primitives::cluster::{
@@ -52,7 +52,7 @@ use metadata::placement_plan::{
 use metadata::stm::activation::{ActivationOperation, ActivationPhase};
 use metadata::stm::cluster::{
     AdmissionRecord, AdmissionState, ClusterState, MetadataTransitionRecord, MovePhase, MoveRecord,
-    node_mask,
+    metadata_target_quorum_check, node_mask,
 };
 use metadata::stm::migration::MigrationOperation;
 use metadata::stm::partition_directory::{PartitionDirectory, ReportProgress};
@@ -266,16 +266,14 @@ where
                 .streams()
                 .read(|inner| inner.cluster.active_placements().next().is_some())
         {
-            let available = evidence
+            let peers = evidence
                 .nodes
                 .iter()
-                .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
-                .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
-                .fold(0, |mask, bit| mask | bit);
+                .map(|node| (node.node, node.reachability, node.ready));
             let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
             evidence.placement = metadata
                 .placement_context(
-                    available,
+                    peers,
                     sustained_unreachable,
                     shard.partition_report_cutoff(),
                 )
@@ -739,7 +737,32 @@ fn metadata_operation(
     groups: PageResponse<WireOperationGroup>,
     evidence: &ClusterEvidence,
 ) -> ClusterOperationResponse {
-    let status = metadata_transition_status(record);
+    let mut status = metadata_transition_status(record);
+    let shortfall = if record.phase == BootstrapPhase::Authorized
+        && evidence.observer_role == WireObserverRole::Primary
+    {
+        metadata_target_quorum_check(
+            &record.target.members,
+            record.primary_node,
+            evidence
+                .nodes
+                .iter()
+                .filter(|node| node.reachability == WireReachability::Reachable)
+                .fold(0, |mask, node| mask | node_mask(&[node.node])),
+        )
+        .err()
+    } else {
+        None
+    };
+    if let Some(shortfall) = &shortfall {
+        status.required_voters = u8::try_from(shortfall.required_quorum).unwrap_or(u8::MAX);
+        status.missing_voters = node_mask(&shortfall.missing_members)
+            | if shortfall.primary_ready {
+                0
+            } else {
+                node_mask(&[shortfall.primary_node])
+            };
+    }
     let changed = status.source_voters ^ status.target_voters;
     ClusterOperationResponse {
         operation_id: record.operation_id,
@@ -761,19 +784,7 @@ fn metadata_operation(
         expires_at_us: 0,
         updated_op: record.updated_op,
         bound_incarnation: 0,
-        blocker: if record.phase == consensus::BootstrapPhase::Authorized
-            && evidence.observer_role == WireObserverRole::Primary
-            && metadata::stm::cluster::metadata_target_quorum_check(
-                &record.target.members,
-                record.primary_node,
-                evidence
-                    .nodes
-                    .iter()
-                    .filter(|node| node.reachability == WireReachability::Reachable)
-                    .fold(0, |mask, node| mask | node_mask(&[node.node])),
-            )
-            .is_err()
-        {
+        blocker: if shortfall.is_some() {
             WireClusterBlocker::UnavailableVoter
         } else {
             WireClusterBlocker::None
@@ -1151,7 +1162,7 @@ mod tests {
     };
     use iggy_common::{Durability, IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
-    use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
+    use metadata::stm::cluster::{RequestRecord, StoredConfiguration};
     use metadata::stm::stream::Streams;
     use std::sync::atomic::AtomicU8;
 
@@ -1778,6 +1789,8 @@ mod tests {
             staged_nodes: 0,
             cut_op: 0,
             confirm_op: 0,
+            required_voters: 0,
+            missing_voters: 0,
         };
         assert_eq!(
             (staged.kind, staged.state, staged.node_id, staged.metadata),
@@ -1817,6 +1830,111 @@ mod tests {
             read(&inner, WireClusterOperationSelector::Active),
             Err(IggyError::ClusterOperationNotFound)
         ));
+    }
+
+    #[test]
+    fn given_an_authorized_metadata_change_when_target_voters_are_unconfirmed_should_report_required_and_missing_voters()
+     {
+        let mut inner = StreamsInner::new();
+        let record = MetadataTransitionRecord {
+            operation_id: 40,
+            request_id: 6,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x10, 0x11, 0x12, 0x13]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 1,
+            staged_nodes: 0b1000,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: NOW_US,
+            updated_op: 40,
+        };
+        inner.cluster.metadata_transitions.insert(40, record);
+        inner.cluster.requests.insert(
+            6,
+            RequestRecord {
+                fingerprint: [0; 32],
+                operation_id: 40,
+            },
+        );
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(40),
+            page: WirePageQuery::default(),
+        };
+
+        let query = |role: WireObserverRole, peers: &[PeerObservation]| {
+            let evidence = observed_evidence(1, 0, VIEW, 0, role, peers, now);
+            let response =
+                operation_response(&inner, &evidence, &directory, &request, (NOW_US, now)).unwrap();
+            let metadata = response.metadata.expect("metadata status");
+            (
+                response.blocker,
+                metadata.required_voters,
+                metadata.missing_voters,
+            )
+        };
+
+        // Only nodes 0 and 2 are reachable: quorum for 4 voters needs 3, and
+        // designated primary 1 plus promoted voter 3 are missing.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Unreachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, None, PeerReachability::Unknown),
+                ],
+            ),
+            (WireClusterBlocker::UnavailableVoter, 3, (1 << 1) | (1 << 3))
+        );
+
+        // Enough voters (0, 2, 3) are reachable, but designated primary 1 is not.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Unreachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, Some(now), PeerReachability::Reachable),
+                ],
+            ),
+            (WireClusterBlocker::UnavailableVoter, 3, 1 << 1)
+        );
+
+        // Once 3 target voters including designated primary 1 are reachable, no shortfall.
+        assert_eq!(
+            query(
+                WireObserverRole::Primary,
+                &[
+                    voter(0, Some(now), PeerReachability::Reachable),
+                    voter(1, Some(now), PeerReachability::Reachable),
+                    voter(2, Some(now), PeerReachability::Reachable),
+                    voter(3, Some(now), PeerReachability::Unreachable),
+                ],
+            ),
+            (WireClusterBlocker::None, 0, 0)
+        );
+
+        // A backup never claims a quorum shortfall.
+        assert_eq!(
+            query(
+                WireObserverRole::Backup,
+                &[voter(0, Some(now), PeerReachability::Reachable)],
+            ),
+            (WireClusterBlocker::None, 0, 0)
+        );
     }
 
     #[test]

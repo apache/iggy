@@ -27,8 +27,8 @@ use crate::cluster_control::RequestKey;
 use crate::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use crate::journal::StepNumber;
 pub use control::{
-    Action, MigrationError, diagnostic, ensure_available, ensure_voter_start, execute,
-    opened_operation, pending, status, summary,
+    Action, DeadlineRefusal, MigrationError, diagnostic, ensure_available, ensure_voter_start,
+    execute, opened_operation, pending, status, summary,
 };
 use iggy::prelude::{
     ClusterMigrationDecision, MigrationAttestation, MigrationDecision, MigrationDigest,

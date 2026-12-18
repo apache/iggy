@@ -83,13 +83,35 @@ async fn given_two_clusters_when_handing_over_should_open_the_destination_once()
         .await
         .expect("duplicate");
     assert_eq!(restored.confirmations[0].base_offset, 8);
+    for (case, (id, epoch, sequence), expected) in [
+        (
+            "the next batch of the drained producer",
+            (7000, 2, 1),
+            Ok(9),
+        ),
+        (
+            "an earlier session",
+            (7000, 1, 2),
+            Err(IggyError::ProducerEpochFenced),
+        ),
+        ("a restarted session", (7000, 3, 0), Ok(10)),
+        ("a new producer", (7001, 0, 0), Ok(11)),
+    ] {
+        let producer = BatchProducer::new(id, epoch, sequence).expect("producer");
+        let mut batch = vec![IggyMessage::from_str(case).expect("batch")];
+        let sent = target_client
+            .send_producer_messages(&stream, &topic, 0, producer, &mut batch)
+            .await
+            .map(|accepted| accepted.confirmations[0].base_offset);
+        assert_eq!(sent, expected, "{case}");
+    }
     send(&target_client, &stream, &topic, 0, 9..10).await;
     let topic_info = target_client
         .get_topic(&stream, &topic)
         .await
         .expect("read topic")
         .expect("imported topic");
-    assert_eq!(topic_info.messages_count, 1_510);
+    assert_eq!(topic_info.messages_count, 1_513);
     change_destination(&target_client, &target_path).await;
     for slot in 0..3 {
         source.node_mut(slot).expect_exit();
@@ -285,6 +307,7 @@ working_directory = "{}"
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MigrationInterruption {
     Restart,
+    Expired,
     Fenced,
     Verify,
     Abort,
@@ -311,7 +334,15 @@ async fn given_a_completed_transfer_when_the_target_is_verified_should_remove_th
     verify_interruption(MigrationInterruption::Verified).await;
 }
 
+#[tokio::test]
+async fn given_a_sealed_transfer_when_the_supervisor_stays_gone_past_the_deadline_should_let_the_source_primary_abort()
+ {
+    verify_interruption(MigrationInterruption::Expired).await;
+}
+
 const CONTROLLER_FIXTURE: &str = "IGGY_TEST_MIGRATION_CONTROLLER_DIRECTORY";
+// The supervisor seals with a one minute budget. The source primary checks it on its own clock.
+const PAUSE_EXPIRY: Duration = Duration::from_secs(90);
 
 #[tokio::test]
 async fn given_a_sealed_transfer_when_the_controller_process_dies_should_resume_the_same_operation()
@@ -433,26 +464,27 @@ async fn verify_interruption(point: MigrationInterruption) {
             .unwrap_or_default()
     };
     let write = || probe_write(&source_client, &stream, &topic);
-    if point == MigrationInterruption::Restart {
-        stop_after_seal(path, &source_deployment).await;
-        let key = signing_key(path);
-        assert_eq!(write().await, Err(IggyError::ClusterOperationActive));
-        assert_eq!(
-            migrate::execute(&source_path, Action::Resume)
-                .await
-                .unwrap(),
-            Terminal::Completed
-        );
-        assert_eq!(write().await, Err(IggyError::ClusterMigrated));
-        assert!(!key.exists());
-        send(&target_client, &stream, &topic, 0, 8..9).await;
-        let info = target_client
-            .get_topic(&stream, &topic)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(info.messages_count, 1509);
+    if matches!(
+        point,
+        MigrationInterruption::Expired | MigrationInterruption::Restart
+    ) {
+        verify_seal_interruption(
+            point,
+            path,
+            &source_path,
+            &source_deployment,
+            &source_client,
+            &target_client,
+            (&stream, &topic),
+        )
+        .await;
         return;
+    }
+    if point == MigrationInterruption::Abort {
+        assert_eq!(
+            produce_batch(&source_client, &stream, &topic, 0).await,
+            Ok(8)
+        );
     }
     let (stopped, key) = interrupt_transfer(point, path, &source_path, config, summary).await;
     if point == MigrationInterruption::Verified {
@@ -484,17 +516,15 @@ async fn verify_interruption(point: MigrationInterruption) {
     assert_eq!(write().await, Err(IggyError::ClusterOperationActive));
     fs::rename(path.join("held"), &key).unwrap();
     if point == MigrationInterruption::Abort {
-        assert_eq!(
-            migrate::execute(&source_path, Action::Abort).await.unwrap(),
-            Terminal::Cancelled
-        );
-        write().await.expect("unsealed source");
-        migrate::ensure_available(&source_deployment).expect("released source");
-        migrate::ensure_available(&target_deployment).expect("released target");
-        assert!(
-            !key.exists(),
-            "opening key still present after certified abort and release"
-        );
+        verify_abort_after_fence(
+            &source_path,
+            &source_deployment,
+            &target_deployment,
+            &source_client,
+            (&stream, &topic),
+            &key,
+        )
+        .await;
         return;
     }
     target
@@ -506,6 +536,102 @@ async fn verify_interruption(point: MigrationInterruption) {
         .await
         .expect("the source resumes after destination loss");
     assert!(!key.exists());
+}
+
+async fn verify_abort_after_fence(
+    source_path: &Path,
+    source_deployment: &Deployment,
+    target_deployment: &Deployment,
+    source_client: &IggyClient,
+    (stream, topic): (&Identifier, &Identifier),
+    key: &Path,
+) {
+    assert_eq!(
+        migrate::execute(source_path, Action::Abort).await.unwrap(),
+        Terminal::Cancelled
+    );
+    probe_write(source_client, stream, topic)
+        .await
+        .expect("unsealed source");
+    assert_eq!(
+        produce_batch(source_client, stream, topic, 0).await,
+        Ok(8),
+        "the source keeps its producer history after the abort"
+    );
+    assert_eq!(produce_batch(source_client, stream, topic, 1).await, Ok(10));
+    migrate::ensure_available(source_deployment).expect("released source");
+    migrate::ensure_available(target_deployment).expect("released target");
+    assert!(
+        !key.exists(),
+        "opening key still present after certified abort and release"
+    );
+}
+
+async fn produce_batch(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    sequence: u32,
+) -> Result<u64, IggyError> {
+    let producer = BatchProducer::new(7000, 2, sequence).expect("producer");
+    let mut batch = vec![IggyMessage::from_str("producer-batch").expect("batch")];
+    client
+        .send_producer_messages(stream, topic, 0, producer, &mut batch)
+        .await
+        .map(|accepted| accepted.confirmations[0].base_offset)
+}
+
+async fn verify_seal_interruption(
+    point: MigrationInterruption,
+    path: &Path,
+    source_path: &Path,
+    source_deployment: &Deployment,
+    source_client: &IggyClient,
+    target_client: &IggyClient,
+    (stream, topic): (&Identifier, &Identifier),
+) {
+    stop_after_seal(path, source_deployment).await;
+    let key = signing_key(path);
+    assert_eq!(
+        probe_write(source_client, stream, topic).await,
+        Err(IggyError::ClusterOperationActive)
+    );
+    if point == MigrationInterruption::Expired {
+        let deadline = Instant::now() + PAUSE_EXPIRY;
+        while probe_write(source_client, stream, topic).await.is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the source primary kept the pause past its deadline"
+            );
+            sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(
+            migrate::execute(source_path, Action::Resume).await.unwrap(),
+            Terminal::Cancelled
+        );
+        probe_write(source_client, stream, topic)
+            .await
+            .expect("the source stays writable");
+        migrate::ensure_available(source_deployment).expect("released source");
+        assert!(!key.exists());
+        return;
+    }
+    assert_eq!(
+        migrate::execute(source_path, Action::Resume).await.unwrap(),
+        Terminal::Completed
+    );
+    assert_eq!(
+        probe_write(source_client, stream, topic).await,
+        Err(IggyError::ClusterMigrated)
+    );
+    assert!(!key.exists());
+    send(target_client, stream, topic, 0, 8..9).await;
+    let info = target_client
+        .get_topic(stream, topic)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.messages_count, 1509);
 }
 
 #[tokio::test]

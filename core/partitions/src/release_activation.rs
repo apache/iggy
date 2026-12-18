@@ -17,18 +17,17 @@
 
 //! Release activation barriers and evidence of the release level reached by a partition.
 
+use crate::IggyPartition;
+use crate::state_machine::{
+    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
+    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
+};
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
-
-use crate::IggyPartition;
-use crate::state_machine::{
-    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
-    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
-};
 
 /// Command kind that orders a release activation barrier on a partition.
 pub const RELEASE_ACTIVATION: CommandKind = CommandKind(12);

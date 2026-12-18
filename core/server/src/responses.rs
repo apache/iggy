@@ -355,10 +355,8 @@ where
 /// (the PAT list) and by the stream and topic lists, which return only the
 /// entries the caller may read. Every other arm ignores it. Every other
 /// authorization stays with the per-transport gates that run before this
-/// builder. `client_ip`
-/// is the caller's transport-level peer address, used only by the
-/// cluster-metadata read to pick each node's advertised address; `None`
-/// degrades to the catch-all address. `clients_count` is the cross-shard
+/// builder. `caller` is used only by the cluster-metadata read, to pick each
+/// node's advertised address and the layout the client decodes. `clients_count` is the cross-shard
 /// connected-client total, used only by the stats read: it comes from the async
 /// `ListClients` scatter-gather, which this sync builder cannot run, so both
 /// transport callers gather it up front (0 for every other opcode).
@@ -368,7 +366,7 @@ pub fn build_non_replicated_response<B, MJ, S, SB>(
     body: &[u8],
     user_id: Option<u32>,
     roster: &ClusterRoster,
-    client_ip: Option<IpAddr>,
+    caller: ReadCaller,
     clients_count: u32,
 ) -> Result<NonReplicatedResponse, IggyError>
 where
@@ -390,7 +388,8 @@ where
             .to_bytes(),
         )),
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
-            build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
+            build_cluster_metadata_response(roster, shard, caller.ip)
+                .to_bytes_for_protocol(caller.protocol_version),
         )),
         GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
             ClusterIdentityResponse {
@@ -1535,6 +1534,15 @@ const fn created_cursor(created_at: u64, id: usize) -> WirePageCursor {
 /// substring.
 fn matches_name(name: &str, filter: Option<&str>) -> bool {
     filter.is_none_or(|filter| name.contains(filter))
+}
+
+/// The caller of a non-replicated read.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadCaller {
+    /// Transport-level peer address. `None` degrades to the catch-all address.
+    pub ip: Option<IpAddr>,
+    /// The negotiated client protocol.
+    pub protocol_version: u32,
 }
 
 pub enum NonReplicatedResponse {

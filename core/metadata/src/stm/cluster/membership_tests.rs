@@ -1,0 +1,422 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::tests::*;
+use super::*;
+use crate::stm::activation::SOURCE_RELEASE_LEVEL;
+use crate::stm::result::ReportClusterTransitionResult;
+use crate::stm::stream::PlacementIndex;
+use iggy_binary_protocol::requests::cluster::WirePlacementStep;
+
+#[test]
+fn given_each_voter_change_when_planning_should_name_its_target_required_count_and_missing_voters()
+{
+    type Case = (
+        &'static str,
+        Option<(u64, &'static [u8], &'static [u128])>,
+        WireClusterAction,
+        (&'static [u8], u8),
+        &'static [u8],
+        usize,
+        &'static [u8],
+    );
+    let promote_to = |nodes: &[u8], primary_node| {
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: nodes.to_vec(),
+            primary_node,
+        })
+    };
+    let remove = |node, primary_node| WireClusterAction::RemoveMetadataVoter { node, primary_node };
+    let cases: [Case; 5] = [
+        (
+            "3 to 5",
+            None,
+            promote_to(&[3, 31], 31),
+            (&[0, 1, 2, 3, 31], 31),
+            &[0, 1, 2],
+            3,
+            &[3, 31],
+        ),
+        (
+            "5 to 4",
+            Some((1, &[0, 1, 2, 3, 31], &[0x10, 0x11, 0x12, 0x13, 0x1f])),
+            remove(31, 0),
+            (&[0, 1, 2, 3], 0),
+            &[0, 3],
+            3,
+            &[1, 2],
+        ),
+        ("3 to 2", None, remove(2, 0), (&[0, 1], 0), &[0], 2, &[1]),
+        (
+            "1 to 2",
+            Some((1, &[0], &[0x10])),
+            promote_to(&[3], 0),
+            (&[0, 3], 0),
+            &[0],
+            2,
+            &[3],
+        ),
+        (
+            "primary removal hands off",
+            None,
+            remove(0, 1),
+            (&[1, 2], 1),
+            &[0, 2],
+            2,
+            &[1],
+        ),
+    ];
+    for (name, source, action, (members, primary), live, required, missing) in cases {
+        let mut inner = learner_fixture();
+        bound_learner(&mut inner, 20, 31, 0x1f, "10.0.0.31");
+        inner.placement_index = PlacementIndex::default();
+        if let Some((epoch, voters, incarnations)) = source {
+            inner.cluster.metadata_configuration = Some(StoredConfiguration {
+                epoch,
+                members: voters.to_vec(),
+                incarnations: disks(incarnations),
+            });
+        }
+        let planned = inner
+            .cluster
+            .proposed_metadata_target(&action, STATIC_ROSTER, &inner);
+        assert_eq!(planned, Some((members.to_vec(), primary)), "{name}");
+
+        let refused = metadata_target_quorum_check(members, primary, node_mask(live))
+            .expect_err("a missing quorum refuses");
+        assert_eq!(refused.required_quorum, required, "{name}");
+        assert_eq!(refused.missing_members, missing, "{name}");
+        let message = refused.to_string();
+        assert!(
+            message.contains(&format!("needs {required} live voters"))
+                && message.contains(&format!("missing {missing:?}")),
+            "{name}: {message}"
+        );
+        assert_eq!(
+            metadata_target_quorum_check(members, primary, node_mask(members)),
+            Ok(()),
+            "{name}"
+        );
+
+        let revision = inner.cluster.revision;
+        let request = resolved_request(30, revision, action);
+        let accepted = reply(&apply_at(&mut inner, &request, client(30)));
+        assert_eq!(accepted.operation_id, 30, "{name}");
+        let record = &inner.cluster.metadata_transitions[&30];
+        assert_eq!(
+            (record.target.members.as_slice(), record.primary_node),
+            (members, primary),
+            "{name}: the authorized target is the planned one"
+        );
+    }
+}
+
+#[test]
+fn given_the_last_voter_or_its_primary_when_removing_should_refuse_with_the_reason_and_change_nothing()
+ {
+    let mut alone = learner_fixture();
+    alone.placement_index = PlacementIndex::default();
+    alone.cluster.metadata_configuration = Some(StoredConfiguration {
+        epoch: 1,
+        members: vec![0],
+        incarnations: disks(&[0x10]),
+    });
+    let last = WireClusterAction::RemoveMetadataVoter {
+        node: 0,
+        primary_node: 0,
+    };
+    assert_eq!(
+        alone
+            .cluster
+            .proposed_metadata_target(&last, STATIC_ROSTER, &alone),
+        None
+    );
+    let before = alone.cluster.clone();
+    assert_refused(
+        &remove_voter(&mut alone, 20, 0, 0),
+        ManageClusterResult::MetadataGroupTooSmall,
+    );
+    assert_eq!(alone.cluster, before);
+
+    let mut inner = learner_fixture();
+    inner.placement_index = PlacementIndex::default();
+    let before_primary = inner.cluster.clone();
+    assert_refused(
+        &remove_voter(&mut inner, 20, 0, 0),
+        ManageClusterResult::MetadataPrimaryNotInTarget,
+    );
+    assert_eq!(inner.cluster, before_primary);
+}
+
+#[test]
+fn given_a_cut_promotion_when_cancelling_should_refuse_as_cut_committed_and_still_confirm() {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    assert_eq!(report(&mut inner, staged(20, 3, 0x13), 21).code, 0);
+    let digest = inner.cluster.metadata_transitions[&20].target_digest();
+    assert_eq!(
+        report(&mut inner, metadata_cut(20, 0, digest, 0), 22).code,
+        0
+    );
+    let revision = inner.cluster.revision;
+
+    let mut losing = inner.clone();
+    assert_refused(
+        &apply_at(&mut losing, &cancel(23, revision, 20), client(23)),
+        ManageClusterResult::CutCommitted,
+    );
+    assert_eq!(
+        losing.cluster, inner.cluster,
+        "a lost cancel changes nothing"
+    );
+    assert!(matches!(
+        losing.cluster.metadata_transitions[&20].phase,
+        BootstrapPhase::Cut { cut_op: 22, .. }
+    ));
+
+    assert_eq!(report(&mut inner, metadata_confirm(20, 1, 22), 23).code, 0);
+    let target = inner.cluster.metadata_transitions[&20].target.clone();
+    assert_eq!(inner.cluster.metadata_configuration(), Some(&target));
+    let confirmed_revision = inner.cluster.revision;
+    assert_refused(
+        &apply_at(&mut inner, &cancel(25, confirmed_revision, 20), client(25)),
+        ManageClusterResult::OperationFinished,
+    );
+}
+
+#[test]
+fn given_a_cut_move_when_cancelling_should_refuse_as_cut_committed_and_keep_the_cut() {
+    let mut inner = movable();
+    let _move = reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
+    assert_eq!(report(&mut inner, cut(90, 5), 21).code, 0);
+    let before = inner.cluster.clone();
+    let revision = inner.cluster.revision;
+
+    assert_refused(
+        &apply_at(&mut inner, &cancel(22, revision, 20), client(22)),
+        ManageClusterResult::CutCommitted,
+    );
+    assert_eq!(inner.cluster, before);
+    assert!(matches!(
+        inner.cluster.moves[&20].phase,
+        MovePhase::CutCommitted { cut_op: 90, .. }
+    ));
+}
+
+#[test]
+fn given_a_cancelled_promotion_when_retrying_or_reporting_late_should_keep_the_original_result() {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    let cancelled = reply(&apply_at(&mut inner, &cancel(21, 20, 20), client(21)));
+    let after = inner.cluster.clone();
+
+    let retried = reply(&apply_at(&mut inner, &cancel(21, 20, 20), client(22)));
+    assert_eq!(
+        retried,
+        ManageClusterResponse {
+            existing: true,
+            ..cancelled
+        }
+    );
+    assert_eq!(inner.cluster, after, "a retried cancel changes nothing");
+    let revision = inner.cluster.revision;
+    assert_refused(
+        &apply_at(&mut inner, &cancel(23, revision, 20), client(23)),
+        ManageClusterResult::OperationFinished,
+    );
+    let digest = inner.cluster.metadata_transitions[&20].target_digest();
+    for (late, op) in [
+        (staged(20, 3, 0x13), 24),
+        (metadata_cut(20, 0, digest, 0), 25),
+        (metadata_confirm(20, 1, 25), 26),
+    ] {
+        assert_ne!(report(&mut inner, late, op).code, 0, "{late:?}");
+    }
+    assert_eq!(inner.cluster, after);
+    assert_eq!(inner.cluster.metadata_configuration(), None);
+}
+
+#[test]
+fn given_a_dynamic_source_after_several_transitions_when_cancelling_should_keep_it_and_reauthorize_the_same_epoch()
+ {
+    let mut inner = learner_fixture();
+    bound_learner(&mut inner, 20, 31, 0x1f, "10.0.0.31");
+    let _grow = reply(&promote(&mut inner, 22, &[3, 31], 0));
+    publish(&mut inner, 22, &[(3, 0x13), (31, 0x1f)], 0);
+    let _shrink = reply(&remove_voter(&mut inner, 27, 31, 0));
+    publish(&mut inner, 27, &[], 0);
+    let source = inner
+        .cluster
+        .metadata_configuration()
+        .cloned()
+        .expect("dynamic source");
+    assert_eq!(
+        (source.epoch, source.members.as_slice()),
+        (2, &[0, 1, 2, 3][..])
+    );
+    bound_learner(&mut inner, 32, 7, 0x17, "10.0.0.7");
+
+    let _promotion = reply(&promote(&mut inner, 34, &[7], 0));
+    assert_eq!(inner.cluster.metadata_transitions[&34].target.epoch, 3);
+    let revision = inner.cluster.revision;
+    let _cancelled = reply(&apply_at(&mut inner, &cancel(35, revision, 34), client(35)));
+    assert_eq!(inner.cluster.metadata_configuration(), Some(&source));
+    assert_eq!(inner.cluster.metadata_transition(), None);
+    let digest = inner.cluster.metadata_transitions[&34].target_digest();
+    assert_ne!(report(&mut inner, staged(34, 7, 0x17), 36).code, 0);
+    assert_ne!(
+        report(&mut inner, metadata_cut(34, 2, digest, 0), 36).code,
+        0
+    );
+
+    let _again = reply(&promote(&mut inner, 37, &[7], 0));
+    let record = &inner.cluster.metadata_transitions[&37];
+    assert_eq!(record.source, source);
+    assert_eq!(record.target.epoch, 3, "the cancelled epoch is free again");
+    publish(&mut inner, 37, &[(7, 0x17)], 0);
+    let installed = inner.cluster.metadata_configuration().expect("installed");
+    assert_eq!(
+        (installed.epoch, installed.members.as_slice()),
+        (3, &[0, 1, 2, 3, 7][..])
+    );
+    inner.cluster.validate().expect("valid history");
+}
+
+#[test]
+fn given_a_cancelled_promotion_when_activating_or_evacuating_should_accept_the_next_operation() {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    let _cancelled = reply(&apply_at(&mut inner, &cancel(21, 20, 20), client(21)));
+
+    let mut activating = inner.clone();
+    let revision = activating.cluster.revision;
+    let activation = resolved_request(
+        22,
+        revision,
+        WireClusterAction::ActivateRelease {
+            source_level: SOURCE_RELEASE_LEVEL,
+            target_level: SOURCE_RELEASE_LEVEL + 1,
+        },
+    );
+    assert_eq!(
+        reply(&apply_at(&mut activating, &activation, client(22))).operation_id,
+        22
+    );
+    assert!(activating.cluster.activation.active().is_some());
+
+    let evac_revision = inner.cluster.revision;
+    let evacuation = resolved_request(
+        22,
+        evac_revision,
+        WireClusterAction::EvacuateNode { node: 3 },
+    );
+    let _evacuated = reply(&apply_at(&mut inner, &evacuation, client(22)));
+    inner
+        .advance_placement(22, 22, WirePlacementStep::Settle, 23, START_US)
+        .expect("evacuation settles");
+    assert!(
+        !inner
+            .cluster
+            .bound_nodes()
+            .any(|admission| admission.slot.get() == 3),
+        "the evacuated learner is released"
+    );
+    inner.cluster.validate().expect("valid history");
+}
+
+#[test]
+fn given_a_removed_disk_when_promoting_again_should_refuse_until_a_fresh_admission_binds_another_disk()
+ {
+    let mut inner = learner_fixture();
+    let promoted = reply(&promote(&mut inner, 20, &[3], 0));
+    publish(&mut inner, 20, &[(3, 0x13)], 0);
+    let _removal = reply(&remove_voter(&mut inner, 25, 3, 0));
+    publish(&mut inner, 25, &[], 0);
+    let removed = inner.cluster.clone();
+    let old_disk = StorageIncarnation::from(0x13_u128);
+    assert_eq!(
+        removed
+            .metadata_removal_of(3, old_disk)
+            .map(|record| record.operation_id),
+        Some(25)
+    );
+
+    assert_refused(
+        &promote(&mut inner, 30, &[3], 0),
+        ManageClusterResult::MetadataVoterRemoved,
+    );
+    for action in [
+        WireClusterAction::RedistributeNodes { nodes: vec![0, 3] },
+        WireClusterAction::ReplaceNode { node: 2, spare: 3 },
+    ] {
+        let request = resolved_request(31, removed.revision, action);
+        assert_refused(
+            &apply_at(&mut inner, &request, client(31)),
+            ManageClusterResult::MetadataVoterRemoved,
+        );
+    }
+    assert_eq!(inner.cluster, removed, "every refusal leaves the state");
+    let stale = resolved_request(
+        20,
+        0,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+    );
+    let retried = reply(&apply_at(&mut inner, &stale, client(32)));
+    assert_eq!(
+        (retried.operation_id, retried.node_id, retried.existing),
+        (promoted.operation_id, promoted.node_id, true),
+        "a stale retry returns its original operation"
+    );
+    assert_eq!(inner.cluster, removed);
+
+    let release = resolved_request(
+        33,
+        removed.revision,
+        WireClusterAction::EvacuateNode { node: 3 },
+    );
+    let _released = reply(&apply_at(&mut inner, &release, client(33)));
+    inner
+        .advance_placement(33, 33, WirePlacementStep::Settle, 34, START_US)
+        .expect("evacuation settles");
+    assert_refused(
+        &promote(&mut inner, 35, &[3], 0),
+        ManageClusterResult::NotBoundLearner,
+    );
+    assert!(inner.cluster.metadata_removal_of(3, old_disk).is_some());
+
+    bound_learner(&mut inner, 36, 3, 0x23, "10.0.0.33");
+    let new_disk = StorageIncarnation::from(0x23_u128);
+    assert!(inner.cluster.removed_metadata_voter(3).is_none());
+    assert!(inner.cluster.metadata_removal_of(3, new_disk).is_none());
+    assert!(
+        inner.cluster.metadata_removal_of(3, old_disk).is_some(),
+        "the old disk keeps its removal after the slot is reused"
+    );
+    let _promotion = reply(&promote(&mut inner, 38, &[3], 0));
+    assert_eq!(
+        inner.cluster.metadata_transitions[&38].target.incarnations,
+        disks(&[0x10, 0x11, 0x12, 0x23])
+    );
+    assert_refused(
+        &report(&mut inner, staged(38, 3, 0x13), 39),
+        ReportClusterTransitionResult::TransitionMismatch,
+    );
+    assert_eq!(report(&mut inner, staged(38, 3, 0x23), 39).code, 0);
+}

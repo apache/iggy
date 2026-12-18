@@ -22,26 +22,30 @@
               each step"
 )]
 
-use std::time::{Duration, Instant};
-
-use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, target_view_after};
-use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{IggyError, StorageIncarnation};
-use journal::Journal;
-use message_bus::MessageBus;
-use server_common::iobuf::Frozen;
-
 use super::{
     ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
     GroupCut, HANDOVER_MACHINE, Handover,
 };
 use crate::IggyPartition;
 use crate::iggy_partition::tests::{test_partition_on_shared_bus, test_partition_with_replicas};
-use crate::state_machine::tests::{commit_all, head, refusal};
+use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
+use crate::state_transfer::{
+    CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_MAGIC, ConsumerOffsetsWire,
+    ConsumerOffsetsWireError,
+};
 use crate::tiered_floor::AdvanceTieredFloor;
+use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, target_view_after};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{IggyError, StorageIncarnation};
+use journal::Journal;
+use message_bus::MessageBus;
+use server_common::iobuf::Frozen;
+use std::time::{Duration, Instant};
 
 const AUTHORIZED_OP: u64 = 41;
+/// Magic, group, incarnation and op ahead of the offsets artifact in a receipt checkpoint.
+const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
 
 #[test]
 fn given_a_cut_and_its_confirmation_when_encoded_and_decoded_should_round_trip() {
@@ -295,6 +299,128 @@ async fn given_a_source_when_its_cut_commits_should_take_it_only_after_a_drain_a
             .state_machine::<Handover>(HANDOVER_MACHINE)
             .is_some()
     );
+}
+
+/// An unactivated source checkpoints a committed abandonment as version 11,
+/// which no release floor may accompany. The restored copy keeps the fence,
+/// refuses the stale cut and drains and cuts for the next move.
+#[compio::test]
+async fn given_a_committed_abandonment_when_checkpointed_should_write_version_11_and_restore_the_fence()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = partition_path(&directory);
+    let mut source = with_handover(test_partition_with_replicas(1));
+    source.set_partition_dir(path.clone());
+    let abandon = abandon_of(&source);
+    let request = source
+        .abandon_request(&abandon, 1)
+        .expect("abandon request");
+    Box::pin(source.on_request(request, None)).await;
+    commit_all(&mut source).await;
+    let checkpoint = source.consensus().commit_min();
+    let fence = source
+        .handover()
+        .and_then(|state| state.abandoned_move(AUTHORIZED_OP))
+        .expect("committed fence");
+    assert_eq!(fence.op, checkpoint);
+
+    let bytes = source
+        .encode_retry_checkpoint(checkpoint)
+        .expect("checkpoint");
+    let wire = &bytes[RETRY_CHECKPOINT_IDENTITY_LEN..bytes.len() - size_of::<u64>()];
+    assert_eq!(
+        (
+            &wire[..CONSUMER_OFFSETS_MAGIC.len()],
+            wire[CONSUMER_OFFSETS_MAGIC.len()]
+        ),
+        (
+            &CONSUMER_OFFSETS_MAGIC[..],
+            CONSUMER_OFFSETS_HANDOVER_VERSION
+        )
+    );
+    assert_eq!(CONSUMER_OFFSETS_HANDOVER_VERSION, 11);
+    let decoded = ConsumerOffsetsWire::decode(wire).expect("version 11 decodes");
+    assert_eq!(
+        decoded.encode(),
+        wire,
+        "version 11 re-encodes byte for byte"
+    );
+    assert!(
+        decoded
+            .machines
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.machines().any(|(id, _)| id == HANDOVER_MACHINE))
+    );
+    for version in [10, 12] {
+        let mut stamped = wire.to_vec();
+        stamped[CONSUMER_OFFSETS_MAGIC.len()] = version;
+        let trailer = stamped.len() - size_of::<u64>();
+        let checksum = consensus::state_artifact_checksum(&stamped[..trailer]);
+        stamped[trailer..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&stamped),
+            Err(ConsumerOffsetsWireError::InvalidActivationFloor),
+            "version {version} requires a release floor"
+        );
+    }
+
+    Box::pin(source.persist_retry_checkpoint(checkpoint))
+        .await
+        .expect("persists");
+    drop(source);
+    let mut recovered = with_handover(test_partition_with_replicas(1));
+    recovered.set_partition_dir(path);
+    Box::pin(recovered.restore_retry_checkpoint(checkpoint))
+        .await
+        .expect("restores version 11");
+    recovered
+        .consensus()
+        .restore_commit_state(checkpoint, checkpoint);
+    recovered.consensus().sequencer().set_sequence(checkpoint);
+    assert_eq!(
+        recovered
+            .handover()
+            .and_then(|state| state.abandoned_move(AUTHORIZED_OP)),
+        Some(fence)
+    );
+
+    recovered.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let stale = cut(0, 1, &[0, 1, 3], 0);
+    let request = recovered.cut_request(&stale, 2).expect("cut request");
+    assert_eq!(
+        refusal(&mut recovered, request).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(
+        head(&recovered),
+        checkpoint,
+        "the abandoned move cannot cut"
+    );
+    let next = GroupCut {
+        authorized_op: AUTHORIZED_OP + 1,
+        ..stale
+    };
+    let request = recovered.cut_request(&next, 3).expect("cut request");
+    Box::pin(recovered.on_request(request, None)).await;
+    commit_all(&mut recovered).await;
+    assert_eq!(
+        recovered.handover().and_then(Handover::open_cut),
+        Some(AppliedCut {
+            op: checkpoint + 1,
+            cut: next
+        })
+    );
+}
+
+/// The abandonment of [`AUTHORIZED_OP`] in the static source of `partition`.
+fn abandon_of<B: MessageBus>(partition: &IggyPartition<B>) -> GroupAbandon {
+    GroupAbandon {
+        authorized_op: AUTHORIZED_OP,
+        source_epoch: ConfigurationEpoch::STATIC,
+        namespace: partition.consensus().group(),
+        incarnation: partition.created_revision(),
+        target_digest: 77,
+    }
 }
 
 fn cut(source: u64, target: u64, nodes: &[u8], designated: u8) -> GroupCut {

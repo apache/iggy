@@ -52,6 +52,10 @@ const STOP_GROUPS_PER_READ: usize = 4096;
 pub struct PlacementContext {
     /// Bit `n` for each node that answers and is ready.
     pub available: u32,
+    /// A node that declines primaries still contributes to rack diversity.
+    pub(crate) reachable: u32,
+    /// Nodes whose latest probe timed out or failed in the current metadata view.
+    pub(crate) unreachable: u32,
     /// Bit `n` for each node that missed enough probe rounds to be classified
     /// as sustained unreachable (distinct from unknown or a single missed probe).
     pub sustained_unreachable: u32,
@@ -134,6 +138,7 @@ struct StopKey {
     removals: u64,
     ready_nodes: u32,
     available: u32,
+    reachable: u32,
     racks: Vec<Option<u32>>,
     reports_current: bool,
 }
@@ -289,10 +294,11 @@ fn assess_stop(
     }
     let voters = inner.cluster.metadata_voters(static_roster);
     let node_bit = node_mask(&[node]);
+    let reachable = context.reachable & !planned;
     let up = context.available & !planned;
     let voter_blocker = |members: u32, namespace| {
         (members & node_bit != 0)
-            .then(|| voters_blocker(members, up, node, namespace, &context.racks))
+            .then(|| voters_blocker(members, reachable, up, node, namespace, &context.racks))
             .flatten()
     };
     if let Some(blocker) = voter_blocker(voters, METADATA_GROUP) {
@@ -366,6 +372,7 @@ fn groups_blocker(
         ready_nodes,
         removals,
         available: context.available,
+        reachable: context.reachable,
         racks: context.racks.clone(),
         reports_current: context.report_cutoff.is_some(),
     };
@@ -495,6 +502,7 @@ impl StopScan {
             members,
             progress.map_or(0, |held| held.report.in_sync_nodes),
             node,
+            context.reachable & !self.key.planned,
             up,
             &context.racks,
         )?;
@@ -521,6 +529,7 @@ fn group_stop_blocker(
     members: u32,
     in_sync: u32,
     node: u8,
+    reachable: u32,
     up: u32,
     racks: &[Option<u32>],
 ) -> Option<PlacementBlocker> {
@@ -531,11 +540,18 @@ fn group_stop_blocker(
             Some(node),
         ));
     }
-    if let Some(blocker) = voters_blocker(members, up, node, namespace, racks) {
+    if let Some(blocker) = voters_blocker(members, reachable, up, node, namespace, racks) {
         return Some(blocker);
     }
     let eligible = up & in_sync;
-    let blocker = voters_blocker(members, eligible, node, namespace, racks)?;
+    let blocker = voters_blocker(
+        members,
+        reachable & in_sync,
+        eligible,
+        node,
+        namespace,
+        racks,
+    )?;
     Some(if blocker.reason == WireClusterBlocker::RackLoss {
         blocker
     } else {
@@ -547,10 +563,11 @@ fn group_stop_blocker(
     })
 }
 
-/// What holds the stop of `node` in a group of `members` whose nodes of `up`
-/// vote: too few left to elect a primary, or a spread over racks it loses.
+/// A reachable voter that declines primaries still counts toward the rack
+/// spread the remaining ready voters must preserve.
 fn voters_blocker(
     members: u32,
+    reachable: u32,
     up: u32,
     node: u8,
     namespace: u64,
@@ -560,8 +577,9 @@ fn voters_blocker(
     if let Some(missing) = election_shortfall_mask(members, up_after_stop) {
         return Some(stop_blocker(missing, node, namespace));
     }
-    (spans_racks_mask(members, up, racks) && !spans_racks_mask(members, up_after_stop, racks))
-        .then(|| blocked(WireClusterBlocker::RackLoss, Some(namespace), Some(node)))
+    (spans_racks_mask(members, reachable, racks)
+        && !spans_racks_mask(members, up_after_stop, racks))
+    .then(|| blocked(WireClusterBlocker::RackLoss, Some(namespace), Some(node)))
 }
 
 /// The status of `record`. Without a context, as on a node that is not the
@@ -869,6 +887,8 @@ pub fn metadata_transition_status(
         staged_nodes: record.staged_nodes,
         cut_op,
         confirm_op,
+        required_voters: 0,
+        missing_voters: 0,
     }
 }
 

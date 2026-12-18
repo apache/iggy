@@ -2288,7 +2288,6 @@ mod tests {
 
         let sent = sent_producers(&cluster);
         let id = sent[0].producer_id();
-        assert!(id >> 20 > 0, "the id holds the session number");
         assert_eq!(
             sent,
             [producer(id, 0, 0), producer(id, 0, 1), producer(id, 0, 2)]
@@ -2329,6 +2328,37 @@ mod tests {
                 producer(sent[0].producer_id(), 0, 0),
                 producer(sent[1].producer_id(), 0, 0)
             ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_idempotent_producer_when_its_session_is_replaced_should_keep_its_producer_id()
+    {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                confirmation(0),
+                Answer::Refuse(IggyError::StaleClient),
+                confirmation(1),
+            ],
+        );
+
+        producer_under_test.send(vec![message(b"1")]).await.unwrap();
+        let first_session = *cluster.session.lock().unwrap();
+        assert!(producer_under_test.send(vec![message(b"2")]).await.is_err());
+        producer_under_test.send(vec![message(b"3")]).await.unwrap();
+
+        assert_ne!(*cluster.session.lock().unwrap(), first_session);
+        let sent = sent_producers(&cluster);
+        assert_eq!(sent.len(), 3);
+        assert!(
+            sent.iter()
+                .all(|section| section.producer_id() == sent[0].producer_id()),
+            "{sent:?}"
         );
     }
 

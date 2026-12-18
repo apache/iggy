@@ -389,6 +389,31 @@ async fn given_a_fresh_backup_when_the_tick_runs_during_an_install_should_certif
         .queue_state_transfer_install(1, Vec::new(), &wire.encode(), 1)
         .unwrap();
 
+    let writer = hold_wal_writer(partition.persistence.as_ref().unwrap());
+    assert!(matches!(
+        partition.drive_install_io().await,
+        crate::PartitionIoStep::Progress
+    ));
+    let progress = |partition: &IggyPartition<IggyMessageBus, RecordingSuperblock>| {
+        let Some(PendingPartitionTransition::Install(install)) = &partition.transition else {
+            panic!("the install must still be waiting for the WAL");
+        };
+        install.last_progress_micros
+    };
+    let before = progress(&partition);
+    for _ in 0..2 {
+        compio::time::sleep(consensus::TICK_INTERVAL).await;
+        assert!(matches!(
+            partition.drive_install_io().await,
+            crate::PartitionIoStep::Pending
+        ));
+        assert_eq!(
+            progress(&partition),
+            before,
+            "retrying a stalled drain is not progress"
+        );
+    }
+    writer.await;
     let outcome = finish_install_io(&mut partition).await;
     assert_eq!(outcome.unwrap().applied_commit_op, 1);
     assert!(partition.fatal().is_none());

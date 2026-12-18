@@ -15,19 +15,31 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::journal_store::{CrashableDisk, StoreCall, StoreFault};
+use super::{
+    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, ROLLING_SEEDS,
+    SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary,
+};
+use crate::storage::{Crash, SimStorage, StorageOperation};
+use iggy_common::Durability;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
-
-use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use tempfile::TempDir;
 use upgrade::assessment::{AssessmentRequest, ControlProof, Supervision, assess};
 use upgrade::catalog::{candidate_identity, compiled_matrix};
-use upgrade::cluster_control::fake::{Call, Event, FakeWorld, Fault, Twist};
+use upgrade::cluster_control::fake::{
+    Call, Event, FakeWorld, Fault, GraceExpiry, Twist, WorldState,
+};
 use upgrade::ids::{Digest, NodeSlot};
-use upgrade::journal::{ControlJournal, IntendedEffect, JournalEntry, RecoveryCause, StepIntent};
+use upgrade::journal::{
+    ControlJournal, IntendedEffect, JournalEntry, JournalState, RecoveryCause, StepIntent,
+    StepOutcome,
+};
 use upgrade::matrix::{DeploymentProfile, StepMode};
 use upgrade::release::ActivationLevel;
 use upgrade::rolling::{
@@ -35,9 +47,6 @@ use upgrade::rolling::{
     rolling_plan, survey,
 };
 use upgrade::supervisor::SelectedExecutable;
-
-use super::{Cluster, ORDERS, Patience, ROLLING_SEEDS, SETTLE_STEPS, Topology, metadata_primary};
-use crate::storage::{Crash, SimStorage};
 
 const IMAGE: Digest = Digest([7; 32]);
 type Controller = RollingController<FakeWorld, FakeWorld>;
@@ -57,7 +66,11 @@ fn controller(world: &FakeWorld, journal: ControlJournal<RollingPlan>) -> Contro
     )
 }
 
-async fn accepted(directory: &Path, order: [u8; 3]) -> (FakeWorld, Controller) {
+async fn accepted(
+    directory: &Path,
+    order: [u8; 3],
+    journal: ControlJournal<RollingPlan>,
+) -> (FakeWorld, Controller) {
     let identity = candidate_identity().expect("candidate");
     let world = FakeWorld::new(3, IMAGE, BTreeMap::from([(IMAGE, identity.clone())]));
     let survey = survey(&world, &mut world.clone())
@@ -90,7 +103,6 @@ async fn accepted(directory: &Path, order: [u8; 3]) -> (FakeWorld, Controller) {
     };
     let slots = order.into_iter().map(|node| NodeSlot(node + 1)).collect();
     let plan = rolling_plan(&survey, target, Some(slots)).expect("roll");
-    let (journal, _) = ControlJournal::open(directory).expect("journal");
     let mut driver = controller(&world, journal);
     let _generation = driver.accept(plan, &assessment).expect("accept");
     (world, driver)
@@ -105,7 +117,8 @@ struct Recovery {
 impl Recovery {
     async fn new(order: [u8; 3]) -> Self {
         let directory = TempDir::new().expect("journal directory");
-        let (world, controller) = accepted(directory.path(), order).await;
+        let (journal, _) = ControlJournal::open(directory.path()).expect("journal");
+        let (world, controller) = accepted(directory.path(), order, journal).await;
         Self {
             directory,
             world,
@@ -489,4 +502,435 @@ async fn given_a_completed_stop_when_writeback_loses_the_owner_or_outcome_should
             );
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_failed_journal_call_at_every_boundary_when_the_supervisor_dies_should_resume_without_repeating_an_effect()
+ {
+    let order = ORDERS[3];
+    let mut clean = CrashableRoll::new(order).await;
+    let first = clean.disk.calls().len();
+    assert_eq!(
+        clean.controller.drive(false).await.expect("clean roll"),
+        RollProgress::Completed
+    );
+    let calls = clean.disk.calls();
+    let stamps = clean.disk.stamps();
+    let reference = clean.world.snapshot();
+    assert_eq!(reference.events.len(), 6);
+    let (mut intents, mut results) = (0, 0);
+    for call in first..calls.len() {
+        let appended = matches!(calls[call], StoreCall::Append(_));
+        if appended
+            && stamps
+                .get(call + 1)
+                .is_some_and(|next| *next > stamps[call])
+        {
+            intents += 1;
+        }
+        if appended && stamps[call] > stamps[call - 1] {
+            results += 1;
+        }
+        for fault in StoreFault::ALL {
+            for crash in [Crash::Process, Crash::PowerLoss] {
+                let context = format!("call {call} {:?} {fault:?} {crash:?}", calls[call]);
+                let mut roll = CrashableRoll::new(order).await;
+                roll.disk.fail(call, fault);
+                let failed = roll.controller.drive(false).await;
+                assert!(failed.is_err(), "{context}: {failed:?}");
+                assert!(!roll.disk.armed(), "{context}");
+                assert_eq!(roll.disk.calls()[..=call], calls[..=call], "{context}");
+                assert_eq!(
+                    effects(&roll.world),
+                    stamps[call],
+                    "{context}: an effect followed a failed journal call"
+                );
+                let durable = roll.controller.journal().state().next_sequence.0;
+                let (mut resumed, recovered) = roll.reopen(crash);
+                if appended {
+                    let kept = matches!(
+                        (fault, crash),
+                        (StoreFault::After, _)
+                            | (StoreFault::SyncFailedKeepingCache, Crash::Process)
+                    );
+                    assert_eq!(
+                        recovered.next_sequence.0,
+                        durable + u64::from(kept),
+                        "{context}"
+                    );
+                }
+                let progress = finish(&mut resumed.controller, &resumed.world).await;
+                assert_eq!(progress.last(), Some(&RollProgress::Completed), "{context}");
+                assert_same_roll(&resumed.world, &reference, &context);
+            }
+        }
+    }
+    assert_eq!((intents, results), (12, 12));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_supervisor_death_between_intent_effect_and_result_when_reopening_should_decide_as_the_file_journal()
+ {
+    for call in [Call::Open, Call::Stop, Call::Start, Call::Cancel] {
+        for fault in [Fault::CrashBefore, Fault::CrashAfter] {
+            for nth in 1..=3 {
+                let context = format!("{call:?} {nth} {fault:?}");
+                let mut production = Recovery::new(ORDERS[1]).await;
+                production.world.fault(call, nth, fault);
+                let interrupted = production.interrupt(false).await;
+                let mut production = production.reopen();
+                let expected = finish(&mut production.controller, &production.world).await;
+                let reference = production.world.snapshot();
+                for crash in [Crash::Process, Crash::PowerLoss] {
+                    let mut roll = CrashableRoll::new(ORDERS[1]).await;
+                    roll.world.fault(call, nth, fault);
+                    tokio::select! {
+                        result = roll.controller.drive(false) => panic!("{context}: missing interruption {result:?}"),
+                        () = roll.world.crashed() => {}
+                    }
+                    let (mut resumed, recovered) = roll.reopen(crash);
+                    let outstanding = recovered
+                        .open_plan()
+                        .and_then(|plan| plan.outstanding())
+                        .expect("the death leaves the step outstanding");
+                    assert_eq!(
+                        (outstanding.step, outstanding.target, outstanding.effect),
+                        (interrupted.step, interrupted.target, interrupted.effect),
+                        "{context} {crash:?}"
+                    );
+                    let decided = finish(&mut resumed.controller, &resumed.world).await;
+                    assert_eq!(decided, expected, "{context} {crash:?}");
+                    assert_same_roll(&resumed.world, &reference, &context);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_wal_delay_and_a_forced_stop_when_rolling_both_policies_should_hold_recovery_and_keep_every_acknowledged_send()
+ {
+    stop_with_unknown_outcome(StopDisposition::Forced).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_wal_delay_and_a_lost_stop_reply_when_rolling_both_policies_should_hold_recovery_and_keep_every_acknowledged_send()
+ {
+    stop_with_unknown_outcome(StopDisposition::LostReply).await;
+}
+
+/// How the supervisor learns that the first stop of a roll ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopDisposition {
+    /// The grace period expired and the supervisor escalated.
+    Forced,
+    /// The stop happened and its reply was lost.
+    LostReply,
+}
+
+/// A roll whose supervisor journal lives on a crashable disk.
+struct CrashableRoll {
+    _deployment: TempDir,
+    disk: CrashableDisk,
+    world: FakeWorld,
+    controller: Controller,
+}
+
+impl CrashableRoll {
+    async fn new(order: [u8; 3]) -> Self {
+        let deployment = TempDir::new().expect("deployment directory");
+        let disk = CrashableDisk::new(&deployment.path().join("journal"));
+        let (journal, _) = ControlJournal::open_store(disk.store()).expect("journal");
+        let (world, controller) = accepted(deployment.path(), order, journal).await;
+        let observed = world.clone();
+        disk.observe(move || effects(&observed));
+        Self {
+            _deployment: deployment,
+            disk,
+            world,
+            controller,
+        }
+    }
+
+    /// The supervisor dies, then a new one reads and reopens the same disk.
+    fn reopen(self, crash: Crash) -> (Self, JournalState<RollingPlan>) {
+        let Self {
+            _deployment: deployment,
+            disk,
+            world,
+            controller: old,
+        } = self;
+        drop(old);
+        disk.crash(crash);
+        let recovered = ControlJournal::<RollingPlan>::inspect_store(&*disk.store())
+            .expect("the durable prefix");
+        let (journal, _) = ControlJournal::open_store(disk.store()).expect("reopen the journal");
+        assert_eq!(journal.term().0, recovered.term.0 + 1);
+        let next = controller(&world, journal);
+        (
+            Self {
+                _deployment: deployment,
+                disk,
+                world,
+                controller: next,
+            },
+            recovered,
+        )
+    }
+}
+
+/// Every effect the world shows: stops, starts, opened and closed windows.
+fn effects(world: &FakeWorld) -> usize {
+    let state = world.snapshot();
+    state.events.len()
+        + state.operations.len()
+        + state
+            .operations
+            .values()
+            .filter(|operation| operation.cancel_request.is_some())
+            .count()
+}
+
+/// Drive to the end, taking the explicit recovery each unknown stop requires.
+async fn finish(controller: &mut Controller, world: &FakeWorld) -> Vec<RollProgress> {
+    let mut seen = Vec::new();
+    let mut progress = controller.drive(false).await.expect("resume");
+    while let RollProgress::Halted(halt) = &progress {
+        assert_eq!(halt.cause, RecoveryCause::StopOutcomeUnknown, "{halt:?}");
+        assert!(seen.len() < 3, "{seen:?}");
+        let before = world.snapshot().events;
+        assert_eq!(controller.drive(false).await.expect("held"), progress);
+        assert_eq!(
+            world.snapshot().events,
+            before,
+            "a disruption before explicit recovery"
+        );
+        seen.push(progress);
+        progress = controller.drive(true).await.expect("explicit recovery");
+    }
+    seen.push(progress);
+    seen
+}
+
+fn assert_same_roll(world: &FakeWorld, reference: &WorldState, context: &str) {
+    let state = world.snapshot();
+    assert_eq!(state.events, reference.events, "{context}");
+    assert_eq!(
+        state.operations.len(),
+        reference.operations.len(),
+        "{context}"
+    );
+    assert!(state.active.is_none(), "{context}");
+    assert_eq!(state.most_down, 1, "{context}");
+}
+
+async fn stop_with_unknown_outcome(disposition: StopDisposition) {
+    let order = ORDERS[0];
+    let node = order[0];
+    let slot = NodeSlot(node + 1);
+    let mut recovery = Recovery::new(order).await;
+    match disposition {
+        StopDisposition::Forced => recovery.world.state().grace = Some(GraceExpiry::Authorized),
+        StopDisposition::LostReply => recovery.world.fault(Call::Stop, 1, Fault::LoseReply),
+    }
+    let mut cluster = Cluster::build(ROLLING_SEEDS[0], Patience::Settle, Topology::Checkpointing);
+    let replicated = cluster.create_topic(
+        REPLICATED_STREAM,
+        REPLICATED_TOPIC,
+        1,
+        Durability::Replicated,
+    );
+    let persisted = cluster.namespaces[0];
+    cluster.force_checkpoint();
+
+    let halted = recovery.controller.drive(false).await.expect("first stop");
+    let RollProgress::Halted(halt) = &halted else {
+        panic!("an unknown stop outcome must halt: {halted:?}")
+    };
+    assert_eq!(halt.cause, RecoveryCause::StopOutcomeUnknown);
+    assert_eq!(halt.slot, Some(slot));
+    let plan = recovery
+        .controller
+        .journal()
+        .state()
+        .open_plan()
+        .expect("open plan")
+        .clone();
+    assert_eq!(plan.recovery.as_ref(), Some(halt));
+    let stop = plan
+        .steps
+        .iter()
+        .rev()
+        .find(|step| step.intent.effect == IntendedEffect::StopProcess)
+        .and_then(|step| step.outcome.clone())
+        .expect("a recorded stop disposition");
+    let (expected, description, detail) = match disposition {
+        StopDisposition::Forced => (
+            StepOutcome::Stopped {
+                forced: Some(true),
+                reconciled: false,
+            },
+            "forced stop",
+            "forced outcome",
+        ),
+        StopDisposition::LostReply => (
+            StepOutcome::Stopped {
+                forced: None,
+                reconciled: true,
+            },
+            "exit observed, stop disposition unknown",
+            "uncertain outcome",
+        ),
+    };
+    assert_eq!(stop, expected);
+    assert_eq!(stop.description(), description);
+    assert!(halt.detail.contains(detail), "{}", halt.detail);
+    let stopped = recovery.world.snapshot().events;
+    assert!(
+        matches!(stopped.as_slice(), [Event::Stopped(stopped, _)] if *stopped == slot),
+        "{stopped:?}"
+    );
+
+    let window =
+        stop_cluster_with_paused_wal(&mut cluster, node, persisted, replicated, disposition);
+
+    assert_eq!(
+        recovery.controller.drive(false).await.expect("held"),
+        halted
+    );
+    assert_eq!(
+        recovery.world.snapshot().events,
+        stopped,
+        "no stop or start before explicit recovery"
+    );
+    finish_unknown_stop_recovery(
+        &mut recovery,
+        &mut cluster,
+        node,
+        slot,
+        window,
+        (persisted, replicated),
+        disposition,
+    )
+    .await;
+}
+
+fn stop_cluster_with_paused_wal(
+    cluster: &mut Cluster,
+    node: u8,
+    persisted: IggyNamespace,
+    replicated: IggyNamespace,
+    disposition: StopDisposition,
+) -> u64 {
+    cluster
+        .await_caught_up(&[], SETTLE_STEPS)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    let primary = metadata_primary(&cluster.sim);
+    let partitions = cluster.partition_primaries();
+    let window = cluster
+        .open_window(node)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .await_safe_stop(node, window)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster.note_handoffs(node, primary, &partitions);
+    let wal = cluster.sim.replicas[usize::from(node)]
+        .partition_storage
+        .clone();
+    wal.clear_trace();
+    wal.pause_file_syncs();
+    for namespace in [persisted, replicated] {
+        cluster
+            .send(namespace)
+            .unwrap_or_else(|error| cluster.fail(&error));
+    }
+    let trace = wal.trace();
+    assert!(
+        trace.contains(&StorageOperation::Write),
+        "no delayed WAL write: {trace:?}"
+    );
+    assert!(!trace.contains(&StorageOperation::FileSync), "{trace:?}");
+    match disposition {
+        StopDisposition::Forced => cluster.force_stop(node),
+        StopDisposition::LostReply => cluster.stop(node),
+    }
+    .unwrap_or_else(|error| cluster.fail(&error));
+    wal.resume();
+    let copies = cluster.persisted_copies(persisted);
+    match disposition {
+        StopDisposition::Forced => assert_eq!(copies, COPIES / 2 + 1),
+        StopDisposition::LostReply => assert_eq!(copies, COPIES),
+    }
+    window
+}
+
+async fn finish_unknown_stop_recovery(
+    recovery: &mut Recovery,
+    cluster: &mut Cluster,
+    node: u8,
+    slot: NodeSlot,
+    window: u64,
+    (persisted, replicated): (IggyNamespace, IggyNamespace),
+    disposition: StopDisposition,
+) {
+    cluster
+        .work_while_down(node)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    for _ in 0..SENDS_PER_STOP {
+        cluster
+            .send(replicated)
+            .unwrap_or_else(|error| cluster.fail(&error));
+    }
+    cluster
+        .check_live_nodes()
+        .unwrap_or_else(|error| cluster.fail(&error));
+
+    assert_eq!(
+        recovery
+            .controller
+            .drive(true)
+            .await
+            .expect("explicit recovery"),
+        RollProgress::Completed
+    );
+    match disposition {
+        StopDisposition::Forced => cluster.restart_after_forced_stop(node),
+        StopDisposition::LostReply => cluster.restart(node),
+    }
+    .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .await_rejoined(node)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .close_window(window)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .replay_receipts()
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .check_every_node()
+        .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .roll(&ORDERS[0][1..], Guards::ALL)
+        .unwrap_or_else(|error| cluster.fail(&error));
+    assert_eq!(cluster.persisted_copies(persisted), COPIES);
+    for (stopped, replica) in cluster.sim.replicas.iter().enumerate() {
+        let lost_tail = stopped == usize::from(node) && disposition == StopDisposition::Forced;
+        assert_eq!(
+            replica.persisted_wal_shortfalls.get(),
+            usize::from(lost_tail),
+            "node {stopped} reopened below its applied op"
+        );
+    }
+    let state = recovery.world.snapshot();
+    assert_eq!(state.events.len(), 6);
+    assert_eq!(state.most_down, 1);
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Stopped(stopped, _) if *stopped == slot))
+            .count(),
+        1
+    );
 }

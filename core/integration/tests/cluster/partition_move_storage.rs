@@ -15,21 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::process::Command;
-use std::str::FromStr;
-use std::time::Duration;
-
-use iggy::prelude::*;
-use iggy_common::{ClusterNodeId, link_group_name};
-use integration::harness::{
-    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
-    resolve_config_paths,
-};
-use tokio::time::{Instant, sleep};
-
 use super::common_move::{
     self, FirstPrimary, PlannedMove, admit_move, await_move, create_topic, expect_messages,
     expect_offset,
@@ -46,6 +31,19 @@ use crate::server::tiered_storage_fs::{
     MESSAGES, PARTITION_ID, POLL_INTERVAL, STREAM, TOPIC, create_tiered_topic_with, files,
     fs_store_envs, read_every_message, segment_logs, send_every_message, tiered_topic_options,
 };
+use iggy::prelude::*;
+use iggy_common::{ClusterNodeId, link_group_name};
+use integration::harness::{
+    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
+    resolve_config_paths,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::str::FromStr;
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 const NODES: usize = 4;
 const COPIES: u32 = 3;

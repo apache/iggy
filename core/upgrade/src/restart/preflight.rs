@@ -16,11 +16,12 @@
 // under the License.
 
 use super::{
-    Action, CoordinatedOutcome, CoordinatedPlan, PlanState, RecoveryCause, RecoveryChoice,
-    StepOutcome, set_halt,
+    Action, CoordinatedEffect, CoordinatedOutcome, CoordinatedPlan, IntendedEffect, PlanState,
+    PreflightBinding, Progress, RecoveryCause, RecoveryChoice, StepOutcome, set_halt,
 };
+use crate::assessment::{DeploymentObservation, GroupEvidence};
 use crate::catalog::candidate_identity;
-use crate::ids::{GroupNamespace, NodeSlot};
+use crate::ids::{Digest, GroupNamespace, NodeSlot};
 use crate::release::ReleaseKey;
 use crate::rolling::METADATA_NAMESPACE;
 use serde::Deserialize;
@@ -106,6 +107,19 @@ pub(super) fn refusal(plan: &PlanState<CoordinatedPlan>) -> Option<Action> {
     })
 }
 
+/// The binding the controller records with the preflight of `slot`, once the set was backed up and rehearsed.
+pub(super) fn binding(
+    progress: &Progress<'_>,
+    slot: NodeSlot,
+    executable: Digest,
+) -> Option<PreflightBinding> {
+    Some(PreflightBinding {
+        executable,
+        image: progress.backup?.slots.get(&slot)?.manifest,
+        frontier: progress.rehearsal?.metadata,
+    })
+}
+
 pub(super) fn verify_recovery(
     report: &str,
     slot: NodeSlot,
@@ -134,66 +148,113 @@ fn validate(plan: &PlanState<CoordinatedPlan>) -> Result<(), String> {
         .as_ref()
         .ok_or("missing group inventory")?;
     let groups = &inputs.observation.groups;
+    let progress = Progress::of(plan);
+    let frontier = progress
+        .rehearsal
+        .ok_or("no rehearsal measured the metadata frontier")?
+        .metadata;
+    if frontier.0 == 0 {
+        return Err(
+            "the source reported no metadata position on the stopped set, a zero checkpoint is no proof"
+                .to_owned(),
+        );
+    }
+    let digest = plan.plan.target.digest;
     let mut verified = BTreeMap::new();
+    let mut highest = 0;
     let mut histories: BTreeMap<GroupNamespace, Vec<(NodeSlot, u64, u64)>> = BTreeMap::new();
     for step in &plan.steps {
-        let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report })) =
+        let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report, binding })) =
             &step.outcome
         else {
             continue;
         };
         let slot = step.intent.target.slot;
+        if step.intent.effect
+            != IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
+                executable: digest,
+            })
+            || *binding != self::binding(&progress, slot, digest)
+        {
+            return Err(format!(
+                "{slot} preflight evidence belongs to another stopped image, executable or metadata frontier"
+            ));
+        }
         let evidence = read_evidence(report, slot, target)?;
+        highest = highest.max(evidence.applied);
         let root = &plan.plan.slots.get(&slot).ok_or("unexpected slot")?.root;
         if evidence.disk != root.disk.0.to_string()
             || verified.insert(slot, evidence.applied).is_some()
         {
             return Err(format!("{slot} supplied conflicting preflight evidence"));
         }
-        let mut expected: BTreeSet<_> = groups
-            .iter()
-            .filter(|group| group.namespace != METADATA_NAMESPACE && group.voters.contains(&slot))
-            .map(|group| group.namespace)
-            .collect();
-        for copy in evidence.copies {
-            let namespace = GroupNamespace(copy.namespace);
-            let revision = inputs
-                .observation
-                .committed_groups
-                .get(&namespace)
-                .ok_or_else(|| format!("{slot} reported an unassigned group {namespace}"))?;
-            if !expected.remove(&namespace)
-                || copy.creation != revision.created_revision
-                || copy.epoch != revision.configuration_epoch
-            {
-                return Err(format!(
-                    "{slot} reported a stale or duplicate copy of {namespace}"
-                ));
-            }
-            match (copy.state, copy.head, copy.committed) {
-                (CopyState::Intact | CopyState::Repairable, Some(head), Some(commit))
-                    if head >= commit =>
-                {
-                    histories
-                        .entry(namespace)
-                        .or_default()
-                        .push((slot, head, commit));
-                }
-                (CopyState::Awaiting, None, None) => {}
-                _ => {
-                    return Err(format!(
-                        "cannot prove local history of {namespace} on {slot}"
-                    ));
-                }
-            }
-        }
-        if !expected.is_empty() {
-            return Err(format!("{slot} omitted assigned partitions {expected:?}"));
-        }
+        collect_slot_copies(slot, evidence, &inputs.observation, &mut histories)?;
     }
     if verified.len() != plan.plan.slots.len() {
         return Err("missing stopped disk evidence".to_owned());
     }
+    if highest < frontier.0 {
+        return Err(format!(
+            "the preflight evidence reaches metadata op {highest}, below the stopped frontier {}",
+            frontier.0
+        ));
+    }
+    check_group_quorums(groups, &histories)
+}
+
+fn collect_slot_copies(
+    slot: NodeSlot,
+    evidence: Evidence,
+    observation: &DeploymentObservation,
+    histories: &mut BTreeMap<GroupNamespace, Vec<(NodeSlot, u64, u64)>>,
+) -> Result<(), String> {
+    let mut expected: BTreeSet<_> = observation
+        .groups
+        .iter()
+        .filter(|group| group.namespace != METADATA_NAMESPACE && group.voters.contains(&slot))
+        .map(|group| group.namespace)
+        .collect();
+    for copy in evidence.copies {
+        let namespace = GroupNamespace(copy.namespace);
+        let revision = observation
+            .committed_groups
+            .get(&namespace)
+            .ok_or_else(|| format!("{slot} reported an unassigned group {namespace}"))?;
+        if !expected.remove(&namespace)
+            || copy.creation != revision.created_revision
+            || copy.epoch != revision.configuration_epoch
+        {
+            return Err(format!(
+                "{slot} reported a stale or duplicate copy of {namespace}"
+            ));
+        }
+        match (copy.state, copy.head, copy.committed) {
+            (CopyState::Intact | CopyState::Repairable, Some(head), Some(commit))
+                if head >= commit =>
+            {
+                histories
+                    .entry(namespace)
+                    .or_default()
+                    .push((slot, head, commit));
+            }
+            (CopyState::Awaiting, None, None) => {}
+            _ => {
+                return Err(format!(
+                    "cannot prove local history of {namespace} on {slot}"
+                ));
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Err(format!("{slot} omitted assigned partitions {expected:?}"));
+    }
+    Ok(())
+}
+
+fn check_group_quorums(
+    groups: &[GroupEvidence],
+    histories: &BTreeMap<GroupNamespace, Vec<(NodeSlot, u64, u64)>>,
+) -> Result<(), String> {
     for group in groups
         .iter()
         .filter(|group| group.namespace != METADATA_NAMESPACE)

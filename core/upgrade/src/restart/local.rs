@@ -22,11 +22,10 @@ pub use observation::rolling_inventory;
 mod store;
 mod swap;
 
-pub(super) use self::swap::stage_swap;
-use self::swap::{Capacity, check_quiescent, swap_paths, validate_swaps};
-
 use self::canaries::Observations;
 use self::roster::{has_stored_roster, stored_roster};
+pub(super) use self::swap::stage_swap;
+use self::swap::{Capacity, check_quiescent, swap_paths, validate_swaps};
 use super::{
     BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger, CoordinatedPlan, IdentityProof,
     Ledger, LedgerEntry, PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartError,
@@ -725,10 +724,20 @@ impl LocalRestartExecutor {
                 if Instant::now() >= deadline {
                     break Err(refused(ExecutorRefusal::StartFailed, last_failure.clone()));
                 }
-                let result = match self
-                    .observe_set(supervisor, launches, wire, processes, &observed)
-                    .await
-                {
+                let observation = match SdkClusterControl::new(
+                    self.settings.endpoints.clone(),
+                    self.settings.credentials.clone(),
+                    self.settings.call_timeout,
+                ) {
+                    Ok(control) => {
+                        Self::observe_set(
+                            &control, supervisor, launches, wire, processes, &observed,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(Observation::Pending(error.to_string())),
+                };
+                let result = match observation {
                     Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
                     Err(error) => Err(error),
                 };
@@ -762,7 +771,7 @@ impl LocalRestartExecutor {
     }
 
     async fn observe_set(
-        &self,
+        control: &impl ClusterControl,
         supervisor: &mut Supervisor,
         launches: &[SlotLaunch],
         wire: u32,
@@ -771,12 +780,6 @@ impl LocalRestartExecutor {
     ) -> Result<(), Observation> {
         let pending =
             |error: crate::cluster_control::ControlError| Observation::Pending(error.to_string());
-        let control = SdkClusterControl::new(
-            self.settings.endpoints.clone(),
-            self.settings.credentials.clone(),
-            self.settings.call_timeout,
-        )
-        .map_err(pending)?;
         let members = control.members().await.map_err(pending)?;
         let floor = control
             .applied_position(members.observer)
@@ -2327,6 +2330,9 @@ fn message_count(ledger: &Ledger) -> usize {
 const fn refused(kind: ExecutorRefusal, detail: String) -> ExecutorError {
     ExecutorError::Refused { kind, detail }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod set_tests;
 
 #[cfg(test)]
 mod tests {

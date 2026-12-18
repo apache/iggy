@@ -15,8 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::journal_store::{CrashableDisk, StoreFault};
+use super::{
+    COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation, isolate,
+    live_partition_primary, metadata_primary, step_until,
+};
 use crate::bus::EnvelopePayload;
+use crate::disk_incarnation;
 use crate::packet::ProcessId;
+use crate::storage::Crash;
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::options::WireOptions;
@@ -26,7 +33,9 @@ use iggy_binary_protocol::requests::cluster::{
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
-use iggy_binary_protocol::{Command, Operation, WireDecode, WireEncode, WireIdentifier, WireName};
+use iggy_binary_protocol::{
+    Command, Operation, WireDecode, WireEncode, WireIdentifier, WireName, result_code,
+};
 use iggy_common::{
     ClusterMigrationDecision, MigrationAttestation, MigrationDecision as SignedDecision,
 };
@@ -47,11 +56,16 @@ use partitions::migration_import::{
 use partitions::{PollingArgs, PollingConsumer};
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use upgrade::cluster_control::RequestKey;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use upgrade::catalog::candidate_identity;
+use upgrade::cluster_control::{ReleaseState, RequestKey};
 use upgrade::ids::{Digest, DiskIncarnation, MessageOffset, NodeSlot, PlanGeneration};
-use upgrade::journal::StepNumber;
+use upgrade::journal::{ControlJournal, JournalEntry, JournalError, StepNumber};
 use upgrade::migrate::{
     AttestationVerifier, AttestationVoter, MigrationEffect, MigrationIntent, MigrationOutcome,
     MigrationStepState,
@@ -60,12 +74,9 @@ use upgrade::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, MessageChunk, PartitionId, PartitionKey, RecordError,
     StreamId, TopicId, genesis,
 };
-
-use super::{
-    COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation, isolate,
-    live_partition_primary, metadata_primary, step_until,
-};
-use crate::disk_incarnation;
+use upgrade::release::ActivationLevel;
+use upgrade::rolling::RollingPlan;
+use upgrade::supervisor::SelectedExecutable;
 
 const CHALLENGE: [u8; 32] = [31; 32];
 const VOTER_KEYS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
@@ -120,13 +131,55 @@ fn given_a_grant_prepared_without_a_quorum_when_the_view_changes_should_reconcil
     world.open();
 }
 
+#[test]
+fn given_a_grant_and_an_abort_submitted_together_when_the_source_orders_them_should_commit_one_winner_and_refuse_the_other()
+ {
+    for (seed, first) in [(0x5EED_0966, Winner::Grant), (0x5EED_0968, Winner::Abort)] {
+        let mut world = Transfer::new(seed);
+        world.copy();
+        world.seal();
+        world.prepare();
+        match world.race(first) {
+            Winner::Grant => world.open(),
+            Winner::Abort => {
+                world
+                    .source
+                    .send(world.namespace)
+                    .expect("an aborted source resumes at the sealed end");
+                assert_eq!(
+                    world.source.ledger.sends[&world.namespace]
+                        .last()
+                        .expect("receipt")
+                        .offset,
+                    2
+                );
+                world.assert_authority(true, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn given_a_supervisor_killed_at_every_migration_journal_boundary_when_resumed_should_keep_one_winner_and_its_client_effects()
+ {
+    for (seed, winner) in [(0x5EED_096A, Winner::Grant), (0x5EED_096C, Winner::Abort)] {
+        for fault in [StoreFault::Before, StoreFault::After] {
+            let mut world = Transfer::new(seed);
+            let mut supervisor = Supervisor::accept(winner);
+            let deaths = supervisor.die_at_every_boundary(&mut world, fault);
+            assert!(deaths > 3 * 10, "{winner:?} {fault:?}: {deaths} deaths");
+            supervisor.assert_settled(&mut world);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Election {
     BeforeQuorum,
     AfterCommit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Winner {
     Grant,
     Abort,
@@ -786,6 +839,164 @@ impl Transfer {
         assert!(!self.deliver_source(), "the decision is immutable");
         assert!(!self.deliver_source(), "the losing decision is refused");
         assert_eq!(self.source.export_phase(self.export), expected);
+        self.attest(winner, lost);
+    }
+
+    /// Submit a grant and an abort to the source primary in the same step,
+    /// `first` ahead, and return the decision its log committed.
+    fn race(&mut self, first: Winner) -> Winner {
+        let abort = WireClusterAction::DecideMigration {
+            proof: None,
+            operation_id: self.export,
+            decision: WireMigrationDecision::Abort,
+        };
+        let revision = self.source.streams().cluster_revision();
+        let mut requests = [(Winner::Grant, self.grant_action()), (Winner::Abort, abort)].map(
+            |(winner, action)| {
+                (
+                    winner,
+                    ManageClusterRequest {
+                        request_id: self.source.request_id(),
+                        expected_revision: revision,
+                        action,
+                    },
+                )
+            },
+        );
+        if first == Winner::Abort {
+            requests.reverse();
+        }
+        let primary = metadata_primary(&self.source.sim).expect("source primary");
+        let client = self.source.client.client_id();
+        let mut pending = BTreeMap::new();
+        for (winner, request) in &requests {
+            let message = self
+                .source
+                .client
+                .build_request(Operation::ManageCluster, &request.to_bytes());
+            let _: Option<Winner> = pending.insert(message.header().request, *winner);
+            self.source
+                .sim
+                .submit_request(client, primary, message.into_generic());
+        }
+        self.trace.push(format!("{first:?} raced ahead"));
+        let mut answered = BTreeMap::new();
+        for _ in 0..SETTLE_STEPS {
+            for reply in self.source.sim.step() {
+                if let Some(winner) = pending.get(&reply.header().request)
+                    && reply.header().client == client
+                {
+                    let _: Option<Option<u32>> =
+                        answered.insert(*winner, result_code(reply.body()));
+                }
+            }
+            self.check_exclusive_authority();
+            if self
+                .source
+                .operation(self.export)
+                .decision_digest()
+                .is_some()
+                && !answered.is_empty()
+            {
+                break;
+            }
+        }
+        let winner = match self.source.export_phase(self.export) {
+            ExportPhase::Granted => Winner::Grant,
+            ExportPhase::Aborted => Winner::Abort,
+            phase @ (ExportPhase::Capturing
+            | ExportPhase::Sealing
+            | ExportPhase::Sealed
+            | ExportPhase::Aborting) => {
+                panic!("no decision committed: {phase:?}, {:?}", self.trace)
+            }
+        };
+        self.trace
+            .push(format!("{winner:?} won, answers {answered:?}"));
+        let [(_, winning), (_, losing)] = if requests[0].0 == winner {
+            requests
+        } else {
+            let [ahead, behind] = requests;
+            [behind, ahead]
+        };
+        self.assert_race_outcome(winner, &answered, &winning, &losing);
+        self.assert_authority(false, false);
+        self.attest(winner, NODES - 1);
+        winner
+    }
+
+    fn assert_race_outcome(
+        &mut self,
+        winner: Winner,
+        answered: &BTreeMap<Winner, Option<u32>>,
+        winning: &ManageClusterRequest,
+        losing: &ManageClusterRequest,
+    ) {
+        let committed = self
+            .source
+            .operation(self.export)
+            .export()
+            .expect("export")
+            .decision
+            .expect("committed decision");
+        assert_eq!(committed.request.request_id, winning.request_id);
+        let loser = match winner {
+            Winner::Grant => Winner::Abort,
+            Winner::Abort => Winner::Grant,
+        };
+        assert!(
+            answered.get(&loser).is_none_or(|code| *code != Some(0)),
+            "the losing decision was acknowledged: {answered:?}"
+        );
+        let digest = self.source.operation(self.export).decision_digest();
+        for request_id in [losing.request_id, self.source.request_id()] {
+            assert!(
+                matches!(
+                    self.source
+                        .manage(request_id, &losing.action, "losing decision"),
+                    Err(Violation::Refused { .. })
+                ),
+                "the losing decision took effect, {:?}",
+                self.trace
+            );
+            self.check_exclusive_authority();
+        }
+        let replayed = self.source.manage(
+            winning.request_id,
+            &winning.action,
+            "winning decision replay",
+        );
+        assert!(
+            matches!(replayed, Err(Violation::Refused { code, .. }) if code == IggyError::ClusterRequestMismatch.as_code()),
+            "{replayed:?}"
+        );
+        let recorded = |request_id| {
+            self.source.streams().read(|state| {
+                state
+                    .cluster
+                    .migration
+                    .operation_of_request(request_id)
+                    .map(|operation| operation.operation_id)
+            })
+        };
+        assert_eq!(recorded(winning.request_id), Some(self.export));
+        assert_eq!(recorded(losing.request_id), None);
+        assert_eq!(self.source.operation(self.export).decision_digest(), digest);
+        assert_eq!(
+            self.source
+                .operation(self.export)
+                .export()
+                .expect("export")
+                .decision
+                .expect("committed decision")
+                .request
+                .request_id,
+            winning.request_id
+        );
+    }
+
+    /// Collect attestations of the committed decision from every voter but `lost`.
+    fn attest(&mut self, winner: Winner, lost: u8) {
         self.freeze_decision(winner);
         for slot in (0..NODES).filter(|slot| *slot != lost) {
             let proof = self.source.attestation(self.export, slot);
@@ -1088,7 +1299,623 @@ impl Transfer {
     }
 }
 
+/// A migration supervisor whose transfer journal lives on a crashable disk.
+struct Supervisor {
+    disk: CrashableDisk,
+    deployment: CrashableDisk,
+    journal: ControlJournal<RollingPlan>,
+    guard: Digest,
+    winner: Winner,
+    effects: Arc<AtomicUsize>,
+}
+
+impl Supervisor {
+    fn accept(winner: Winner) -> Self {
+        let disk = CrashableDisk::new(Path::new("/simulated/transfer"));
+        let deployment = CrashableDisk::new(Path::new("/simulated/deployment"));
+        let (mut journal, _) = ControlJournal::open_store(disk.store()).expect("transfer journal");
+        let identity = candidate_identity().expect("candidate");
+        let plan = RollingPlan {
+            selection_epoch: None,
+            release_state: ReleaseState {
+                activation_level: ActivationLevel(TARGET_RELEASE_LEVEL),
+                pending_activation: None,
+                replica_auth: false,
+            },
+            id: Some(RequestKey(MIGRATION)),
+            lifetime: None,
+            source: identity.key.clone(),
+            target: SelectedExecutable {
+                path: PathBuf::from("/simulated/iggy-server"),
+                digest: MANIFEST,
+                identity,
+            },
+            order: Vec::new(),
+            voters: (0..NODES).map(NodeSlot).collect(),
+            disks: BTreeMap::new(),
+            processes: BTreeMap::new(),
+        };
+        let _generation = journal
+            .accept_plan(Digest::of(b"transfer"), plan)
+            .expect("accept the transfer");
+        let effects = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&effects);
+        disk.observe(move || observed.load(Ordering::SeqCst));
+        Self {
+            disk,
+            deployment,
+            journal,
+            guard: Digest::of(&MIGRATION.to_le_bytes()),
+            winner,
+            effects,
+        }
+    }
+
+    /// Fail one new journal call per supervisor life until the transfer settles.
+    fn die_at_every_boundary(&mut self, world: &mut Transfer, fault: StoreFault) -> usize {
+        let replayed = usize::from(fault == StoreFault::Before);
+        let mut deaths = 0;
+        loop {
+            self.disk.fail(self.disk.calls().len() + replayed, fault);
+            let Err(error) = self.drive(world) else {
+                self.disk.crash(Crash::Process);
+                return deaths;
+            };
+            assert!(!self.disk.armed(), "{error}");
+            let stamps = self.disk.stamps();
+            assert_eq!(
+                self.effects.load(Ordering::SeqCst),
+                *stamps.last().expect("the failed call"),
+                "an effect followed a failed journal call: {error}"
+            );
+            world.trace.push(format!("supervisor died: {error}"));
+            deaths += 1;
+            let term = self.journal.term();
+            self.disk.crash(Crash::Process);
+            let (journal, _) =
+                ControlJournal::open_store(self.disk.store()).expect("reopen the transfer journal");
+            assert!(journal.term().0 > term.0);
+            self.journal = journal;
+        }
+    }
+
+    /// The production step protocol: prepare, dispatch, perform, finish.
+    fn drive(&mut self, world: &mut Transfer) -> Result<(), JournalError> {
+        loop {
+            let Some(plan) = self.journal.state().open_plan().cloned() else {
+                return Ok(());
+            };
+            let generation = plan.generation;
+            let fenced = matches!(
+                plan.migration.last().and_then(|step| step.outcome.as_ref()),
+                Some(MigrationOutcome::Fenced(_))
+            );
+            if self.winner == Winner::Abort && fenced && !plan.cancel_requested {
+                let _sequence = self
+                    .journal
+                    .append(JournalEntry::CancelRequested { generation })?;
+                continue;
+            }
+            let intent = if let Some(intent) = plan.outstanding_migration() {
+                intent.clone()
+            } else if let Some(effect) = next_effect(&plan.migration, plan.cancel_requested) {
+                let intent = MigrationIntent {
+                    deadline_us: None,
+                    generation,
+                    step: plan.next_migration_step(),
+                    request: RequestKey::generate().expect("request key"),
+                    expected_revision: None,
+                    effect,
+                };
+                let _sequence = self
+                    .journal
+                    .append(JournalEntry::MigrationPrepared(intent.clone()))?;
+                intent
+            } else {
+                if plan.cancel_requested {
+                    let _sequence = self
+                        .journal
+                        .append(JournalEntry::CancellationApplied { generation })?;
+                } else {
+                    let _effects = self.effects.fetch_add(1, Ordering::SeqCst);
+                    self.release_guard();
+                    let _sequence = self
+                        .journal
+                        .append(JournalEntry::PlanCompleted { generation })?;
+                }
+                return Ok(());
+            };
+            let prepared = self
+                .journal
+                .state()
+                .open_plan()
+                .expect("an open transfer")
+                .migration_prepared;
+            if prepared {
+                let _sequence = self.journal.append(JournalEntry::MigrationDispatched {
+                    generation,
+                    step: intent.step,
+                })?;
+            }
+            let reconciled = (!prepared
+                && matches!(
+                    intent.effect,
+                    MigrationEffect::Grant | MigrationEffect::Abort
+                ))
+            .then(|| world.settled_decision())
+            .flatten();
+            let outcome = if let Some(outcome) = reconciled {
+                outcome
+            } else {
+                let _effects = self.effects.fetch_add(1, Ordering::SeqCst);
+                self.perform(world, &intent)
+            };
+            let _sequence = self.journal.append(JournalEntry::MigrationFinished {
+                generation,
+                step: intent.step,
+                outcome,
+            })?;
+        }
+    }
+
+    fn perform(&self, world: &mut Transfer, intent: &MigrationIntent) -> MigrationOutcome {
+        world.trace.push(format!(
+            "perform {:?} step {}",
+            intent.effect, intent.step.0
+        ));
+        match intent.effect {
+            MigrationEffect::Reserve => {
+                let (mut deployment, _) =
+                    ControlJournal::<RollingPlan>::open_store(self.deployment.store())
+                        .expect("deployment journal");
+                if deployment.state().migration_guard != Some(self.guard) {
+                    let _sequence = deployment
+                        .append(JournalEntry::MigrationGuard(self.guard))
+                        .expect("guard the destination");
+                }
+                MigrationOutcome::Reserved
+            }
+            MigrationEffect::Capture => MigrationOutcome::Capturing(world.export),
+            MigrationEffect::Export => MigrationOutcome::Manifest(MANIFEST),
+            MigrationEffect::Close => MigrationOutcome::Closed(world.export),
+            MigrationEffect::Copy => world.copy_again(),
+            MigrationEffect::Seal => world.seal_once(intent.request),
+            MigrationEffect::Finish => MigrationOutcome::Finished {
+                manifest: Digest(
+                    world
+                        .source
+                        .operation(world.export)
+                        .final_manifest()
+                        .expect("sealed source"),
+                ),
+                root: world.target_progress.last_digest(),
+            },
+            MigrationEffect::Prepare => world.prepare_once(intent.request),
+            MigrationEffect::Fence => world.fence_once(),
+            MigrationEffect::Grant | MigrationEffect::Abort => {
+                world.decide_once(intent.request, intent.effect)
+            }
+            MigrationEffect::Attest => {
+                world
+                    .source
+                    .await_caught_up(&[], SETTLE_STEPS)
+                    .expect("every source voter applied the decision");
+                let proofs = [0, 1].map(|slot| {
+                    MigrationAttestation::try_from(world.source.attestation(world.export, slot))
+                        .expect("a decision attestation")
+                });
+                MigrationOutcome::Certified(Box::new(proofs))
+            }
+            MigrationEffect::SelectSource => MigrationOutcome::Source,
+            MigrationEffect::SelectTarget => MigrationOutcome::Target,
+            MigrationEffect::Open => world.open_once(intent.request),
+            MigrationEffect::Verify => {
+                assert_eq!(world.target.read_messages(), world.source.read_messages());
+                MigrationOutcome::Verified(Duration::from_secs(1))
+            }
+            MigrationEffect::Retire => panic!("a transfer never retires"),
+        }
+    }
+
+    fn release_guard(&self) {
+        let (mut deployment, _) =
+            ControlJournal::<RollingPlan>::open_store(self.deployment.store())
+                .expect("deployment journal");
+        if deployment.state().migration_release != Some(self.guard) {
+            let _sequence = deployment
+                .append(JournalEntry::MigrationReleased(self.guard))
+                .expect("release the destination");
+        }
+    }
+
+    /// One winner, its keys, its guard and the writes clients observe.
+    fn assert_settled(&self, world: &mut Transfer) {
+        let state = ControlJournal::<RollingPlan>::inspect_store(&*self.disk.store())
+            .expect("the settled transfer journal");
+        assert!(state.open_plan().is_none(), "{:?}", world.trace);
+        let plan = state.plans.last().expect("the transfer plan");
+        let decisions: Vec<_> = plan
+            .migration
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step.intent.effect,
+                    MigrationEffect::Grant | MigrationEffect::Abort
+                )
+            })
+            .collect();
+        let [decision] = decisions.as_slice() else {
+            panic!("one decision step: {decisions:?}")
+        };
+        let committed = world
+            .source
+            .operation(world.export)
+            .export()
+            .expect("export")
+            .decision
+            .expect("committed decision");
+        assert_eq!(committed.request.request_id, decision.intent.request.0);
+        let keys: BTreeSet<_> = plan
+            .migration
+            .iter()
+            .map(|step| step.intent.request)
+            .collect();
+        assert_eq!(keys.len(), plan.migration.len());
+        let deployment = ControlJournal::<RollingPlan>::inspect_store(&*self.deployment.store())
+            .expect("deployment journal");
+        assert_eq!(deployment.migration_guard, Some(self.guard));
+        let (losing, expected) = match self.winner {
+            Winner::Grant => {
+                assert_eq!(decision.intent.effect, MigrationEffect::Grant);
+                assert!(matches!(
+                    decision.outcome,
+                    Some(MigrationOutcome::Granted(_))
+                ));
+                assert_eq!(deployment.migration_release, Some(self.guard));
+                let open = plan
+                    .migration
+                    .iter()
+                    .find(|step| step.intent.effect == MigrationEffect::Open)
+                    .expect("an open step");
+                assert_eq!(
+                    world.target.streams().read(|state| state
+                        .cluster
+                        .migration
+                        .operation_of_request(open.intent.request.0)
+                        .map(|operation| operation.operation_id)),
+                    Some(world.import)
+                );
+                (
+                    WireClusterAction::DecideMigration {
+                        proof: None,
+                        operation_id: world.export,
+                        decision: WireMigrationDecision::Abort,
+                    },
+                    ExportPhase::Granted,
+                )
+            }
+            Winner::Abort => {
+                assert_eq!(decision.intent.effect, MigrationEffect::Abort);
+                assert!(matches!(
+                    decision.outcome,
+                    Some(MigrationOutcome::Aborted(_))
+                ));
+                assert_eq!(deployment.migration_release, None);
+                (world.grant_action(), ExportPhase::Aborted)
+            }
+        };
+        let request = world.source.request_id();
+        assert!(matches!(
+            world.source.manage(request, &losing, "losing decision"),
+            Err(Violation::Refused { .. })
+        ));
+        assert_eq!(world.source.export_phase(world.export), expected);
+        let messages = world.source.read_messages();
+        assert_eq!(messages.len(), 2);
+        self.assert_settled_writes(world, &messages);
+    }
+
+    fn assert_settled_writes(
+        &self,
+        world: &mut Transfer,
+        messages: &[partitions::migration_import::ImportedMessage],
+    ) {
+        match self.winner {
+            Winner::Grant => {
+                world.assert_authority(false, true);
+                let result = world.source.send(world.namespace);
+                assert!(
+                    matches!(result, Err(Violation::Refused { code, .. }) if code == IggyError::ClusterOperationActive.as_code()),
+                    "{result:?}"
+                );
+                world.target.payloads = world.source.payloads;
+                world
+                    .target
+                    .send(world.namespace)
+                    .expect("the opened target accepts writes");
+                assert_eq!(world.target.ledger.sends[&world.namespace][0].offset, 2);
+                world
+                    .target
+                    .await_caught_up(&[], SETTLE_STEPS)
+                    .expect("every target copy caught up");
+                for node in 0..NODES {
+                    let observed = world.target.read_messages_from(node);
+                    assert_eq!(observed.len(), 3, "voter {node}: {observed:?}");
+                    assert_eq!(&observed[..2], messages, "voter {node}");
+                }
+            }
+            Winner::Abort => {
+                world.assert_authority(true, false);
+                world
+                    .source
+                    .send(world.namespace)
+                    .expect("an aborted source resumes at the sealed end");
+                assert_eq!(
+                    world.source.ledger.sends[&world.namespace]
+                        .last()
+                        .expect("receipt")
+                        .offset,
+                    2
+                );
+                assert!(
+                    world
+                        .target
+                        .operation(world.import)
+                        .import()
+                        .is_some_and(|import| import.phase != ImportPhase::Opened)
+                );
+            }
+        }
+    }
+}
+
+impl Transfer {
+    fn copy_again(&mut self) -> MigrationOutcome {
+        let mut previous = genesis(MANIFEST, KEY);
+        for message in self.source.read_messages() {
+            let chunk = MessageChunk::new(
+                MANIFEST,
+                KEY,
+                message.offset,
+                previous,
+                vec![ChunkMessage {
+                    offset: MessageOffset(message.offset),
+                    id: message.id,
+                    timestamp: message.timestamp,
+                    origin_timestamp: message.origin_timestamp,
+                    user_headers: message.user_headers,
+                    payload: message.payload,
+                }],
+            )
+            .expect("the source exports one message per chunk");
+            previous = chunk.digest();
+            self.to_target.push_front(Delivery::Chunk(chunk));
+        }
+        while !self.to_target.is_empty() {
+            assert!(self.deliver_target(false), "{:?}", self.trace);
+        }
+        while !self.to_source.is_empty() {
+            let _accepted = self.deliver_source();
+        }
+        assert!(self.progress_matches());
+        assert_eq!(self.target.read_messages(), self.source.read_messages());
+        MigrationOutcome::Copied
+    }
+
+    fn seal_once(&mut self, request: RequestKey) -> MigrationOutcome {
+        self.source
+            .submit_once(
+                request.0,
+                &WireClusterAction::SealMigration {
+                    deadline_us: None,
+                    operation_id: self.export,
+                },
+                "seal",
+            )
+            .unwrap_or_else(|violation| self.source.fail(&violation));
+        self.source.await_export(self.export, ExportPhase::Sealed);
+        self.assert_authority(false, false);
+        MigrationOutcome::Sealed(Digest(
+            self.source
+                .operation(self.export)
+                .final_manifest()
+                .expect("sealed source"),
+        ))
+    }
+
+    fn prepare_once(&mut self, request: RequestKey) -> MigrationOutcome {
+        self.target
+            .submit_once(
+                request.0,
+                &WireClusterAction::PrepareImport {
+                    operation_id: self.import,
+                    target_root: self.target_progress.last_digest().0,
+                },
+                "prepare",
+            )
+            .unwrap_or_else(|violation| self.target.fail(&violation));
+        self.target
+            .await_caught_up(&[], SETTLE_STEPS)
+            .expect("prepared target");
+        MigrationOutcome::Prepared
+    }
+
+    fn fence_once(&mut self) -> MigrationOutcome {
+        let sealed = |transfer: &Self| {
+            let operation = transfer.target.operation(transfer.import);
+            let import = operation.import().expect("import");
+            !import.groups.is_empty() && import.groups.values().all(FrozenGroup::all_sealed)
+        };
+        if !sealed(self) {
+            let reply = self.target.submit_import(MigrationImportStep::Fence {
+                producers: bytes::Bytes::new(),
+                operation_id: self.import,
+                start_offset: 0,
+                next_offset: 2,
+            });
+            assert!(
+                reply == MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
+                    || reply
+                        == MigrationImportReply::End {
+                            start_offset: 0,
+                            next_offset: 2
+                        },
+                "{reply:?}"
+            );
+            assert!(
+                (0..SETTLE_STEPS).any(|_| {
+                    self.target.sim.step();
+                    sealed(self)
+                }),
+                "missing fence receipts: {:?}",
+                self.target.operation(self.import)
+            );
+        }
+        self.assert_fences(0, 2);
+        self.assert_authority(false, false);
+        MigrationOutcome::Fenced(self.target_progress.last_digest())
+    }
+
+    fn decide_once(&mut self, request: RequestKey, effect: MigrationEffect) -> MigrationOutcome {
+        let action = if effect == MigrationEffect::Grant {
+            self.grant_action()
+        } else {
+            WireClusterAction::DecideMigration {
+                proof: None,
+                operation_id: self.export,
+                decision: WireMigrationDecision::Abort,
+            }
+        };
+        self.source
+            .submit_once(request.0, &action, "decision")
+            .unwrap_or_else(|violation| self.source.fail(&violation));
+        self.check_exclusive_authority();
+        self.settled_decision().unwrap_or_else(|| {
+            panic!(
+                "no committed decision in phase {:?}: {:?}",
+                self.source.export_phase(self.export),
+                self.trace
+            )
+        })
+    }
+
+    /// The decision the source log committed, read back as the supervisor reconciles it.
+    fn settled_decision(&mut self) -> Option<MigrationOutcome> {
+        self.source
+            .await_caught_up(&[], SETTLE_STEPS)
+            .unwrap_or_else(|violation| self.source.fail(&violation));
+        if self.source.export_phase(self.export) == ExportPhase::Aborting {
+            self.source.await_export(self.export, ExportPhase::Aborted);
+        }
+        let winner = match self.source.export_phase(self.export) {
+            ExportPhase::Granted => Winner::Grant,
+            ExportPhase::Aborted => Winner::Abort,
+            ExportPhase::Capturing
+            | ExportPhase::Sealing
+            | ExportPhase::Sealed
+            | ExportPhase::Aborting => return None,
+        };
+        self.freeze_decision(winner);
+        let decision = self.decision.expect("a frozen decision");
+        Some(match winner {
+            Winner::Grant => MigrationOutcome::Granted(decision),
+            Winner::Abort => MigrationOutcome::Aborted(decision),
+        })
+    }
+
+    fn open_once(&mut self, request: RequestKey) -> MigrationOutcome {
+        let evidence = self
+            .source
+            .operation(self.export)
+            .decision_digest()
+            .expect("a granted source");
+        self.archived_grant = Some(evidence);
+        let opening = MigrationOpening {
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 0, 2)]),
+            migration_id: MIGRATION.try_into().expect("migration"),
+            generation: 1,
+            source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            target_cluster: self.target.sim.cluster_uid().expect("target UID").into(),
+            manifest: MANIFEST.0.into(),
+            operation_id: self.import,
+            target_root: self.target_progress.last_digest().0.into(),
+            evidence: evidence.into(),
+        };
+        self.target
+            .submit_once(
+                request.0,
+                &WireClusterAction::OpenImport {
+                    operation_id: self.import,
+                    evidence,
+                    signature: opening.sign(&OPENING_SEED).expect("signed grant").into(),
+                },
+                "open",
+            )
+            .unwrap_or_else(|violation| self.target.fail(&violation));
+        self.target
+            .await_caught_up(&[], SETTLE_STEPS)
+            .expect("target opened");
+        self.check_exclusive_authority();
+        assert!(
+            self.target
+                .operation(self.import)
+                .import()
+                .is_some_and(|import| import.phase == ImportPhase::Opened)
+        );
+        MigrationOutcome::Opened
+    }
+}
+
+/// The next migration effect the recorded history admits.
+fn next_effect(steps: &[MigrationStepState], abort: bool) -> Option<MigrationEffect> {
+    let admitted = |effect: &MigrationEffect| effect.admit(steps).is_ok();
+    if abort && admitted(&MigrationEffect::Abort) {
+        return Some(MigrationEffect::Abort);
+    }
+    [
+        MigrationEffect::Reserve,
+        MigrationEffect::Capture,
+        MigrationEffect::Export,
+        MigrationEffect::Close,
+        MigrationEffect::Copy,
+        MigrationEffect::Seal,
+        MigrationEffect::Finish,
+        MigrationEffect::Prepare,
+        MigrationEffect::Fence,
+        MigrationEffect::Grant,
+        MigrationEffect::Attest,
+        MigrationEffect::SelectSource,
+        MigrationEffect::SelectTarget,
+        MigrationEffect::Open,
+        MigrationEffect::Verify,
+        MigrationEffect::Abort,
+    ]
+    .into_iter()
+    .find(admitted)
+}
+
 impl Cluster {
+    /// Send a cluster action unless the log already recorded its request, as the supervisor does.
+    fn submit_once(
+        &mut self,
+        request_id: u128,
+        action: &WireClusterAction,
+        what: &str,
+    ) -> Result<(), Violation> {
+        self.await_caught_up(&[], SETTLE_STEPS)?;
+        let recorded = self.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .operation_of_request(request_id)
+                .is_some()
+        });
+        if recorded {
+            return Ok(());
+        }
+        self.manage(request_id, action, what)
+    }
+
     fn begin_transfer(&mut self, action: &WireClusterAction) -> u64 {
         let request = self.request_id();
         self.manage(request, action, "begin transfer")

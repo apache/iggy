@@ -16,7 +16,6 @@
 // under the License.
 
 use super::*;
-
 use journal::prepare_journal::DEFAULT_SLOT_COUNT;
 use journal::superblock::PingPongSuperblock;
 use metadata::change_log::ChangeLogCapacities;

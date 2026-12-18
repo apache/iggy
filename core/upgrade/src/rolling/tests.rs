@@ -16,14 +16,14 @@
 // under the License.
 
 use super::*;
-use crate::assessment::{AssessmentRequest, ControlProof, Supervision, assess};
+use crate::assessment::{AssessmentRequest, BlockerKind, ControlProof, Supervision, assess};
 use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
 use crate::cluster_control::ServerBlocker;
 use crate::cluster_control::fake::{Call, Event, FakeWorld, Fault, GraceExpiry, Twist};
 use crate::ids::BootIdentity;
-use crate::journal::{PlanStatus, StepState};
-use crate::matrix::DeploymentProfile;
-use crate::release::{ActivationLevel, ReleaseIdentity, WireRevision};
+use crate::journal::{MAX_FRAME_BYTES, PlanStatus, StepState};
+use crate::matrix::{DeploymentProfile, RefusedRoute, RouteRefusal};
+use crate::release::{ActivationLevel, ReleaseIdentity, ReleaseKey, WireRevision};
 use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -498,9 +498,32 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
 
     let refused = controller.accept(plan, &assessment);
 
+    let candidate = candidate_identity().expect("candidate").key;
+    let alternative = RefusedRoute {
+        steps: vec![(
+            historical.key.clone(),
+            candidate.clone(),
+            StepMode::CoordinatedRestart,
+        )],
+        reason: RouteRefusal::ModeNotAccepted,
+    };
     assert!(
         matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
+    );
+    assert_eq!(assessment.routes.feasible, Vec::new());
+    assert_eq!(assessment.routes.refused, vec![alternative]);
+    let explanation = assessment.explain();
+    assert_eq!(
+        explanation
+            .lines()
+            .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
+            .collect::<Vec<_>>(),
+        vec![format!(
+            "Refused: {} to {candidate} by coordinated_restart: the operator does not accept this mode.",
+            historical.key
+        )],
+        "{explanation}"
     );
     assert_eq!(survey.releases[&NodeSlot(1)].key, historical.key);
     assert!(
@@ -1308,7 +1331,7 @@ async fn given_an_oversized_checkpoint_when_cancelling_should_write_the_terminal
             .withhold(
                 &intent,
                 WithheldReason::Refused,
-                &"a".repeat(crate::journal::MAX_FRAME_BYTES / 2),
+                &"a".repeat(MAX_FRAME_BYTES / 2),
             )
             .unwrap();
     }
@@ -1775,7 +1798,7 @@ async fn given_a_sole_partition_copy_when_assessing_a_roll_should_refuse_before_
         assessment
             .blockers
             .iter()
-            .any(|reason| reason.kind == crate::assessment::BlockerKind::GroupTooSmall)
+            .any(|reason| reason.kind == BlockerKind::GroupTooSmall)
     );
     assert!(matches!(
         controller.accept(
@@ -1826,4 +1849,199 @@ async fn given_an_expired_grace_when_authority_changes_should_never_signal_a_rep
             assert!(outcome.is_none());
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_two_copies_or_a_concurrent_move_when_assessing_a_roll_should_refuse_before_a_window()
+{
+    for (group, kind) in [
+        (
+            partition_group(4, &[2, 3], None),
+            BlockerKind::GroupTooSmall,
+        ),
+        (
+            partition_group(5, &[1, 2, 3], Some("partition move 9")),
+            BlockerKind::PendingOperation,
+        ),
+    ] {
+        let world = world(3);
+        world.state().partitions.push(group.clone());
+        let directory = TempDir::new().unwrap();
+        let mut controller = controller_over(&world, directory.path());
+        let observed = survey(&world, &mut world.clone()).await.unwrap();
+        let assessment = assess(
+            &compiled_matrix().unwrap(),
+            &request(),
+            &deployment_observation(&observed),
+            &exclusive(),
+        )
+        .unwrap();
+
+        assert!(
+            assessment.blockers.iter().any(|reason| reason.kind == kind
+                && reason.subject.starts_with(&group.namespace.to_string())),
+            "{group:?} did not block with {kind:?}: {:?}",
+            assessment.blockers
+        );
+        assert!(matches!(
+            controller.accept(
+                rolling_plan(&observed, target(), None).unwrap(),
+                &assessment
+            ),
+            Err(RollingError::NotExecutable(_))
+        ));
+        assert_eq!(world.snapshot().active, None);
+        assert_eq!(world.state().events, Vec::<Event>::new());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_larger_partition_groups_when_rolling_should_restart_each_voter_once_or_refuse_a_degraded_group()
+ {
+    let world = world(5);
+    world.state().partitions.extend([
+        partition_group(4, &[1, 2, 3, 4], None),
+        partition_group(5, &[1, 2, 3, 4, 5], None),
+    ]);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+
+    assert_eq!(
+        controller.drive(false).await.unwrap(),
+        RollProgress::Completed
+    );
+    let events = world.snapshot().events;
+    for slot in (1..=5).map(NodeSlot) {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Stopped(stopped, _) if *stopped == slot))
+                .count(),
+            1,
+            "{slot} in {events:?}"
+        );
+    }
+    assert_eq!(world.snapshot().most_down, 1);
+
+    let degraded = world_with_partition(5, {
+        let mut group = partition_group(6, &[1, 2, 3, 4, 5], None);
+        let _removed = group.eligible.remove(&NodeSlot(4));
+        group
+    });
+    let observed = survey(&degraded, &mut degraded.clone()).await.unwrap();
+    let assessment = assess(
+        &compiled_matrix().unwrap(),
+        &request(),
+        &deployment_observation(&observed),
+        &exclusive(),
+    )
+    .unwrap();
+    assert!(
+        assessment
+            .blockers
+            .iter()
+            .any(|reason| reason.kind == BlockerKind::GroupDegraded),
+        "{:?}",
+        assessment.blockers
+    );
+    assert!(!assessment.is_executable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partition_change_after_acceptance_when_driving_should_halt_before_any_stop() {
+    type GroupMutation = fn(&mut Vec<GroupEvidence>);
+    let changes: [(&str, GroupMutation); 3] = [
+        ("a sole copy appears on every voter", |groups| {
+            groups.extend((1..=3).map(|slot| partition_group(6 + u64::from(slot), &[slot], None)));
+        }),
+        ("a move starts", |groups| {
+            groups[0].busy = Some("partition move 11".to_owned());
+        }),
+        ("a copy loses eligibility", |groups| {
+            let _removed = groups[0].eligible.remove(&NodeSlot(3));
+        }),
+    ];
+    for (change, apply) in changes {
+        let world = world_with_partition(3, partition_group(4, &[1, 2, 3], None));
+        let directory = TempDir::new().unwrap();
+        let mut controller = planned(&world, directory.path(), None).await;
+        apply(&mut world.state().partitions);
+
+        let progress = controller.drive(false).await.unwrap();
+
+        assert!(
+            matches!(progress, RollProgress::Halted(_)),
+            "{change}: {progress:?}"
+        );
+        assert_eq!(
+            world.state().events,
+            Vec::<Event>::new(),
+            "{change} still stopped a voter"
+        );
+    }
+}
+
+fn world_with_partition(voters: u8, group: GroupEvidence) -> FakeWorld {
+    let world = world(voters);
+    world.state().partitions.push(group);
+    world
+}
+
+fn partition_group(namespace: u64, voters: &[u8], busy: Option<&str>) -> GroupEvidence {
+    let voters: BTreeSet<NodeSlot> = voters.iter().copied().map(NodeSlot).collect();
+    GroupEvidence {
+        namespace: GroupNamespace(namespace),
+        revision: GroupRevision {
+            created_revision: 2,
+            configuration_epoch: 0,
+        },
+        eligible: voters.clone(),
+        voters,
+        unobserved: BTreeSet::new(),
+        busy: busy.map(str::to_owned),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_target_no_qualified_step_reaches_when_assessing_should_report_no_alternative() {
+    let world = world(3);
+    let older = historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .find(|identity| identity.key == ReleaseKey::parse("0.10.1-edge.12", 18).expect("key"))
+        .expect("edge 12");
+    let observed = survey(&world, &mut world.clone()).await.unwrap();
+    let mut downgrade = request();
+    downgrade.target = older.key.clone();
+    downgrade.profile.accepted_modes = BTreeSet::from([
+        StepMode::Rolling,
+        StepMode::CoordinatedRestart,
+        StepMode::OnlineTransfer,
+    ]);
+
+    let assessment = assess(
+        &compiled_matrix().unwrap(),
+        &downgrade,
+        &deployment_observation(&observed),
+        &exclusive(),
+    )
+    .unwrap();
+
+    assert_eq!(assessment.routes.feasible, Vec::new());
+    assert_eq!(
+        assessment.routes.refused,
+        vec![RefusedRoute {
+            steps: Vec::new(),
+            reason: RouteRefusal::NoRoute,
+        }]
+    );
+    assert_eq!(
+        assessment
+            .blockers
+            .iter()
+            .map(|blocker| blocker.kind)
+            .collect::<Vec<_>>(),
+        vec![BlockerKind::NoRoute]
+    );
+    assert!(!assessment.is_executable());
 }

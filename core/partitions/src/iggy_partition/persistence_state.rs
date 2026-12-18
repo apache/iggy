@@ -31,6 +31,7 @@ use crate::types::FatalCommit;
 use consensus::{ClientTable, Consensus, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
@@ -41,8 +42,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-use journal::Journal;
 use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
@@ -1455,6 +1454,7 @@ where
     /// actions with [`Self::defer_wire_actions`] until persistence completes.
     #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]
     pub async fn persist_superblock_if_needed(&self) -> bool {
+        self.publish_poll_role_change();
         if !self.materialization_missing
             && !self.consensus.view_log_unproven()
             && !self.ensure_wal_view()

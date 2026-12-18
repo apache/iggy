@@ -911,7 +911,21 @@ pub(super) async fn readback(
     expected: Option<&FinalManifest>,
     mode: Readback,
 ) -> Result<(Digest, u64), TransferError> {
-    let mut payload_bytes = 0u64;
+    let (root, partitions) = readback_partitions(link, catalog, expected, mode).await?;
+    let payload_bytes = partitions
+        .iter()
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
+    Ok((root, payload_bytes))
+}
+
+/// The logical root and the payload bytes of each partition in catalog order.
+pub(super) async fn readback_partitions(
+    link: &ClusterLink<'_>,
+    catalog: &Catalog,
+    expected: Option<&FinalManifest>,
+    mode: Readback,
+) -> Result<(Digest, Vec<(PartitionKey, u64)>), TransferError> {
+    let mut payload_bytes = Vec::new();
     let mut builder = RootBuilder::new(catalog)?;
     let partitions = in_catalog_order(catalog.partitions().enumerate().map(
         |(index, key)| async move {
@@ -950,12 +964,12 @@ pub(super) async fn readback(
             {
                 return Err(TransferError::OffsetsDiffer { key });
             }
-            Ok((partition, bytes, offsets))
+            Ok((partition, bytes, offsets, key))
         })
         .buffered(PARALLEL_PARTITIONS);
-    while let Some((partition, bytes, offsets)) = reads.try_next().await? {
+    while let Some((partition, bytes, offsets, key)) = reads.try_next().await? {
         builder.read_partition(partition)?;
-        payload_bytes = payload_bytes.saturating_add(bytes);
+        payload_bytes.push((key, bytes));
         let _range = builder.end_partition(
             &offsets.consumers,
             &offsets.groups,

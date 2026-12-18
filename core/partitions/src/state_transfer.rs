@@ -33,7 +33,6 @@
 //! tiered partition, and stays behind its group until then.
 
 pub use crate::free_space::TransferSlot;
-
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
@@ -42,7 +41,6 @@ use crate::partition_storage::{read_revision_record, write_revision_record};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
-
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
 use crate::state_machine::{
@@ -52,7 +50,6 @@ use crate::types::OFFSETS_DIR;
 use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
-
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
@@ -69,15 +66,12 @@ use iggy_binary_protocol::{
     batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::ConsumerKind;
-
+use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
-
 use server_common::send_messages::decode_batch_slice;
-
-use server_common::DISK_USAGE;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -454,15 +448,17 @@ pub(crate) struct SpilledHasher {
 
 /// A scheduled transfer re-arm (see `IggyPartition::transfer_rearm`).
 ///
-/// The shard tick sweep counts `after_ticks` down and arms a fresh session
-/// against `peer` when it reaches zero, provided nothing else armed one in
-/// the meantime.
-#[derive(Debug, Clone, Copy)]
+/// A sleeping partition can skip ticks without extending the backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingTransferRearm {
     /// The peer that the new session pulls from.
     pub peer: u8,
-    /// The ticks left until the re-arm.
-    pub after_ticks: u32,
+    /// First eligible tick on the partition's shard clock.
+    pub retry_at: u64,
+    /// A remote refusal can leave a reservation on the serving shard.
+    pub priority: bool,
+    /// The first local capacity delay has already been counted for this retry.
+    pub slot_deferred: bool,
 }
 
 /// One artifact slot of an in-flight partition transfer.
@@ -2057,6 +2053,8 @@ pub struct PlannedOffsetWrite {
 pub(crate) struct PendingInstall {
     _floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
+    queued_at_micros: u64,
+    pub(crate) last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
@@ -2101,6 +2099,7 @@ struct TransferredChain {
     remote: Vec<SegmentRecord>,
 }
 
+#[derive(Debug)]
 enum InstallPhase {
     StageOffsets(usize),
     Drain,
@@ -2132,6 +2131,7 @@ enum InstallPhase {
     Done,
 }
 
+#[derive(Debug)]
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,

@@ -17,6 +17,9 @@
 
 use super::*;
 use crate::supervisor::{KernelBoot, ProcessId, StartTicks};
+use std::any::Any;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use tempfile::TempDir;
 
 type TestJournal = ControlJournal<String>;
@@ -169,7 +172,11 @@ fn given_a_removed_lock_file_when_resuming_should_still_exclude_a_second_writer(
 fn given_an_inherited_descriptor_when_the_owner_exits_should_release_the_writer_lock() {
     let directory = TempDir::new().expect("directory");
     let (owner, _) = TestJournal::open(directory.path()).expect("writer");
-    let inherited = owner.lock.try_clone().expect("duplicate lock descriptor");
+    let inherited = file_store(&owner)
+        .lock_file()
+        .expect("held lock")
+        .try_clone()
+        .expect("duplicate lock descriptor");
     drop(owner);
 
     let (next, _) = TestJournal::open(directory.path()).expect("next writer");
@@ -818,6 +825,11 @@ fn last_entry(directory: &Path) -> Option<JournalEntry<String>> {
     })
 }
 
+fn file_store(journal: &TestJournal) -> &FileStore {
+    let store: &dyn Any = &*journal.store;
+    store.downcast_ref::<FileStore>().expect("file store")
+}
+
 fn copy_directory(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).expect("read directory") {
         let entry = entry.expect("entry");
@@ -898,7 +910,12 @@ fn given_an_initialized_journal_when_the_first_records_disappear_should_refuse_t
 fn given_a_failed_append_when_writing_again_should_require_reopening_the_journal() {
     let directory = TempDir::new().unwrap();
     let (mut journal, _) = TestJournal::open(directory.path()).unwrap();
-    journal.records = Some(File::open(records_path(directory.path(), 0)).unwrap());
+    let read_only = File::open(records_path(directory.path(), 0)).unwrap();
+    let store: &mut dyn Any = &mut *journal.store;
+    store
+        .downcast_mut::<FileStore>()
+        .expect("file store")
+        .replace_records(&records_name(0), read_only);
     let attempt = |writer: &mut TestJournal| {
         writer.accept_plan(Digest::of(b"plan"), String::from("deployment"))
     };
@@ -922,7 +939,7 @@ fn given_a_failed_append_when_writing_again_should_require_reopening_the_journal
 #[test]
 fn given_a_complete_corrupt_frame_when_inspecting_should_only_expose_the_verified_prefix() {
     let directory = TempDir::new().unwrap();
-    let (ends, _) = write_one_full_plan(directory.path());
+    let (ends, states) = write_one_full_plan(directory.path());
     let path = records_path(directory.path(), 0);
     let mut bytes = fs::read(&path).unwrap();
     let offset = ends[ends.len() - 2];
@@ -930,7 +947,20 @@ fn given_a_complete_corrupt_frame_when_inspecting_should_only_expose_the_verifie
     fs::write(&path, &bytes).unwrap();
     let prefix = TestJournal::inspect_prefix(directory.path()).unwrap();
     let detail = prefix.diagnostic().unwrap();
-    assert!(detail.contains(&format!("byte {offset}")));
+    let trusted = &states[states.len() - 2];
+    assert_eq!(prefix.state(), trusted);
+    let plan = trusted.latest_plan().unwrap();
+    let step = plan.steps.last().unwrap();
+    assert_eq!(step.intent.expected.operation, Some(OperationId(3)));
+    assert!(detail.contains(&format!("byte {offset}")), "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "generation {}, last trusted effect close_maintenance on {}, operation 3.",
+            plan.generation, step.intent.target.slot
+        )),
+        "{detail}"
+    );
+    assert!(detail.contains("Later outcomes are unknown."), "{detail}");
     assert!(prefix.state().open_plan().is_some());
     assert!(TestJournal::inspect(directory.path()).is_err());
     assert!(TestJournal::open(directory.path()).is_err());

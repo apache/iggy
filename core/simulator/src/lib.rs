@@ -69,7 +69,6 @@ use deps::SimSuperblock;
 use deps::{MemStorage, SimJournal};
 use executor::{DetExecutor, RunOutcome, TaskId};
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, DoViewChangeHeader, GenericHeader, PrepareHeader,
@@ -79,7 +78,6 @@ use iggy_common::{Durability, IggyError, StorageIncarnation};
 use message_bus::MessageBus;
 use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use metadata::impls::metadata::StreamsFrontend;
-
 use metadata::stm::cluster::MoveRecord;
 use network::Network;
 use packet::{PacketSimulatorOptions, ProcessId};

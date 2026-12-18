@@ -378,7 +378,6 @@ fn occupant(occupants: &[(u8, StorageIncarnation)], slot: u8) -> Option<StorageI
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use tempfile::tempdir;
 
     #[test]
@@ -596,7 +595,224 @@ mod tests {
         assert_eq!(lifted.enforced(&[]), 1 << 1);
     }
 
+    #[compio::test]
+    async fn given_an_interrupted_publication_when_loading_should_keep_the_last_complete_record() {
+        let directory = tempdir().expect("temporary directory");
+        let temporary = directory.path().join(RETIRED_NODES_TEMPORARY_FILE);
+        std::fs::write(&temporary, [0xAB; 7]).expect("torn first publication");
+        assert_eq!(
+            load(directory.path()).await.expect("readable"),
+            RetiredVoters::default(),
+            "a first publication that never renamed retires nothing"
+        );
+
+        let first = RetiredVoters::default().apply(1 << 7, 0, &[(7, disk(0x17))]);
+        record(directory.path(), &first).await.expect("recorded");
+        let second = first.apply(1 << 9, 0, &[(9, disk(0x19))]);
+        let torn = second.encode().expect("encodes");
+        std::fs::write(&temporary, &torn[..torn.len() / 2]).expect("torn replacement");
+
+        assert_eq!(load(directory.path()).await.expect("readable"), first);
+        assert_eq!(load_blocking(directory.path()).expect("readable"), first);
+        record(directory.path(), &second).await.expect("replaced");
+        assert_eq!(load(directory.path()).await.expect("readable"), second);
+        assert!(!temporary.exists());
+    }
+
+    #[compio::test]
+    async fn given_records_of_earlier_releases_when_loading_and_recording_should_keep_every_fence()
+    {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join(RETIRED_NODES_FILE);
+        let mut static_record = b"DNTR\x01\x00".to_vec();
+        static_record.extend_from_slice(&(1u32 << 2).to_le_bytes());
+        let checksum = calculate_checksum(&static_record);
+        static_record.extend_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, &static_record).expect("static mask of an earlier release");
+        assert_eq!(
+            load(directory.path()).await.expect("readable"),
+            RetiredVoters::default().apply(1 << 2, 0, &[])
+        );
+
+        let mut compact = b"DNTR\x02\x00".to_vec();
+        compact.extend_from_slice(&0u32.to_le_bytes());
+        compact.push(2);
+        for (slot, incarnation) in [(7u8, 0x17u128), (31, 0x1f)] {
+            compact.push(slot);
+            compact.extend_from_slice(&incarnation.to_le_bytes());
+        }
+        let compact_checksum = calculate_checksum(&compact);
+        compact.extend_from_slice(&compact_checksum.to_le_bytes());
+        std::fs::write(&path, &compact).expect("compact record of an earlier release");
+        let loaded = load(directory.path()).await.expect("readable");
+        let old = [(7, disk(0x17)), (31, disk(0x1f))];
+        assert_eq!(loaded.enforced(&old), (1 << 7) | (1 << 31));
+
+        let current = [(0, disk(0x10)), (7, disk(0x27))];
+        let kept = loaded.apply(0, 1 << 7, &current);
+        record(directory.path(), &kept).await.expect("recorded");
+        let restored = load(directory.path()).await.expect("readable");
+        assert_eq!(
+            restored.enforced(&old),
+            (1 << 7) | (1 << 31),
+            "a roster that no longer names a retired disk does not prune its fence"
+        );
+        assert_eq!(restored.enforced(&current), 0);
+        assert_eq!(
+            std::fs::read(&path).expect("written")[4..6],
+            IDENTITY_VERSION.to_le_bytes(),
+            "up to 255 disks stay in the layout earlier releases read"
+        );
+    }
+
+    #[test]
+    fn given_each_record_when_a_release_reading_layouts_1_and_2_loads_it_should_read_every_fence_up_to_255_disks_and_refuse_more()
+     {
+        let static_only = RetiredVoters::default().apply(node_bit(2), 0, &[]);
+        assert_eq!(
+            released_read(&static_only.encode().expect("encodes")),
+            Some(static_only.clone())
+        );
+        let mut voters = static_only;
+        for incarnation in 1..=256u128 {
+            voters = voters.apply(node_bit(1), 0, &[(1, disk(incarnation))]);
+            let bytes = voters.encode().expect("encodes");
+            if voters.disks().len() <= MAX_COMPACT_IDENTITIES {
+                assert_eq!(
+                    released_read(&bytes),
+                    Some(voters.clone()),
+                    "{incarnation} disks stay in a layout earlier releases read"
+                );
+            } else {
+                assert_eq!(bytes[4..6], EXTENDED_IDENTITY_VERSION.to_le_bytes());
+                assert_eq!(
+                    released_read(&bytes),
+                    None,
+                    "an earlier release refuses boot on the record rather than drop a fence"
+                );
+                assert_eq!(RetiredVoters::decode(&bytes), Some(voters.clone()));
+            }
+        }
+
+        let bytes = voters.encode().expect("encodes");
+        let mut as_compact = bytes[..bytes.len() - CHECKSUM_LEN].to_vec();
+        as_compact[4..6].copy_from_slice(&IDENTITY_VERSION.to_le_bytes());
+        let checksum = calculate_checksum(&as_compact);
+        as_compact.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            RetiredVoters::decode(&as_compact),
+            None,
+            "the extended count never reads as a shorter compact list"
+        );
+        assert_eq!(released_read(&as_compact), None);
+    }
+
+    #[compio::test]
+    async fn given_a_torn_or_zero_filled_record_when_loading_should_refuse_boot_rather_than_retire_fewer_disks()
+     {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join(RETIRED_NODES_FILE);
+        let static_only = RetiredVoters::default().apply(node_bit(2), 0, &[]);
+        let compact = static_only.apply(
+            node_bit(7) | node_bit(9),
+            0,
+            &[(7, disk(0x17)), (9, disk(0x19))],
+        );
+        let mut extended = compact.clone();
+        for incarnation in 1..=256u128 {
+            extended = extended.apply(node_bit(1), 0, &[(1, disk(incarnation))]);
+        }
+
+        for (layout, voters) in [(1, static_only), (2, compact), (3, extended)] {
+            record(directory.path(), &voters).await.expect("recorded");
+            let whole = std::fs::read(&path).expect("written");
+            assert_eq!(whole[4..6], u16::to_le_bytes(layout));
+            assert_eq!(load(directory.path()).await.expect("readable"), voters);
+
+            let half = whole.len() / 2;
+            let mut zero_filled = whole.clone();
+            zero_filled[half..].fill(0);
+            let damaged = [
+                0,
+                1,
+                HEAD_LEN,
+                STATIC_LEN - 1,
+                STATIC_LEN,
+                half,
+                whole.len() - CHECKSUM_LEN,
+                whole.len() - 1,
+            ]
+            .into_iter()
+            .filter(|length| *length < whole.len())
+            .map(|length| whole[..length].to_vec())
+            .chain([zero_filled, vec![0; whole.len()]]);
+            for bytes in damaged {
+                std::fs::write(&path, &bytes).expect("damaged");
+                assert!(
+                    matches!(
+                        load(directory.path()).await,
+                        Err(RetiredNodesError::Corrupt { .. })
+                    ),
+                    "layout {layout}, {} of {} bytes",
+                    bytes.len(),
+                    whole.len()
+                );
+                assert!(
+                    matches!(
+                        load_blocking(directory.path()),
+                        Err(RetiredNodesError::Corrupt { .. })
+                    ),
+                    "layout {layout}, {} of {} bytes",
+                    bytes.len(),
+                    whole.len()
+                );
+            }
+        }
+    }
+
     fn disk(incarnation: u128) -> StorageIncarnation {
         StorageIncarnation::from(incarnation)
+    }
+
+    /// The load of every release before layout 3, as it shipped, with literal magic and layouts.
+    fn released_read(bytes: &[u8]) -> Option<RetiredVoters> {
+        const RELEASED_MAX_LEN: usize = STATIC_LEN + 1 + u8::MAX as usize * IDENTITY_LEN;
+        if !(STATIC_LEN..=RELEASED_MAX_LEN).contains(&bytes.len()) {
+            return None;
+        }
+        let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(CHECKSUM_LEN)?)?;
+        if body.get(0..4)? != b"DNTR" || checksum != calculate_checksum(body).to_le_bytes() {
+            return None;
+        }
+        let version = u16::from_le_bytes(body.get(4..6)?.try_into().ok()?);
+        let static_fences = u32::from_le_bytes(body.get(6..HEAD_LEN)?.try_into().ok()?);
+        let disks = match version {
+            1 if body.len() == HEAD_LEN => Vec::new(),
+            2 => {
+                let count = usize::from(*body.get(HEAD_LEN)?);
+                let entries = body.get(HEAD_LEN + 1..)?;
+                if entries.len() != count * IDENTITY_LEN {
+                    return None;
+                }
+                entries
+                    .as_chunks::<IDENTITY_LEN>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        Some(RetiredDisk {
+                            slot: entry[0],
+                            incarnation: StorageIncarnation::from(u128::from_le_bytes(
+                                entry.get(1..)?.try_into().ok()?,
+                            )),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            }
+            _ => return None,
+        };
+        Some(RetiredVoters {
+            static_fences,
+            disks,
+        })
     }
 }

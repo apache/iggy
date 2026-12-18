@@ -238,8 +238,10 @@ pub enum WireActivationBlockerReason {
 /// Wire format:
 /// ```text
 /// [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
-/// [staged_nodes:4][cut_op:8][confirm_op:8]
+/// [staged_nodes:4][cut_op:8][confirm_op:8][required_voters:1][missing_voters:4]
 /// ```
+///
+/// Protocols before 0.12.7 end at `confirm_op` and read both voter fields as zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireMetadataTransitionStatus {
     /// Current phase of the configuration change.
@@ -258,6 +260,12 @@ pub struct WireMetadataTransitionStatus {
     pub cut_op: u64,
     /// The first op of the target, 0 before it is confirmed.
     pub confirm_op: u64,
+    /// Live target voters the change needs to commit and elect, 0 when the
+    /// metadata primary finds enough of them.
+    pub required_voters: u8,
+    /// Bit `n` for each target voter the metadata primary has not freshly
+    /// confirmed, and for the target primary when it is not ready.
+    pub missing_voters: u32,
 }
 
 /// Where a placement operation stands, what it waits for and what the
@@ -442,6 +450,7 @@ const GROUP_SIZE: usize = 8 + 8 + 4 + 8 + 8 + 1 + MOVEMENT_SIZE;
 const STOP_SIZE: usize = 1 + 1 + 1 + 16 + 4 + 8;
 const PLACEMENT_SIZE: usize = 1 + 8 + 4 + 4 + 8 + 4 + 8 + 8 + 8 + 8 + 1 + 8 + 1 + 1 + 1 + STOP_SIZE;
 const METADATA_SIZE: usize = 1 + 8 + 4 + 4 + 1 + 4 + 8 + 8;
+const METADATA_QUORUM_SIZE: usize = 1 + 4;
 
 /// Refuses a node id that is neither a node nor [`NO_NODE`].
 fn optional_node(node: u8, offset: usize) -> Result<u8, WireError> {
@@ -594,10 +603,22 @@ impl WireDecode for WirePlacementStatus {
 
 impl WireEncode for WireMetadataTransitionStatus {
     fn encoded_size(&self) -> usize {
-        METADATA_SIZE
+        METADATA_SIZE + METADATA_QUORUM_SIZE
     }
 
     fn encode(&self, buf: &mut BytesMut) {
+        self.encode_with_quorum(buf, true);
+    }
+}
+
+impl WireDecode for WireMetadataTransitionStatus {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        Self::decode_with_quorum(buf, true)
+    }
+}
+
+impl WireMetadataTransitionStatus {
+    fn encode_with_quorum(&self, buf: &mut BytesMut, quorum: bool) {
         buf.put_u8(self.phase.as_u8());
         buf.put_u64_le(self.target_epoch);
         buf.put_u32_le(self.source_voters);
@@ -606,11 +627,22 @@ impl WireEncode for WireMetadataTransitionStatus {
         buf.put_u32_le(self.staged_nodes);
         buf.put_u64_le(self.cut_op);
         buf.put_u64_le(self.confirm_op);
+        if quorum {
+            buf.put_u8(self.required_voters);
+            buf.put_u32_le(self.missing_voters);
+        }
     }
-}
 
-impl WireDecode for WireMetadataTransitionStatus {
-    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+    fn decode_with_quorum(buf: &[u8], quorum: bool) -> Result<(Self, usize), WireError> {
+        let (required_voters, missing_voters, length) = if quorum {
+            (
+                read_u8(buf, METADATA_SIZE)?,
+                read_u32_le(buf, METADATA_SIZE + 1)?,
+                METADATA_QUORUM_SIZE,
+            )
+        } else {
+            (0, 0, 0)
+        };
         Ok((
             Self {
                 phase: WireGroupMovePhase::from_code(read_u8(buf, 0)?)?,
@@ -621,8 +653,10 @@ impl WireDecode for WireMetadataTransitionStatus {
                 staged_nodes: read_u32_le(buf, 18)?,
                 cut_op: read_u64_le(buf, 22)?,
                 confirm_op: read_u64_le(buf, 30)?,
+                required_voters,
+                missing_voters,
             },
-            METADATA_SIZE,
+            METADATA_SIZE + length,
         ))
     }
 }
@@ -964,13 +998,13 @@ impl WireEncode for ClusterOperationResponse {
     }
 
     fn encode(&self, buf: &mut BytesMut) {
-        self.encode_status(buf, true);
+        self.encode_status(buf, true, true);
     }
 }
 
 impl WireDecode for ClusterOperationResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
-        Self::decode_status(buf, true)
+        Self::decode_status(buf, true, true)
     }
 }
 
@@ -999,8 +1033,9 @@ impl ClusterOperationResponse {
         {
             return None;
         }
+        let quorum = version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL;
         let mut bytes = BytesMut::with_capacity(self.encoded_size());
-        self.encode_status(&mut bytes, extended);
+        self.encode_status(&mut bytes, extended, quorum);
         Some(bytes.freeze())
     }
 
@@ -1008,7 +1043,8 @@ impl ClusterOperationResponse {
     /// Returns a wire error for an invalid response in the negotiated layout.
     pub fn decode_for_protocol(buf: &[u8], version: u32) -> Result<Self, WireError> {
         let extended = version & !ROUTES_BY_EPOCH >= PLACEMENT_STATUS_PROTOCOL;
-        let (status, _) = Self::decode_status(buf, extended)?;
+        let quorum = version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL;
+        let (status, _) = Self::decode_status(buf, extended, quorum)?;
         if !extended && !status.legacy_admission() {
             return Err(WireError::Validation(Cow::Borrowed(
                 "unknown admission status for protocol 0.12.3",
@@ -1049,7 +1085,7 @@ impl ClusterOperationResponse {
             )
     }
 
-    fn encode_status(&self, buf: &mut BytesMut, extended: bool) {
+    fn encode_status(&self, buf: &mut BytesMut, extended: bool, quorum: bool) {
         buf.put_u64_le(self.operation_id);
         buf.put_u128_le(self.request_id);
         buf.put_u8(self.kind.as_u8());
@@ -1069,7 +1105,7 @@ impl ClusterOperationResponse {
             }
             put_flag(buf, self.metadata.is_some());
             if let Some(metadata) = &self.metadata {
-                metadata.encode(buf);
+                metadata.encode_with_quorum(buf, quorum);
             }
         }
         debug_assert_eq!(
@@ -1089,7 +1125,7 @@ impl ClusterOperationResponse {
         });
     }
 
-    fn decode_status(buf: &[u8], extended: bool) -> Result<(Self, usize), WireError> {
+    fn decode_status(buf: &[u8], extended: bool, quorum: bool) -> Result<(Self, usize), WireError> {
         let operation_id = read_u64_le(buf, 0)?;
         let request_id = read_u128_le(buf, 8)?;
         let kind = WireClusterOperationKind::from_code(read_u8(buf, 24)?)?;
@@ -1120,8 +1156,10 @@ impl ClusterOperationResponse {
             None
         };
         let metadata = if read_flag_at(&mut position)? {
-            let (metadata, size) =
-                WireMetadataTransitionStatus::decode(buf.get(position..).unwrap_or_default())?;
+            let (metadata, size) = WireMetadataTransitionStatus::decode_with_quorum(
+                buf.get(position..).unwrap_or_default(),
+                quorum,
+            )?;
             position += size;
             Some(metadata)
         } else {
@@ -1296,6 +1334,8 @@ mod tests {
             staged_nodes: 0b1000,
             cut_op: 90,
             confirm_op: 0,
+            required_voters: 3,
+            missing_voters: 0b1010,
         }
     }
 
@@ -1687,7 +1727,7 @@ mod tests {
     #[test]
     fn given_a_metadata_transition_status_when_encoding_should_pin_the_offsets() {
         let bytes = metadata_status().to_bytes();
-        assert_eq!(bytes.len(), METADATA_SIZE);
+        assert_eq!(bytes.len(), METADATA_SIZE + METADATA_QUORUM_SIZE);
         assert_eq!(bytes[0], WireGroupMovePhase::CutCommitted.as_u8());
         assert_eq!(&bytes[1..9], &2u64.to_le_bytes());
         assert_eq!(&bytes[9..13], &0b0111u32.to_le_bytes());
@@ -1696,13 +1736,74 @@ mod tests {
         assert_eq!(&bytes[18..22], &0b1000u32.to_le_bytes());
         assert_eq!(&bytes[22..30], &90u64.to_le_bytes());
         assert_eq!(&bytes[30..38], &0u64.to_le_bytes());
+        assert_eq!(bytes[38], 3);
+        assert_eq!(&bytes[39..43], &0b1010u32.to_le_bytes());
         assert_eq!(
             WireMetadataTransitionStatus::decode(&bytes).unwrap(),
-            (metadata_status(), METADATA_SIZE)
+            (metadata_status(), METADATA_SIZE + METADATA_QUORUM_SIZE)
         );
         let mut primary = bytes.to_vec();
         primary[17] = 32;
         assert!(WireMetadataTransitionStatus::decode(&primary).is_err());
+        assert!(WireMetadataTransitionStatus::decode(&bytes[..METADATA_SIZE + 4]).is_err());
+    }
+
+    #[test]
+    fn given_a_blocked_metadata_change_when_reading_status_should_carry_the_voters_only_from_0_12_7()
+     {
+        let blocked = ClusterOperationResponse {
+            blocker: WireClusterBlocker::UnavailableVoter,
+            ..metadata_change()
+        };
+        let metadata_at = HEAD_SIZE + 2;
+        for routes in [0, ROUTES_BY_EPOCH] {
+            let current = SUPERVISED_MIGRATION_PROTOCOL | routes;
+            let bytes = blocked
+                .to_bytes_for_protocol(current)
+                .expect("0.12.7 status");
+            assert_eq!(
+                bytes.len(),
+                metadata_at + METADATA_SIZE + METADATA_QUORUM_SIZE + 1 + 4
+            );
+            assert_eq!(bytes[metadata_at + METADATA_SIZE], 3);
+            assert_eq!(
+                &bytes[metadata_at + METADATA_SIZE + 1..metadata_at + METADATA_SIZE + 5],
+                &0b1010u32.to_le_bytes()
+            );
+            assert_eq!(
+                ClusterOperationResponse::decode_for_protocol(&bytes, current).unwrap(),
+                blocked
+            );
+
+            let mut legacy_layout = bytes[..metadata_at + METADATA_SIZE].to_vec();
+            legacy_layout
+                .extend_from_slice(&bytes[metadata_at + METADATA_SIZE + METADATA_QUORUM_SIZE..]);
+            let without_voters = ClusterOperationResponse {
+                metadata: Some(WireMetadataTransitionStatus {
+                    required_voters: 0,
+                    missing_voters: 0,
+                    ..metadata_status()
+                }),
+                ..blocked.clone()
+            };
+            for older in [
+                PLACEMENT_STATUS_PROTOCOL,
+                RELEASE_ACTIVATION_PROTOCOL,
+                MIGRATION_PROTOCOL,
+            ] {
+                let older = older | routes;
+                let encoded = blocked.to_bytes_for_protocol(older).expect("older status");
+                assert_eq!(&encoded[..], &legacy_layout[..]);
+                assert_eq!(
+                    without_voters.to_bytes_for_protocol(older),
+                    Some(encoded.clone())
+                );
+                assert_eq!(
+                    ClusterOperationResponse::decode_for_protocol(&encoded, older).unwrap(),
+                    without_voters
+                );
+            }
+        }
     }
 
     #[test]
@@ -1723,7 +1824,7 @@ mod tests {
         );
         assert_eq!(
             metadata_change().to_bytes().len(),
-            HEAD_SIZE + 2 + METADATA_SIZE + 1 + 4
+            HEAD_SIZE + 2 + METADATA_SIZE + METADATA_QUORUM_SIZE + 1 + 4
         );
     }
 

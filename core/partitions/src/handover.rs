@@ -24,9 +24,11 @@
 //! target primary commits a [`GroupConfirm`], the first command of the
 //! target configuration.
 
-use std::fmt;
-use std::time::{Duration, Instant};
-
+use crate::state_machine::{
+    Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
+    PartitionStateMachine,
+};
+use crate::{IggyPartition, SegmentLocation};
 use consensus::le_cursor::LeCursor;
 use consensus::{
     ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
@@ -38,12 +40,8 @@ use iggy_common::StorageIncarnation;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-
-use crate::state_machine::{
-    Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
-    PartitionStateMachine,
-};
-use crate::{IggyPartition, SegmentLocation};
+use std::fmt;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;

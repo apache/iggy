@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::control::{self, Inventory, MigrationError, Plan, Result, Settings};
+use super::control::{self, Inventory, MigrationError, Plan, Result, RevocationState, Settings};
 use super::{
     AttestationVerifier, AttestationVoter, MigrationEffect as Effect, MigrationIntent,
     MigrationOutcome as Outcome,
@@ -71,6 +71,10 @@ pub(super) trait World {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Realtime of the current source metadata primary.
+    async fn source_clock(&mut self, plan: &Plan) -> Result<Duration>;
+    /// The decision the source committed for this transfer, `None` while undecided.
+    async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
 }
 
@@ -114,6 +118,39 @@ impl World for Deployments<'_> {
             return Err(MigrationError::Pending);
         }
         Ok(members.revision)
+    }
+
+    async fn source_clock(&mut self, plan: &Plan) -> Result<Duration> {
+        self.check_source(plan)?;
+        let client = self.source_client(plan).await?;
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await?;
+        if members.observation.observer_role != ClusterObserverRole::Primary {
+            return Err(MigrationError::Pending);
+        }
+        Ok(Duration::from_micros(
+            members.observation.served_at.as_micros(),
+        ))
+    }
+
+    async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>> {
+        let operation_id = plan.source_operation()?;
+        // A committed decision stays readable after a later membership change.
+        let (client, identity, _) = primary(self.source).await?;
+        if identity.cluster_uid.map(u128::from) != Some(plan.plan.source.uid.0) {
+            return Err(MigrationError::Changed(
+                "the source cluster identity no longer matches the capture",
+            ));
+        }
+        let status = migration_status(&client, operation_id, plan, Side::Source).await?;
+        if !matches!(
+            status.phase,
+            Phase::Aborting | Phase::Aborted | Phase::Granted
+        ) {
+            return Ok(None);
+        }
+        settle(&client, operation_id, plan, &status).await.map(Some)
     }
 
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
@@ -212,8 +249,7 @@ impl World for Deployments<'_> {
 
 impl<'a> Deployments<'a> {
     fn archive_revocation(&self, plan: &Plan) -> Result<()> {
-        let path = self.file(plan, "revocation");
-        if path.try_exists().map_err(control::io_at(&path))? {
+        if control::read_revocation(&self.directory, plan)?.is_some() {
             return Ok(());
         }
         let statement = MigrationOpening::revocation(
@@ -226,17 +262,25 @@ impl<'a> Deployments<'a> {
         );
         let seed = control::signing_key(&self.directory, &plan.plan)?;
         let signature = MigrationSignature::sign_preparation(&seed, &statement)?;
-        control::archive(&path, &serde_json::to_vec(&signature)?)
+        control::write_revocation(&self.directory, plan, RevocationState::Pending, signature)
     }
 
     pub(super) async fn revoke_target(&self, plan: &Plan) -> Result<()> {
-        self.submit_revocation(plan).await?;
-        let path = self.file(plan, "revocation");
-        fs::rename(&path, self.file(plan, "revoked")).map_err(control::io_at(&path))?;
-        control::sync_directory(&self.directory)
+        let revocation =
+            control::read_revocation(&self.directory, plan)?.ok_or(MigrationError::Missing)?;
+        if revocation.state == RevocationState::Delivered {
+            return Ok(());
+        }
+        self.submit_revocation(plan, revocation.signature).await?;
+        control::write_revocation(
+            &self.directory,
+            plan,
+            RevocationState::Delivered,
+            revocation.signature,
+        )
     }
 
-    async fn submit_revocation(&self, plan: &Plan) -> Result<()> {
+    async fn submit_revocation(&self, plan: &Plan, proof: MigrationSignature) -> Result<()> {
         let operation_id = plan.target_operation()?;
         let target = control::aborted_destination(plan)?;
         control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
@@ -251,8 +295,6 @@ impl<'a> Deployments<'a> {
                 "the abort conflicts with the destination decision",
             ));
         }
-        let path = self.file(plan, "revocation");
-        let proof = serde_json::from_slice(&fs::read(&path).map_err(control::io_at(&path))?)?;
         let step = plan
             .migration
             .iter()
@@ -301,20 +343,7 @@ impl<'a> Deployments<'a> {
 
     pub(super) async fn verify_opened(&self, plan: &Plan) -> Result<()> {
         let (_, status) = self.current_target(plan).await?;
-        self.check_opened(plan, &status)
-    }
-
-    fn check_opened(&self, plan: &Plan, status: &ClusterMigrationStatus) -> Result<()> {
-        if status.phase != Phase::Opened
-            || status.evidence != plan.grant_digest()?
-            || status.target_root != plan.root()?
-            || status.manifest != self.manifest(plan)?.digest.0.into()
-        {
-            return Err(MigrationError::Changed(
-                "opened target has different evidence, manifest or data",
-            ));
-        }
-        Ok(())
+        check_opened(plan, self.manifest(plan)?.digest.0.into(), &status)
     }
 
     async fn prepared_target(&self, plan: &Plan) -> Result<IggyClient> {
@@ -351,7 +380,7 @@ impl<'a> Deployments<'a> {
         let operation_id = plan.target_operation()?;
         let (_, status) = self.current_target(plan).await?;
         if status.phase == Phase::Opened {
-            self.check_opened(plan, &status)?;
+            check_opened(plan, self.manifest(plan)?.digest.0.into(), &status)?;
             return Ok(Outcome::Opened);
         }
         let evidence = plan.grant_digest()?;
@@ -703,27 +732,7 @@ impl<'a> Deployments<'a> {
                 return Err(MigrationError::Pending);
             }
         }
-        if status.phase == Phase::Aborting {
-            status = phase(&client, operation_id, plan, Phase::Aborted).await?;
-        }
-        if status.phase == Phase::Aborted && status.groups_unsealed != status.groups_total {
-            return Err(MigrationError::Pending);
-        }
-        let record = status.decision.ok_or(MigrationError::Changed(
-            "the source returned no migration decision",
-        ))?;
-        if record.grant != (status.phase == Phase::Granted)
-            || record.digest != plan.decision_digest(record)?
-        {
-            return Err(MigrationError::Changed(
-                "the source decision or digest did not match the request",
-            ));
-        }
-        Ok(if record.grant {
-            Outcome::Granted(record)
-        } else {
-            Outcome::Aborted(record)
-        })
+        settle(&client, operation_id, plan, &status).await
     }
 
     async fn certify(&self, plan: &Plan) -> Result<Outcome> {
@@ -880,7 +889,7 @@ impl<'a> Deployments<'a> {
             .ok_or(MigrationError::Missing)?;
         self.check_source(transfer)?;
         let (_, status) = self.current_target(transfer).await?;
-        self.check_opened(transfer, &status)?;
+        check_opened(transfer, self.manifest(transfer)?.digest.0.into(), &status)?;
         self.archive_disks(plan)
     }
 
@@ -957,32 +966,23 @@ impl<'a> Deployments<'a> {
 
 async fn check_pause_work(importer: &Importer<'_, '_>, source: &ClusterLink<'_>) -> Result<()> {
     let start = Instant::now();
-    let (remaining_bytes, readback_bytes) =
-        timeout(control::PAUSE_BUDGET, importer.pause_work(source))
-            .await
-            .map_err(|_| {
-                MigrationError::Changed(
-                    "preliminary readback exceeds the pause budget. Keep the source writable",
-                )
-            })??;
+    let work = timeout(control::PAUSE_BUDGET, importer.pause_work(source))
+        .await
+        .map_err(|_| {
+            MigrationError::Changed(
+                "preliminary readback exceeds the pause budget. Keep the source writable",
+            )
+        })??;
     let measured = start.elapsed();
     tracing::info!(
-        remaining_bytes,
-        readback_bytes,
+        remaining_bytes = work.iter().fold(0u64, |total, entry| total
+            .saturating_add(entry.suffix_bytes)),
+        readback_bytes = work.iter().fold(0u64, |total, entry| total
+            .saturating_add(entry.readback_bytes)),
         elapsed_ms = measured.as_millis(),
         "Measured migration work before sealing"
     );
-    let required = readback_bytes.saturating_add(remaining_bytes.saturating_mul(2));
-    if measured.as_nanos().saturating_mul(u128::from(required))
-        >= control::PAUSE_BUDGET
-            .as_nanos()
-            .saturating_mul(u128::from(readback_bytes.max(1)))
-    {
-        return Err(MigrationError::Changed(
-            "estimated suffix transfer and verification exceed the pause budget",
-        ));
-    }
-    Ok(())
+    control::check_pause_estimate(measured, &work, control::PAUSE_BUDGET)
 }
 
 fn check_retirement_path(path: &Path) -> Result<()> {
@@ -1022,7 +1022,7 @@ impl Plan {
         }
     }
 
-    fn grant_digest(&self) -> Result<MigrationDigest> {
+    pub(super) fn grant_digest(&self) -> Result<MigrationDigest> {
         let decision = self
             .outcomes()
             .find_map(|outcome| {
@@ -1057,7 +1057,7 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
-    fn root(&self) -> Result<MigrationDigest> {
+    pub(super) fn root(&self) -> Result<MigrationDigest> {
         self.outcomes()
             .find_map(|value| {
                 let Outcome::Finished { root, .. } = value else {
@@ -1453,6 +1453,24 @@ async fn session<'a>(
         .await
 }
 
+/// Refuse a destination whose opened import is not the one this grant names.
+pub(super) fn check_opened(
+    plan: &Plan,
+    manifest: MigrationDigest,
+    status: &ClusterMigrationStatus,
+) -> Result<()> {
+    if status.phase != Phase::Opened
+        || status.evidence != plan.grant_digest()?
+        || status.target_root != plan.root()?
+        || status.manifest != manifest
+    {
+        return Err(MigrationError::Changed(
+            "opened target has different evidence, manifest or data",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn check_retirement_uid(transfer: &Plan, actual: Option<ClusterUid>) -> Result<()> {
     if actual.map(u128::from) != Some(transfer.plan.target.uid.0) {
         return Err(MigrationError::Changed(
@@ -1588,16 +1606,46 @@ async fn wait_for_seal(
     }
 }
 
+/// Wait for a committed abort to unseal every group and check the decision against the journal.
+async fn settle(
+    client: &IggyClient,
+    operation_id: u64,
+    plan: &Plan,
+    status: &ClusterMigrationStatus,
+) -> Result<Outcome> {
+    let refreshed;
+    let status = if status.phase == Phase::Aborting {
+        refreshed = phase(client, operation_id, plan, Phase::Aborted).await?;
+        &refreshed
+    } else {
+        status
+    };
+    if status.phase == Phase::Aborted && status.groups_unsealed != status.groups_total {
+        return Err(MigrationError::Pending);
+    }
+    let record = status.decision.ok_or(MigrationError::Changed(
+        "the source returned no migration decision",
+    ))?;
+    if record.grant != (status.phase == Phase::Granted)
+        || record.digest != plan.decision_digest(record)?
+    {
+        return Err(MigrationError::Changed(
+            "the source decision or digest did not match the request",
+        ));
+    }
+    Ok(if record.grant {
+        Outcome::Granted(record)
+    } else {
+        Outcome::Aborted(record)
+    })
+}
+
 async fn migration_status(
     client: &IggyClient,
     id: u64,
     plan: &Plan,
     side: Side,
 ) -> Result<ClusterMigrationStatus> {
-    let (peer, kind) = match side {
-        Side::Source => (plan.plan.target.uid, ClusterOperationKind::MigrationExport),
-        Side::Target => (plan.plan.source.uid, ClusterOperationKind::MigrationImport),
-    };
     let operation = client
         .get_cluster_operation(
             ClusterOperationSelector::Operation(id),
@@ -1607,11 +1655,34 @@ async fn migration_status(
     if operation.observation.observer_role != ClusterObserverRole::Primary {
         return Err(MigrationError::Pending);
     }
-    let status = operation.migration.ok_or(MigrationError::Changed(
+    matching_status(
+        plan,
+        side,
+        id,
+        operation.operation_id,
+        operation.kind,
+        operation.migration.as_ref(),
+    )
+}
+
+/// Refuse an operation of another transfer, attempt or peer, such as one a restored cluster holds.
+pub(super) fn matching_status(
+    plan: &Plan,
+    side: Side,
+    id: u64,
+    operation_id: u64,
+    kind: ClusterOperationKind,
+    status: Option<&ClusterMigrationStatus>,
+) -> Result<ClusterMigrationStatus> {
+    let (peer, expected_kind) = match side {
+        Side::Source => (plan.plan.target.uid, ClusterOperationKind::MigrationExport),
+        Side::Target => (plan.plan.source.uid, ClusterOperationKind::MigrationImport),
+    };
+    let status = status.ok_or(MigrationError::Changed(
         "operation is missing its migration status",
     ))?;
-    if operation.operation_id != id
-        || operation.kind != kind
+    if operation_id != id
+        || kind != expected_kind
         || status.migration_id != plan.plan.id
         || status.generation != plan.generation.0
         || u128::from(status.peer_cluster) != peer.0
@@ -1620,7 +1691,7 @@ async fn migration_status(
             "operation, migration id, generation or peer differs from the journal",
         ));
     }
-    Ok(status)
+    Ok(*status)
 }
 
 async fn phase(

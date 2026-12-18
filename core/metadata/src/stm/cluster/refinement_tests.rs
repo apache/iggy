@@ -30,7 +30,7 @@ fn given_a_removed_admitted_voter_when_repromoting_should_retain_the_removal_fen
     assert!(inner.cluster.removed_metadata_voter(3).is_some());
     let before = inner.cluster.clone();
     let again = promote(&mut inner, 30, &[3], 0);
-    assert_refused(&again, ManageClusterResult::NotBoundLearner);
+    assert_refused(&again, ManageClusterResult::MetadataVoterRemoved);
     assert_eq!(inner.cluster, before);
 }
 

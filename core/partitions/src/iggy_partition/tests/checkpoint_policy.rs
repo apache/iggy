@@ -20,20 +20,17 @@
 //! a partition until its checkpoint starts.
 
 use super::*;
-
-use std::path::Path;
-use std::time::Duration;
-
-use consensus::TICK_INTERVAL;
-use server_common::disk_io::{BLOCK_SIZE, DiskIo, direct_test_supported};
-use server_common::sharding::ShardId;
-
 use crate::iggy_partition::{PartitionShutdownPhase, PendingCheckpoint};
 use crate::iggy_partitions::QUEUED_CHECKPOINTS_IN_FLIGHT_MAX;
 use crate::migration_seal::MigrationSealTarget;
 use crate::{
     CheckpointDelays, CheckpointTrigger, IggyPartitions, PartitionPersistence, RepairRingBudget,
 };
+use consensus::TICK_INTERVAL;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo, direct_test_supported};
+use server_common::sharding::ShardId;
+use std::path::Path;
+use std::time::Duration;
 
 /// The shipped delays.
 const IDLE_DELAY: Duration = Duration::from_secs(30);
@@ -145,9 +142,18 @@ pub(super) async fn reboot(
     created_revision: u64,
     replicas: u8,
 ) -> IggyPartition<RecordingBus> {
+    let (partition, _) = recording_partition_at(u8::from(replicas > 1), replicas);
+    Box::pin(reboot_into(config, created_revision, partition)).await
+}
+
+/// [`reboot`] into `partition`, which the caller set up as the server would.
+pub(super) async fn reboot_into(
+    config: &PartitionsConfig,
+    created_revision: u64,
+    mut partition: IggyPartition<RecordingBus>,
+) -> IggyPartition<RecordingBus> {
     let directory = config.get_partition_path(1, 1, 0);
     let wal = reopened_wal(config, created_revision).await;
-    let (mut partition, _) = recording_partition_at(u8::from(replicas > 1), replicas);
     partition.set_disk_io(config.disk_io);
     partition.set_partition_dir(directory.clone());
     set_offset_dirs_under(&mut partition, Path::new(&directory));

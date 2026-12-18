@@ -40,7 +40,6 @@ use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
 use consensus::{Consensus, MetadataHandle, build_result_rejection_reply};
 use futures::future::join_all;
-
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ReportClusterTransitionRequest, WireStoreDuty,
 };
@@ -480,10 +479,16 @@ where
         && let Ok(manage) = ManageClusterRequest::decode_from(request.body())
     {
         let metadata = shard.plane.metadata();
+        let primary_view = || {
+            metadata
+                .consensus
+                .as_ref()
+                .filter(|consensus| consensus.is_primary() && consensus.is_normal())
+                .map(consensus::VsrConsensus::view)
+        };
+        let view = primary_view();
         let target = metadata.consensus.as_ref().and_then(|consensus| {
-            if !consensus.is_primary() || !consensus.is_normal() {
-                return None;
-            }
+            let _: u32 = view?;
             let static_roster = (0..consensus.replica_count())
                 .filter_map(|slot| 1_u32.checked_shl(u32::from(slot)))
                 .fold(0, |mask, bit| mask | bit);
@@ -502,18 +507,24 @@ where
         });
         if let Some((target_members, primary_node)) = target {
             let reachable = shard.probe_metadata_target_voters(&target_members).await;
-            let still_new = metadata.mux_stm.streams().read(|inner| {
-                !inner.cluster.has_request(manage.request_id)
-                    && manage.expected_revision == inner.cluster.revision
-            });
+            // A view change or a commit during the probe leaves the answer to
+            // the ordinary submit, which refuses a backup and replays a commit.
+            let still_new = primary_view() == view
+                && metadata.mux_stm.streams().read(|inner| {
+                    !inner.cluster.has_request(manage.request_id)
+                        && manage.expected_revision == inner.cluster.revision
+                });
             if still_new
                 && let Err(error) =
                     metadata_target_quorum_check(&target_members, primary_node, reachable)
             {
                 warn!(
                     request_id = manage.request_id,
-                    %error,
-                    "refusing metadata membership transition without a live target quorum"
+                    required_quorum = error.required_quorum,
+                    missing_members = ?error.missing_members,
+                    primary_ready = error.primary_ready,
+                    "Refusing metadata voter change {}: {error}",
+                    manage.request_id
                 );
                 let commit = metadata
                     .consensus
@@ -523,7 +534,7 @@ where
                     build_result_rejection_reply(
                         request.header(),
                         commit,
-                        IggyError::ClusterAdmissionRefused.as_code(),
+                        IggyError::ClusterMetadataQuorumUnavailable.as_code(),
                     )
                     .into_generic(),
                 );

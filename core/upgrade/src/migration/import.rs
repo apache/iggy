@@ -22,7 +22,7 @@ use crate::journal::{
 use crate::migration::PARALLEL_PARTITIONS;
 use crate::migration::export::{
     CatalogSide, ClusterLink, PartitionExport, Readback, TransferError, UserMapping,
-    export_manifest, export_offsets, logical_root, read_catalog, readback,
+    export_manifest, export_offsets, logical_root, read_catalog, readback, readback_partitions,
 };
 use crate::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals,
@@ -71,6 +71,26 @@ pub struct Importer<'l, 'c> {
 }
 
 type ChunkPositions = BTreeMap<(PartitionKey, u64), u64>;
+
+/// Bytes one partition adds to the write pause, measured before sealing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionWork {
+    /// The partition.
+    pub key: PartitionKey,
+    /// Suffix bytes still to copy once the source seals.
+    pub suffix_bytes: u64,
+    /// Payload bytes the fenced readback verifies.
+    pub readback_bytes: u64,
+}
+
+impl PartitionWork {
+    /// Readback plus the suffix read from the source and written to the destination.
+    #[must_use]
+    pub const fn pause_bytes(&self) -> u64 {
+        self.readback_bytes
+            .saturating_add(self.suffix_bytes.saturating_mul(2))
+    }
+}
 
 const PROGRESS_VERSION: u8 = 1;
 const CHECKPOINT_CHUNKS: u64 = 16;
@@ -421,21 +441,36 @@ impl<'l, 'c> Importer<'l, 'c> {
     pub(crate) async fn pause_work(
         &self,
         source: &ClusterLink<'_>,
-    ) -> Result<(u64, u64), TransferError> {
-        let mut suffix = 0u64;
+    ) -> Result<Vec<PartitionWork>, TransferError> {
+        let mut suffixes = BTreeMap::new();
         for chain in self.chains.values() {
             let descriptor = source.read_descriptor(chain.key()).await?;
             let mut export =
                 PartitionExport::resume(source, self.manifest, chain, descriptor.retained)?;
+            let mut suffix = 0u64;
             while let Some(chunk) = export.next_chunk().await? {
                 suffix = suffix
                     .checked_add(chunk.payload_bytes())
                     .ok_or(TransferError::ManifestMismatch)?;
             }
+            let _previous = suffixes.insert(chain.key(), suffix);
         }
-        let (_, readback_bytes) =
-            readback(self.link, &self.manifest.catalog, None, Readback::Unfenced).await?;
-        Ok((suffix, readback_bytes))
+        let (_, readback) =
+            readback_partitions(self.link, &self.manifest.catalog, None, Readback::Unfenced)
+                .await?;
+        readback
+            .into_iter()
+            .map(|(key, readback_bytes)| {
+                Ok(PartitionWork {
+                    key,
+                    suffix_bytes: suffixes
+                        .get(&key)
+                        .copied()
+                        .ok_or(TransferError::ForeignRecord { key })?,
+                    readback_bytes,
+                })
+            })
+            .collect()
     }
 
     async fn copy_partitions(

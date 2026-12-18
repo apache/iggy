@@ -15,11 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
-use message_bus::IggyMessageBus;
-use server_common::SegmentStorage;
-use std::time::Duration;
-
 use crate::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
 use crate::{
     IggyPartition, Segment, SegmentRemoval,
@@ -28,6 +23,10 @@ use crate::{
         nth_oldest_sealed_end,
     },
 };
+use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
+use message_bus::IggyMessageBus;
+use server_common::SegmentStorage;
+use std::time::Duration;
 
 fn segment(end_offset: u64, max_timestamp: u64, size: u64, sealed: bool) -> Segment {
     let mut segment = Segment::new(0, IggyByteSize::from(0u64));

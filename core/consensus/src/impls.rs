@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::GroupConfiguration;
+use crate::LearnerSet;
+use crate::is_empty_vote;
 use crate::oneshot::{self, Receiver, Sender};
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TimeoutManager};
@@ -31,14 +34,8 @@ use iggy_binary_protocol::{
 use iggy_common::IggyTimestamp;
 use iggy_common::calculate_checksum;
 use message_bus::{ClientKind, IggyMessageBus, MessageBus};
-
 use server_common::Message;
-
 use server_common::poll::AutoCommitReservation;
-
-use crate::GroupConfiguration;
-use crate::LearnerSet;
-use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
@@ -1593,16 +1590,16 @@ impl CommitAnnouncements {
             .is_some_and(|(_, since)| now.saturating_sub(since) >= lag_max)
     }
 
-    /// Whether a replica other than `own` trails the commit point at `now`
-    /// for less than `lag_max` microseconds, so that time alone makes it
-    /// [`Self::lagging`].
-    fn lag_pending(&self, own: u8, now: u64, lag_max: u64) -> bool {
+    /// When time alone next moves a trailing peer out of the in-sync set.
+    fn lag_deadline(&self, own: u8, now: u64, lag_max: u64) -> Option<u64> {
         self.replicas
             .iter()
             .enumerate()
             .filter(|(replica, _)| *replica != usize::from(own))
             .filter_map(|(_, progress)| progress.behind)
-            .any(|(_, since)| now.saturating_sub(since) < lag_max)
+            .map(|(_, since)| since.saturating_add(lag_max))
+            .filter(|deadline| *deadline > now)
+            .min()
     }
 
     fn record_broadcast(&mut self, commit: u64) {

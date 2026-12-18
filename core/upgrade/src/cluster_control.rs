@@ -762,10 +762,11 @@ impl SdkClusterControl {
             })
             .send()
             .await
-            .map_err(ControlError::from)?
-            .error_for_status()
             .map_err(ControlError::from)?;
-        let identity: IdentityInfo = response.json().await.map_err(ControlError::from)?;
+        let identity: IdentityInfo = answered(response)?
+            .json()
+            .await
+            .map_err(ControlError::from)?;
         let token = identity
             .access_token
             .map(|token| token.token)
@@ -793,7 +794,7 @@ impl SdkClusterControl {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let _: Option<String> = self.tokens.lock().await.remove(&slot);
         }
-        response.error_for_status().map_err(ControlError::from)
+        answered(response)
     }
 
     fn http_endpoint(&self, slot: NodeSlot) -> Result<(&str, &ClusterEndpoint), ControlError> {
@@ -1137,6 +1138,19 @@ fn verify_gauge_coverage(metrics: &str, slot: NodeSlot) -> Result<(), ControlErr
     Ok(())
 }
 
+/// `response` if it succeeded. An unfollowed redirect carries no answer.
+fn answered(response: reqwest::Response) -> Result<reqwest::Response, ControlError> {
+    let response = response.error_for_status().map_err(ControlError::from)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ControlError::Evidence(ControlFailure::Http(
+            Some(status.as_u16()),
+            format!("unexpected HTTP status {status}"),
+        )));
+    }
+    Ok(response)
+}
+
 impl From<&ClusterMembers> for MembersView {
     fn from(members: &ClusterMembers) -> Self {
         Self {
@@ -1348,6 +1362,9 @@ pub fn gauge_sum(metrics: &str, name: &str) -> Option<i64> {
 )]
 /// Deterministic cluster control and process executor for controller fault tests.
 pub mod fake;
+
+#[cfg(test)]
+mod endpoint_tests;
 
 #[cfg(test)]
 mod tests {

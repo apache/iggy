@@ -17,20 +17,19 @@
 
 //! Migration seals that close a partition to application writes while an export transfers it.
 
-use consensus::le_cursor::LeCursor;
-use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
-use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use server_common::Message;
-use server_common::sharding::METADATA_GROUP;
-
 use crate::IggyPartition;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
     SNAPSHOT_BYTES_MAX,
 };
 use crate::state_transfer::ConsumerOffsetsWire;
+use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::requests::cluster::import_partition::MAX_MIGRATION_PRODUCER_BYTES;
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::Message;
+use server_common::sharding::METADATA_GROUP;
 
 /// Command kind that seals a partition for a migration export.
 pub const MIGRATION_SEAL: CommandKind = CommandKind(13);

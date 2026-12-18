@@ -37,7 +37,6 @@ use journal::superblock::{
 };
 use message_bus::MessageBus;
 use server_common::Message;
-
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 

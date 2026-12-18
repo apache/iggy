@@ -162,7 +162,9 @@ async fn given_local_ops_below_repair_floor_when_completing_should_apply_them_an
     partition.set_repair(Some(armed_session(3, 2)));
     partition.transfer_rearm = Some(crate::state_transfer::PendingTransferRearm {
         peer: 0,
-        after_ticks: 1,
+        retry_at: 2,
+        priority: false,
+        slot_deferred: false,
     });
     assert_eq!(partition.recovered_durable_offset, None);
 

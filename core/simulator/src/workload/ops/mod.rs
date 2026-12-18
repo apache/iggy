@@ -58,18 +58,17 @@ pub mod update_stream;
 pub mod update_topic;
 pub mod update_user;
 
+use crate::client::SimClient;
+use crate::workload::actions::Action;
+use crate::workload::effect::Effect;
+use crate::workload::options::WorkloadOptions;
+use crate::workload::shadow::{Replacements, Shadow};
 use iggy_binary_protocol::{
     KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, RoutedRequestHeader,
 };
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use server_common::Message;
-
-use crate::client::SimClient;
-use crate::workload::actions::Action;
-use crate::workload::effect::Effect;
-use crate::workload::options::WorkloadOptions;
-use crate::workload::shadow::{Replacements, Shadow};
 
 /// Draw a consumer kind for the four consumer-offset ops, as the WIRE
 /// discriminant.

@@ -32,6 +32,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
+#[cfg(target_os = "linux")]
+mod scaling;
+
 const SLOTS: u8 = 3;
 const CLUSTER: u128 = 7;
 
@@ -465,6 +468,20 @@ struct WorldState {
     hidden: bool,
     forced_stop: bool,
     missing_history: bool,
+    evidence_fault: Option<EvidenceFault>,
+    frontier: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceFault {
+    DuplicateLine,
+    Malformed,
+    UnknownField,
+    ZeroCheckpoint,
+    BelowFrontier,
+    Missing,
+    OtherDisk,
+    UnknownState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,9 +779,10 @@ impl RestartExecutor for FakeExecutor {
             cutoff
         };
         self.world.leave(crash).await;
+        let frontier = self.world.state().frontier.unwrap_or(5);
         Ok(RehearsalReport {
             cutoff,
-            metadata: MetadataPosition(5),
+            metadata: MetadataPosition(frontier),
             growth: 0,
         })
     }
@@ -800,10 +818,30 @@ impl RestartExecutor for FakeExecutor {
             return Ok("Local storage preflight passed.\nAwaiting history: 1.\n  stream 1 topic 1 partition 0 needs history from a peer.".to_owned());
         }
         let key = target().identity.key;
-        let evidence = serde_json::json!({"schema":1,"slot":slot.0,"disk":(u128::from(slot.0)+1).to_string(),"wire":key.wire.0,"build":key.server.to_string(),"checkpoint":0,"applied":5,"copies":[]});
-        Ok(format!(
-            "Local storage preflight passed.\nIGGY_PREFLIGHT {evidence}"
-        ))
+        let fault = self.world.state().evidence_fault;
+        let applied = match fault {
+            Some(EvidenceFault::ZeroCheckpoint) => 0,
+            Some(EvidenceFault::BelowFrontier) => 4,
+            _ => 5,
+        };
+        let disk = u128::from(slot.0) + 1 + u128::from(fault == Some(EvidenceFault::OtherDisk));
+        let mut evidence = serde_json::json!({"schema":1,"slot":slot.0,"disk":disk.to_string(),"wire":key.wire.0,"build":key.server.to_string(),"checkpoint":0,"applied":applied,"copies":[]});
+        match fault {
+            Some(EvidenceFault::UnknownField) => evidence["unproven"] = serde_json::json!(true),
+            Some(EvidenceFault::UnknownState) => {
+                evidence["copies"] = serde_json::json!([{"namespace":0,"creation":0,"epoch":1,"state":"lost","head":null,"committed":null}]);
+            }
+            _ => {}
+        }
+        let line = match fault {
+            Some(EvidenceFault::DuplicateLine) => {
+                format!("IGGY_PREFLIGHT {evidence}\nIGGY_PREFLIGHT {evidence}")
+            }
+            Some(EvidenceFault::Malformed) => "IGGY_PREFLIGHT {\"schema\":1,\"slot\":".to_owned(),
+            Some(EvidenceFault::Missing) => String::new(),
+            _ => format!("IGGY_PREFLIGHT {evidence}"),
+        };
+        Ok(format!("Local storage preflight passed.\n{line}"))
     }
 
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
@@ -2384,4 +2422,139 @@ async fn given_lost_forced_stop_reply_when_resuming_should_hold_coordinated_back
         !completed && world.state().backups.is_empty(),
         "reconciled stop={outcome:?}, completed={completed}"
     );
+}
+
+#[tokio::test]
+async fn given_missing_duplicate_malformed_contradictory_unknown_or_stale_preflight_evidence_when_restarting_should_refuse_selection()
+ {
+    for fault in [
+        EvidenceFault::DuplicateLine,
+        EvidenceFault::Malformed,
+        EvidenceFault::UnknownField,
+        EvidenceFault::BelowFrontier,
+        EvidenceFault::ZeroCheckpoint,
+        EvidenceFault::Missing,
+        EvidenceFault::OtherDisk,
+        EvidenceFault::UnknownState,
+    ] {
+        let world = World::new();
+        world.state().evidence_fault = Some(fault);
+        let directory = TempDir::new().expect("journal");
+        let mut controller = controller_over(&world, directory.path());
+        let _generation = controller
+            .accept(restart_digest(), restart_plan(&world))
+            .expect("accept");
+        let outcome = controller.run().await.expect("run");
+        let selected = controller
+            .journal()
+            .state()
+            .selection
+            .as_ref()
+            .is_some_and(|choice| choice.build == target().digest);
+        assert!(
+            matches!(&outcome, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused)
+                && !selected,
+            "{fault:?} evidence, selected_target={selected}, outcome={outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_a_zero_metadata_frontier_when_restarting_should_refuse_a_zero_checkpoint_as_proof() {
+    let world = World::new();
+    world.state().evidence_fault = Some(EvidenceFault::ZeroCheckpoint);
+    world.state().frontier = Some(0);
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .expect("accept");
+    let outcome = controller.run().await.expect("run");
+    assert!(
+        matches!(&outcome, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused
+            && recovery.detail.contains("metadata")),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_when_selecting_should_refuse()
+ {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .expect("accept");
+    assert!(matches!(
+        controller.run().await.expect("run"),
+        RunOutcome::Completed(_)
+    ));
+    let completed = controller
+        .journal()
+        .state()
+        .latest_plan()
+        .expect("plan")
+        .clone();
+    assert!(
+        preflight::refusal(&completed).is_none(),
+        "the recorded evidence of a completed restart verifies"
+    );
+    let mut cases: Vec<(&str, PlanState<CoordinatedPlan>)> = Vec::new();
+    let mut image = completed.clone();
+    for step in &mut image.steps {
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::BackedUp(record))) =
+            &mut step.outcome
+        {
+            record.slots.get_mut(&NodeSlot(1)).expect("slot 1").manifest = Digest::of(b"later");
+        }
+    }
+    cases.push(("another stopped image", image));
+    let mut frontier = completed.clone();
+    for step in &mut frontier.steps {
+        if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Rehearsed(report))) =
+            &mut step.outcome
+        {
+            report.metadata = MetadataPosition(4);
+        }
+    }
+    cases.push(("another metadata frontier", frontier));
+    let mut executable = completed.clone();
+    for step in &mut executable.steps {
+        if let IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
+            executable: digest,
+        }) = &mut step.intent.effect
+        {
+            *digest = source().digest;
+        }
+    }
+    cases.push(("another executable", executable));
+    let mut duplicate = completed;
+    let preflighted = duplicate
+        .steps
+        .iter()
+        .find(|step| {
+            matches!(
+                step.outcome,
+                Some(StepOutcome::Coordinated(
+                    CoordinatedOutcome::Preflighted { .. }
+                ))
+            )
+        })
+        .cloned()
+        .expect("a preflight step");
+    duplicate.steps.push(preflighted);
+    cases.push(("a duplicate slot report", duplicate));
+    for (case, plan) in cases {
+        assert!(
+            matches!(
+                preflight::refusal(&plan),
+                Some(Action::Halt(RecoveryRequired {
+                    cause: RecoveryCause::PreflightRefused,
+                    ..
+                }))
+            ),
+            "{case} was accepted"
+        );
+    }
 }

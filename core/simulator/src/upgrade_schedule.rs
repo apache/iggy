@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use server_common::send_messages::decode_prepare_slice;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-
+use crate::client::SimClient;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::seeds::SimSeeds;
+use crate::stale_prepare_commit_tests::{isolate, polled};
+use crate::storage::StorageOperation;
+use crate::workload::TransientRejection;
+use crate::{Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{
     Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
@@ -45,21 +48,18 @@ use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 use server_common::Message;
+use server_common::send_messages::decode_prepare_slice;
 use server_common::sharding::IggyNamespace;
 use shard::{PROBE_TIMEOUT, PeerReachability};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
-use crate::client::SimClient;
-use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
-use crate::seeds::SimSeeds;
-use crate::stale_prepare_commit_tests::{isolate, polled};
-use crate::storage::StorageOperation;
-use crate::workload::TransientRejection;
-use crate::{Simulator, setup_reply_is_transient};
-
 mod controller;
 mod evidence;
+mod journal_store;
+mod restart;
 mod transfer;
 mod trim;
 
@@ -1611,6 +1611,24 @@ impl Cluster {
         self.check_single_planned_stop()
     }
 
+    /// A forced stop of `node`: its machine keeps only what its WAL synced.
+    fn force_stop(&mut self, node: u8) -> Result<(), Violation> {
+        self.sim.replica_crash(node);
+        self.disconnect(node);
+        self.counts.planned_stops += 1;
+        self.trace(format!("node {node} stopped by force"));
+        self.check_single_planned_stop()
+    }
+
+    /// Restart `node` after a stop that may have taken its unsynced WAL tail.
+    fn restart_after_forced_stop(&mut self, node: u8) -> Result<(), Violation> {
+        self.note_restart_floor(node);
+        self.sim.replica_restart_losing_unsynced_messages(node);
+        self.counts.restarts += 1;
+        self.trace(format!("node {node} restarted after a forced stop"));
+        self.check_single_planned_stop()
+    }
+
     /// Restart `node` with its existing software.
     fn restart(&mut self, node: u8) -> Result<(), Violation> {
         self.note_restart_floor(node);
@@ -2551,24 +2569,23 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
         return None;
     }
     let (view, now) = (consensus.view(), shard.bus.monotonic_now());
-    let available = shard
-        .peer_observations()
-        .iter()
-        .filter(|observation| {
-            let fresh = observation.node == leader
-                || observation
-                    .voter_evidence(view, now, PROBE_TIMEOUT)
-                    .is_some()
-                || matches!(observation.role, GroupRole::Learner { .. });
-            observation.ready
-                && fresh
-                && (observation.node == leader
-                    || observation.reachability == PeerReachability::Reachable)
-        })
-        .filter_map(|observation| 1_u32.checked_shl(u32::from(observation.node)))
-        .fold(0, |mask, bit| mask | bit);
+    let peers = shard.peer_observations().into_iter().map(|observation| {
+        if observation.node == leader {
+            return (leader, PeerReachability::Reachable, observation.ready);
+        }
+        let fresh = observation
+            .voter_evidence(view, now, PROBE_TIMEOUT)
+            .is_some()
+            || matches!(observation.role, GroupRole::Learner { .. });
+        let reachability = if observation.reachability == PeerReachability::Reachable && !fresh {
+            PeerReachability::Unknown
+        } else {
+            observation.reachability
+        };
+        (observation.node, reachability, observation.ready)
+    });
     let context = metadata.placement_context(
-        available,
+        peers,
         shard.sustained_unreachable_nodes_mask(),
         shard.partition_report_cutoff(),
     )?;

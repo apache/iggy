@@ -1912,6 +1912,10 @@ fn given_consecutive_configuration_changes_when_the_source_leaves_before_its_las
         let report = oracle::assert_converged(&sim, &mut workload);
         assert!(report.data_records_compared > 0 && report.partition_ops_compared > 0);
         assert!(workload.auditor.stats().commits(Action::ManageCluster) > 1);
+        assert!(
+            workload.shadow.cluster.verified() > 0,
+            "seed {seed}: the cluster model checked no accepted request"
+        );
         assert!(workload.auditor.stats().commits(Action::SendMessages) > 0);
         for replica in 0..3 {
             let group = sim

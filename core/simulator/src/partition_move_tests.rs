@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::cell::Cell;
-use std::time::Instant;
-
+use crate::bus::SharedSimOutbox;
+use crate::client::SimClient;
+use crate::deps::SimSuperblock;
+use crate::metadata_read_frontier_tests::commit_write;
+use crate::packet::{Packet, ProcessId};
+use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
+use crate::stale_prepare_commit_tests::polled;
+use crate::unservable_op_view_change_tests::set_link_drops;
+use crate::{PartitionConsensusState, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState};
 use iggy_binary_protocol::{
@@ -32,18 +38,12 @@ use partitions::handover::{CUT_GROUP, Handover};
 use partitions::state_machine::MachineCommand;
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
+use std::cell::Cell;
+use std::time::Instant;
 use strum::{EnumIter, IntoEnumIterator};
 
-use crate::bus::SharedSimOutbox;
-use crate::client::SimClient;
-use crate::deps::SimSuperblock;
-use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::{Packet, ProcessId};
-use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
-use crate::stale_prepare_commit_tests::polled;
-use crate::unservable_op_view_change_tests::set_link_drops;
-use crate::{PartitionConsensusState, Simulator, setup_reply_is_transient};
-
+mod cancellation;
+mod cut_report;
 mod scaling;
 
 const STREAM: &str = "moves";
@@ -111,6 +111,21 @@ struct Moving {
     acks: Vec<Ack>,
     sends: usize,
     drain_deadline: Option<Instant>,
+}
+
+/// Which target member the move asks to lead the target first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requested {
+    Incoming,
+    /// The source member at this index, which the target keeps.
+    Retained(usize),
+}
+
+/// The configurations of one run and the source primary it stopped.
+struct Outage {
+    source: Vec<u8>,
+    target: Vec<u8>,
+    stopped: u8,
 }
 
 #[test]
@@ -982,77 +997,145 @@ fn placed_in(
 
 fn verify_retained_primary_down_across_rotations(fault: Fault) {
     for rotation in 0..3 {
-        let mut moving = placed(SHARED_SEED, 4, &|source, idle| {
-            let mut target = source.to_vec();
-            target[2] = idle[0];
-            target.rotate_left(rotation);
-            target
-        });
-        for _ in 0..SENDS_BEFORE {
-            moving.send_until_acked();
+        let _: Outage =
+            serve_with_source_primary_down(fault, Requested::Incoming, &|source, idle| {
+                let mut target = source.to_vec();
+                target[2] = idle[0];
+                target.rotate_left(rotation);
+                target
+            });
+    }
+}
+
+/// Every departing slot, every target order and an incoming or retained
+/// first target primary, with the source primary stopped at `fault`. The
+/// stopped node is the departing one in some runs and a retained one in
+/// others.
+fn verify_every_departing_slot(fault: Fault) {
+    let (mut departing_down, mut retained_down) = (0, 0);
+    for departing in 0..3 {
+        let retained = [(departing + 1) % 3, (departing + 2) % 3];
+        for requested in [
+            Requested::Incoming,
+            Requested::Retained(retained[0]),
+            Requested::Retained(retained[1]),
+        ] {
+            for rotation in 0..3 {
+                let outage = serve_with_source_primary_down(fault, requested, &|source, idle| {
+                    let mut target = source.to_vec();
+                    target[departing] = idle[0];
+                    target.rotate_left(rotation);
+                    target
+                });
+                if outage.target.contains(&outage.stopped) {
+                    retained_down += 1;
+                } else {
+                    departing_down += 1;
+                }
+            }
         }
-        let operation_id = moving.admit();
-        let mut armed = false;
-        let mut stopped = None;
-        let mut served = false;
-        let mut cut_op = None;
-        for step in 0..MOVE_STEPS {
-            let record = moving.record(operation_id);
-            if let MovePhase::CutCommitted { cut_op: op, .. }
-            | MovePhase::Confirmed { cut_op: op, .. } = record.phase
-            {
-                cut_op = Some(op);
-            }
-            if !armed {
-                armed = moving.arm(fault, &record);
-            }
-            if armed
-                && stopped.is_none()
-                && let Some(fired) = moving.trigger(fault, &record)
-            {
-                let victim = fired.crashed[0];
-                moving.sim.replica_crash(victim);
-                stopped = Some(victim);
-            }
-            if step % 200 == 0
-                && moving.try_send()
-                && stopped.is_some()
-                && moving
-                    .acks
-                    .last()
-                    .is_some_and(|ack| ack.epoch == record.target.epoch)
-            {
-                served = true;
-                break;
-            }
-            moving.sim.step();
-        }
-        let victim = stopped.expect("fault fired and crashed the source primary");
-        assert!(
-            served,
-            "{fault:?} rotation {rotation} target {:?}: surviving target quorum never served while node {victim} stayed down; record={:?}, states={:?}",
-            moving.target,
-            moving.record(operation_id),
-            moving.states()
-        );
-        moving.sim.replica_restart(victim);
-        let finished = (0..MOVE_STEPS).any(|_| {
-            moving.sim.step();
-            moving.record(operation_id).phase == MovePhase::Completed
-        });
-        assert!(
-            finished,
-            "{fault:?} rotation {rotation}: move did not finish after restarting node {victim}; record={:?}, states={:?}",
-            moving.record(operation_id),
-            moving.states()
-        );
+    }
+    assert!(
+        departing_down > 0 && retained_down > 0,
+        "{fault:?}: {departing_down} runs stopped a departing primary, {retained_down} a retained one"
+    );
+}
+
+/// Stop the source primary at `fault` and require the surviving target
+/// quorum to acknowledge a write while it stays down, then restart it and
+/// require the move to complete with every acknowledged send in place.
+fn serve_with_source_primary_down(
+    fault: Fault,
+    requested: Requested,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Outage {
+    let mut moving = placed(SHARED_SEED, 4, choose);
+    if let Requested::Retained(index) = requested {
+        moving.primary_node = moving.source[index];
+    }
+    assert!(
+        moving.target.contains(&moving.primary_node),
+        "{requested:?} names node {} outside the target {:?}",
+        moving.primary_node,
+        moving.target
+    );
+    for _ in 0..SENDS_BEFORE {
         moving.send_until_acked();
-        moving.settle(Fault::None);
-        moving.check(
-            Fault::None,
-            cut_op.expect("cut committed"),
-            moving.record(operation_id).target.epoch,
-        );
+    }
+    let operation_id = moving.admit();
+    let mut armed = false;
+    let mut stopped = None;
+    let mut served = false;
+    let mut cut_op = None;
+    for step in 0..MOVE_STEPS {
+        let record = moving.record(operation_id);
+        if let MovePhase::CutCommitted { cut_op: op, .. }
+        | MovePhase::Confirmed { cut_op: op, .. } = record.phase
+        {
+            cut_op = Some(op);
+        }
+        if !armed {
+            armed = moving.arm(fault, &record);
+        }
+        if armed
+            && stopped.is_none()
+            && let Some(fired) = moving.trigger(fault, &record)
+        {
+            let victim = fired.crashed[0];
+            moving.sim.replica_crash(victim);
+            stopped = Some(victim);
+            for from in 0..moving.sim.replica_count {
+                for to in 0..moving.sim.replica_count {
+                    set_link_drops(&mut moving.sim, from, to, None);
+                }
+            }
+        }
+        if step % 200 == 0
+            && moving.try_send()
+            && stopped.is_some()
+            && moving
+                .acks
+                .last()
+                .is_some_and(|ack| ack.epoch == record.target.epoch)
+        {
+            served = true;
+            break;
+        }
+        moving.sim.step();
+    }
+    let victim = stopped.expect("fault fired and crashed the source primary");
+    assert!(
+        served,
+        "{fault:?} {requested:?} source {:?} target {:?} primary {}: surviving target quorum never served while node {victim} stayed down; record={:?}, states={:?}",
+        moving.source,
+        moving.target,
+        moving.primary_node,
+        moving.record(operation_id),
+        moving.states()
+    );
+    moving.sim.replica_restart(victim);
+    let finished = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(operation_id).phase == MovePhase::Completed
+    });
+    assert!(
+        finished,
+        "{fault:?} {requested:?} target {:?}: move did not finish after restarting node {victim}; record={:?}, states={:?}",
+        moving.target,
+        moving.record(operation_id),
+        moving.states()
+    );
+    moving.send_until_acked();
+    moving.settle(Fault::None);
+    moving.check(
+        Fault::None,
+        cut_op.expect("cut committed"),
+        moving.record(operation_id).target.epoch,
+    );
+    Outage {
+        source: moving.source,
+        target: moving.target,
+        stopped: victim,
     }
 }
 
@@ -1064,6 +1147,35 @@ fn given_a_retained_primary_when_stopped_after_journaling_should_serve_on_surviv
 #[test]
 fn given_a_retained_primary_when_stopped_after_cut_report_should_serve_on_survivors() {
     verify_retained_primary_down_across_rotations(Fault::SourcePrimaryAfterCut);
+}
+
+#[test]
+fn given_any_departing_slot_when_the_source_primary_stops_after_journaling_should_serve_on_survivors()
+ {
+    verify_every_departing_slot(Fault::CutCommitUnknown);
+}
+
+#[test]
+fn given_any_departing_slot_when_the_source_primary_stops_after_cut_report_should_serve_on_survivors()
+ {
+    verify_every_departing_slot(Fault::SourcePrimaryAfterCut);
+}
+
+/// The schedule the review reported: [0, 1, 2] to [1, 3, 0] led first by 3,
+/// with retained node 0 down, and [0, 1, 3] as the control.
+#[test]
+fn given_the_reported_order_when_retained_node_zero_stays_down_should_serve_on_survivors() {
+    for fault in [Fault::CutCommitUnknown, Fault::SourcePrimaryAfterCut] {
+        for order in [[1, 3, 0], [0, 1, 3]] {
+            let outage =
+                serve_with_source_primary_down(fault, Requested::Incoming, &|_, _| order.to_vec());
+            assert_eq!(
+                (outage.source.as_slice(), outage.stopped),
+                (&[0, 1, 2][..], 0),
+                "{fault:?} {order:?}: the run must reproduce the reported source and stopped node"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1157,4 +1269,33 @@ fn given_one_copy_when_moving_quiet_and_under_load_should_complete_and_keep_mess
         }
         assert_eq!(moving.state(moving.source[0]), None);
     }
+}
+
+/// The sole copy keeps no evicted op for repair, and the simulator has no
+/// segment file to read one from, so the learner never catches up.
+#[test]
+fn given_one_copy_without_repair_retention_when_moving_should_never_stage_the_learner() {
+    let mut moving = placed_with_copies(SHARED_SEED, 3, 1, &|_, idle| vec![idle[0]]);
+    for _ in 0..SENDS_BEFORE {
+        moving.send_until_acked();
+    }
+    let source = moving.source[0];
+    let op = moving.admit();
+    for _ in 0..MOVE_STEPS / 3 {
+        let _: Option<()> = moving.with_copy(source, |copy| {
+            copy.log.journal().inner.set_repair_retention(false);
+        });
+        moving.sim.replicas[usize::from(source)]
+            .partition_shard(moving.namespace)
+            .plane
+            .partitions()
+            .wake_all();
+        moving.sim.step();
+    }
+    let record = moving.record(op);
+    assert_eq!(
+        (record.phase, record.staged_nodes),
+        (MovePhase::Staging, 0),
+        "the learner staged without a source of the evicted ops: {record:?}"
+    );
 }

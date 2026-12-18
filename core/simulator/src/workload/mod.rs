@@ -599,8 +599,13 @@ impl Workload {
             .copied()
             .unwrap_or(drawn);
         let outcome_id = self.pick_outcome(action);
-        if action == Action::ManageCluster {
-            self.shadow.cluster.observe(sim?, &self.options.namespaces);
+        if action == Action::ManageCluster
+            && let Err(violation) = self.shadow.cluster.observe(sim?, &self.options.namespaces)
+        {
+            panic!(
+                "cluster model contradicted: {violation} seed={:#x}",
+                self.options.seed
+            );
         }
 
         let Some((input, outcome)) = ops::sample(
@@ -806,7 +811,7 @@ impl Workload {
         // delete), so there the recognized-code check above is the only oracle.
         if let InFlightInput::ManageCluster(input) = &entry.input {
             if committed_code == 0 {
-                self.shadow.cluster.accepted(input);
+                self.shadow.cluster.accepted(input, header.op);
             }
             if matches!(
                 entry.outcome,

@@ -18,15 +18,12 @@
 mod authority;
 mod record;
 
-pub(crate) use authority::ServerJoinAuthority;
-pub(crate) use record::JOIN_RECORD_FILE;
-pub use record::JoinRecord;
-
 use crate::STORAGE_FORMAT;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::replica_credentials::{load_replica_auth, replica_tls_client};
 use crate::shell::heartbeat_timings;
 use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError};
+pub(crate) use authority::ServerJoinAuthority;
 use configs::ConfigurationError;
 use configs::server::ServerConfig;
 use consensus::ConfigurationInstallError;
@@ -37,6 +34,8 @@ use message_bus::replica::auth;
 use message_bus::replica::handshake::{CompatibleRelease, binary_identity};
 use message_bus::replica::join::{JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest};
 use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
+pub(crate) use record::JOIN_RECORD_FILE;
+pub use record::JoinRecord;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

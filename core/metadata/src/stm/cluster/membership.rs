@@ -224,8 +224,12 @@ impl ClusterState {
                 .metadata_transitions
                 .get_mut(&operation_id)
                 .ok_or(ManageClusterResult::OperationNotFound)?;
-            if record.phase != BootstrapPhase::Authorized {
-                return Err(ManageClusterResult::AdmissionRefused);
+            match record.phase {
+                BootstrapPhase::Authorized => {}
+                BootstrapPhase::Cut { .. } => return Err(ManageClusterResult::CutCommitted),
+                BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => {
+                    return Err(ManageClusterResult::OperationFinished);
+                }
             }
             record.phase = BootstrapPhase::Cancelled;
             record.updated_op = metadata_op;
@@ -265,9 +269,10 @@ impl ClusterState {
             MovePhase::Completed | MovePhase::Abandoned => {
                 Err(ManageClusterResult::OperationFinished)
             }
-            MovePhase::Cancelling
-            | MovePhase::CutCommitted { .. }
-            | MovePhase::Confirmed { .. } => Err(ManageClusterResult::AdmissionRefused),
+            MovePhase::CutCommitted { .. } | MovePhase::Confirmed { .. } => {
+                Err(ManageClusterResult::CutCommitted)
+            }
+            MovePhase::Cancelling => Err(ManageClusterResult::AdmissionRefused),
         }
     }
 }

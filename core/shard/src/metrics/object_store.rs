@@ -167,6 +167,10 @@ impl ShardMetrics {
         self.pump_tick_lateness.observe(lateness.as_secs_f64());
     }
 
+    pub(crate) fn record_pump_tick_duration(&self, duration: Duration) {
+        self.pump_tick_duration.observe(duration.as_secs_f64());
+    }
+
     /// What the read cache of the shard did since the last take, see
     /// [`partitions::ReadCache::take_metrics`].
     pub fn record_remote_reads(&self, reads: &partitions::RemoteReadMetrics) {

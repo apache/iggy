@@ -26,18 +26,15 @@
 
 use iggy::binary::BinaryTransport;
 use iggy::prelude::{
-    AdmitClusterNode, ClusterCommittedRole, ClusterNodeEndpoint, ClusterNodeId, IggyTimestamp,
-    JoinGrantSecret, PromoteMetadataVoters, RemoveMetadataVoter, ReplaceClusterNode,
-};
-use upgrade::rolling::{deployment_observation, survey};
-use upgrade::supervisor::LocalExecutor;
-
-use iggy::prelude::{
     ActivateRelease, BatchProducer, Client, ClusterClient, ClusterOperationSelector,
     ClusterOperationState, ClusterRequestId, Identifier, IdentityInfo, IggyError, IggyExpiry,
     IggyMessage, MessageClient, PageQuery, Partitioning, StreamClient, StreamCreateOptions,
     StreamDetails, TcpClient, TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails,
     UserClient,
+};
+use iggy::prelude::{
+    AdmitClusterNode, ClusterCommittedRole, ClusterNodeEndpoint, ClusterNodeId, IggyTimestamp,
+    JoinGrantSecret, PromoteMetadataVoters, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use iggy_binary_protocol::codes::GET_PARTITION_EPOCH_ROUTE_CODE;
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
@@ -61,8 +58,9 @@ use upgrade::assessment::{
 };
 use upgrade::catalog::{compiled_matrix, historical_identities};
 use upgrade::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use upgrade::deployment::TlsSettings;
 use upgrade::ids::{ClusterLifetime, NodeSlot, PlanGeneration};
-use upgrade::journal::ControlJournal;
+use upgrade::journal::{ControlJournal, RecoveryCause};
 use upgrade::matrix::{DeploymentProfile, StepMode, SupportMatrix};
 use upgrade::release::{ActivationLevel, ReleaseIdentity, WireRevision};
 use upgrade::restart::{
@@ -70,8 +68,10 @@ use upgrade::restart::{
     IdentityProof, Ledger, LocalRestartExecutor, PinnedBuild, PlannedSlot, RecoveryRecord,
     RestartExecutor, RestartReport, RestartSettings, RunOutcome, recovery_record_path,
 };
+use upgrade::rolling::{deployment_observation, survey};
 use upgrade::selection::{self, FileSelectors};
 use upgrade::staging::{self, StagingRequest};
+use upgrade::supervisor::LocalExecutor;
 use upgrade::supervisor::{ProcessIdentity, SlotLaunch, StopReport, Supervisor, digest_file};
 
 const VOTERS: u8 = 3;
@@ -280,6 +280,191 @@ fn verify_restore_guards(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_private_tls_listeners_when_restarting_together_should_sample_rehearse_and_verify_over_tls()
+ {
+    let build = reported(&server_executable());
+    let tls = TlsSettings {
+        server_name: "localhost".to_owned(),
+        ca_file: Some(certificate("iggy_ca_cert.pem")),
+    };
+    let cluster = Cluster::start_with_tls(&build, &tls);
+    write_round_with_lost_reply(&cluster, 0, "before").await;
+    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
+    assert_eq!(
+        cluster.ledger(&mut controller).await,
+        expected(&[(0, "before")])
+    );
+
+    let (generation, report) = cluster.restart(&mut controller, &build, &build).await;
+
+    assert_eq!(report.kind, CoordinatedKind::Restart);
+    assert_eq!(report.verified.ledger, expected(&[(0, "before")]));
+    assert_eq!(report.verified.processes.len(), usize::from(VOTERS));
+    let record = RecoveryRecord::load(&recovery_record_path(&cluster.backup().root, generation))
+        .expect("recovery record");
+    assert_eq!(record.cutoff, report.verified.ledger);
+    assert!(
+        fs::read_dir(
+            cluster
+                .root
+                .path()
+                .join("rehearsal")
+                .join(format!("g{}", generation.0))
+        )
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_none(),
+        "the rehearsal clones were removed"
+    );
+    write_round(&cluster, 1, "after").await;
+    assert_eq!(
+        cluster.ledger(&mut controller).await,
+        expected(&[(0, "before"), (1, "after")])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_wrong_tls_trust_when_restarting_together_should_refuse_before_any_stop() {
+    let build = reported(&server_executable());
+    let tls = TlsSettings {
+        server_name: "localhost".to_owned(),
+        ca_file: Some(certificate("iggy_ca_cert.pem")),
+    };
+    let cluster = Cluster::start_with_tls(&build, &tls);
+    write_round(&cluster, 0, "before").await;
+    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
+    let (slots, inputs) = cluster
+        .inputs(
+            &mut controller,
+            &build,
+            &build,
+            StepMode::CoordinatedRestart,
+        )
+        .await;
+    drop(controller);
+    let assessment = assess(
+        &compiled_matrix().expect("matrix"),
+        &inputs.request,
+        &inputs.observation,
+        &inputs.control,
+    )
+    .expect("assessment");
+    let inputs = Arc::new(inputs);
+    let lifetime = cluster.lifetime().await;
+    let wrong_name = TlsSettings {
+        server_name: "wrong.invalid".to_owned(),
+        ..tls.clone()
+    };
+    let wrong_root = TlsSettings {
+        ca_file: Some(certificate("iggy_cert.pem")),
+        ..tls
+    };
+    for case in [("wrong-name", &wrong_name), ("wrong-root", &wrong_root)] {
+        assert_wrong_tls_refused(
+            &cluster,
+            case,
+            lifetime,
+            &slots,
+            &build,
+            &assessment,
+            &inputs,
+        )
+        .await;
+    }
+    let mut plaintext = cluster.settings();
+    for endpoint in &mut plaintext.endpoints {
+        endpoint.tcp_tls = None;
+        endpoint.http_tls = None;
+        endpoint.http = endpoint
+            .http
+            .as_ref()
+            .map(|base| base.replacen("https://", "http://", 1));
+    }
+    let downgraded = LocalRestartExecutor::new(plaintext)
+        .expect("executor")
+        .planned_slots(&build, &build)
+        .expect_err("plaintext endpoints of TLS listeners");
+    assert!(
+        downgraded
+            .to_string()
+            .contains("over HTTPS during rehearsal"),
+        "{downgraded}"
+    );
+
+    let mut current = LocalRestartExecutor::new(cluster.settings()).expect("executor");
+    let running: BTreeMap<_, _> = current
+        .planned_slots(&build, &build)
+        .expect("slots")
+        .into_iter()
+        .map(|(slot, planned)| (slot, planned.process))
+        .collect();
+    let before: BTreeMap<_, _> = slots
+        .into_iter()
+        .map(|(slot, planned)| (slot, planned.process))
+        .collect();
+    assert_eq!(running, before, "a refused plan stopped a voter");
+    assert_eq!(
+        current.sample(&[canary()]).await.expect("ledger"),
+        expected(&[(0, "before")])
+    );
+}
+
+async fn assert_wrong_tls_refused(
+    cluster: &Cluster,
+    (name, invalid): (&str, &TlsSettings),
+    lifetime: ClusterLifetime,
+    slots: &BTreeMap<NodeSlot, PlannedSlot>,
+    build: &PinnedBuild,
+    assessment: &Assessment,
+    inputs: &Arc<AssessmentInputs>,
+) {
+    let mut settings = cluster.settings();
+    for endpoint in &mut settings.endpoints {
+        endpoint.tcp_tls = Some(invalid.clone());
+        endpoint.http_tls = Some(invalid.clone());
+    }
+    let (journal, _) =
+        ControlJournal::open(&cluster.root.path().join("journal").join(name)).expect("journal");
+    let mut refused = CoordinatedRestart::new(
+        journal,
+        LocalRestartExecutor::new(settings).expect("executor"),
+        compiled_matrix().expect("matrix"),
+    );
+    assert!(
+        refused
+            .executor_mut()
+            .observe(lifetime, slots, build, build, &cluster.backup())
+            .await
+            .is_err(),
+        "{name} observed the voters"
+    );
+    let _generation = refused
+        .accept(
+            assessment.digest,
+            CoordinatedPlan {
+                kind: CoordinatedKind::Restart,
+                source: build.clone(),
+                target: build.clone(),
+                slots: slots.clone(),
+                backup: cluster.backup(),
+                canaries: vec![canary()],
+                assessment: Some(Arc::clone(inputs)),
+                recovery: None,
+            },
+        )
+        .expect("accept");
+    let RunOutcome::Halted(halt) = refused.run().await.expect("run") else {
+        panic!("{name} ran past the canary sample")
+    };
+    assert_eq!(halt.cause, RecoveryCause::VerificationFailed, "{name}");
+    assert!(
+        halt.detail.contains("before the stop"),
+        "{name}: {}",
+        halt.detail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires revision 15 and 16 server builds"]
 async fn given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup()
  {
@@ -430,11 +615,42 @@ impl Cluster {
         configuration: Option<&Path>,
         authenticated: bool,
     ) -> Self {
+        Self::start_with(build, configuration, authenticated, None)
+    }
+
+    fn start_with_tls(build: &PinnedBuild, tls: &TlsSettings) -> Self {
+        Self::start_with(build, None, false, Some(tls))
+    }
+
+    fn start_with(
+        build: &PinnedBuild,
+        configuration: Option<&Path>,
+        authenticated: bool,
+        tls: Option<&TlsSettings>,
+    ) -> Self {
         let root = TempDir::new().expect("cluster root");
         let addresses = reserve_addresses();
         let mut launches: Vec<SlotLaunch> = (0..VOTERS)
             .map(|slot| launch(root.path(), &addresses, slot, build, configuration))
             .collect();
+        if tls.is_some() {
+            for launch in &mut launches {
+                for protocol in ["HTTP", "TCP"] {
+                    launch.environment.extend([
+                        (format!("IGGY_{protocol}_TLS_ENABLED"), "true".to_owned()),
+                        (
+                            format!("IGGY_{protocol}_TLS_CERT_FILE"),
+                            certificate("iggy_cert.pem"),
+                        ),
+                        (
+                            format!("IGGY_{protocol}_TLS_KEY_FILE"),
+                            certificate("iggy_key.pem"),
+                        ),
+                    ]);
+                }
+            }
+        }
+        let scheme = if tls.is_some() { "https" } else { "http" };
         if authenticated {
             for launch in &mut launches {
                 launch.environment.extend([
@@ -453,11 +669,11 @@ impl Cluster {
             .iter()
             .zip(0..)
             .map(|(node, slot)| ClusterEndpoint {
-                tcp_tls: None,
-                http_tls: None,
+                tcp_tls: tls.cloned(),
+                http_tls: tls.cloned(),
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
-                http: Some(format!("http://{}", node.http)),
+                http: Some(format!("{scheme}://{}", node.http)),
                 metrics_path: "/metrics".to_owned(),
             })
             .collect();
@@ -890,6 +1106,15 @@ async fn write_batch(cluster: &Cluster, round: u32, tag: &str, mut lose_reply: b
 async fn try_write(endpoint: &ClusterEndpoint, round: u32, tag: &str) -> Result<(), IggyError> {
     let client = TcpClient::create(Arc::new(TcpClientConfig {
         server_address: endpoint.tcp.clone(),
+        tls_enabled: endpoint.tcp_tls.is_some(),
+        tls_domain: endpoint
+            .tcp_tls
+            .as_ref()
+            .map_or_else(String::new, |tls| tls.server_name.clone()),
+        tls_ca_file: endpoint
+            .tcp_tls
+            .as_ref()
+            .and_then(|tls| tls.ca_file.clone()),
         ..TcpClientConfig::default()
     }))?;
     client.connect().await?;
@@ -1090,6 +1315,16 @@ fn processes_below(root: &Path) -> Vec<u32> {
             fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(root))
         })
         .collect()
+}
+
+fn certificate(file: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../certs")
+        .join(file)
+        .canonicalize()
+        .expect("certificate")
+        .display()
+        .to_string()
 }
 
 fn server_executable() -> PathBuf {
@@ -1402,7 +1637,9 @@ async fn given_completed_voter_removal_when_planning_restart_should_support_surv
     let request = loop {
         match client.remove_metadata_voter(&removal).await {
             Ok(request) => break request,
-            Err(IggyError::ClusterAdmissionRefused) if Instant::now() < deadline => {
+            Err(
+                IggyError::ClusterAdmissionRefused | IggyError::ClusterMetadataQuorumUnavailable,
+            ) if Instant::now() < deadline => {
                 let unchanged = control.members().await.unwrap();
                 assert_eq!(unchanged.revision, before.revision);
                 assert_eq!(unchanged.active_operation, None);
@@ -1657,6 +1894,7 @@ async fn complete_change(client: &TcpClient, primary: u8, removed: Option<u8>) {
             Err(
                 IggyError::ClusterNodeStorageUnknown
                 | IggyError::ClusterAdmissionRefused
+                | IggyError::ClusterMetadataQuorumUnavailable
                 | IggyError::ClusterRevisionChanged,
             ) if Instant::now() < deadline => sleep(POLL).await,
             Err(error) => panic!("membership change failed: {error}"),

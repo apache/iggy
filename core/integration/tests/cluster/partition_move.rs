@@ -37,6 +37,8 @@ use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use super::replication_factor::root_client;
+use crate::server::http_client::{HttpClient, node_url};
+use crate::server::raw_tcp;
 use bytes::{Bytes, BytesMut};
 use iggy::prelude::*;
 use iggy_binary_protocol::batch::decode_batch_slice;
@@ -71,9 +73,6 @@ use integration::harness::{
 use reqwest::StatusCode;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
-
-use crate::server::http_client::{HttpClient, node_url};
-use crate::server::raw_tcp;
 
 const STREAM_NAME: &str = "partition-move-stream";
 const TOPIC_NAME: &str = "partition-move-topic";

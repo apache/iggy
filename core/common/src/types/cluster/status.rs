@@ -56,3 +56,30 @@ impl TryFrom<u8> for ClusterNodeStatus {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_every_status_code_when_converting_should_read_its_status_and_refuse_others() {
+        let statuses = [
+            ClusterNodeStatus::Healthy,
+            ClusterNodeStatus::Starting,
+            ClusterNodeStatus::Stopping,
+            ClusterNodeStatus::Unreachable,
+            ClusterNodeStatus::Maintenance,
+            ClusterNodeStatus::Unknown,
+        ];
+        for (code, status) in (0_u8..).zip(statuses) {
+            assert_eq!(
+                ClusterNodeStatus::try_from(code).expect("known code"),
+                status
+            );
+        }
+        assert_eq!(
+            ClusterNodeStatus::try_from(6).expect_err("unknown code"),
+            IggyError::InvalidCommand
+        );
+    }
+}

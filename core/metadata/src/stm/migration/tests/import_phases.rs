@@ -219,6 +219,33 @@ fn given_a_pruned_export_when_replaying_its_generation_or_requests_should_refuse
 }
 
 #[test]
+fn given_an_aborted_or_pruned_export_when_a_stale_seal_arrives_should_refuse_it_without_change() {
+    let (mut inner, mut op) = activated();
+    let first = begin(&mut inner, 100, 1, op);
+    let (key, group) = first_group(&inner, first);
+    let member = group.participants[0];
+    op = abort_and_unseal(&mut inner, first, 101, op + 1);
+    for pruned in [false, true] {
+        if pruned {
+            for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+                let request_id = u128::from(generation) * 100;
+                let export = begin(&mut inner, request_id, generation, op);
+                op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+            }
+            assert!(inner.cluster.migration.operation(first).is_none());
+        }
+        let before = inner.cluster.migration.clone();
+        op += 1;
+        let stale = seal_request(0x700 + u128::from(pruned), &inner, first);
+        assert_ne!(apply_at(&mut inner, &stale, client(op)).code, 0);
+        op += 1;
+        let receipt = sealed(first, key, member.slot, u128::from(member.disk), 9);
+        assert_ne!(report(&mut inner, receipt, op).code, 0);
+        assert_eq!(inner.cluster.migration, before);
+    }
+}
+
+#[test]
 fn given_an_import_when_beginning_again_or_retrying_with_another_manifest_should_refuse_both() {
     let (mut inner, op) = activated();
     let catalog = std::mem::take(&mut inner.items);

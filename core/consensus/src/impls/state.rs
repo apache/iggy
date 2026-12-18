@@ -26,7 +26,6 @@ use crate::{
     Consensus, GroupConfiguration, GroupRole, LearnerSet, Pipeline, PlaneKind, PrepareLogEvent,
     ReplicaLogContext, ReplicaSet, SimEventKind, ViewChangeReason, emit_sim_event,
 };
-
 use iggy_binary_protocol::{
     Command, ConsensusHeader, DoViewChangeHeader, PrepareHeader, ReplyHeader,
 };
@@ -228,6 +227,32 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         })
     }
 
+    /// Nodes confirmed in sync within `lag_max` that this primary knows to
+    /// hold `op` in its current view: a backup that acknowledged `op` or a
+    /// later op here, or any confirmed member when the view started with `op`
+    /// in its log. `None` unless this replica is the acting primary.
+    #[must_use]
+    pub fn confirmed_nodes_holding(&self, op: u64, lag_max: Duration) -> Option<u32> {
+        let confirmed = self.confirmed_in_sync_nodes(lag_max)?;
+        if op <= self.view_start_head.get() {
+            return Some(confirmed);
+        }
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        let holding = (0..self.replica_count.get())
+            .filter(|&member| {
+                member == self.replica.get()
+                    || announcements
+                        .replicas
+                        .get(usize::from(member))
+                        .is_some_and(|progress| progress.acked >= op)
+            })
+            .filter_map(|member| members.node(member))
+            .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+            .fold(0, |nodes, bit| nodes | bit);
+        Some(confirmed & holding)
+    }
+
     /// Earliest tick when a reported backup can lose its heartbeat confirmation
     /// without another frame arriving. The primary has no reply deadline.
     #[must_use]
@@ -260,12 +285,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// point for less than `lag_max`.
     #[must_use]
     pub fn member_lag_pending(&self, lag_max: Duration) -> bool {
-        self.is_acting_primary()
-            && self.commit_announcements.borrow().lag_pending(
-                self.replica.get(),
-                self.message_bus.monotonic_micros(),
-                u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
-            )
+        self.member_lag_deadline(lag_max).is_some()
+    }
+
+    /// Monotonic microseconds of the next change to the in-sync mask without a frame.
+    #[must_use]
+    pub fn member_lag_deadline(&self, lag_max: Duration) -> Option<u64> {
+        if !self.is_acting_primary() {
+            return None;
+        }
+        self.commit_announcements.borrow().lag_deadline(
+            self.replica.get(),
+            self.message_bus.monotonic_micros(),
+            u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
+        )
     }
 
     /// The in-sync members as a mask of member indices.

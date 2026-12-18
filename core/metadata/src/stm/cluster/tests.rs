@@ -2427,7 +2427,13 @@ pub fn stored_move(
 }
 
 /// Admit `slot` at `op` from `ip` and bind it to `incarnation` at `op + 1`.
-fn bound_learner(inner: &mut StreamsInner, op: u64, slot: u8, incarnation: u128, ip: &str) {
+pub(super) fn bound_learner(
+    inner: &mut StreamsInner,
+    op: u64,
+    slot: u8,
+    incarnation: u128,
+    ip: &str,
+) {
     let mut admission = admission_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2530,7 +2536,7 @@ pub(super) fn metadata_cut(
     }
 }
 
-fn metadata_confirm(
+pub(super) fn metadata_confirm(
     operation_id: u64,
     target_epoch: u64,
     cut_op: u64,

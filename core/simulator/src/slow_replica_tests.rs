@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::Simulator;
 use crate::client::SimClient;
+use crate::metadata_read_frontier_tests::partition_freshness_cluster;
 use crate::packet::{Packet, ProcessId};
 use crate::partition_repair_driver_tests::{cluster, hook_link, step_until_committed};
 use crate::tests::submit_and_wait_for_reply;
@@ -594,6 +595,33 @@ fn given_a_primary_cut_off_should_be_replaced_and_rejoin_as_a_backup() {
         .partition_consensus_state(usize::from(LEADER), namespace)
         .is_some_and(|state| state.status == Status::Normal && !state.is_primary);
     assert!(rejoined, "replica 0 must rejoin the partition as a backup");
+}
+
+#[test]
+fn given_a_departing_coordinator_when_a_create_arrives_before_the_next_tick_should_require_two_other_voters()
+ {
+    let (mut sim, client, _) = partition_freshness_cluster(3, SEED);
+    sim.replica_crash(SLOW);
+    for _ in 0..ELECTION_TICKS_MAX {
+        sim.step();
+    }
+
+    let request = client.create_topic_with_factor("freshness", "during-handoff", 1, Some(2));
+    let request_id = request.header().request;
+    let shard = &sim.replicas[usize::from(LEADER)].shards[0];
+    shard.begin_primary_handoff();
+    shard.deliver_client_request(1, request.into_generic());
+    sim.run_pumps();
+
+    let reply = (0..ELECTION_TICKS_MAX)
+        .flat_map(|_| sim.step())
+        .find(|reply| reply.header().request == request_id)
+        .expect("create reply");
+    assert_eq!(
+        iggy_binary_protocol::result_code(reply.body()),
+        Some(iggy_common::IggyError::TransientNotAccepted.as_code())
+    );
+    assert!(!reply.header().has_committed_result());
 }
 
 /// A node that leaves hands off the groups it leads, and gets none back,

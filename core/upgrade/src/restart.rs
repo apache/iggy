@@ -46,7 +46,6 @@ use std::sync::Arc;
 mod local;
 mod preflight;
 pub(crate) use local::rolling_inventory;
-
 pub use local::{LocalRestartExecutor, RestartSettings};
 
 /// The journal directory of coordinated plans, below the deployment journal.
@@ -454,11 +453,25 @@ pub enum CoordinatedOutcome {
     Preflighted {
         /// The preflight report.
         report: String,
+        /// What the report was produced against, absent in journals written before it existed.
+        #[serde(default)]
+        binding: Option<PreflightBinding>,
     },
     /// The started set.
     Verified(StartReport),
     /// The swap.
     Restored(RestoreOutcome),
+}
+
+/// The stopped image, executable and metadata frontier a preflight report belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightBinding {
+    /// The digest of the executable that inspected the disk.
+    pub executable: Digest,
+    /// The backup manifest of the stopped disk it inspected.
+    pub image: Digest,
+    /// The metadata position the source build reported on the stopped set.
+    pub frontier: MetadataPosition,
 }
 
 /// How a run of the open plan ended.
@@ -1640,10 +1653,20 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             CoordinatedEffect::RehearseSet => self.rehearse(plan, &progress).await?,
             CoordinatedEffect::PreflightVolume { .. } => {
                 self.check_growth(coordinated, &progress)?;
+                let binding = preflight::binding(&progress, slot, coordinated.target.digest)
+                    .ok_or_else(|| RecoveryRequired {
+                        slot: Some(slot),
+                        cause: RecoveryCause::PreflightRefused,
+                        choice: RecoveryChoice::FixThenResumeOrCancel,
+                        detail: format!("no backup and rehearsal of {slot} bind its preflight"),
+                    })?;
                 self.executor
                     .preflight(slot, &coordinated.target)
                     .await
-                    .map(|report| CoordinatedOutcome::Preflighted { report })
+                    .map(|report| CoordinatedOutcome::Preflighted {
+                        report,
+                        binding: Some(binding),
+                    })
                     .map_err(|error| RecoveryRequired {
                         slot: Some(slot),
                         cause: RecoveryCause::PreflightRefused,

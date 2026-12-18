@@ -628,6 +628,9 @@ pub fn assert_converged(sim: &Simulator, workload: &mut Workload) -> Convergence
     let Some(leader) = sim.metadata_leader().map(usize::from) else {
         panic!("no metadata leader live at quiesce (seed={seed:#x})");
     };
+    if let Err(violation) = workload.shadow.cluster.verify_at_primary(sim) {
+        panic!("cluster model contradicted at quiesce: {violation} (seed={seed:#x})");
+    }
 
     // Settlement treats "no live replica hosts this group" as settled, so losing
     // every instance of a LIVE partition reads as converged. The metadata read

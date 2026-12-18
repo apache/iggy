@@ -88,6 +88,7 @@
 //! | `cascading-crash` | for each node: SIGKILL it, SIGKILL its successor `SECOND_KILL_DELAY_SECS` later during the view change, restart both `d` after the second kill; `persisted` | fails on master with `persisted`: after the restarted pair elected a new view, the surviving node fenced partition 0 as divergent (`partition WAL append does not extend its history`, then a `ShardFatal` and a process exit) and the partition stayed frozen. With `replicated` on 3 nodes one node stays alive alone for `d`, so acknowledged writes held only by the killed pair, and not yet handed to the OS there, are lost by design, the same mechanism as `full-outage`. #4476 and #4500 cover the fenced replica and the survivor election, not that loss |
 //! | `full-outage` | SIGKILL every node at once after `g`, restart all after `d`; `persisted` | fails on master with `persisted`: the cluster recovers and loses nothing, but every producer stays `disconnected` until the end, the producer stall described below. With `replicated`, acknowledged writes that a server had not yet handed to the OS are lost by design, so that setting can fail |
 //! | `rolling-crash` | `crash-restart` on 1 partition at 30k messages/s from 12 producers in batches of 100, `persisted`, a kill every 80 s and 40 s down, for 360 s | #4438: a restarted replica logs `needs state transfer`, never finishes the transfer and keeps serving a stale prefix. Timing dependent; the loss reaches millions of messages at this load. Expected: pass |
+//! | `membership-move` | admit node `n` through the cluster API and promote it to a metadata voter. Move partition 0 of both topics from node `n-1` to node `n`, which becomes its primary, and SIGKILL node 1 for `d` as soon as the move is admitted. Then evacuate node `n`, which moves the copies back and removes it, and SIGKILL node 0 for `d` as soon as the evacuation is admitted. Every operation must complete, node `n` must exit cleanly, and the cluster must end on its static voters with every partition on every node | pass |
 //! | `split-primaries` | `crash-restart`, then a 60 s window without faults, opened once the replica mesh has formed, in which the p99 latency of an acknowledged batch and the longest gap between acknowledgements must stay under `IGGY_TEST_CHAOS_P99_LIMIT_MS` | #4436: once partition primaries sit on different nodes, the SDK moves its session on nearly every send. `given_partitions_on_different_primaries_when_sending_round_robin_should_keep_the_session` in `partition_primary_routing/rebalance.rs` is the deterministic test. Expected: pass |
 //!
 //! `isolate` needs no privileges: the harness relays every replica link over
@@ -112,7 +113,7 @@
 //! | `SCENARIO` | fault plan | `random-kill` |
 //! | `NODES` | cluster size, at least 3 | 5 for `random-kill`, 3 otherwise |
 //! | `DURABILITY` | `replicated` or `persisted`, both topics | `replicated`; `persisted` for `cascading-crash`, `full-outage`, `rolling-crash` |
-//! | `DURATION_SECS` | chaos phase, faults plus measure window | 120; `rolling-crash` 360; `split-primaries` 150 |
+//! | `DURATION_SECS` | chaos phase, faults plus measure window | 120, `rolling-crash` 360, `split-primaries` and `membership-move` 150 |
 //! | `KILL_INTERVAL_SECS` | `random-kill`: period between kills; other plans: quiet time before each fault; also bounds the wait for a formed replica mesh before the measure window | 15; `kill-storm` 12; `full-outage` 20; `rolling-crash` 80 |
 //! | `DOWNTIME_SECS` | how long a fault lasts | 5; `crash-restart`, `full-outage`, `split-primaries` 15; `pause`, `isolate` 20; `kill-storm` 8; `rolling-crash` 40 |
 //! | `SECOND_KILL_DELAY_SECS` | `cascading-crash`: gap between the two kills | 6 |
@@ -238,19 +239,7 @@
 //! The `IGGY_TEST_` variables are test controls. They are forwarded to child
 //! processes, whose environment validation permits that prefix.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
-use std::fmt::{self, Write as _};
-use std::fs::File;
-use std::future::Future;
-use std::io::Read;
-use std::ops::RangeInclusive;
-use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::path::PathBuf;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
-
+use self::report::Report;
 use aws_lc_rs::digest::{Context, SHA256};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
@@ -265,12 +254,22 @@ use rand::{RngExt, SeedableRng};
 use serde::Serialize;
 use serde_json::json;
 use serial_test::parallel;
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
+use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::future::Future;
+use std::io::Read;
+use std::ops::RangeInclusive;
+use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use sysinfo::System;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
-
-use self::report::Report;
 
 mod report;
 
@@ -278,6 +277,7 @@ mod config;
 mod consumer;
 mod convergence;
 mod faults;
+mod membership;
 mod producer;
 mod summary;
 mod verify;
@@ -292,6 +292,7 @@ use convergence::{
     wait_for_convergence,
 };
 use faults::{FaultStats, run_monkey};
+use membership::Membership;
 use producer::{Confirmation, ProducerOutcome, run_producer};
 use summary::{fatal_report, record_summary, report_nodes, run_metadata, stamp, stamp_at, tail};
 use verify::{LogEntry, LogStats, check_measure_window, check_resends, report, verify_logs};
@@ -356,6 +357,7 @@ const CLEANER_INTERVAL: &str = "1s";
 /// A simultaneous stop has no running handoff destination. Leave enough of
 /// the five-second grace for the final journal drain on every shard.
 const SHUTDOWN_POLL_INTERVAL: &str = "50ms";
+const CLUSTER_SECRET: &str = "chaos-monkey-membership-secret-0123456789abcdef";
 
 /// Between batches when no rate is set.
 const PRODUCER_PAUSE: Duration = Duration::from_millis(50);
@@ -519,7 +521,7 @@ async fn run_chaos(
     outcomes.check(&mut violations);
     check_measure_window(config, &outcomes, &faults, &mut violations, report);
     let mut exited = HashSet::new();
-    check_nodes_running(harness, "drain", &mut exited, &mut violations);
+    check_nodes_running(harness, config, "drain", &mut exited, &mut violations);
     record_check(report, "workload", &violations, "write workload check");
 
     report
@@ -567,7 +569,7 @@ async fn run_chaos(
     );
     record_check(report, "online", &violations, "write online checks");
 
-    check_nodes_running(harness, "verify", &mut exited, &mut violations);
+    check_nodes_running(harness, config, "verify", &mut exited, &mut violations);
 
     report
         .record("phase", &json!({"name": "stop"}))
@@ -660,11 +662,12 @@ async fn stop_and_compare_replicas(
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
+        .take(config.nodes)
         .map(integration::harness::ServerHandle::data_path)
         .collect();
     // Shutting the clients down took time, so a node that died meanwhile is
     // reported as an exit rather than as a failed wait at the stop.
-    check_nodes_running(harness, "stop", exited, violations);
+    check_nodes_running(harness, config, "stop", exited, violations);
     report
         .record(
             "cluster_stop",
@@ -746,16 +749,18 @@ async fn stop_and_compare_replicas(
     }
 }
 
-/// Records a violation, once per node, for every node that is no longer
-/// running. Nothing stops a node after the chaos phase until the final stop,
-/// so any exit before it is unexpected.
+/// Records a violation, once per node, for every static node that is no
+/// longer running. Nothing stops a node after the chaos phase until the final
+/// stop, so any exit before it is unexpected. A node admitted by the plan
+/// leaves through its evacuation, which checks its exit.
 fn check_nodes_running(
     harness: &TestHarness,
+    config: &ChaosConfig,
     phase: &str,
     exited: &mut HashSet<usize>,
     violations: &mut Vec<String>,
 ) {
-    for node in 0..harness.all_servers().len() {
+    for node in 0..config.nodes {
         if exited.contains(&node) || harness.node(node).is_running() {
             continue;
         }
@@ -844,7 +849,7 @@ fn build_cluster(config: &ChaosConfig) -> TestHarness {
     } else {
         ("0s", "2200ms", "2400ms")
     };
-    let overrides = HashMap::from([
+    let mut overrides = HashMap::from([
         (
             "consumer_group.heartbeat_interval".to_owned(),
             GROUP_HEARTBEAT_INTERVAL.to_owned(),
@@ -871,6 +876,16 @@ fn build_cluster(config: &ChaosConfig) -> TestHarness {
         ),
         ("sharding.shutdown_join_timeout".to_owned(), join.to_owned()),
     ]);
+    // A joining node proves its grant over authenticated replica links.
+    if config.scenario == Scenario::MembershipMove {
+        overrides.extend([
+            ("cluster.auth.enabled".to_owned(), "true".to_owned()),
+            (
+                "cluster.auth.shared_secret".to_owned(),
+                CLUSTER_SECRET.to_owned(),
+            ),
+        ]);
+    }
     let extra_envs = resolve_config_paths(&overrides).expect("valid server config paths");
     let mut builder = TestHarness::builder()
         .server(

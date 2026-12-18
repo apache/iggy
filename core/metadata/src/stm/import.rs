@@ -37,6 +37,7 @@ use iggy_binary_protocol::primitives::metadata_changes::{
     WireConsumerGroupCreatedBody, WireMetadataChange,
 };
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+pub use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORT_SLOT_GAP;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportConsumerGroups,
     WireImportStep, WireImportStream, WireImportTopic,
@@ -53,8 +54,6 @@ use server_common::sharding::{IggyNamespace, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
-
-pub use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORT_SLOT_GAP;
 
 /// The replication factor of every partition the first transfer profile
 /// imports.

@@ -133,16 +133,14 @@ Example:
     )]
     pub build_identity: bool,
 
-    /// Remove the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
+    /// Empty the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
     ///
-    /// Deletes the configured system data directory ('local_data' by default,
-    /// see IGGY_PATH) before the server boots, so it starts on empty
-    /// state. Intended for clean development setups and testing.
+    /// Deletes everything inside IGGY_PATH ('local_data' by default).
+    /// The directory itself stays in place, including when it is a mount point.
     ///
-    /// In cluster mode this wipes THIS replica only; it rejoins and refills by
-    /// state transfer from the others. Wiping a quorum at the same time destroys
-    /// committed data, and a service unit file carrying --fresh re-transfers the
-    /// whole dataset on every restart.
+    /// In cluster mode this wipes THIS replica only. Recovery after losing
+    /// the entire metadata directory is not guaranteed. Wiping a quorum
+    /// destroys committed data. Never keep --fresh in a restart command.
     ///
     /// Examples:
     ///   iggy-server --fresh                             # Start with a fresh data directory

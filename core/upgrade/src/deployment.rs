@@ -938,6 +938,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn given_tls_settings_when_loading_should_refuse_a_plaintext_https_base_and_keep_mixed_listeners()
+     {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("deployment.toml");
+        let trust = TlsSettings {
+            server_name: "node-1.iggy.test".to_owned(),
+            ca_file: None,
+        };
+        let load = |http: &str, setting: &str| {
+            let text = SAMPLE.replace(
+                "http = \"http://127.0.0.1:3000\"",
+                &format!("http = \"{http}\"\n{setting} = {{ server_name = \"node-1.iggy.test\" }}"),
+            );
+            fs::write(&path, text).expect("write");
+            Deployment::load(&path)
+        };
+        let endpoint = |http: &str, tcp_tls, http_tls| ClusterEndpoint {
+            slot: NodeSlot(1),
+            tcp: "127.0.0.1:8090".to_owned(),
+            http: Some(http.to_owned()),
+            metrics_path: "/metrics".to_owned(),
+            tcp_tls,
+            http_tls,
+        };
+
+        let downgraded = load("http://127.0.0.1:3000", "http_tls");
+        let tls_tcp = load("http://127.0.0.1:3000", "tcp_tls").expect("TLS TCP and plaintext HTTP");
+        let tls_http = load("https://127.0.0.1:3000", "http_tls").expect("plaintext TCP and HTTPS");
+
+        assert!(
+            matches!(
+                downgraded,
+                Err(DeploymentError::Invalid {
+                    reason: InvalidSetting::Http(1),
+                    ..
+                })
+            ),
+            "{downgraded:?}"
+        );
+        assert_eq!(
+            tls_tcp.endpoints(),
+            vec![endpoint("http://127.0.0.1:3000", Some(trust.clone()), None)]
+        );
+        assert_eq!(
+            tls_http.endpoints(),
+            vec![endpoint("https://127.0.0.1:3000", None, Some(trust))]
+        );
+    }
+
     const SAMPLE: &str = r#"
 journal = "/var/lib/iggy-upgrade/journal"
 restart_policies_disabled = true

@@ -20,8 +20,6 @@ use super::{
     fenced_serve_admits, partition_repair_next_chunk, prove_partition_view_log_again,
     repair_chunk_walked, repair_op_in_scope, repair_serve_ceiling, send_replayed_prepare,
 };
-use partitions::state_transfer::TransferPeer;
-
 use crate::metrics::PrepareDelivery;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use consensus::{
@@ -38,6 +36,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
+use partitions::state_transfer::TransferPeer;
 use partitions::{IggyPartition, PartitionsConfig, RepairIngest};
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
@@ -1245,7 +1244,6 @@ where
                     header.replica,
                     "RepairRangeReply",
                 ) {
-                    partition.consensus().begin_state_transfer_await();
                     self.arm_partition_transfer(partition, header.replica).await;
                 }
             } else {

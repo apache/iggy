@@ -45,7 +45,10 @@ use upgrade::cluster_control::{
 use upgrade::deployment::TlsSettings;
 use upgrade::ids::{DiskIncarnation, NodeSlot, PlanGeneration};
 use upgrade::journal::ControlJournal;
-use upgrade::matrix::{DeploymentProfile, MigrationStep, Qualification, StepMode, SupportMatrix};
+use upgrade::matrix::{
+    DeploymentProfile, MigrationStep, Qualification, RefusedRoute, RouteRefusal, StepMode,
+    SupportMatrix,
+};
 use upgrade::release::{
     ActivationLevel, LinkVerdict, ReleaseIdentity, ReportedIdentity, WireRevision,
 };
@@ -282,6 +285,20 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
     assert!(
         matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
+    );
+    assert!(
+        assessment.routes.feasible.is_empty(),
+        "{}",
+        assessment.explain()
+    );
+    assert_eq!(
+        assessment.routes.refused,
+        vec![RefusedRoute {
+            steps: Vec::new(),
+            reason: RouteRefusal::NoRoute,
+        }],
+        "no qualified alternative reaches {}",
+        historical.key
     );
     assert!(
         controller.journal().state().plans.is_empty(),

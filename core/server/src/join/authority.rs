@@ -239,23 +239,7 @@ fn removal_evidence(
     disk: StorageIncarnation,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<Vec<u8>> {
-    if !disk.is_bound() {
-        return None;
-    }
-    let record = cluster.removed_metadata_voter(slot)?;
-    let member_index = record
-        .source
-        .members
-        .iter()
-        .position(|member| *member == slot)?;
-    let expected_disk = if record.source.epoch == 0 {
-        cluster.static_binding(slot)?
-    } else {
-        *record.source.incarnations.get(member_index)?
-    };
-    if expected_disk != disk {
-        return None;
-    }
+    let record = cluster.metadata_removal_of(slot, disk)?;
     let source = GroupConfiguration::try_from(&record.source).ok()?;
     let target = GroupConfiguration::try_from(&record.target).ok()?;
     let mut endpoints: Vec<BootstrapEndpoint> = record
@@ -429,8 +413,13 @@ fn acceptance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus::BootstrapPhase;
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
-    use metadata::stm::cluster::AdmissionState;
+    use message_bus::replica::auth::{
+        ChannelBinding, JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
+    };
+    use message_bus::replica::join::{JOIN_DIALER_ID, JoinHello};
+    use metadata::stm::cluster::{AdmissionState, MetadataTransitionRecord, StoredConfiguration};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::str::FromStr;
@@ -613,5 +602,167 @@ mod tests {
             endpoint: "10.0.0.5:8071".parse().expect("endpoint"),
         });
         assert_eq!(accepted.members, expected);
+    }
+
+    #[test]
+    fn given_removals_across_slot_reuse_when_an_old_disk_asks_should_answer_with_its_own_removal_only()
+     {
+        let members = static_members();
+        let mut state = ClusterState {
+            static_bindings: BTreeMap::from([(0, disk(0x10)), (1, disk(0x11)), (2, disk(0x12))]),
+            ..ClusterState::default()
+        };
+        let evidence = |cluster: &ClusterState, disk_id: u128| {
+            removal_evidence(cluster, CLUSTER, &members, 2, disk(disk_id), |_| None)
+                .map(|bytes| MetadataBootstrap::decode(&bytes).expect("evidence decodes"))
+        };
+        insert(
+            &mut state,
+            20,
+            (0, &[0, 1, 2], &[]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        let static_removal = evidence(&state, 0x12).expect("the static disk left at op 20");
+        assert_eq!(static_removal.operation_id, 20);
+        assert_eq!(u64::from(static_removal.source.epoch()), 0);
+        assert!(static_removal.target.members().member(2).is_none());
+        assert_eq!(
+            evidence(&state, 0x99),
+            None,
+            "another disk was never removed"
+        );
+        assert_eq!(evidence(&state, 0), None, "an unbound disk proves nothing");
+
+        insert(
+            &mut state,
+            30,
+            (1, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 2], &[0x10, 0x11, 0x22]),
+        );
+        assert_eq!(evidence(&state, 0x22), None, "the new occupant votes");
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "slot reuse keeps the removal of the old disk"
+        );
+
+        insert(
+            &mut state,
+            40,
+            (2, &[0, 1, 2], &[0x10, 0x11, 0x22]),
+            (&[0, 1], &[0x10, 0x11]),
+        );
+        insert(
+            &mut state,
+            50,
+            (3, &[0, 1], &[0x10, 0x11]),
+            (&[0, 1, 5], &[0x10, 0x11, 0x15]),
+        );
+        assert_eq!(
+            evidence(&state, 0x22).map(|proof| proof.operation_id),
+            Some(40)
+        );
+        assert_eq!(
+            evidence(&state, 0x12).map(|proof| proof.operation_id),
+            Some(20),
+            "an old epoch disk still gets its own removal after later transitions"
+        );
+
+        let _pruned = state.metadata_transitions.remove(&20);
+        assert_eq!(
+            evidence(&state, 0x12),
+            None,
+            "missing retained evidence keeps the old disk fenced"
+        );
+        let mut open = state.clone();
+        if let Some(record) = open.metadata_transitions.get_mut(&40) {
+            record.phase = BootstrapPhase::Authorized;
+        }
+        assert_eq!(
+            evidence(&open, 0x22),
+            None,
+            "an uncut transition proves no removal"
+        );
+    }
+
+    #[test]
+    fn given_a_removal_answer_when_replayed_to_a_new_restart_challenge_or_another_disk_should_not_verify()
+     {
+        let auth = ReplicaAuth::new(SECRET_HEX.as_bytes());
+        let challenge = |nonce_d: u8, storage_incarnation: u128| Transcript {
+            hello_hash: blake3::hash(b"join hello"),
+            binary_identity: [7; auth::IDENTITY_LEN],
+            placement: LinkPlacement { links: 0, link: 0 },
+            cluster_id: CLUSTER,
+            dialer_id: JOIN_DIALER_ID,
+            acceptor_id: 0,
+            nonce_d: [nonce_d; auth::NONCE_LEN],
+            nonce_a: [0x55; auth::NONCE_LEN],
+            binding: ChannelBinding::Plaintext,
+            extension: Some(LinkExtension::Join(JoinHello {
+                operation_id: 0,
+                storage_incarnation,
+            })),
+        };
+        let answer = b"removed at op 20";
+        let boot = challenge(1, 0x12);
+        let mac = auth.join_frame_mac(&boot, JoinFrameSender::Seed, answer);
+
+        assert!(auth.verify_join_frame_mac(&boot, JoinFrameSender::Seed, answer, &mac));
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(2, 0x12), JoinFrameSender::Seed, answer, &mac),
+            "a later boot draws a new nonce, so an answer captured earlier is refused"
+        );
+        assert!(
+            !auth.verify_join_frame_mac(&challenge(1, 0x22), JoinFrameSender::Seed, answer, &mac),
+            "an answer for one disk never verifies for another"
+        );
+    }
+
+    fn insert(
+        state: &mut ClusterState,
+        operation_id: u64,
+        (epoch, source, source_disks): (u64, &[u8], &[u128]),
+        (target, target_disks): (&[u8], &[u128]),
+    ) {
+        let stored = |stored_epoch, members: &[u8], disks: &[u128]| StoredConfiguration {
+            epoch: stored_epoch,
+            members: members.to_vec(),
+            incarnations: disks.iter().copied().map(disk).collect(),
+        };
+        let _previous = state.metadata_transitions.insert(
+            operation_id,
+            MetadataTransitionRecord {
+                operation_id,
+                request_id: u128::from(operation_id),
+                source: stored(epoch, source, source_disks),
+                target: stored(epoch + 1, target, target_disks),
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Confirmed {
+                    cut_op: operation_id + 3,
+                    target_view: 1,
+                    confirm_op: operation_id + 4,
+                },
+                created_at_us: 0,
+                updated_op: operation_id + 4,
+            },
+        );
+    }
+
+    fn static_members() -> Vec<DirectoryMember> {
+        (0..3)
+            .map(|slot| DirectoryMember {
+                slot,
+                storage_incarnation: StorageIncarnation::UNBOUND,
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .expect("endpoint"),
+            })
+            .collect()
+    }
+
+    fn disk(incarnation: u128) -> StorageIncarnation {
+        StorageIncarnation::from(incarnation)
     }
 }

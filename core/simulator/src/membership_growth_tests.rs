@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::rc::Rc;
-use std::time::Duration;
-
+use crate::client::SimClient;
+use crate::metadata_read_frontier_tests::commit_write;
+use crate::packet::PacketSimulatorOptions;
+use crate::replica::read_bootstrap;
+use crate::workload::ops::manage_cluster::{self, admission};
+use crate::workload::options::WorkloadOptions;
+use crate::workload::shadow::Shadow;
+use crate::{Simulator, disk_incarnation};
 use consensus::{BootstrapEndpoint, Consensus, Learner, LearnerSet, MetadataHandle};
 use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{
@@ -33,15 +37,9 @@ use metadata::stm::stream::Streams;
 use rand_xoshiro::{Xoshiro256PlusPlus, rand_core::SeedableRng};
 use server::boot::metadata_transition::MetadataTransitionDriver;
 use server::metadata_bootstrap::{self, MetadataBootstrapFileError};
-
-use crate::client::SimClient;
-use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::PacketSimulatorOptions;
-use crate::replica::read_bootstrap;
-use crate::workload::ops::manage_cluster::{self, admission};
-use crate::workload::options::WorkloadOptions;
-use crate::workload::shadow::Shadow;
-use crate::{Simulator, disk_incarnation};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::rc::Rc;
+use std::time::Duration;
 
 #[test]
 fn given_three_voters_when_two_new_processes_join_should_promote_and_recover_them() {
@@ -404,16 +402,19 @@ fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_th
 
 fn sampled_request(
     sim: &Simulator,
+    shadow: &mut Shadow,
     seed: u64,
     kind: WireClusterActionKind,
 ) -> ManageClusterRequest {
-    let mut shadow = Shadow::new(Vec::new());
-    shadow.cluster.observe(sim, &[]);
+    shadow
+        .cluster
+        .observe(sim, &[])
+        .expect("the fixture cluster is consistent");
     let mut random = Xoshiro256PlusPlus::seed_from_u64(seed);
     let options = WorkloadOptions::new(seed, 3, Vec::new());
     for _ in 0..4096 {
         let Some(sample) =
-            manage_cluster::sample(&mut shadow, ManageClusterResult::Ok, &mut random, &options)
+            manage_cluster::sample(shadow, ManageClusterResult::Ok, &mut random, &options)
         else {
             continue;
         };
@@ -432,6 +433,7 @@ fn sampled_request(
 fn apply_cluster_request(
     sim: &mut Simulator,
     client: &SimClient,
+    shadow: &mut Shadow,
     input: &ManageClusterRequest,
     expected: ManageClusterResult,
 ) {
@@ -445,13 +447,21 @@ fn apply_cluster_request(
         "generated cluster command",
     );
     assert_eq!(reply.header().status, 0, "{input:?}");
-    assert_eq!(
-        result_code(reply.body()),
-        Some(expected.into()),
-        "{input:?}"
-    );
-    if expected != ManageClusterResult::Ok {
+    let code = result_code(reply.body()).expect("a cluster reply carries a result code");
+    let outcome = manage_cluster::classify_reply(code);
+    assert_eq!(outcome, expected, "{input:?}");
+    if outcome == ManageClusterResult::Ok {
+        shadow
+            .cluster
+            .accepted(&Box::new(input.clone()), reply.header().op);
+    } else {
         assert_eq!(streams(sim, 0).cluster_revision(), before, "{input:?}");
+    }
+    let _: bool = shadow
+        .apply(manage_cluster::predicted_effect(input, outcome))
+        .applied;
+    if let Err(violation) = shadow.cluster.verify_at_primary(sim) {
+        panic!("cluster model contradicted: {violation}");
     }
 }
 
@@ -466,11 +476,24 @@ fn given_generated_membership_and_placement_requests_when_replayed_should_keep_e
     ] {
         let seed = 0x5EED_B060 + u64::from(kind.as_u8());
         let (mut sim, client) = initial_voters(seed);
-        let request = sampled_request(&sim, seed, WireClusterActionKind::AdmitNode);
-        apply_cluster_request(&mut sim, &client, &request, ManageClusterResult::Ok);
+        let mut shadow = Shadow::new(Vec::new());
+        let request = sampled_request(&sim, &mut shadow, seed, WireClusterActionKind::AdmitNode);
+        apply_cluster_request(
+            &mut sim,
+            &client,
+            &mut shadow,
+            &request,
+            ManageClusterResult::Ok,
+        );
         let initial = streams(&sim, 0).cluster_state();
         let operation = initial.requests[&request.request_id].operation_id;
-        apply_cluster_request(&mut sim, &client, &request, ManageClusterResult::Ok);
+        apply_cluster_request(
+            &mut sim,
+            &client,
+            &mut shadow,
+            &request,
+            ManageClusterResult::Ok,
+        );
         assert_eq!(streams(&sim, 0).cluster_state(), initial);
         let mut conflicting = request.clone();
         conflicting.action = WireClusterAction::CancelAdmission {
@@ -479,6 +502,7 @@ fn given_generated_membership_and_placement_requests_when_replayed_should_keep_e
         apply_cluster_request(
             &mut sim,
             &client,
+            &mut shadow,
             &conflicting,
             ManageClusterResult::RequestMismatch,
         );
@@ -487,14 +511,27 @@ fn given_generated_membership_and_placement_requests_when_replayed_should_keep_e
         apply_cluster_request(
             &mut sim,
             &client,
+            &mut shadow,
             &stale,
             ManageClusterResult::RevisionChanged,
         );
         bind_admission(&mut sim, 3, operation);
-        let proposal = sampled_request(&sim, seed + 1, kind);
-        apply_cluster_request(&mut sim, &client, &proposal, ManageClusterResult::Ok);
+        let proposal = sampled_request(&sim, &mut shadow, seed + 1, kind);
+        apply_cluster_request(
+            &mut sim,
+            &client,
+            &mut shadow,
+            &proposal,
+            ManageClusterResult::Ok,
+        );
         let accepted = streams(&sim, 0).cluster_state().requests[&proposal.request_id].operation_id;
-        apply_cluster_request(&mut sim, &client, &proposal, ManageClusterResult::Ok);
+        apply_cluster_request(
+            &mut sim,
+            &client,
+            &mut shadow,
+            &proposal,
+            ManageClusterResult::Ok,
+        );
         let cluster = streams(&sim, 0).cluster_state();
         assert_eq!(
             cluster.requests[&proposal.request_id].operation_id,
@@ -503,6 +540,10 @@ fn given_generated_membership_and_placement_requests_when_replayed_should_keep_e
         assert!(
             cluster.placements.contains_key(&accepted)
                 || cluster.metadata_transitions.contains_key(&accepted)
+        );
+        assert!(
+            shadow.cluster.verified() > 0,
+            "{kind:?}: the cluster model checked no accepted request"
         );
     }
 }

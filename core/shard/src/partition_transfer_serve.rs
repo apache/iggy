@@ -20,12 +20,11 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
-use bytes::Bytes;
-use consensus::VsrConsensus;
-
 use crate::metadata_transfer::TransferTargetReply;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
+use bytes::Bytes;
+use consensus::VsrConsensus;
 use consensus::{PartitionsHandle, ReplicaSet};
 use iggy_binary_protocol::{
     Command, ConsensusHeader, RequestStateChunkHeader, RequestStateTransferHeader, StateChunkHeader,
@@ -117,8 +116,8 @@ where
     /// holds a slot, and its requesters share it. A fully served offer holds
     /// none: nothing pulls its payload any more, so the cache evicts it ahead
     /// of the payloads that live pulls keep using. Free slots go to refused
-    /// groups in the order of their first refusal, so a group whose transfer
-    /// just finished queues behind the groups that waited while it was served.
+    /// groups in the order of their first refusal. If none claims a free slot
+    /// for a full offer lifetime, the next queued group to retry can take it.
     pub(super) fn admit_partition_transfer(&self, namespace: u64) -> bool {
         let builds = self.partition_offer_builds.borrow();
         let offers = self.state_transfer_offers.borrow();
@@ -145,11 +144,22 @@ where
             .saturating_sub(holders.len());
         let mut waiters = self.partition_transfer_waiters.borrow_mut();
         let queued = waiters.iter().position(|(waiter, _)| *waiter == namespace);
-        if queued.unwrap_or(waiters.len()) < free {
+        // A faster receiver can rotate through groups just as each reaches
+        // the front. Bound the idle time on the donor's own clock.
+        let deadline = &self.partition_transfer_claim_deadline;
+        if free == 0 {
+            deadline.set(None);
+        } else if queued.unwrap_or(waiters.len()) < free
+            || (queued.is_some() && deadline.get().is_some_and(|tick| self.ticks() >= tick))
+        {
+            deadline.set(None);
             if let Some(position) = queued {
                 let _: (u64, u32) = waiters.remove(position);
             }
             return true;
+        } else if deadline.get().is_none() {
+            let window = u64::from(self.transfer_offer_expiry_ticks());
+            deadline.set(Some(self.ticks().saturating_add(window)));
         }
         match queued {
             Some(position) => waiters[position].1 = 0,
@@ -1110,6 +1120,7 @@ where
         partition.begin_quarantine(intended_frontier);
         self.plane.partitions().tombstone(namespace);
         let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+        self.note_partition_departed(namespace);
     }
 }
 

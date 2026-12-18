@@ -398,7 +398,6 @@ fn ports_to_endpoints(ports: &TransportPorts) -> TransportEndpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use configs::cluster::{AdvertisedAddressSelector, ClusterNodeConfig};
     use iggy_binary_protocol::WireEncode;
     use iggy_binary_protocol::responses::system::get_cluster_metadata::{

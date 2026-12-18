@@ -645,7 +645,6 @@ fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
 mod tests {
     use super::*;
     use crate::replica::auth::{ChannelBinding, LinkPlacement, NONCE_LEN};
-
     use std::net::SocketAddr;
 
     const IP_ENDPOINT_LEN: usize = 1 + 16 + 2;

@@ -88,35 +88,16 @@ mod segment_verifies;
 mod sender_binding;
 mod served_reads;
 pub mod shards_table;
+mod store_handoff;
 mod store_view_reads;
 #[cfg(test)]
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
-pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
 mod upload_pacing;
 
-pub use config::CoordinatorConfig;
-pub use host::{NoopHost, ShardHost};
-pub use poll::deferred::{
-    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
-    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
-    ServedState, WatchedState,
-};
-
-pub use poll::{ConsumerAttachment, PollCompleted};
-/// How often the replication gauges and partition reports refresh.
-pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
-    SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
-};
-
-pub use retirement::{RetirementChanges, node_bit, nodes_in};
-pub use router::CONSENSUS_TICK_INTERVAL;
-pub use sender_binding::FrameOrigin;
-
 use bytes::Bytes;
+pub use config::CoordinatorConfig;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
@@ -124,9 +105,25 @@ use consensus::{
 #[cfg(feature = "simulator")]
 use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
+pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
+pub use poll::deferred::{
+    ANY_MESSAGE, CommitGate, DeferredPollContext, DeferredPollRequest, KNOWN_BYTES_SLACK,
+    OversizedTurn, PollQuotaIdentity, ReadinessTarget, ReadinessWait, ReadinessWatch, ReadyTarget,
+    ServedState, WatchedState,
+};
+pub use poll::{ConsumerAttachment, PollCompleted};
+/// How often the replication gauges and partition reports refresh.
+pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
+    SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
+};
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
+pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(test)]
 use iggy_binary_protocol::Command;
@@ -149,24 +146,18 @@ use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, Share
 use metadata::IggyMetadata;
 use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
-
 use metadata::{BoundSession, MetadataSubmitError};
-
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
-
 use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
-
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
-
 use std::time::{Duration, Instant};
 
 mod commits;
@@ -2448,9 +2439,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
@@ -2765,6 +2755,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays

@@ -259,7 +259,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
         })
         .await;
     assert!(
-        matches!(refused, Err(IggyError::ClusterAdmissionRefused)),
+        matches!(refused, Err(IggyError::ClusterMetadataQuorumUnavailable)),
         "two of four cannot elect: {refused:?}"
     );
     await_voters(&survivor, &GROWN_NODES).await;
@@ -940,7 +940,7 @@ where
                 Ok(_) => break,
                 Err(
                     IggyError::ClusterNodeStorageUnknown
-                    | IggyError::ClusterAdmissionRefused
+                    | IggyError::ClusterMetadataQuorumUnavailable
                     | IggyError::ClusterRevisionChanged,
                 ) => sleep(POLL).await,
                 Err(error) => panic!("voter change refused: {error}"),
@@ -1314,7 +1314,7 @@ async fn given_a_removed_voter_when_repromoting_the_same_disk_should_refuse_and_
         })
         .await;
     assert!(
-        matches!(result, Err(IggyError::ClusterNotBoundLearner)),
+        matches!(result, Err(IggyError::ClusterMetadataVoterRemoved)),
         "{result:?}"
     );
     let after = client

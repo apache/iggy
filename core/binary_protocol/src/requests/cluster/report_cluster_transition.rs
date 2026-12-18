@@ -39,6 +39,7 @@ use std::borrow::Cow;
 /// MetadataCut:    [operation_id:8][source_epoch:8][target_digest:16][cut_view:4]
 /// MetadataConfirmed: [operation_id:8][target_epoch:8][cut_op:8]
 /// StoreDuty:      [node:1][duty:1][successor:1]
+///   FencedOwnerReleased: [incarnation:16] after the successor
 /// AdvancePlacement: [operation_id:8][expected_revision:8][step_kind:1][step]
 ///   Settle: empty
 ///   Move:   [namespace:8][partition_incarnation:8][from:1][to:1][primary:1]
@@ -327,6 +328,8 @@ pub enum WireStoreDuty {
     FencedOwnerReleased {
         /// Surviving node taking over the claim and/or remaining objects.
         successor: Option<u8>,
+        /// Disk of the owner whose fence the metadata primary checked.
+        incarnation: u128,
     },
 }
 
@@ -393,6 +396,7 @@ const METADATA_CUT_SIZE: usize = 8 + 8 + 16 + 4;
 const METADATA_CONFIRMED_SIZE: usize = 8 + 8 + 8;
 const PARTITION_STORE_CHECKED_SIZE: usize = 8 + 8 + 1 + 1 + 8;
 const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
+const FENCED_OWNER_RELEASED_SIZE: usize = STORE_DUTY_SIZE + 16;
 const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
 const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
 const FINISH_ACTIVATION_SIZE: usize = 8;
@@ -434,7 +438,7 @@ impl ReportClusterTransitionRequest {
     }
 
     /// Whether `size` bytes can hold one encoded report of a kind a node
-    /// relays. A placement step is never relayed.
+    /// relays. A placement step or a fenced owner release is never relayed.
     #[must_use]
     pub const fn is_encoded_size(size: usize) -> bool {
         matches!(
@@ -536,6 +540,10 @@ impl ReportClusterTransitionRequest {
             Self::MetadataStaged { .. } => METADATA_STAGED_SIZE,
             Self::MetadataCut { .. } => METADATA_CUT_SIZE,
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
+            Self::StoreDuty {
+                duty: WireStoreDuty::FencedOwnerReleased { .. },
+                ..
+            } => FENCED_OWNER_RELEASED_SIZE,
             Self::StoreDuty { .. } => STORE_DUTY_SIZE,
             Self::AuthorizeActivation { .. } => AUTHORIZE_ACTIVATION_SIZE,
             Self::ActivationCrossed { .. } => ACTIVATION_CROSSED_SIZE,
@@ -569,6 +577,7 @@ fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> 
                 NO_SUCCESSOR => None,
                 node => Some(check_node_id(node, at + 1)?),
             },
+            incarnation: read_u128_le(buf, at + 2)?,
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WireStoreDuty",
@@ -821,10 +830,13 @@ impl WireStoreDuty {
             Self::ClaimReleased => (CLAIM_RELEASED_DUTY, None),
             Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
             Self::NamespaceSwept { replica } => (NAMESPACE_SWEPT_DUTY, Some(replica)),
-            Self::FencedOwnerReleased { successor } => (FENCED_OWNER_RELEASED_DUTY, successor),
+            Self::FencedOwnerReleased { successor, .. } => (FENCED_OWNER_RELEASED_DUTY, successor),
         };
         buf.put_u8(code);
         buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
+        if let Self::FencedOwnerReleased { incarnation, .. } = self {
+            buf.put_u128_le(incarnation);
+        }
     }
 }
 
@@ -1039,7 +1051,7 @@ impl WireDecode for ReportClusterTransitionRequest {
 mod tests {
     use super::*;
 
-    fn reports() -> [ReportClusterTransitionRequest; 15] {
+    fn reports() -> [ReportClusterTransitionRequest; 16] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1130,6 +1142,13 @@ mod tests {
                 operation_id: 40,
                 node: 31,
                 incarnation: 0x88,
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 2,
+                duty: WireStoreDuty::FencedOwnerReleased {
+                    successor: Some(0),
+                    incarnation: u128::MAX - 1,
+                },
             },
         ]
     }
@@ -1282,6 +1301,23 @@ mod tests {
         assert_eq!(&reports()[10].to_bytes()[..], &[24, 3, 4, 1]);
         assert_eq!(&reports()[11].to_bytes()[..], &[24, 1, 2, u8::MAX]);
         assert!(ReportClusterTransitionRequest::decode(&[24, 1, 5, u8::MAX]).is_err());
+    }
+
+    #[test]
+    fn given_a_fenced_owner_release_when_encoding_should_pin_the_owner_disk_and_never_pass_as_relayed()
+     {
+        let release = reports()[15].to_bytes();
+        let mut expected = vec![24, 2, 6, 0];
+        expected.extend_from_slice(&(u128::MAX - 1).to_le_bytes());
+        assert_eq!(&release[..], &expected[..]);
+        assert!(!ReportClusterTransitionRequest::is_encoded_size(
+            release.len()
+        ));
+        let mut successor = release.to_vec();
+        successor[3] = 32;
+        assert!(ReportClusterTransitionRequest::decode(&successor).is_err());
+        let without_disk = [24, 2, 6, 0];
+        assert!(ReportClusterTransitionRequest::decode(&without_disk).is_err());
     }
 
     #[test]

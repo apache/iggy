@@ -22,7 +22,7 @@ use rand::seq::SliceRandom;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 
-fn joining(seed: u64) -> Moving {
+pub(super) fn joining(seed: u64) -> Moving {
     let (sim, client) = initial_voters(seed);
     let mut moving = placed_in(sim, client, COPIES, &|source, _| {
         vec![source[0], source[1], 3]
@@ -34,7 +34,7 @@ fn joining(seed: u64) -> Moving {
     moving
 }
 
-fn stage(moving: &mut Moving) -> u64 {
+pub(super) fn stage(moving: &mut Moving) -> u64 {
     let operation = moving.admit();
     assert!(
         (0..MOVE_STEPS).any(|_| {

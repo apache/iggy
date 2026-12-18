@@ -418,6 +418,41 @@ impl ClusterState {
         .then_some(record)
     }
 
+    /// The newest cut or confirmed change of the metadata voters that names
+    /// disk `disk` at slot `node`, when it removed that disk. A later disk in
+    /// the slot or later transitions do not hide the removal of an older disk.
+    #[must_use]
+    pub fn metadata_removal_of(
+        &self,
+        node: u8,
+        disk: StorageIncarnation,
+    ) -> Option<&MetadataTransitionRecord> {
+        let names = |configuration: &StoredConfiguration| {
+            configuration
+                .members
+                .iter()
+                .position(|member| *member == node)
+                .and_then(|index| {
+                    if configuration.epoch == 0 {
+                        self.static_binding(node)
+                    } else {
+                        configuration.incarnations.get(index).copied()
+                    }
+                })
+                == Some(disk)
+        };
+        if !disk.is_bound() {
+            return None;
+        }
+        let record = self.metadata_transitions.values().rev().find(|record| {
+            matches!(
+                record.phase,
+                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+            ) && (names(&record.source) || names(&record.target))
+        })?;
+        (!names(&record.target)).then_some(record)
+    }
+
     /// Whether `node` votes in the metadata group. While the static roster
     /// holds the votes, every node but a bound learner does.
     #[must_use]
@@ -505,10 +540,7 @@ impl ClusterState {
         if self.migration.granted() {
             return ApplyReply::err(ManageClusterResult::Migrated);
         }
-        if self.metadata_sealed()
-            || self.activation.active().is_some()
-            || self.migration.active().is_some()
-        {
+        if self.blocks_ordinary_manage(&request.action) {
             return ApplyReply::err(ManageClusterResult::OperationActive);
         }
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
@@ -577,6 +609,20 @@ impl ClusterState {
             },
         );
         self.operation_reply(operation_id, false)
+    }
+
+    fn blocks_ordinary_manage(&self, action: &WireClusterAction) -> bool {
+        // A cancel of the cut transition itself reaches it and answers its phase.
+        let cancels_the_cut = matches!(
+            action,
+            WireClusterAction::CancelAdmission { operation_id }
+                if self
+                    .metadata_transition()
+                    .is_some_and(|record| record.operation_id == *operation_id)
+        );
+        (self.metadata_sealed() && !cancels_the_cut)
+            || self.activation.active().is_some()
+            || self.migration.active().is_some()
     }
 
     fn manage_activation(
@@ -1465,7 +1511,7 @@ impl ClusterState {
                 return Err(ManageClusterResult::NotBoundLearner);
             }
             if self.removed_metadata_voter(*node).is_some() {
-                return Err(ManageClusterResult::NotBoundLearner);
+                return Err(ManageClusterResult::MetadataVoterRemoved);
             }
         }
         let mut members = source.members.clone();
@@ -2386,9 +2432,7 @@ impl StateHandler for ReportClusterTransitionRequest {
                 blocker,
                 metadata_op,
             ),
-            Self::StoreDuty { node, duty } => {
-                state.cluster.record_store_duty(node, duty, metadata_op)
-            }
+            Self::StoreDuty { node, duty } => state.record_store_duty(node, duty, metadata_op),
             Self::AdvancePlacement {
                 operation_id,
                 expected_revision,
@@ -2823,6 +2867,9 @@ fn request_fingerprint(request: &ManageClusterRequest) -> [u8; 32] {
               each step, and ignores the result of a `write!` to a `String`, which cannot fail"
 )]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod membership_tests;
 
 #[cfg(test)]
 mod refinement_tests;

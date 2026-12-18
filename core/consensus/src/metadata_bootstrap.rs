@@ -31,6 +31,9 @@ use strum::IntoStaticStr;
 const MAGIC: u32 = 0x4D42_5354;
 const IP_VERSION: u16 = 1;
 const VERSION: u16 = 2;
+/// Layout 2 with the cancelled phase, which readers of layouts 1 and 2 refuse
+/// as unsupported instead of reading phase 3 as damage.
+const CANCELLED_VERSION: u16 = 3;
 const METADATA_TARGET_CONTEXT: &str = "apache.iggy metadata target v1";
 /// Magic, version, cluster, node, operation, primary, phase, cut op, cut
 /// view, target view, confirm op and directory revision.
@@ -484,8 +487,13 @@ impl MetadataBootstrap {
                 + self.endpoints.len() * MAX_VOTER_LEN
                 + CHECKSUM_LEN,
         );
+        let version = if self.phase == BootstrapPhase::Cancelled {
+            CANCELLED_VERSION
+        } else {
+            VERSION
+        };
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&self.cluster.to_le_bytes());
         bytes.push(self.node);
         bytes.extend_from_slice(&self.operation_id.to_le_bytes());
@@ -538,7 +546,7 @@ impl MetadataBootstrap {
             return Err(MetadataBootstrapError::Corrupt);
         }
         let version = reader.u16().ok_or(MetadataBootstrapError::Corrupt)?;
-        if !matches!(version, IP_VERSION | VERSION) {
+        if !matches!(version, IP_VERSION | VERSION | CANCELLED_VERSION) {
             return Err(MetadataBootstrapError::UnsupportedVersion { version });
         }
         Self::decode_fields(&mut reader, version)
@@ -558,8 +566,11 @@ impl MetadataBootstrap {
         let confirm_op = reader.u64()?;
         let directory_revision = reader.u64()?;
         let phase = match (phase, cut_op, cut_view, target_view, confirm_op) {
+            (PHASE_CANCELLED, 0, 0, 0, 0) if version == CANCELLED_VERSION => {
+                BootstrapPhase::Cancelled
+            }
+            _ if version == CANCELLED_VERSION => return None,
             (PHASE_AUTHORIZED, 0, 0, 0, 0) => BootstrapPhase::Authorized,
-            (PHASE_CANCELLED, 0, 0, 0, 0) => BootstrapPhase::Cancelled,
             (PHASE_CUT, _, _, _, 0) => BootstrapPhase::Cut {
                 cut_op,
                 cut_view,
@@ -752,7 +763,7 @@ impl fmt::Display for MetadataBootstrapError {
             Self::Corrupt => formatter.write_str("the metadata bootstrap record does not verify"),
             Self::UnsupportedVersion { version } => write!(
                 formatter,
-                "the metadata bootstrap record has version {version}, this release reads versions {IP_VERSION} and {VERSION}"
+                "the metadata bootstrap record has version {version}, this release reads versions {IP_VERSION}, {VERSION} and {CANCELLED_VERSION}"
             ),
             Self::Cluster { expected, found } => write!(
                 formatter,
@@ -853,14 +864,92 @@ mod tests {
             Err(MetadataBootstrapError::Corrupt),
             "a trailing byte"
         );
-        let mut later = intact;
-        later[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
-        let checksum_offset = later.len() - CHECKSUM_LEN;
-        let checksum = calculate_checksum(&later[..checksum_offset]);
-        later[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(
-            MetadataBootstrap::decode(&later),
-            Err(MetadataBootstrapError::UnsupportedVersion { version: 3 })
+            MetadataBootstrap::decode(&restamped(&intact, CANCELLED_VERSION + 1)),
+            Err(MetadataBootstrapError::UnsupportedVersion {
+                version: CANCELLED_VERSION + 1
+            })
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_record_when_encoding_should_stamp_a_layout_that_released_readers_refuse() {
+        // Layouts that every released reader accepts. Each refuses any other stamp as
+        // unsupported before it reads the phase byte.
+        const RELEASED_LAYOUTS: [u16; 2] = [IP_VERSION, VERSION];
+        let cancelled = grow_to_7_and_31(BootstrapPhase::Cancelled);
+        let bytes = cancelled.to_bytes();
+
+        assert_eq!(bytes[4..6], CANCELLED_VERSION.to_le_bytes());
+        assert!(!RELEASED_LAYOUTS.contains(&CANCELLED_VERSION));
+        assert_eq!(MetadataBootstrap::decode(&bytes), Ok(cancelled));
+        for phase in phases() {
+            assert_eq!(
+                grow_to_7_and_31(phase).to_bytes()[4..6],
+                VERSION.to_le_bytes(),
+                "{phase:?} keeps the layout released readers accept"
+            );
+        }
+        assert_eq!(
+            MetadataBootstrap::decode(&restamped(&bytes, VERSION)),
+            Err(MetadataBootstrapError::Corrupt),
+            "layout 2 never carries the cancelled phase"
+        );
+        let authorized = grow_to_7_and_31(BootstrapPhase::Authorized).to_bytes();
+        assert_eq!(
+            MetadataBootstrap::decode(&restamped(&authorized, CANCELLED_VERSION)),
+            Err(MetadataBootstrapError::Corrupt),
+            "layout 3 carries only the cancelled phase"
+        );
+        for offset in 0..bytes.len() {
+            let mut altered = bytes.clone();
+            altered[offset] ^= 0x20;
+            assert!(
+                MetadataBootstrap::decode(&altered).is_err(),
+                "a flip at byte {offset} must not verify"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_cancelled_record_when_restoring_should_keep_the_source_and_retire_no_voter() {
+        let record = grow_to_7_and_31(BootstrapPhase::Cancelled);
+        let restore = |node, storage, superblock: Option<RecordedConfiguration>| {
+            MetadataBootstrap::restore(Some(&record), node, storage, superblock.as_ref())
+        };
+        assert_eq!(record.in_force(), record.source);
+        assert_eq!(record.replay_limit(), None);
+        assert_eq!(
+            restore(0, disk(0x10), Some(recorded(&record.source))),
+            Ok(MetadataRestore::Voter {
+                configuration: record.source,
+                entry_view: None
+            })
+        );
+        assert_eq!(
+            restore(31, disk(0x2F), None),
+            Ok(MetadataRestore::Learner {
+                source: record.source,
+                learner: Learner {
+                    node: 31,
+                    incarnation: disk(0x2F)
+                },
+                target_epoch: record.source.epoch()
+            }),
+            "a cancelled learner waits for a later transition at the source epoch"
+        );
+        assert_eq!(
+            restore(31, disk(0x99), None),
+            Err(ConfigurationMismatch::ForeignDisk {
+                node: 31,
+                expected: disk(0x2F),
+                found: disk(0x99)
+            })
+        );
+        assert_eq!(
+            record.verify_terminal(40, 2, record.target_digest(), 6),
+            Err(MetadataBootstrapError::TerminalRecord { cut_op: 40 }),
+            "a cancelled record binds no terminal record"
         );
     }
 
@@ -1095,6 +1184,15 @@ mod tests {
                 endpoint(31, 0x2F),
             ],
         }
+    }
+
+    fn restamped(bytes: &[u8], version: u16) -> Vec<u8> {
+        let mut restamped = bytes.to_vec();
+        restamped[4..6].copy_from_slice(&version.to_le_bytes());
+        let checksum_offset = restamped.len() - CHECKSUM_LEN;
+        let checksum = calculate_checksum(&restamped[..checksum_offset]);
+        restamped[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
+        restamped
     }
 
     fn phases() -> [BootstrapPhase; 3] {

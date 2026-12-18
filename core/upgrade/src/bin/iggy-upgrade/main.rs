@@ -354,10 +354,11 @@ impl CommandError {
     fn exit_code(&self) -> ExitCode {
         if let Self::Migration(error) = self {
             return match error.as_ref() {
-                MigrationError::Pending | MigrationError::CopyLagging { .. } => {
-                    ExitCode::from(HALTED)
-                }
+                MigrationError::Pending
+                | MigrationError::CopyLagging { .. }
+                | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
+                | MigrationError::Deadline(_)
                 | MigrationError::CaptureRejected(_)
                 | MigrationError::GrantRequested
                 | MigrationError::Reserved
@@ -1519,9 +1520,14 @@ fn print(text: &str) -> Result<(), CommandError> {
 mod tests {
     use super::*;
     use iggy::prelude::IggyError;
+    use std::collections::BTreeSet;
     use tempfile::tempdir;
-    use upgrade::ids::Digest;
-    use upgrade::journal::{Absent, PlanPayload};
+    use upgrade::cluster_control::{ReleaseState, RequestKey};
+    use upgrade::ids::{BootIdentity, Digest, DiskIncarnation};
+    use upgrade::journal::{
+        Absent, ExpectedPrior, IntendedEffect, PlanPayload, StepIntent, StepNumber, StepOutcome,
+        StepTarget,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
     struct MigrationFixture(serde_json::Value);
@@ -1710,6 +1716,97 @@ password={{source="environment",variable="TEST_MIGRATION"}}"#,
                 .to_string_lossy()
                 .starts_with(upgrade::rolling::CANCEL_MARKER)
         }));
+    }
+
+    #[test]
+    fn given_each_stop_disposition_when_printing_status_should_show_the_recorded_outcome_and_halt()
+    {
+        let candidate = candidate_identity().unwrap();
+        for (forced, reconciled, disposition, halt) in [
+            (Some(true), false, "forced stop", Some("forced outcome")),
+            (Some(false), false, "graceful stop", None),
+            (
+                None,
+                true,
+                "exit observed, stop disposition unknown",
+                Some("uncertain outcome"),
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let (mut journal, _) = ControlJournal::<RollingPlan>::open(root.path()).unwrap();
+            let slot = NodeSlot(1);
+            let generation = journal
+                .accept_plan(
+                    Digest::of(b"assessment"),
+                    RollingPlan {
+                        selection_epoch: None,
+                        release_state: ReleaseState {
+                            activation_level: candidate.activation_level,
+                            pending_activation: None,
+                            replica_auth: false,
+                        },
+                        id: None,
+                        lifetime: None,
+                        source: candidate.key.clone(),
+                        target: SelectedExecutable {
+                            path: PathBuf::from("/opt/iggy/iggy-server"),
+                            digest: Digest::of(b"target"),
+                            identity: candidate.clone(),
+                        },
+                        order: vec![slot],
+                        voters: BTreeSet::from([slot]),
+                        disks: BTreeMap::from([(slot, DiskIncarnation(9))]),
+                        processes: BTreeMap::new(),
+                    },
+                )
+                .unwrap();
+            let _intent = journal
+                .append(JournalEntry::StepIntended(StepIntent {
+                    generation,
+                    step: StepNumber(1),
+                    request: RequestKey(11),
+                    expected: ExpectedPrior::default(),
+                    target: StepTarget {
+                        slot,
+                        disk: DiskIncarnation(9),
+                        boot: Some(BootIdentity(5)),
+                    },
+                    effect: IntendedEffect::StopProcess,
+                }))
+                .unwrap();
+            let _outcome = journal
+                .append(JournalEntry::StepFinished {
+                    generation,
+                    step: StepNumber(1),
+                    outcome: StepOutcome::Stopped { forced, reconciled },
+                })
+                .unwrap();
+            let plan = journal.state().latest_plan().unwrap();
+
+            let text = describe(plan);
+            let json: serde_json::Value =
+                serde_json::from_str(&status_json(Some(plan), None::<&()>).unwrap()).unwrap();
+
+            assert!(
+                text.contains(&format!("1 stop_process on {slot}: {disposition}.")),
+                "{text}"
+            );
+            assert_eq!(
+                json["rolling"]["steps"][0]["outcome"]["stopped"],
+                serde_json::json!({"forced": forced, "reconciled": reconciled})
+            );
+            if let Some(halt) = halt {
+                assert!(text.contains("Halted: "), "{text}");
+                assert!(text.contains(halt), "{text}");
+                assert_eq!(
+                    json["rolling"]["recovery"]["cause"],
+                    serde_json::json!("stop_outcome_unknown")
+                );
+            } else {
+                assert!(!text.contains("Halted: "), "{text}");
+                assert!(json["rolling"]["recovery"].is_null());
+            }
+        }
     }
 }
 

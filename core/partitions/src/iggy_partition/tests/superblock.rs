@@ -16,11 +16,9 @@
 // under the License.
 
 use super::*;
-
-use std::rc::Rc;
-
 use iggy_binary_protocol::PrepareHeader;
 use server_common::sharding::IggyNamespace;
+use std::rc::Rc;
 
 #[compio::test]
 async fn certified_empty_wal_without_superblock_preserves_its_log_view() {

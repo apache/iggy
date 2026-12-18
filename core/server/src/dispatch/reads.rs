@@ -47,7 +47,7 @@ use crate::dispatch::partition::{
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
-    build_get_me_response, build_get_personal_access_tokens_response,
+    ReadCaller, build_get_me_response, build_get_personal_access_tokens_response,
     build_non_replicated_response, connected_client_to_response,
 };
 use crate::session_manager::{ConnectionContext, FetchReadGuard, SessionManager};
@@ -103,7 +103,6 @@ use server_common::Message;
 use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -537,7 +536,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 read,
                 attachment,
                 watermark,
-                client_address,
+                ReadCaller {
+                    ip: client_address.map(|address| address.ip()),
+                    protocol_version,
+                },
                 reply_cap,
             )
             .await;
@@ -1174,7 +1176,7 @@ async fn serve_default_read<B, MJ, S, SB>(
     }: ClientRead<'_>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
-    client_address: Option<SocketAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1185,8 +1187,7 @@ async fn serve_default_read<B, MJ, S, SB>(
 {
     let transport_client_id = origin.id;
     let roster = sessions.borrow().cluster_roster();
-    let client_ip = client_address.map(|address| address.ip());
-    if client_ip.is_none() {
+    if caller.ip.is_none() {
         debug!(
             transport_client_id,
             code,
@@ -1204,7 +1205,7 @@ async fn serve_default_read<B, MJ, S, SB>(
         attachment,
         watermark,
         &roster,
-        client_ip,
+        caller,
         reply_cap,
     )
     .await;
@@ -1594,7 +1595,7 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     attachment: Option<&SessionAttachment>,
     watermark: u64,
     roster: &ClusterRoster,
-    client_ip: Option<IpAddr>,
+    caller: ReadCaller,
     reply_cap: usize,
 ) where
     B: ShellBus,
@@ -1657,7 +1658,7 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             request_body(request),
             user_id,
             roster,
-            client_ip,
+            caller,
             clients_count,
         )?;
         // A list is projected with the grants of whoever holds the caller's id

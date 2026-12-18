@@ -754,6 +754,44 @@ fn given_a_capturing_export_when_applying_should_refuse_a_catalog_change_and_adm
 }
 
 #[test]
+fn given_an_active_export_when_changing_source_membership_should_refuse_without_change() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    for sealed in [false, true] {
+        if sealed {
+            op += 1;
+            seal(&mut inner, 2, export, op);
+        }
+        for (request_id, action) in [
+            WireClusterAction::EvacuateNode { node: 2 },
+            WireClusterAction::MaintainNode { node: 1 },
+            WireClusterAction::ReplaceNode { node: 1, spare: 3 },
+            WireClusterAction::RedistributeNodes {
+                nodes: vec![0, 1, 2],
+            },
+            WireClusterAction::RemoveMetadataVoter {
+                node: 2,
+                primary_node: 0,
+            },
+        ]
+        .into_iter()
+        .zip(0x500 + u128::from(sealed) * 0x10..)
+        .map(|(action, request_id)| (request_id, action))
+        {
+            let migration = inner.cluster.migration.clone();
+            let revision = inner.cluster.revision;
+            let request = resolved_request(request_id, revision, action);
+            assert_refused(
+                &apply_at(&mut inner, &request, client(op + 1)),
+                ManageClusterResult::OperationActive,
+            );
+            assert_eq!(inner.cluster.migration, migration);
+            assert_eq!(inner.cluster.revision, revision);
+        }
+    }
+}
+
+#[test]
 fn given_migration_state_when_snapshotting_should_stamp_format_30_and_round_trip() {
     let (mut inner, op) = activated();
     let before: Streams = inner.clone().into();

@@ -21,7 +21,6 @@
 
 use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_configuration};
-
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
@@ -33,7 +32,6 @@ use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleIntent, LifecycleIntentsEncoder, LifecycleScope,
 };
 use crate::stm::partition_directory::PartitionDirectory;
-
 use crate::stm::result::{
     ApplyReply, CreateTopicResult, ManageClusterResult, TruncatePartitionResult,
 };
@@ -53,9 +51,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::{BufMut, Bytes, BytesMut};
 use consensus::{ConfigurationError, GroupConfiguration, ReplicaSet, ReplicaSetError};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
-
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
@@ -72,24 +68,20 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::requests::streams::{
     CreateStreamRequest, DeleteStreamRequest, RewrapStreamKeysRequest, UpdateStreamResolvedRequest,
 };
-
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest, UpdateTopicResolvedRequest,
 };
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
 use iggy_binary_protocol::{WireIdentifier, WireName};
-
 use iggy_common::{
     IggyTimestamp, NodeStats, NodeStatsSample, PartitionStats, ResourceOptions, StorageIncarnation,
     StreamStats, TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType,
     fix_options_by_mode,
 };
-
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;

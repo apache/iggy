@@ -1606,8 +1606,23 @@ impl ExecutableImage {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn load(path: &Path, _expected: Option<Digest>) -> Result<Self, SupervisorError> {
-        Err(io_at(path)(io::ErrorKind::Unsupported.into()))
+    pub(crate) fn load(path: &Path, expected: Option<Digest>) -> Result<Self, SupervisorError> {
+        let file = File::open(path).map_err(io_at(path))?;
+        let digest = digest_file(path)?;
+        if let Some(expected) = expected
+            && digest != expected
+        {
+            return Err(SupervisorError::ExecutableMismatch {
+                path: path.to_owned(),
+                expected,
+                found: digest,
+            });
+        }
+        Ok(Self {
+            _file: file,
+            path: path.to_owned(),
+            digest,
+        })
     }
 }
 

@@ -30,16 +30,10 @@
 //! first wait on a partition goes to the owner, which answers it and starts
 //! the watch.
 
-use std::cell::RefCell;
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::ops::Bound::{Excluded, Unbounded};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
-
+use crate::config::DeferredPollConfig;
+use crate::metrics::DeferredPollMetrics;
+use crate::shards_table::ShardsTable;
+use crate::{IggyShard, LifecycleFrame, PartitionReadReply, Sender, ShardFrame, TaggedSender};
 use consensus::client_table::SessionAttachment;
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use crossfire::TrySendError;
@@ -55,14 +49,18 @@ use partitions::{
     DISK_POLL_CHUNK_MAX, IggyPartition, Partition, PollPlan, PollReadResult, PollVisibility,
     PollingArgs, PollingConsumer, ReservedPollReply,
 };
+use prometheus_client::metrics::gauge::Gauge;
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
-
-use crate::config::DeferredPollConfig;
-use crate::metrics::DeferredPollMetrics;
-use crate::shards_table::ShardsTable;
-use crate::{IggyShard, LifecycleFrame, PartitionReadReply, Sender, ShardFrame, TaggedSender};
-use prometheus_client::metrics::gauge::Gauge;
+use std::cell::RefCell;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 const SERVICE_BUDGET: usize = 8;
 const READ_BUDGET_PARTS: usize = 3;
@@ -186,6 +184,14 @@ impl DeferredPollRequest {
             deadline: 0,
             request_deadline: 0,
         }
+    }
+
+    /// Set the wait and request deadlines in monotonic microseconds.
+    #[must_use]
+    pub const fn with_deadlines(mut self, deadline: u64, request_deadline: u64) -> Self {
+        self.deadline = deadline;
+        self.request_deadline = request_deadline;
+        self
     }
 }
 
@@ -1246,6 +1252,30 @@ impl Drop for ReadReservation {
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// The partition at `namespace` left this shard or its routing, so its
+    /// parked reads, also those on a mirror of it, check it again at once.
+    pub fn note_partition_departed(&self, namespace: IggyNamespace) {
+        if let Some(mirror) = self
+            .deferred_polls
+            .mirrors
+            .borrow_mut()
+            .entries
+            .get_mut(&namespace)
+        {
+            mirror.state = None;
+        }
+        self.deferred_polls
+            .signals
+            .borrow_mut()
+            .mark_changed(namespace);
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
     B: MessageBus + 'static,
     T: ShardsTable,
     M: StreamsFrontend,
@@ -1433,7 +1463,7 @@ where
     }
 
     /// The pump services the admitted waiter at the top of its next turn.
-    pub(super) fn admit_deferred_poll(
+    pub fn admit_deferred_poll(
         &self,
         namespace: IggyNamespace,
         mut request: DeferredPollRequest,
@@ -1498,8 +1528,8 @@ where
         }
     }
 
-    /// One consensus tick of the deferred polls. A partition that loses its
-    /// primary, changes view or starts a state transfer marks nothing, so the
+    /// One consensus tick of the deferred polls. A view change marks its
+    /// partition, but one that starts a state transfer marks nothing, so the
     /// tick compares the status of `MAINTENANCE_BUDGET` partitions with parked
     /// reads, from a cursor, to what it saw when they parked or at their last
     /// check, and wakes the reads of a changed one at once. Each such change
@@ -1548,7 +1578,9 @@ where
             })
     }
 
-    pub(crate) async fn service_deferred_polls(&self) {
+    /// Service due deadlines, freed read budget and dirty partition signals
+    /// for parked deferred polls.
+    pub async fn service_deferred_polls(&self) {
         for _ in 0..SERVICE_BUDGET {
             let now = self.bus.monotonic_micros();
             let next = {
@@ -1574,59 +1606,7 @@ where
                         (namespace, changed)
                     };
                     if let Some(namespace) = namespace {
-                        // A commit queues a poll only if its history or view
-                        // changed or if its probe can read. One read of the
-                        // partition decides that for every poll. Each probe still
-                        // validates before its read and commit, and maintenance
-                        // and the deadline still probe the polls that stay parked.
-                        let current =
-                            self.plane
-                                .partitions()
-                                .with_partition(&namespace, |partition| {
-                                    let (history, visibility) = partition.poll_visibility();
-                                    let consensus = partition.consensus();
-                                    (
-                                        history,
-                                        visibility,
-                                        consensus.configuration_epoch(),
-                                        consensus.view(),
-                                        consensus.is_learner() || partition.sealed_source(),
-                                    )
-                                });
-                        let max_read_bytes = self.deferred_polls.config.borrow().max_read_bytes;
-                        let ids: Vec<_> = state
-                            .partitions
-                            .get(&namespace)
-                            .into_iter()
-                            .flat_map(|ids| ids.iter().copied())
-                            .collect();
-                        for id in ids {
-                            if !changed
-                                && let Some((history, visibility, epoch, view, non_serving)) =
-                                    current
-                                && !non_serving
-                                && let Some(waiter) = state.waiters.get_mut(&id)
-                                && waiter.history == history
-                                && waiter.epoch == epoch
-                                && waiter.view == view
-                                && waiter.parks_at(visibility, max_read_bytes)
-                            {
-                                continue;
-                            }
-                            if let Some(waiter) = state.readiness.get_mut(&id)
-                                && !waiter.dirty.contains(&namespace)
-                            {
-                                waiter.dirty.push(namespace);
-                            }
-                            state.enqueue(id);
-                        }
-                        let state = &mut *state;
-                        if let Some(watch) = state.watches.get(&namespace) {
-                            for shard in &watch.parked {
-                                let _: bool =
-                                    state.pushes.entry(*shard).or_default().insert(namespace);
-                            }
-                        }
+                        self.enqueue_dirty_waiters(&mut state, namespace, changed);
                     }
                     let next = state.ready.pop_front();
                     match next {
@@ -1650,6 +1630,79 @@ where
             let waiter = self.deferred_polls.state.borrow_mut().readiness.remove(&id);
             if let Some(waiter) = waiter {
                 self.probe_readiness(id, waiter);
+            }
+        }
+    }
+
+    fn enqueue_dirty_waiters(&self, state: &mut State, namespace: IggyNamespace, changed: bool) {
+        // A commit queues a poll only if its history or view changed, if the
+        // check of an immediate read refuses it now, or if its probe can read.
+        // One read of the partition decides that for every poll. Each probe
+        // still validates before its read and commit, and maintenance and the
+        // deadline still probe the polls that stay parked.
+        let ids: Vec<_> = state
+            .partitions
+            .get(&namespace)
+            .into_iter()
+            .flat_map(|ids| ids.iter().copied())
+            .collect();
+        let incarnation = self.shards_table.epoch_for(namespace);
+        let current = self
+            .plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let (history, visibility) = partition.poll_visibility();
+                let consensus = partition.consensus();
+                let status = PartitionStatus::of(partition, incarnation);
+                let serving: HashSet<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        state.waiters.get(id).is_some_and(|waiter| {
+                            matches!(
+                                status.check(
+                                    namespace,
+                                    waiter.request.context.primary,
+                                    &waiter.request.metadata,
+                                    waiter.request.consumer,
+                                    |group| partition.consumer_group_owner(group),
+                                ),
+                                Ok(true)
+                            )
+                        })
+                    })
+                    .collect();
+                (
+                    history,
+                    visibility,
+                    consensus.configuration_epoch(),
+                    consensus.view(),
+                    serving,
+                )
+            });
+        let max_read_bytes = self.deferred_polls.config.borrow().max_read_bytes;
+        for id in ids {
+            if !changed
+                && let Some((history, visibility, epoch, view, serving)) = &current
+                && serving.contains(&id)
+                && let Some(waiter) = state.waiters.get_mut(&id)
+                && waiter.history == *history
+                && waiter.epoch == *epoch
+                && waiter.view == *view
+                && waiter.parks_at(*visibility, max_read_bytes)
+            {
+                continue;
+            }
+            if let Some(waiter) = state.readiness.get_mut(&id)
+                && !waiter.dirty.contains(&namespace)
+            {
+                waiter.dirty.push(namespace);
+            }
+            state.enqueue(id);
+        }
+        if let Some(watch) = state.watches.get(&namespace) {
+            for shard in &watch.parked {
+                let _: bool = state.pushes.entry(*shard).or_default().insert(namespace);
             }
         }
     }
