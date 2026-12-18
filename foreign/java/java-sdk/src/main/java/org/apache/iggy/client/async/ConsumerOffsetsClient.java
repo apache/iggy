@@ -142,7 +142,7 @@ public interface ConsumerOffsetsClient {
      *
      * @param streamId The stream identifier (numeric ID)
      * @param topicId The topic identifier (numeric ID)
-     * @param partitionId The partition identifier (optional)
+     * @param partitionId The partition identifier. A delete without one is refused.
      * @param consumerId The consumer identifier (numeric ID)
      * @return A CompletableFuture that completes when the operation is done
      */
@@ -157,7 +157,7 @@ public interface ConsumerOffsetsClient {
      *
      * @param streamId The stream identifier
      * @param topicId The topic identifier
-     * @param partitionId The partition identifier (optional)
+     * @param partitionId The partition identifier. A delete without one is refused.
      * @param consumer The consumer
      * @return A CompletableFuture that completes when the operation is done
      */

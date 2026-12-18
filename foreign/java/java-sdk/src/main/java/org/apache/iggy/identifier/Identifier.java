@@ -32,6 +32,9 @@ public abstract class Identifier {
     /** Server-side cap on a wire name, in UTF-8 bytes, matching its u8 length prefix. */
     private static final int MAX_NAME_LENGTH = 255;
 
+    /** The wire carries a numeric id as a u32. */
+    private static final long MAX_ID = 0xFFFF_FFFFL;
+
     private final String name;
     private final byte[] encodedName;
     private final Long id;
@@ -53,6 +56,9 @@ public abstract class Identifier {
             this.encodedName = encoded;
             this.id = null;
         } else {
+            if (id < 0 || id > MAX_ID) {
+                throw new IggyInvalidArgumentException("Id must be between 0 and " + MAX_ID + ", got " + id);
+            }
             this.name = null;
             this.encodedName = null;
             this.id = id;

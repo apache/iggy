@@ -110,6 +110,7 @@ final class InternalHttpClient implements Closeable {
 
     private static final String AUTHORIZATION = "Authorization";
     private static final String UNCERTAIN_ATTEMPT = "iggy.uncertain-attempt";
+    private static final String UNREPEATABLE = "iggy.unrepeatable";
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
@@ -468,6 +469,16 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
+    /** Sends a write that a resend after a lost answer could apply to newer state, as Rust's SafeResends does. */
+    void executeUnrepeatable(ClassicHttpRequest request) {
+        var context = HttpClientContext.create();
+        context.setAttribute(UNREPEATABLE, Boolean.TRUE);
+        executeRequest(request, context, response -> {
+            handleErrorResponse(response);
+            return "";
+        });
+    }
+
     public <T> Optional<T> executeWithOptionalResponse(ClassicHttpRequest request, Class<T> clazz) {
         return executeWithOptionalResponse(request, objectMapper.constructType(clazz));
     }
@@ -558,13 +569,18 @@ final class InternalHttpClient implements Closeable {
     }
 
     private <T> T executeRequest(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
-        var context = HttpClientContext.create();
+        return executeRequest(request, HttpClientContext.create(), responseHandler);
+    }
+
+    private <T> T executeRequest(
+            ClassicHttpRequest request, HttpClientContext context, HttpClientResponseHandler<T> responseHandler) {
         try {
             return httpClient.execute(request, context, responseHandler);
         } catch (IggyServerException refusal) {
             throw settle(request, context, refusal);
         } catch (IOException e) {
-            if (committingPoll(request) && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
+            boolean unrepeatable = committingPoll(request) || Boolean.TRUE.equals(context.getAttribute(UNREPEATABLE));
+            if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
             throw new IggyConnectionException("HTTP request failed", e);
@@ -746,8 +762,8 @@ final class InternalHttpClient implements Closeable {
 
     /**
      * Resends what the default strategy resends: a 429 or a 503 answer to any request, and an I/O
-     * failure of an idempotent one, which a committing poll is not. Each resend marks the request
-     * uncertain unless the server provably never took the attempt before it.
+     * failure of an idempotent one, which a committing poll and an unrepeatable write are not. Each
+     * resend marks the request uncertain unless the server provably never took the attempt before it.
      */
     private static final class UncertainAttempts extends DefaultHttpRequestRetryStrategy {
 
@@ -768,6 +784,9 @@ final class InternalHttpClient implements Closeable {
 
         @Override
         public boolean retryRequest(HttpRequest request, IOException exception, int execCount, HttpContext context) {
+            if (Boolean.TRUE.equals(context.getAttribute(UNREPEATABLE))) {
+                return false;
+            }
             boolean retry = super.retryRequest(request, exception, execCount, context);
             // The default strategy never resends a failed connection, so the failed attempt may
             // have reached the server.

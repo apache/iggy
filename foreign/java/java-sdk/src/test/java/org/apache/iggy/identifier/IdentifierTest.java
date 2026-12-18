@@ -23,6 +23,8 @@ import io.netty.buffer.ByteBuf;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 
@@ -62,6 +64,16 @@ public class IdentifierTest {
         assertThat(result.readByte()).isEqualTo((byte) 1);
         assertThat(result.readByte()).isEqualTo((byte) 4);
         assertThat(result.readIntLE()).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {2147483648L, 4294967295L})
+    void toBytesEncodesIdsAboveTheSignedIntRangeAsUnsigned(long id) {
+        ByteBuf result = new FakeIdentifier(null, id).toBytes();
+
+        assertThat(result.readByte()).isEqualTo((byte) 1);
+        assertThat(result.readByte()).isEqualTo((byte) 4);
+        assertThat(result.readUnsignedIntLE()).isEqualTo(id);
     }
 
     @Test
