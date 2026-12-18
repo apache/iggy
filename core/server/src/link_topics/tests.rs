@@ -532,6 +532,38 @@ fn given_more_missing_topics_than_a_listing_reads_when_listed_again_should_remem
         "the oldest reads come again after the new ones"
     );
 
-    incarnations.answer_from(CLUSTER, Some(50));
+    block_on(list_counted(
+        &peer,
+        ORIGIN,
+        (CLUSTER, Some(50)),
+        &BTreeSet::new(),
+        &mut incarnations,
+        NOW,
+        || true,
+    ))
+    .unwrap();
     assert!(incarnations.missing.is_empty(), "a recovery ended since");
+}
+
+#[test]
+fn given_a_session_change_or_deleted_topics_when_listing_should_keep_cache_unchanged_and_prune_obsolete_ids()
+ {
+    let peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 41)],
+    );
+    let mut incarnations = Incarnations::default();
+    assert!(matches!(
+        run_counted(&peer, &[], &mut incarnations, false),
+        Err(LinkListError::SessionChanged)
+    ));
+    assert!(incarnations.known.is_empty());
+
+    run_counted(&peer, &[], &mut incarnations, true).unwrap();
+    assert!(incarnations.known.contains_key(&(1, 1)));
+
+    let empty = FakePeer::default();
+    run_counted(&empty, &[], &mut incarnations, true).unwrap();
+    assert!(incarnations.known.is_empty());
 }

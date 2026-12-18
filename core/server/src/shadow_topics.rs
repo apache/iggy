@@ -1320,6 +1320,7 @@ fn plan<'a>(
             tombstone_grace,
             &mut change,
         ) {
+            plan.reports.append(&mut change.reports);
             plan.proposal = Some(proposal);
             return plan;
         }
@@ -1686,20 +1687,27 @@ impl PeerView {
         })
     }
 
+    /// The live object of `key` in this view of a store, of `origin` and
+    /// `cluster_uid`.
+    fn published_object(
+        &self,
+        key: &TopicKey,
+        origin: &str,
+        cluster_uid: u128,
+    ) -> Option<&TopicObject> {
+        (!self.share.is_link() && !self.stale)
+            .then(|| self.objects.get(key)?.object.as_ref())
+            .flatten()
+            .filter(|found| {
+                found.is_live() && found.origin == origin && found.cluster_uid == cluster_uid
+            })
+    }
+
     /// Whether this view of a store read a live object of the incarnation
     /// of `object`, of its origin and cluster.
     fn publishes(&self, object: &TopicObject) -> bool {
-        !self.share.is_link()
-            && !self.stale
-            && self
-                .objects
-                .get(&object.key)
-                .and_then(|seen| seen.object.as_ref())
-                .is_some_and(|found| {
-                    found.is_live()
-                        && found.origin == object.origin
-                        && found.cluster_uid == object.cluster_uid
-                })
+        self.published_object(&object.key, &object.origin, object.cluster_uid)
+            .is_some()
     }
 
     /// Whether this view read the tombstone of `key`.
@@ -2040,7 +2048,19 @@ impl LinkedShadow<'_> {
             }
             return None;
         }
-        let object = view.objects.get(&self.key)?.object.as_ref()?;
+        let object = view
+            .objects
+            .get(&self.key)
+            .and_then(|seen| seen.object.as_ref())
+            .or_else(|| {
+                (!self.unproven)
+                    .then(|| {
+                        store.and_then(|store| {
+                            store.published_object(&self.key, origin, self.read_as)
+                        })
+                    })
+                    .flatten()
+            })?;
         if !self.unproven {
             let tiering = view.tiering(object, store);
             change.note(origin, self.read_as, self.topic, (object, tiering), target);

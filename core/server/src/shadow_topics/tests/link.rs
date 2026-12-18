@@ -1173,3 +1173,89 @@ fn given_a_link_that_reaches_a_cluster_naming_other_predecessors_when_planning_s
         );
     }
 }
+
+#[test]
+fn given_a_link_outage_when_the_bucket_holds_a_live_object_should_record_publication() {
+    let (inner, stream_id) = adopted_over_the_link();
+    let stores = view([linked(key())]);
+    let mut links = link_view([], &[], false);
+    links.get_mut(PEER).unwrap().stale = true;
+
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW),
+        Some(ShadowTopicRequest::StartTiering {
+            target: target(stream_id),
+            here: false,
+            published: true,
+        })
+    );
+}
+
+#[test]
+fn given_an_unrecovered_shadow_before_a_detached_one_when_planning_should_keep_the_not_recovered_report()
+ {
+    const OTHER_PEER: &str = "z-peer";
+    let key1 = key();
+    let key2 = key();
+    let mut obj2 = linked(key2);
+    obj2.origin = OTHER_PEER.to_owned();
+    obj2.cluster_uid = OTHER_CLUSTER;
+    let (mut inner, _) = adopted_over_the_link();
+    let mut successor = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+    apply_plan(
+        &mut inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &successor,
+        },
+    );
+    let mut other_links = link_view([obj2], &[], false);
+    let other_view = other_links.remove(PEER).unwrap();
+    let _: Option<PeerView> = other_links.insert(OTHER_PEER.to_owned(), other_view);
+    let other_view = other_links.get_mut(OTHER_PEER).unwrap();
+    other_view.cluster_uid = Some(OTHER_CLUSTER);
+    for _ in 0..2 {
+        apply_plan(
+            &mut inner,
+            Views {
+                stores: &NO_VIEWS,
+                links: &other_links,
+            },
+        );
+    }
+    let other_stream = u32::try_from(
+        inner
+            .resolve_stream_id(&named(&shadow_stream_name(OTHER_PEER, "orders").unwrap()))
+            .unwrap(),
+    )
+    .unwrap();
+    let view = successor.get_mut(PEER).unwrap();
+    view.objects.clear();
+    view.restored_revision = Some(key1.created_revision);
+    let _: Option<u64> = view.missing_since.insert(key1, NOW);
+    let mut other_missing = other_links.remove(OTHER_PEER).unwrap();
+    other_missing.objects.clear();
+    let _: Option<u64> = other_missing.missing_since.insert(key2, NOW);
+    let _: Option<PeerView> = successor.insert(OTHER_PEER.to_owned(), other_missing);
+    let planned = plan(
+        &inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &successor,
+        },
+        NOW,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    );
+
+    assert!(matches!(
+        planned.proposal,
+        Some(ShadowTopicRequest::DetachTopic { target, .. })
+            if target.stream_id == other_stream
+    ));
+    assert!(planned.reports.contains(&Report::NotRecovered {
+        origin: PEER.to_owned(),
+        key: key1,
+    }));
+}

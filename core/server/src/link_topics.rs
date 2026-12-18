@@ -106,15 +106,90 @@ pub struct Incarnations {
     answered_by: Option<(u128, Option<u64>)>,
 }
 
-impl Incarnations {
-    /// Forget the missing topics that another cluster answered for, or this
-    /// one before it finished a recovery, which may have restored them.
-    fn answer_from(&mut self, cluster_uid: u128, restored_revision: Option<u64>) {
-        let cluster = Some((cluster_uid, restored_revision));
-        if self.answered_by != cluster {
-            self.missing.clear();
-            self.answered_by = cluster;
+/// Changes to [`Incarnations`] staged during one listing, applied only once
+/// the listing finishes in one session.
+struct StagedIncarnations<'a> {
+    base: &'a Incarnations,
+    cluster: (u128, Option<u64>),
+    reset_missing: bool,
+    known_updates: BTreeMap<(u32, u32), (u64, u64)>,
+    missing_updates: BTreeMap<TopicKey, (u64, Missing)>,
+    reads: u64,
+}
+
+impl<'a> StagedIncarnations<'a> {
+    fn new(base: &'a Incarnations, cluster: (u128, Option<u64>)) -> Self {
+        Self {
+            base,
+            cluster,
+            reset_missing: base.answered_by != Some(cluster),
+            known_updates: BTreeMap::new(),
+            missing_updates: BTreeMap::new(),
+            reads: base.reads,
         }
+    }
+
+    fn known(&self, ids: (u32, u32)) -> Option<(u64, u64)> {
+        self.known_updates
+            .get(&ids)
+            .copied()
+            .or_else(|| self.base.known.get(&ids).copied())
+    }
+
+    fn record_known(&mut self, ids: (u32, u32), entry: (u64, u64)) {
+        let _: Option<_> = self.known_updates.insert(ids, entry);
+    }
+
+    fn missing(&self, key: &TopicKey) -> Option<(u64, Missing)> {
+        self.missing_updates.get(key).copied().or_else(|| {
+            (!self.reset_missing)
+                .then(|| self.base.missing.get(key).copied())
+                .flatten()
+        })
+    }
+
+    fn record_missing(&mut self, key: TopicKey, found: Missing) {
+        self.reads += 1;
+        let _: Option<_> = self.missing_updates.insert(key, (self.reads, found));
+    }
+
+    fn into_changes(self) -> IncarnationChanges {
+        IncarnationChanges {
+            cluster: self.cluster,
+            reset_missing: self.reset_missing,
+            known_updates: self.known_updates,
+            missing_updates: self.missing_updates,
+            reads: self.reads,
+        }
+    }
+}
+
+struct IncarnationChanges {
+    cluster: (u128, Option<u64>),
+    reset_missing: bool,
+    known_updates: BTreeMap<(u32, u32), (u64, u64)>,
+    missing_updates: BTreeMap<TopicKey, (u64, Missing)>,
+    reads: u64,
+}
+
+impl Incarnations {
+    fn apply(
+        &mut self,
+        changes: IncarnationChanges,
+        known: &BTreeSet<TopicKey>,
+        listed: &BTreeSet<TopicKey>,
+        live_ids: &BTreeSet<(u32, u32)>,
+    ) {
+        if changes.reset_missing {
+            self.missing.clear();
+            self.answered_by = Some(changes.cluster);
+        }
+        self.known.retain(|ids, _| live_ids.contains(ids));
+        self.known.extend(changes.known_updates);
+        self.missing
+            .retain(|key, _| known.contains(key) && !listed.contains(key));
+        self.missing.extend(changes.missing_updates);
+        self.reads = changes.reads;
     }
 }
 
@@ -292,13 +367,14 @@ async fn list_counted(
     now: u64,
     counts: impl FnOnce() -> bool,
 ) -> Result<LinkListing, LinkListError> {
-    let mut staged = incarnations.clone();
-    staged.answer_from(cluster_uid, restored_revision);
-    let listing = list(catalog, origin, cluster_uid, known, &mut staged, now).await?;
+    let mut staged = StagedIncarnations::new(incarnations, (cluster_uid, restored_revision));
+    let (listing, listed, live_ids) =
+        list_staged(catalog, origin, cluster_uid, known, &mut staged, now).await?;
     if !counts() {
         return Err(LinkListError::SessionChanged);
     }
-    *incarnations = staged;
+    let changes = staged.into_changes();
+    incarnations.apply(changes, known, &listed, &live_ids);
     Ok(listing)
 }
 
@@ -310,6 +386,7 @@ async fn list_counted(
 /// The first [`LinkError`] of a read, but for a refused permission to read
 /// a `known` topic or a topic the peer refuses to read alone, which count as
 /// unlisted.
+#[cfg(test)]
 pub async fn list(
     catalog: &impl PeerCatalog,
     origin: &str,
@@ -318,11 +395,28 @@ pub async fn list(
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkError> {
+    let mut staged = StagedIncarnations::new(incarnations, (cluster_uid, None));
+    let (listing, listed, live_ids) =
+        list_staged(catalog, origin, cluster_uid, known, &mut staged, now).await?;
+    let changes = staged.into_changes();
+    incarnations.apply(changes, known, &listed, &live_ids);
+    Ok(listing)
+}
+
+async fn list_staged(
+    catalog: &impl PeerCatalog,
+    origin: &str,
+    cluster_uid: u128,
+    known: &BTreeSet<TopicKey>,
+    incarnations: &mut StagedIncarnations<'_>,
+    now: u64,
+) -> Result<(LinkListing, BTreeSet<TopicKey>, BTreeSet<(u32, u32)>), LinkError> {
     let mut listing = LinkListing {
         cluster_uid,
         ..LinkListing::default()
     };
     let (known_ids, mut seen_topics) = (ids_of(known), BTreeSet::new());
+    let mut live_ids = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
     let mut cursor = None;
     loop {
@@ -338,6 +432,7 @@ pub async fn list(
                 let Some(options) = geo_link_options(topic) else {
                     if known_ids.contains(&(stream.id.into(), topic.id.into())) {
                         let _: bool = seen_topics.insert((stream.id, topic.id));
+                        let _: bool = live_ids.insert((stream.id, topic.id));
                     }
                     continue;
                 };
@@ -353,6 +448,7 @@ pub async fn list(
                     Err(error) => return Err(error),
                 };
                 let _: bool = seen_topics.insert((stream.id, topic.id));
+                let _: bool = live_ids.insert((stream.id, topic.id));
                 let object = topic_object(
                     origin,
                     cluster_uid,
@@ -374,9 +470,6 @@ pub async fn list(
         }
     }
     let listed: BTreeSet<TopicKey> = listing.topics.iter().map(|object| object.key).collect();
-    incarnations
-        .missing
-        .retain(|key, _| known.contains(key) && !listed.contains(key));
     let mut unseen = Vec::new();
     for key in known.iter().filter(|key| !listed.contains(key)) {
         let (Ok(stream_id), Ok(topic_id)) =
@@ -395,19 +488,16 @@ pub async fn list(
             let _: bool = listing.reused.insert(*key);
             continue;
         }
-        let last_read = incarnations.missing.get(key).map_or(0, |(read, _)| *read);
+        let last_read = incarnations.missing(key).map_or(0, |(read, _)| read);
         unseen.push((last_read, *key, (stream_id, topic_id)));
     }
     unseen.sort_unstable();
     for (index, (_, key, ids)) in unseen.into_iter().enumerate() {
         if index < MAX_MISSING_READS {
             let found = read_missing(catalog, ids, key).await?;
-            incarnations.reads += 1;
-            let _: Option<_> = incarnations
-                .missing
-                .insert(key, (incarnations.reads, found));
+            incarnations.record_missing(key, found);
         }
-        match incarnations.missing.get(&key).map(|(_, found)| *found) {
+        match incarnations.missing(&key).map(|(_, found)| found) {
             Some(Missing::Gone) => listing.gone.push(key),
             Some(Missing::Reused) => {
                 listing.gone.push(key);
@@ -418,7 +508,7 @@ pub async fn list(
             None => {}
         }
     }
-    Ok(listing)
+    Ok((listing, listed, live_ids))
 }
 
 /// The stream and topic ids of `known`.
@@ -461,14 +551,14 @@ async fn read_missing(
 /// only when it is the same topic.
 async fn incarnation(
     catalog: &impl PeerCatalog,
-    incarnations: &mut Incarnations,
+    incarnations: &mut StagedIncarnations<'_>,
     stream_id: u32,
     topic: &TopicResponse,
 ) -> Result<Option<u64>, LinkError> {
-    if let Some((created_at, revision)) = incarnations.known.get(&(stream_id, topic.id))
-        && *created_at == topic.created_at
+    if let Some((created_at, revision)) = incarnations.known((stream_id, topic.id))
+        && created_at == topic.created_at
     {
-        return Ok(Some(*revision));
+        return Ok(Some(revision));
     }
     let Some(found) = catalog.topic(stream_id, topic.id).await? else {
         return Ok(None);
@@ -479,9 +569,7 @@ async fn incarnation(
     let Some(revision) = revision_of(&found) else {
         return Ok(None);
     };
-    let _: Option<(u64, u64)> = incarnations
-        .known
-        .insert((stream_id, topic.id), (found.topic.created_at, revision));
+    incarnations.record_known((stream_id, topic.id), (found.topic.created_at, revision));
     Ok(Some(revision))
 }
 
