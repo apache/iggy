@@ -196,7 +196,7 @@ Each node shows the membership it is meant to have, the membership the metadata 
 
 To add capacity, admit a node and redistribute partition copies. To remove capacity, evacuate a node. These operations keep the cluster identity and the replication factor of each partition. Leave the initial `cluster.nodes` list unchanged. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the join settings and [Scale out](/docs/server/helm#scale-out) for Helm.
 
-Use a root account or an account with `manage_servers`. Read `iggy cluster members` from the metadata primary. Record the membership revision, node IDs and disk identities. Finish any release activation or conflicting placement change first. Make sure that clients can reach the new node at its admission address and use [routing after a move](/docs/sdk/cluster-placement#routing-after-a-move).
+Use a root account or an account with `manage_servers`. Run `iggy cluster members` against the metadata primary and record the membership revision and node IDs. For each bound disk, record the nonzero `storage_incarnation` from [`GET /cluster/members`](/docs/sdk/cluster-membership#read-members-and-operations). Finish any release activation or conflicting placement change first. Make sure that clients can reach the new node at its admission address and use [routing after a move](/docs/sdk/cluster-placement#routing-after-a-move).
 
 ### Add a node
 
