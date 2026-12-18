@@ -5000,3 +5000,42 @@ func TestPartitionReader_SeeksAPartitionWhileACommitOfItReadsForTheInstalledOwne
 	require.NoError(t, <-committed)
 	assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "the commit goes once more under the installed owner")
 }
+
+// A membership lost while a probe runs leaves the group unchecked, so the
+// read that the probe prepared waits for the check of the next join.
+func TestPartitionReader_StartsNoReadThatAProbeAcrossARejoinPreparedUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	client.probeStarted, client.probeRelease = make(chan struct{}, 1), make(chan struct{})
+	var checks atomic.Int32
+	release := make(chan struct{})
+	reader := memberWith(t, client, []uint32{1}, WithPollOptions(withCommit(waitOneSecond, iggcon.OnReadCommit())), func(cfg *config) {
+		cfg.rejoinCheck = func(ctx context.Context) error {
+			if checks.Add(1) == 1 {
+				return nil
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	nextInBackground(reader)
+	select {
+	case <-client.probeStarted:
+	case <-time.After(testTimeout):
+		t.Fatal("the read probes its partition")
+	}
+	rejoinUncertainly(t, client)
+	require.Eventually(t, func() bool { return checks.Load() > 1 }, testTimeout, 5*time.Millisecond, "the second join is checked")
+	close(client.probeRelease)
+
+	select {
+	case <-client.reads:
+		t.Fatal("a read started before the check passed")
+	case <-time.After(5 * testRetryInterval):
+	}
+	close(release)
+	client.nextRead(t)
+}

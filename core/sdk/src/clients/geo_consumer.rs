@@ -27,13 +27,14 @@ use futures::{FutureExt, Stream, StreamExt};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Checkpoint, ConsumerGroupClientState, IdKind, Identifier, IggyError, IggyMessage,
-    IggyTimestamp, NamedPageQuery, PageQuery, PollingStrategy, StreamClient, TopicClient,
-    TopicType,
+    IggyTimestamp, NamedPageQuery, PageQuery, PollingStrategy, StreamClient, StreamDetails,
+    TopicClient, TopicType,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::future::poll_fn;
+use std::mem;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -622,6 +623,7 @@ impl IggyGeoConsumer {
         let wake = Arc::new(LogWake {
             key,
             queued: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             ready: Arc::clone(&self.ready),
         });
         wake.enqueue();
@@ -943,9 +945,14 @@ impl IggyGeoConsumer {
         self.ready.task.register(cx.waker());
         let mut retried = Vec::new();
         let mut deferred = Vec::new();
+        let mut resumed = false;
         let polled = loop {
             let Some(key) = self.ready.pop() else {
-                break Poll::Pending;
+                if resumed || !self.resume_paused() {
+                    break Poll::Pending;
+                }
+                resumed = true;
+                continue;
             };
             // The logs keep the order of their increasing keys.
             let Ok(index) = self.logs.binary_search_by_key(&key, |log| log.key) else {
@@ -953,6 +960,7 @@ impl IggyGeoConsumer {
             };
             let log = &mut self.logs[index];
             log.wake.queued.store(false, Ordering::SeqCst);
+            log.wake.paused.store(false, Ordering::SeqCst);
             let mut log_cx = Context::from_waker(&log.waker);
             match log.consumer.poll_next_unpin(&mut log_cx) {
                 Poll::Pending => *self.demanded.get_mut() |= self.commits_on_read,
@@ -1004,6 +1012,21 @@ impl IggyGeoConsumer {
         polled
     }
 
+    /// Queues the paused logs that did not wake since. Whether it queued any.
+    fn resume_paused(&self) -> bool {
+        let mut resumed = false;
+        for key in self.ready.take_paused() {
+            if let Ok(index) = self.logs.binary_search_by_key(&key, |log| log.key) {
+                let wake = &self.logs[index].wake;
+                if wake.paused.swap(false, Ordering::SeqCst) {
+                    wake.enqueue();
+                    resumed = true;
+                }
+            }
+        }
+        resumed
+    }
+
     fn poll_item(
         &mut self,
         cx: &mut Context<'_>,
@@ -1026,9 +1049,11 @@ impl IggyGeoConsumer {
             return;
         }
         self.demanded.store(false, Ordering::Relaxed);
+        // Queued at once, every idle log would ask for messages again after each message of a
+        // busy one.
         for log in &self.logs {
             if log.consumer.end_wait() {
-                log.wake.enqueue();
+                log.wake.pause();
             }
         }
     }
@@ -1134,6 +1159,9 @@ struct Log {
 #[derive(Default)]
 struct ReadyLogs {
     keys: Mutex<VecDeque<u64>>,
+    /// The logs that a pause stopped from reading on, which get their turn again once no other
+    /// log is queued, unless they woke first.
+    paused: Mutex<Vec<u64>>,
     task: AtomicWaker,
 }
 
@@ -1145,6 +1173,10 @@ impl ReadyLogs {
     fn pop(&self) -> Option<u64> {
         self.keys().pop_front()
     }
+
+    fn take_paused(&self) -> Vec<u64> {
+        mem::take(&mut *self.paused.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// Wakes the geo consumer for one log, and queues the log for its turn.
@@ -1152,6 +1184,8 @@ struct LogWake {
     key: u64,
     /// Whether the log is in the queue, so it is there at most once.
     queued: AtomicBool,
+    /// Whether a pause stopped the log and it did not get its turn since.
+    paused: AtomicBool,
     ready: Arc<ReadyLogs>,
 }
 
@@ -1160,6 +1194,17 @@ impl LogWake {
     fn enqueue(&self) {
         if !self.queued.swap(true, Ordering::SeqCst) {
             self.ready.keys().push_back(self.key);
+        }
+    }
+
+    /// Leaves the log for the turn after every queued log, unless it is paused already.
+    fn pause(&self) {
+        if !self.paused.swap(true, Ordering::SeqCst) {
+            self.ready
+                .paused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.key);
         }
     }
 
@@ -1348,6 +1393,15 @@ pub(crate) trait LogCatalog: Send + Sync {
         shadow: &ShadowStream,
         topic: &str,
     ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>>;
+    /// [`Self::find_topic`] for the periodic check of an open shadow, which may share the read
+    /// of the stream with the checks of other geo consumers of the client.
+    fn check_topic(
+        &self,
+        shadow: &ShadowStream,
+        topic: &str,
+    ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>> {
+        self.find_topic(shadow, topic)
+    }
     /// Opens the consumer of the topic in `shadow`, which `find_topic` found. The ids let it
     /// leave its group after the peer renames the stream or the topic. After a lost session it
     /// joins again only while `find_topic` still finds `found`.
@@ -1525,6 +1579,28 @@ impl LogCatalog for ClientCatalog {
         async move { find_shadow_topic(&client, &shadow, &topic).await }.boxed()
     }
 
+    fn check_topic(
+        &self,
+        shadow: &ShadowStream,
+        topic: &str,
+    ) -> BoxFuture<'static, Result<Option<ShadowTopic>, IggyError>> {
+        let cache = self
+            .listings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(cache) = cache else {
+            return self.find_topic(shadow, topic);
+        };
+        let lookup = cache.shadow_stream(shadow.id);
+        let (shadow, topic) = (shadow.clone(), topic.to_owned());
+        async move {
+            let stream = lookup.await?;
+            Ok(shadow_topic_in(stream.as_deref(), &shadow, &topic))
+        }
+        .boxed()
+    }
+
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the consumer moves into the returned box, so nothing drops here"
@@ -1560,31 +1636,37 @@ async fn find_shadow_topic(
     shadow: &ShadowStream,
     topic: &str,
 ) -> Result<Option<ShadowTopic>, IggyError> {
-    let stream_id = Identifier::numeric(shadow.id)?;
+    let stream = get_shadow_stream(client.clone(), shadow.id).await?;
+    Ok(shadow_topic_in(stream.as_deref(), shadow, topic))
+}
+
+async fn get_shadow_stream(
+    client: IggyRwLock<ClientWrapper>,
+    id: u32,
+) -> Result<Option<Arc<StreamDetails>>, IggyError> {
+    let stream_id = Identifier::numeric(id)?;
     let stream = client.read().await.get_stream(&stream_id).await?;
-    let Some(stream) = stream.filter(|stream| {
+    Ok(stream.map(Arc::new))
+}
+
+/// The topic named `topic` in `stream`, when it is the stream of `shadow`, with its name and
+/// origin. The reply of `GetStream` lists every topic of the stream.
+fn shadow_topic_in(
+    stream: Option<&StreamDetails>,
+    shadow: &ShadowStream,
+    topic: &str,
+) -> Option<ShadowTopic> {
+    let stream = stream.filter(|stream| {
         stream.name == shadow.name && stream.shadow_origin().as_ref() == Some(&shadow.origin)
-    }) else {
-        return Ok(None);
-    };
-    if let Some(found) = stream.topics.iter().find(|found| found.name == topic) {
-        return Ok(Some(ShadowTopic {
+    })?;
+    stream
+        .topics
+        .iter()
+        .find(|found| found.name == topic)
+        .map(|found| ShadowTopic {
             id: found.id,
             created_at: found.created_at,
-        }));
-    }
-    if stream.topics.len() >= stream.topics_count as usize {
-        return Ok(None);
-    }
-    let found = client
-        .read()
-        .await
-        .get_topic(&stream_id, &Identifier::named(topic)?)
-        .await?;
-    Ok(found.map(|found| ShadowTopic {
-        id: found.id,
-        created_at: found.created_at,
-    }))
+        })
 }
 
 /// Refuses as a missing topic when `shadow` no longer holds `found` under the name `topic`.
@@ -1601,6 +1683,7 @@ async fn check_found(
 }
 
 type SharedListing = Shared<BoxFuture<'static, Result<Arc<[ShadowStream]>, IggyError>>>;
+type SharedLookup = Shared<BoxFuture<'static, Result<Option<Arc<StreamDetails>>, IggyError>>>;
 
 /// The listing cache of each signed-in session of each client.
 static LISTING_CACHES: Mutex<Vec<ListingKey>> = Mutex::new(Vec::new());
@@ -1621,6 +1704,9 @@ struct ListingCache {
     client: IggyRwLock<ClientWrapper>,
     /// The latest listing, with the time it started.
     latest: Mutex<Option<(Instant, SharedListing)>>,
+    /// The `GetStream` of each shadow stream that runs for the periodic checks, which the geo
+    /// consumers of the other topics of the client join instead of decoding the stream again.
+    lookups: Mutex<HashMap<u32, SharedLookup>>,
 }
 
 impl ListingCache {
@@ -1665,7 +1751,18 @@ impl ListingCache {
         Self {
             client: client.clone(),
             latest: Mutex::new(None),
+            lookups: Mutex::default(),
         }
+    }
+
+    /// The shadow stream `id` from a `GetStream` that started after this call or still runs.
+    fn shadow_stream(&self, id: u32) -> SharedLookup {
+        let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
+        lookups.retain(|_, lookup| lookup.peek().is_none());
+        lookups
+            .entry(id)
+            .or_insert_with(|| get_shadow_stream(self.client.clone(), id).boxed().shared())
+            .clone()
     }
 
     fn shadow_streams(&self, max_age: Duration) -> SharedListing {
@@ -1870,7 +1967,7 @@ async fn check(
     topic: String,
     reports: bool,
 ) -> Checked {
-    let holds_topic = match catalog.find_topic(&shadow.stream, &topic).await {
+    let holds_topic = match catalog.check_topic(&shadow.stream, &topic).await {
         Ok(found) => found == Some(shadow.topic),
         Err(error) => !names_missing_log(&error),
     };

@@ -652,11 +652,15 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   }
 
   private report(error: GeoReadError): void {
+    // Nobody waits for the search or the read that reports, so a throw would end them, and a
+    // rejection of an async callback would go unhandled.
+    const failed = (failure: unknown) => debug('the onError of a geo consumer failed', failure);
     try {
-      this.onError?.(error);
+      const reported: unknown = this.onError?.(error);
+      if (reported instanceof Promise)
+        reported.catch(failed);
     } catch (failure) {
-      // Nobody waits for the search or the read that reports, so a throw would end them.
-      debug('the onError of a geo consumer failed', failure);
+      failed(failure);
     }
   }
 }

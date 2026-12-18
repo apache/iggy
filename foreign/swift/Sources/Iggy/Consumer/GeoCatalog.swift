@@ -92,8 +92,9 @@ struct ClientGeoCatalog: GeoCatalog {
             names: GeoTopicNames(stream: stream.name, topic: topic.name), shadowOrigin: stream.shadowOrigin, isGeo: topic.topicType == .geo)
     }
 
+    /// `findLocal` found the stream and the topic just before.
     func openLocal() async throws -> any GeoLogConsumer {
-        try await local.initialize()
+        try await local.initializeFound()
         return local
     }
 

@@ -18,7 +18,6 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures::StreamExt;
 use iggy::prelude::{
     GeoOrigin as RustGeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources,
     IggyGeoConsumer as RustIggyGeoConsumer, PollingStrategy as RustPollingStrategy,
@@ -88,7 +87,7 @@ impl GeoConsumer {
         // `timeout` is built inside `block_on`, see the reader. The stream is cancel safe, so a
         // message that arrives after the timeout stays in the consumer.
         let received = RUNTIME.block_on(async {
-            tokio::time::timeout(Duration::from_micros(timeout_micros), consumer.next()).await
+            tokio::time::timeout(Duration::from_micros(timeout_micros), consumer.read()).await
         });
         match received {
             Ok(Some(Ok(received))) => Ok(vec![received.into()]),
@@ -97,10 +96,7 @@ impl GeoConsumer {
                 Err(format!("Could not consume a message: {error}"))
             }
             Ok(None) => Err(format!("Could not consume a message: {CLOSED}")),
-            Err(_) => {
-                consumer.end_wait();
-                Ok(Vec::new())
-            }
+            Err(_) => Ok(Vec::new()),
         }
     }
 

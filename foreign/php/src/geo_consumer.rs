@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ext_php_rs::{exception::PhpResult, php_class, php_enum, php_impl, types::Zval, zend::ce};
-use futures::StreamExt;
 use iggy::prelude::{
     GeoOrigin as RustGeoOrigin, GeoReceivedMessage as RustGeoReceivedMessage,
     GeoSources as RustGeoSources, IggyGeoConsumer as RustIggyGeoConsumer,
@@ -265,14 +264,8 @@ impl GeoMessageIterator {
         // consumer for the next iteration.
         let next = runtime().block_on(async {
             match idle_timeout {
-                Some(idle_timeout) => {
-                    let next = timeout(idle_timeout, consumer.next()).await;
-                    if next.is_err() {
-                        consumer.end_wait();
-                    }
-                    next.ok().flatten()
-                }
-                None => consumer.next().await,
+                Some(idle_timeout) => timeout(idle_timeout, consumer.read()).await.ok().flatten(),
+                None => consumer.read().await,
             }
         });
         self.current = next

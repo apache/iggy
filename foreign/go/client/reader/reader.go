@@ -1479,7 +1479,8 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if failure != nil || r.closed || !r.demandedLocked() {
+	// A membership lost during the probe leaves the group unchecked, and a read that stores offsets waits for its check.
+	if failure != nil || r.closed || r.unchecked || !r.demandedLocked() {
 		return nil, failure
 	}
 	prepared := make([]iggcon.FetchMessagesTarget, 0, len(targets))

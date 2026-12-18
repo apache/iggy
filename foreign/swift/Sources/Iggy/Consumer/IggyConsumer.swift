@@ -130,21 +130,33 @@ public actor IggyConsumer: AsyncSequence {
     /// calls share one run, and calling it again after it succeeded, or after
     /// ``shutdown()``, does nothing.
     public func initialize() async throws {
+        try await initialize(lookingUp: true)
+    }
+
+    /// ``initialize()`` for a stream and topic that the caller just found, so
+    /// the reader starts without looking them up again.
+    func initializeFound() async throws {
+        try await initialize(lookingUp: false)
+    }
+
+    private func initialize(lookingUp: Bool) async throws {
         if reader != nil || isShutDown {
             return
         }
         if let initialization {
             return try await initialization.value
         }
-        let task = Task { try await self.start() }
+        let task = Task { try await self.start(lookingUp: lookingUp) }
         initialization = task
         defer { initialization = nil }
         try await task.value
     }
 
-    private func start() async throws {
+    private func start(lookingUp: Bool) async throws {
         logger.info("Initializing the consumer", metadata: metadata)
-        try await waitForStreamAndTopic()
+        if lookingUp {
+            try await waitForStreamAndTopic()
+        }
         let built = try PartitionReader(
             client: client, streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions),
             rejoinCheck: rejoinCheck)

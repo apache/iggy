@@ -380,6 +380,24 @@ describe('IggyGeoConsumer', () => {
     assert.deepEqual(errors.map(({ origin }) => origin), [{ kind: 'local' }]);
   });
 
+  it('reads on when an async onError rejects', async () => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', record);
+    try {
+      const consumer = await IggyGeoConsumer.open(new FakeCatalog(new FakeLog(new ReadError(0, new Error('retried')), 0)), {
+        discoveryInterval: DISCOVERY_MS,
+        onError: async () => { throw new Error('the callback failed'); }
+      });
+      opened.push(consumer);
+      assert.equal((await receive(consumer, 1)).length, 1);
+      await sleep(10);
+    } finally {
+      process.off('unhandledRejection', record);
+    }
+    assert.deepEqual(unhandled, []);
+  });
+
   it('reports a shadow that it cannot open once and tries it again', async () => {
     const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': new FakeLog(1) });
     catalog.openError = new Error('refused');

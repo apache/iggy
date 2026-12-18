@@ -328,6 +328,37 @@ async fn given_reads_that_commit_when_the_wait_ends_should_ask_no_log_for_messag
 }
 
 #[tokio::test]
+async fn given_reads_that_commit_when_only_one_log_has_messages_should_ask_the_idle_log_again_only_once_none_is_ready()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let (local, shadowed) = (catalog.log(STREAM), catalog.log(&shadow));
+    local.on_read.store(true, Ordering::SeqCst);
+    shadowed.on_read.store(true, Ordering::SeqCst);
+    assert!(consumer.next().now_or_never().is_none());
+    local.send(0, 0..3);
+    ready_message(&mut consumer);
+    let idle_polls = shadowed.polls();
+
+    ready_message(&mut consumer);
+    ready_message(&mut consumer);
+
+    assert_eq!(
+        shadowed.polls(),
+        idle_polls,
+        "the busy log serves the next polls"
+    );
+    assert!(consumer.next().now_or_never().is_none());
+    assert_eq!(
+        shadowed.polls(),
+        idle_polls + 1,
+        "asked once no log is ready"
+    );
+    assert!(shadowed.is_waiting());
+}
+
+#[tokio::test]
 async fn given_reads_that_commit_when_a_read_is_dropped_before_it_yields_should_ask_no_log_for_messages()
  {
     let catalog = FakeCatalog::default();

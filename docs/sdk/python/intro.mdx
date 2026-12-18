@@ -145,6 +145,10 @@ asyncio.run(main())
 A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `geo_consumer_group(...)` reads the topic in this cluster and each of its shadow topics as one consumer:
 
 ```python
+from datetime import timedelta
+
+from apache_iggy import GeoReadError, GeoSources, PollOptions
+
 async with await client.geo_consumer_group(
     "billing",
     "orders",

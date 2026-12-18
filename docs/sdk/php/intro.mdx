@@ -141,20 +141,28 @@ use Iggy\Exception\GeoReadException;
 use Iggy\GeoSources;
 
 $consumer = $client->geoConsumerGroup('billing', 'orders', 'payments', sources: GeoSources::Both);
-$messages = $consumer->iterMessages(idle_timeout_micros: 1_000_000);
-while ($running) {
-    try {
-        foreach ($messages as $received) {
-            $origin = $received->origin->name ?? 'this datacenter';
-            echo "from {$origin}: {$received->message->payload()}", PHP_EOL;
-            $consumer->commit($received->checkpoint());
+// A signal handler or another stop condition sets it to false.
+$running = true;
+try {
+    $messages = $consumer->iterMessages(idle_timeout_micros: 1_000_000);
+    while ($running) {
+        try {
+            foreach ($messages as $received) {
+                $origin = $received->origin->name ?? 'this datacenter';
+                echo "from {$origin}: {$received->message->payload()}", PHP_EOL;
+                $consumer->commit($received->checkpoint());
+                if (!$running) {
+                    break;
+                }
+            }
+        } catch (GeoReadException $error) {
+            // The consumer reads on after an error of one topic.
+            echo "read error: {$error->getMessage()}", PHP_EOL;
         }
-    } catch (GeoReadException $error) {
-        // The consumer reads on after an error of one topic.
-        echo "read error: {$error->getMessage()}", PHP_EOL;
     }
+} finally {
+    $consumer->shutdown();
 }
-$consumer->shutdown();
 ```
 
 `sources` selects the topic in this cluster, its shadow topics, or both, which is the default. `discovery_interval_micros` sets how often the consumer looks for shadow topics that appeared or went away, five seconds by default. The other arguments are those of `consumerGroup()` and apply to the consumer of each topic.

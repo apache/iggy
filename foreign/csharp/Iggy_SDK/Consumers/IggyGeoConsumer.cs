@@ -721,7 +721,12 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             GeoReadException? failure = null;
             try
             {
-                held = await log.Consumer.HoldAsync(demand?.Token ?? stopped);
+                // A pause can cancel the demand before this wait starts, and a reader that reads on demand would
+                // still hold a message that arrived meanwhile.
+                if (demand is not { IsCancellationRequested: true })
+                {
+                    held = await log.Consumer.HoldAsync(demand?.Token ?? stopped);
+                }
             }
             catch (Exception error)
             {

@@ -130,8 +130,11 @@ public sealed class PartitionReader : IAsyncDisposable
     private bool _closed;
     private Task? _closing;
 
-    /// <summary>The calls of <see cref="NextAsync" /> that wait. With on read commits the reader reads only for them.</summary>
-    private int _waiting;
+    /// <summary>
+    ///     The tokens of the calls of <see cref="NextAsync" /> that wait. With on read commits the reader reads only
+    ///     for those not canceled: a canceled call leaves the list only once it gets the lock back.
+    /// </summary>
+    private readonly List<CancellationToken> _waiters = [];
 
     private int _fetching;
     private int _groupCursor;
@@ -320,7 +323,7 @@ public sealed class PartitionReader : IAsyncDisposable
                     return Deliver(entry.Batch!);
                 }
 
-                _waiting++;
+                _waiters.Add(token);
                 arrival = _arrival.Task;
             }
 
@@ -333,7 +336,7 @@ public sealed class PartitionReader : IAsyncDisposable
             {
                 lock (_gate)
                 {
-                    _waiting--;
+                    _waiters.Remove(token);
                 }
             }
         }
@@ -1392,7 +1395,7 @@ public sealed class PartitionReader : IAsyncDisposable
                 ? Math.Min(aloneLimit - Polling, MaxRequestsInFlight - Requests)
                 : 0;
             var reading = confirmed && (OnRead
-                ? _waiting > 0 && _queue.Count == 0
+                ? Demanded()
                 : _queuedMessages < _prefetchMessages && _queuedBytes < _prefetchBytes);
             if (reading)
             {
@@ -1656,7 +1659,7 @@ public sealed class PartitionReader : IAsyncDisposable
         ulong? catchUpUntil;
         lock (_gate)
         {
-            if (Claim(partition) is not { } claimed)
+            if (OnRead && !Demanded() || Claim(partition) is not { } claimed)
             {
                 return false;
             }
@@ -1686,6 +1689,11 @@ public sealed class PartitionReader : IAsyncDisposable
         List<Target> targets = [];
         lock (_gate)
         {
+            if (OnRead && !Demanded())
+            {
+                return;
+            }
+
             foreach (var partition in group)
             {
                 // A seek that started and ended since the plan can leave a position that no fetch takes.
@@ -1721,6 +1729,14 @@ public sealed class PartitionReader : IAsyncDisposable
         return state.Position.Kind is MessagePolling.Offset or MessagePolling.Next && state.CatchUpUntil is null
                                                                                   && state.AloneUntil is null
                                                                                   && !NeedsStart(state.Position);
+    }
+
+    /// <summary>
+    ///     Whether a call of <see cref="NextAsync" /> that was not canceled waits with nothing queued, under the lock.
+    /// </summary>
+    private bool Demanded()
+    {
+        return _queue.Count == 0 && _waiters.Exists(waiter => !waiter.IsCancellationRequested);
     }
 
     /// <summary>Counts a committing read of the partition until its task ends, under the lock.</summary>
