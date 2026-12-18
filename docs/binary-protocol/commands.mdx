@@ -727,7 +727,7 @@ reply:   [operation_id:8][slot:1][disk:16][boot:16][decision_op:8][decision_chec
 
 ImportPartition (704) transfers one partition at a time. It does not use request number deduplication. A retry must retain the original source offsets and contents.
 
-A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
+A `Messages` request carries 1 to 65,536 messages in total. Offsets must be contiguous across batch boundaries. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
 
 ```text
 request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1][step]
@@ -749,7 +749,7 @@ reply: [kind:1][result]
 
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
-A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
+A fence returns the same End reply as ReadEnd. Resume a message copy at `next_offset`. An exact resend can return zero newly appended messages. For offsets, `stored` counts the entries installed from the start of the request in consumer, consumer group and external group order. Invalid layouts return `InvalidCommand`.
 
 The Ed25519 signature for OpenImport covers the ASCII domain `apache.iggy migration opening v1` without a terminator. Append the following fields in order. Encode each integer as unsigned and little-endian.
 

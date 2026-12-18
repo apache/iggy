@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.11";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.12";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -134,7 +134,8 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
-        historical("0.10.1-edge.10", 18, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.11", 18, v0_12_5, 25, 26, 2),
     ]
     .into_iter()
     .collect()
@@ -148,7 +149,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
-    let protocol_source = ReleaseKey::parse("0.10.1-edge.10", 18)?;
+    let protocol_source = ReleaseKey::parse("0.10.1-edge.11", 18)?;
     let mut steps = Vec::new();
     for identity in &historical {
         let from = &identity.key;
@@ -189,7 +190,10 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.4", 17)? => {
                 &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE]
             }
-            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.9", 17)? => {
+            WireRevision(17)
+                if *from == ReleaseKey::parse("0.10.1-edge.9", 17)?
+                    || *from == ReleaseKey::parse("0.10.1-edge.10", 17)? =>
+            {
                 &[STOPPED_VOTERS_EVIDENCE]
             }
             _ => continue,

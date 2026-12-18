@@ -30,6 +30,7 @@ revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
 revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
 revision_edge_9="server-0.10.1-edge.9"
+revision_edge_10="server-0.10.1-edge.10"
 
 partition=${SCALING_COMPAT_PARTITION:-all}
 case "$partition" in
@@ -43,12 +44,12 @@ esac
 # Pin the source tree, which stays identical when a squash changes only history.
 # Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
-  revision_edge_10=cc10506ab835ea4906dd51cf83d7e83624b7c878
-  if git -C "$repo" show-ref --verify --quiet refs/tags/server-0.10.1-edge.10; then
-    revision_edge_10=$(git -C "$repo" rev-parse 'refs/tags/server-0.10.1-edge.10^{tree}')
+  revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
+  if git -C "$repo" show-ref --verify --quiet refs/tags/server-0.10.1-edge.11; then
+    revision_edge_11=$(git -C "$repo" rev-parse 'refs/tags/server-0.10.1-edge.11^{tree}')
   fi
-  if ! git -C "$repo" cat-file -e "$revision_edge_10^{tree}" 2>/dev/null; then
-    echo "Missing the pinned server 0.10.1-edge.10 source tree. Fetch the release tag or the complete stack history." >&2
+  if ! git -C "$repo" cat-file -e "$revision_edge_11^{tree}" 2>/dev/null; then
+    echo "Missing the pinned server 0.10.1-edge.11 source tree. Fetch the release tag or the complete stack history." >&2
     exit 1
   fi
 fi
@@ -367,8 +368,10 @@ if [[ "$partition" != storage ]]; then
   build_historical 16 "$revision_16"
   build_historical 17 "$revision_17"
   build_historical 17 "$revision_edge_9" edge9
+  build_historical 17 "$revision_edge_10" edge10
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
-  build_historical 18 "$revision_edge_10" edge10
+  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
+  build_historical 18 "$revision_edge_11" edge11
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -410,7 +413,7 @@ select_build() {
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
     revision="${3:-$build}"
-    if [[ "$build" == edge9 ]]; then
+    if [[ "$build" == edge9 || "$build" == edge10 ]]; then
       revision=17
     fi
   fi
@@ -529,9 +532,9 @@ if [[ "$partition" == all ]]; then
 fi
 
 
-select_build OLD edge10 18
+select_build OLD edge11 18
 select_build NEW candidate
-candidate_case 'Wire 18 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
+candidate_case 'Wire 18 edge.11 to edge.12 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
 use_pair 14 15
@@ -544,6 +547,8 @@ use_pair 17 candidate
 candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain
@@ -551,8 +556,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 9 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 9 cases passed" >&2
+if [[ $evidence_cases != 10 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 10 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (9 exact test executions: one wire 18 protocol restart, one history through revisions 14 to 17 and the candidate, five stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
+report 'Upgrade evidence passed (10 exact test executions: one wire 18 protocol restart, one history through revisions 14 to 17 and the candidate, six stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'

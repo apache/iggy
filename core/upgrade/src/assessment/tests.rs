@@ -1000,26 +1000,28 @@ fn given_an_unknown_source_when_searching_should_name_the_missing_identity() {
 }
 
 #[test]
-fn given_a_published_edge_9_source_when_assessing_should_offer_a_tested_restart() {
+fn given_published_wire_17_sources_when_assessing_should_offer_a_tested_restart() {
     let matrix = compiled_matrix().unwrap();
     let request = request(
         crate::catalog::candidate_identity().unwrap().key,
         &[StepMode::CoordinatedRestart],
     );
-    let snapshot = DeploymentObservation {
-        slots: slots(&ReleaseKey::parse("0.10.1-edge.9", 17).unwrap()),
-        ..observation(17)
-    };
-    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
-    assert!(assessment.is_executable(), "{}", assessment.explain());
-    let route = assessment.selected.unwrap();
-    assert_eq!(route.steps.len(), 1);
-    assert_eq!(
-        route.steps[0].qualification,
-        Qualification::Qualified {
-            evidence: vec![crate::catalog::STOPPED_VOTERS_EVIDENCE.to_owned()]
-        }
-    );
+    for release in ["0.10.1-edge.9", "0.10.1-edge.10"] {
+        let snapshot = DeploymentObservation {
+            slots: slots(&ReleaseKey::parse(release, 17).unwrap()),
+            ..observation(17)
+        };
+        let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+        assert!(assessment.is_executable(), "{}", assessment.explain());
+        let route = assessment.selected.unwrap();
+        assert_eq!(route.steps.len(), 1);
+        assert_eq!(
+            route.steps[0].qualification,
+            Qualification::Qualified {
+                evidence: vec![crate::catalog::STOPPED_VOTERS_EVIDENCE.to_owned()]
+            }
+        );
+    }
 }
 
 #[test]
@@ -1206,8 +1208,8 @@ fn given_an_unreadable_partition_checkpoint_when_planning_a_restart_should_refus
 
 #[test]
 fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
-    let source = ReleaseKey::parse("0.10.1-edge.10", 18).unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
+    let source = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.12", 18).unwrap();
     let matrix = compiled_matrix().unwrap();
     let from = matrix.identity(&source).unwrap();
     let to = matrix.identity(&target).unwrap();
