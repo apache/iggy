@@ -614,7 +614,7 @@ async fn given_a_full_inbox_when_timed_passes_are_refused_should_keep_the_partit
     {}
 
     for _ in 0..2 {
-        owner.request_upload_passes(&[(namespace(), revision, 0)], IggyTimestamp::now());
+        owner.request_upload_passes(&[(namespace(), revision, None)], IggyTimestamp::now());
     }
     owner
         .segment_upload_finished_at(
@@ -672,8 +672,7 @@ fn staged_passes(owner: &IoTestShard) -> Vec<IggyNamespace> {
     std::iter::from_fn(|| match owner.inbox.try_recv() {
         Ok(ShardFrame::Lifecycle(LifecycleFrame::UploadSegments {
             namespace,
-            resend_advance: true,
-            committed_up_to: Some(_),
+            timed: true,
             ..
         })) => Some(namespace),
         Ok(_) => panic!("only timed upload passes are on their way"),
@@ -691,13 +690,13 @@ async fn given_a_sealed_segment_when_timed_passes_run_should_report_its_age_unti
     pumped(&owner, async {
         seal_segments(&owner).await;
         let now = after_oldest_segment(&owner, Duration::from_secs(5));
-        owner.request_upload_passes(&[(namespace(), staged_revision(&owner), 0)], now);
+        owner.request_upload_passes(&[(namespace(), staged_revision(&owner), None)], now);
         assert_eq!(owner.metrics().segment_upload_lag_seconds_value(), 5);
 
         owner.set_segment_uploader(Some(uploader.clone()));
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(SEALED_SEGMENTS - 1)).await;
-        owner.request_upload_passes(&[(namespace(), staged_revision(&owner), 0)], now);
+        owner.request_upload_passes(&[(namespace(), staged_revision(&owner), None)], now);
         assert_eq!(owner.metrics().segment_upload_lag_seconds_value(), 0);
     })
     .await;
@@ -711,8 +710,8 @@ async fn given_a_lag_over_the_alarm_line_when_timed_passes_run_should_hold_the_a
     // The partition without a backlog comes last, and must not hide the lag
     // of the one before it.
     let passes = [
-        (namespace(), staged_revision(&owner), 0),
-        (IggyNamespace::new(0, 0, 1), 0, 0),
+        (namespace(), staged_revision(&owner), None),
+        (IggyNamespace::new(0, 0, 1), 0, None),
     ];
     let lagging = |owner: &IoTestShard| owner.upload_pacing.borrow().is_lagging(namespace());
     let under = after_oldest_segment(
@@ -721,7 +720,7 @@ async fn given_a_lag_over_the_alarm_line_when_timed_passes_run_should_hold_the_a
     );
     let over = after_oldest_segment(&owner, UPLOAD_LAG_ALARM);
 
-    owner.request_upload_passes(&[(namespace(), staged_revision(&owner), 0)], under);
+    owner.request_upload_passes(&[(namespace(), staged_revision(&owner), None)], under);
     assert!(!lagging(&owner));
     owner.request_upload_passes(&passes, over);
     assert!(lagging(&owner));
@@ -752,7 +751,10 @@ async fn given_a_partition_that_is_behind_when_timed_passes_are_staged_should_pu
     assert!(owner.plane.partitions().get_by_ns(&other).is_some());
 
     owner.request_upload_passes(
-        &[(other, 0, 0), (namespace(), staged_revision(&owner), 0)],
+        &[
+            (other, 0, None),
+            (namespace(), staged_revision(&owner), None),
+        ],
         after_oldest_segment(&owner, Duration::from_secs(1)),
     );
 
@@ -769,7 +771,10 @@ async fn given_a_partition_whose_eviction_waits_when_timed_passes_are_staged_sho
     let now = after_oldest_segment(&owner, Duration::ZERO);
 
     owner.request_upload_passes(
-        &[(other, 0, 0), (namespace(), staged_revision(&owner), 0)],
+        &[
+            (other, 0, None),
+            (namespace(), staged_revision(&owner), None),
+        ],
         now,
     );
     assert_eq!(
@@ -788,7 +793,10 @@ async fn given_a_partition_whose_eviction_waits_when_timed_passes_are_staged_sho
             size: Some(0),
         }));
     owner.request_upload_passes(
-        &[(other, 0, 0), (namespace(), staged_revision(&owner), 0)],
+        &[
+            (other, 0, None),
+            (namespace(), staged_revision(&owner), None),
+        ],
         now,
     );
     assert_eq!(staged_passes(&owner), [namespace(), other]);
@@ -803,7 +811,10 @@ async fn given_a_partition_that_is_gone_when_timed_passes_are_staged_should_stil
     let absent = IggyNamespace::new(9, 9, 9);
 
     owner.request_upload_passes(
-        &[(absent, 0, 0), (namespace(), staged_revision(&owner), 0)],
+        &[
+            (absent, 0, None),
+            (namespace(), staged_revision(&owner), None),
+        ],
         after_oldest_segment(&owner, Duration::ZERO),
     );
 
@@ -828,7 +839,7 @@ async fn given_a_stored_segment_when_its_upload_finishes_should_stage_the_next_p
         Ok(ShardFrame::Lifecycle(LifecycleFrame::UploadSegments {
             namespace: staged,
             created_revision,
-            resend_advance: false,
+            timed: false,
             committed_up_to: None,
         })) if staged == namespace() && created_revision == staged_revision(&owner)
     ));
@@ -967,7 +978,7 @@ async fn given_a_stored_segment_whose_advance_was_lost_when_a_timed_pass_runs_sh
             .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
                 namespace: namespace(),
                 created_revision: staged_revision(&owner),
-                resend_advance: false,
+                timed: false,
                 committed_up_to: None,
             }))
             .unwrap();
@@ -1028,11 +1039,14 @@ async fn given_a_tiered_primary_over_budget_when_a_retention_pass_runs_should_ha
         retention_truncate(&owner)
     };
 
-    assert_eq!(pass(0), Some((created_revision, last_sealed)));
-    assert_eq!(pass(last_sealed - 1), Some((created_revision, last_sealed)));
+    assert_eq!(pass(None), Some((created_revision, last_sealed)));
+    assert_eq!(
+        pass(Some(last_sealed - 1)),
+        Some((created_revision, last_sealed))
+    );
     // The decision is committed already, so the pass sends nothing.
-    assert_eq!(pass(last_sealed), None);
-    assert_eq!(pass(last_sealed + 1), None);
+    assert_eq!(pass(Some(last_sealed)), None);
+    assert_eq!(pass(Some(last_sealed + 1)), None);
     assert_eq!(
         locations(&owner),
         [SegmentLocation::Local; 3],
@@ -1057,7 +1071,7 @@ async fn given_a_tiered_primary_within_its_policy_when_a_retention_pass_runs_sho
         IggyTimestamp::now(),
         IggyExpiry::NeverExpire,
         None,
-        0,
+        None,
     );
 
     assert_eq!(retention_truncate(&owner), None);
@@ -1083,7 +1097,7 @@ async fn given_a_retention_pass_of_another_incarnation_when_it_runs_should_send_
             now,
             IggyExpiry::NeverExpire,
             Some(0),
-            0,
+            None,
         );
         retention_truncate(&owner)
     };
@@ -1237,7 +1251,7 @@ async fn given_an_upload_pass_of_another_incarnation_when_it_runs_should_neither
         partition.segment_upload_attempt().is_none(),
         "no upload starts on a watermark of another incarnation"
     );
-    assert_eq!(partition.trim_point_to_commit(0), Some(trim_point));
+    assert_eq!(partition.trim_point_to_commit(None), Some(trim_point));
     assert!(partition.pending_floor_advance().is_none());
 
     // A pass staged for the incarnation the slots hold still works.

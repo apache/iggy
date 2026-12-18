@@ -128,11 +128,21 @@ async fn given_a_trim_point_no_manifest_holds_when_a_delete_pass_runs_should_wai
     give_publisher(&owner, &executor);
     let now = IggyTimestamp::now();
 
-    owner.on_delete_objects(namespace(), staged_revision(&owner), now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(&owner),
+        now,
+        Some(TRUNCATED_UP_TO),
+    );
     assert_started(&owner, &deleter, 0).await;
 
     settled_pass(&owner).await;
-    owner.on_delete_objects(namespace(), staged_revision(&owner), now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(&owner),
+        now,
+        Some(TRUNCATED_UP_TO),
+    );
     until(&owner, |owner| owner.inbox_len() > 0).await;
 
     assert_eq!(deleter.started(), [sweep()]);

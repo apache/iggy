@@ -1109,9 +1109,11 @@ mod tests {
         let target = movement.target.clone();
         let namespace = IggyNamespace::new(0, 0, 0);
         inner.reconfigure_partition(namespace, 1, &target, 1, Some(21));
-        let planned = |inner: &StreamsInner, available: &[u8]| {
+        let planned = |inner: &StreamsInner, unreachable: &[u8]| {
             let context = PlacementContext {
-                available: node_mask(available),
+                available: node_mask(&[0, 1, 3]),
+                reachable: node_mask(&[0, 1, 2, 3]) & !node_mask(unreachable),
+                unreachable: node_mask(unreachable),
                 racks: Vec::new(),
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
                 metadata_primary: Some(0),
@@ -1124,7 +1126,7 @@ mod tests {
         let waive = |node| WirePlacementStep::WaiveLeavingNode { move_id: 21, node };
         let refused = ReportClusterTransitionResult::PlacementRefused;
 
-        assert_ne!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+        assert_ne!(planned(&inner, &[2]), PlacementPlan::Step(waive(2)));
         assert_refused(&advance(&mut inner, 22, 20, 21, waive(2)), refused);
         assert_refused(&advance(&mut inner, 22, 20, 21, waive(3)), refused);
         inner
@@ -1134,10 +1136,11 @@ mod tests {
             .expect("the move")
             .acked_nodes = node_mask(&[0, 1, 3]);
         assert_ne!(
-            planned(&inner, &[0, 1, 2, 3]),
-            PlacementPlan::Step(waive(2))
+            planned(&inner, &[]),
+            PlacementPlan::Step(waive(2)),
+            "a reachable source that declines new primaries must still release its copy"
         );
-        assert_eq!(planned(&inner, &[0, 1, 3]), PlacementPlan::Step(waive(2)));
+        assert_eq!(planned(&inner, &[2]), PlacementPlan::Step(waive(2)));
 
         assert_eq!(advance(&mut inner, 22, 20, 21, waive(2)).code, 0);
         let movement = &inner.cluster.moves[&21];
@@ -1198,6 +1201,8 @@ mod tests {
         reply(&apply_at(&mut leaving, &promotion, client(21)));
         let context = PlacementContext {
             available: 15,
+            reachable: 15,
+            unreachable: 0,
             racks: Vec::new(),
             primaries: [0; CLUSTER_NODE_SLOTS as usize],
             metadata_primary: Some(0),

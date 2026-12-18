@@ -662,6 +662,8 @@ pub struct ShardMetrics {
     partitions_duplicate_builds_discarded_total: Counter,
     partitions_reconcile_repairs_total: Counter,
     partition_transfer_refusals_total: Counter,
+    partition_transfer_slot_deferrals: Counter,
+    partition_retention_removals: Counter,
     partition_applied_divergences_total: Counter,
     partition_chain_rebuilds_total: Counter,
     partition_chain_rebuild_refusals_total: Counter,
@@ -677,6 +679,8 @@ pub struct ShardMetrics {
     partitions_awaiting_load: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
+    partition_view_change_votes_held_by_sweep: Gauge,
+    partition_view_change_votes_held_by_inflight: Gauge,
     partitions_under_replicated: Gauge,
     partitions_below_write_quorum: Gauge,
     partitions_owing_retirement: Gauge,
@@ -743,6 +747,7 @@ pub struct ShardMetrics {
     /// How late each consensus tick of the message pump ran after its timer
     /// was due: the time the shard's thread spent on other work first.
     pump_tick_lateness: Histogram,
+    pump_tick_duration: Histogram,
     /// Fresh objects this shard stored, the ones the store refused, and the
     /// bytes of the stored ones.
     fresh_uploads_total: Counter,
@@ -1028,6 +1033,8 @@ impl ShardMetrics {
             partitions_duplicate_builds_discarded_total: Counter::default(),
             partitions_reconcile_repairs_total: Counter::default(),
             partition_transfer_refusals_total: Counter::default(),
+            partition_transfer_slot_deferrals: Counter::default(),
+            partition_retention_removals: Counter::default(),
             partition_applied_divergences_total: Counter::default(),
             partition_chain_rebuilds_total: Counter::default(),
             partition_chain_rebuild_refusals_total: Counter::default(),
@@ -1043,6 +1050,8 @@ impl ShardMetrics {
             partitions_awaiting_load: unknown_inventory_gauge(),
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
+            partition_view_change_votes_held_by_sweep: Gauge::default(),
+            partition_view_change_votes_held_by_inflight: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
             partitions_below_write_quorum: Gauge::default(),
             partitions_owing_retirement: Gauge::default(),
@@ -1107,6 +1116,7 @@ impl ShardMetrics {
             fetches: FetchMetrics::new(),
             readiness_push_to_fire: latency_histogram(),
             pump_tick_lateness: latency_histogram(),
+            pump_tick_duration: latency_histogram(),
             fresh_uploads_total: Counter::default(),
             fresh_upload_failures_total: Counter::default(),
             fresh_upload_bytes_total: Counter::default(),

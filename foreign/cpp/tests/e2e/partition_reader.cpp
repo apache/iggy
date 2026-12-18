@@ -430,6 +430,23 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
     EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
+TEST_F(E2E_PartitionReader, GeoGroupConsumerRefusesATopicThatIsNotAGeoTopic) {
+    RecordProperty("description",
+                   "A geo consumer refuses an ordinary topic with invalid_configuration and creates no group on it.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = CreateTopicWithMessages(kMessagesCount);
+    const auto topic  = iggy::Identifier::Numeric(0);
+
+    try {
+        auto consumer = client.GeoGroupConsumer(GetRandomName(), stream, topic);
+        FAIL() << "a topic that is not a geo topic must be refused";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), 2u);
+        EXPECT_EQ(error.Kind(), "invalid_configuration");
+    }
+    EXPECT_TRUE(client.GetConsumerGroups(stream, topic).empty());
+}
+
 TEST_F(E2E_PartitionReader, GroupConsumerWithoutGroupCreationJoinsOnlyAGroupThatExists) {
     RecordProperty("description",
                    "A group consumer that does not create its group fails with consumer_group_name_not_found (5003) "

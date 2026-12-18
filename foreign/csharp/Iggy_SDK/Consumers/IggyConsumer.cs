@@ -161,7 +161,8 @@ public partial class IggyConsumer : IAsyncDisposable
                 .WithStart(_config.PollingStrategy)
                 .WithOptions(_config.PollOptions)
                 .WithLoggerFactory(_loggerFactory)
-                .CountingMessages();
+                .CountingMessages()
+                .WithRejoinCheck(_config.RejoinCheck);
             if (consumer.Type == ConsumerType.Consumer)
             {
                 builder.WithPartitions([.. _config.Partitions]);
@@ -436,9 +437,10 @@ public partial class IggyConsumer : IAsyncDisposable
     ///     the error events and the reader goes on. A message that does
     ///     not decode, whose <see cref="ReadException.Skip" /> passes it, an error that stops a partition and a lost
     ///     range end the stream with their <see cref="ReadException" />. Only the error tells of a lost range, and
-    ///     the error events can have no subscriber.
+    ///     the error events can have no subscriber. With <paramref name="throwsRetried" /> a read error that the
+    ///     reader retries is thrown too.
     /// </summary>
-    private protected async Task<PolledMessages?> NextBatchAsync(CancellationToken ct)
+    private protected async Task<PolledMessages?> NextBatchAsync(CancellationToken ct, bool throwsRetried = false)
     {
         if (IsDisposed || ct.IsCancellationRequested)
         {
@@ -465,7 +467,7 @@ public partial class IggyConsumer : IAsyncDisposable
 
                 return batch;
             }
-            catch (ReadException error) when (error.Skip is null && !error.StopsPartition && error.Lost is null)
+            catch (ReadException error) when (!throwsRetried && error.IsRetried)
             {
                 _consumerErrorEvents.Publish(new ConsumerErrorEventArgs(error, error.Message));
             }
@@ -544,12 +546,17 @@ public partial class IggyConsumer : IAsyncDisposable
         }
     }
 
+    internal static string? GroupName(IggyConsumerConfig config)
+    {
+        return config.Consumer.ConsumerId.Kind == IdKind.String
+            ? config.Consumer.ConsumerId.GetString()
+            : config.ConsumerGroupName;
+    }
+
     /// <summary>Creates a missing group when the configuration asks for it, and returns the group to read.</summary>
     private async Task<Consumer> PrepareGroupAsync(CancellationToken ct)
     {
-        var name = _config.Consumer.ConsumerId.Kind == IdKind.String
-            ? _config.Consumer.ConsumerId.GetString()
-            : _config.ConsumerGroupName;
+        var name = GroupName(_config);
         if (string.IsNullOrEmpty(name))
         {
             throw new InvalidConsumerGroupNameException("Consumer group name is empty or null.");

@@ -115,8 +115,11 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// so versions 21 through 23 stay readable.
 ///
 /// Version 25: `StreamsSnapshot` gained `predecessors`, the clusters whose geo
-/// topics a recovery restored, as a trailing, defaulted field, so versions 21
-/// through 24 stay readable.
+/// topics a recovery restored, and `restored_revision`, the shadow record of a topic `origin_tiers` and
+/// `unproven`, and `PartitionSnapshot` `first_offset_deleted`, as trailing,
+/// defaulted fields, so versions 21 through 24 stay readable. A cluster before
+/// its first release activation can go back to the previous build, so
+/// `restored_revision` and `first_offset_deleted` are written only once set.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
 /// Metadata format after the ordered activation barrier.
 pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 26;
@@ -1560,6 +1563,7 @@ pub(crate) mod tests {
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+            first_offset_deleted: false,
         };
         let encoded = rmp_serde::to_vec(&partition).unwrap();
         assert_eq!(
@@ -1598,6 +1602,7 @@ pub(crate) mod tests {
             cluster: ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
         };
         let encoded = rmp_serde::to_vec(&streams).unwrap();
         assert_eq!(
@@ -2146,6 +2151,7 @@ pub(crate) mod tests {
             cluster: ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             revision: 0,
             namespace_revision: 0,
             items: vec![(3, stream)],
@@ -2177,6 +2183,7 @@ pub(crate) mod tests {
             cluster: ClusterState::default(),
             segments,
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
         }
     }
 
@@ -2735,6 +2742,7 @@ pub(crate) mod tests {
             cluster: ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             revision: 0,
             namespace_revision: 0,
             items: vec![(
@@ -2773,6 +2781,7 @@ pub(crate) mod tests {
                                 incarnations: Vec::new(),
                                 epoch_view: 0,
                                 transition: None,
+                                first_offset_deleted: false,
                             }],
                             consumer_groups: Vec::new(),
                             // Nonzero and distinct from every id above so the
@@ -2884,6 +2893,7 @@ pub(crate) mod tests {
             cluster: ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             revision: 0,
             namespace_revision: 0,
             items: vec![

@@ -22,7 +22,7 @@ use crate::stm::stream::{
     Partition, PartitionChangeKind, Streams, StreamsInner, find_partition, primary_of,
 };
 use ahash::AHashMap;
-use consensus::{ReplicaSet, quorum_view_change};
+use consensus::{ReplicaSet, quorum_replication, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
@@ -57,6 +57,10 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
+    /// Voters known to be staying even though they decline new primaries.
+    followers: u32,
+    /// A remote refusal can also mean shutdown or incomplete recovery.
+    unconfirmed: u32,
     /// A readiness coordinator has reported. A metadata plane without one has
     /// no evidence to wait for and counts every node as ready.
     readiness_reported: bool,
@@ -208,9 +212,18 @@ impl PlacementState {
         )
     }
 
-    pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool]) {
+    pub(super) fn observe_replicas(
+        &mut self,
+        view: u32,
+        eligible: &[bool],
+        followers: u32,
+        unconfirmed: u32,
+    ) {
         self.readiness_reported = true;
         self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
+        self.followers = followers;
+        self.unconfirmed = unconfirmed;
+        self.last_scan = None;
     }
 
     pub(super) fn observe(&mut self, streams: &Streams, reports: &[PartitionPlacementView]) {
@@ -288,21 +301,21 @@ impl PlacementState {
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
-        let replica_count = usize::from(replicas);
-        let available = eligible.iter().filter(|&&available| available).count();
-        if available < 2 || available <= replica_count / 2 {
+        let required = (usize::from(replicas) / 2 + 1).max(2);
+        let ready = eligible.iter().filter(|&&available| available).count();
+        if ready + usize::from(self.followers | self.unconfirmed != 0) < required {
             return None;
         }
         streams.read(|inner| {
-            let replicas = node_slots(inner, replicas);
-            if eligible.len() != usize::from(replicas) {
+            let nodes = node_slots(inner, replicas);
+            if eligible.len() != usize::from(nodes) {
                 return None;
             }
             self.retire_removed(inner);
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
             if !inflight.is_empty() {
-                return self.pick(inner, replicas, eligible, after, inflight);
+                return self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
@@ -317,7 +330,7 @@ impl PlacementState {
             {
                 return *plan;
             }
-            let plan = self.pick(inner, replicas, eligible, after, inflight);
+            let plan = self.pick(inner, nodes, eligible, ready >= required, after, inflight);
             self.last_scan = Some((inputs, plan));
             plan
         })
@@ -403,9 +416,8 @@ impl PlacementState {
             counts.record(None, u32::from(primary));
             return Ok((Vec::new(), u32::from(primary)));
         };
-        // A copy in a rack the partition already uses does not survive that
-        // rack's loss, so each follower goes to an unused rack while one holds
-        // a ready node.
+        // Prefer a healthy follower over a peer that may be leaving, then
+        // spread copies across racks within each readiness class.
         let rack = |node: u8| racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
@@ -419,9 +431,29 @@ impl PlacementState {
                 .min_by_key(|&(_, &node)| {
                     let (primaries, replicas) = load(node);
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
-                    (!ready(node), shares_rack, replicas, primaries, node)
+                    let can_lead = ready(node);
+                    let bit = node_mask(&[node]);
+                    let unconfirmed = !can_lead && self.followers & bit == 0;
+                    let offline = unconfirmed && self.unconfirmed & bit == 0;
+                    (
+                        offline,
+                        unconfirmed,
+                        shares_rack,
+                        !can_lead,
+                        replicas,
+                        primaries,
+                        node,
+                    )
                 })
                 .ok_or(IggyError::TransientNotAccepted)?;
+            // A remote refusal can mean either a full receiver or a node
+            // leaving. A rack preference cannot decide the write quorum.
+            if members.len() < quorum_replication(factor)
+                && !ready(follower)
+                && self.followers & node_mask(&[follower]) == 0
+            {
+                return Err(IggyError::TransientNotAccepted);
+            }
             let _: u8 = candidates.swap_remove(index);
             used_racks.extend(rack(follower));
             members.push(follower);
@@ -520,7 +552,10 @@ impl PlacementState {
                     | ShadowTopicRequest::RestoreStream { .. }
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
-                    | ShadowTopicRequest::SetGeoMode { .. } => Vec::new(),
+                    | ShadowTopicRequest::SetGeoMode { .. }
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. } => Vec::new(),
                 }
             }
             _ => return Ok(None),
@@ -570,6 +605,7 @@ impl PlacementState {
         inner: &StreamsInner,
         nodes: u8,
         eligible: &[bool],
+        ready_quorum: bool,
         after: Option<IggyNamespace>,
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
@@ -610,18 +646,17 @@ impl PlacementState {
             self.classes = Some((nodes, self.observed_classes(nodes)));
         }
         let (_, classes) = self.classes.as_ref()?;
-        let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
         let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
-                if !ready(source) {
-                    return None;
-                }
-                let ready_members = members.nodes().iter().filter(|node| ready(**node)).count();
-                if ready_members < quorum_view_change(members.len()) {
+                // Only the source probe can confirm the missing vote.
+                if (!ready_quorum && ready(source))
+                    || !self.can_hand_off(source, &members, eligible)
+                {
                     return None;
                 }
                 let target = members
@@ -674,6 +709,22 @@ impl PlacementState {
                 };
                 lowest(after_cursor).or_else(|| lowest((Bound::Unbounded, Bound::Unbounded)))
             })
+    }
+
+    /// Only the source gets a separate probe proving it can hand off this
+    /// partition before the coordinator issues a grant.
+    fn can_hand_off(&self, source: u8, members: &ReplicaSet, eligible: &[bool]) -> bool {
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
+        let reachable = (self.followers | self.unconfirmed) & node_mask(&[source]) != 0;
+        if !ready(source) && !reachable {
+            return false;
+        }
+        let voters = members
+            .nodes()
+            .iter()
+            .filter(|&&node| node == source || ready(node))
+            .count();
+        voters >= quorum_view_change(members.len())
     }
 
     /// Finds the hidden topics and counts the visible primaries again, unless

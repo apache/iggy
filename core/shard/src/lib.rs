@@ -1736,8 +1736,9 @@ pub enum LifecycleFrame {
         message_expiry: IggyExpiry,
         /// The size limit of the topic, `None` for no limit.
         max_bytes: Option<u64>,
-        /// The truncation watermark that metadata already committed.
-        committed_up_to: u64,
+        /// The truncation watermark that metadata already committed, `None`
+        /// while nothing was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// Reconciler-staged enforcement of a committed `TruncatePartition`
     /// watermark: delete sealed segments up to `up_to_offset` on the pump,
@@ -1775,13 +1776,14 @@ pub enum LifecycleFrame {
         /// can name a recreated partition that `committed_up_to` says
         /// nothing about.
         created_revision: u64,
-        /// Whether the pass also sends the floor advance that a stored
-        /// segment still owes. The pass that follows a finished upload leaves
-        /// it out, since that advance was sent a moment ago.
-        resend_advance: bool,
-        /// The truncation watermark metadata holds, on the pass the timer
-        /// task stages. Any other pass has no metadata to read it from, and
-        /// leaves the partition with the last one a timed pass brought.
+        /// Whether the timer task staged the pass. Such a pass also sends the
+        /// floor advance that a stored segment still owes, which a pass that
+        /// follows a finished upload leaves out, since that advance was sent
+        /// a moment ago.
+        timed: bool,
+        /// The truncation watermark metadata holds, `None` while nothing was
+        /// trimmed. Only a timed pass reads it: any other one leaves the
+        /// partition with the last one that a timed pass brought.
         committed_up_to: Option<u64>,
     },
     /// The result of an upload that an [`Self::UploadSegments`] pass started,
@@ -1804,8 +1806,9 @@ pub enum LifecycleFrame {
         created_revision: u64,
         /// The time of the pass.
         now: IggyTimestamp,
-        /// The truncation watermark that metadata holds.
-        committed_up_to: u64,
+        /// The truncation watermark that metadata holds, `None` while nothing
+        /// was trimmed.
+        committed_up_to: Option<u64>,
     },
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.
@@ -2448,9 +2451,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
@@ -2765,6 +2767,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays

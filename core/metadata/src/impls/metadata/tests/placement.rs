@@ -21,6 +21,7 @@ use super::*;
 use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
 use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
+use iggy_binary_protocol::primitives::cluster::WireReachability;
 use iggy_binary_protocol::requests::cluster::{
     WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
 };
@@ -181,7 +182,10 @@ fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_ra
         assert!(partition.members.contains(&1), "{:?}", partition.members);
     }
     let snapshot = metadata
-        .placement_context(15, Some(std::time::Instant::now()))
+        .placement_context(
+            (0..4).map(|node| (node, WireReachability::Reachable, true)),
+            Some(std::time::Instant::now()),
+        )
         .unwrap();
     assert!(snapshot.is_current(&inner));
     inner.cluster.revision += 1;
@@ -219,9 +223,27 @@ fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
 }
 
 #[test]
+fn given_a_live_receiver_without_capacity_when_planning_should_require_its_release() {
+    let snapshot = placement_metadata()
+        .placement_context(
+            [
+                (0, WireReachability::Reachable, true),
+                (1, WireReachability::Reachable, false),
+                (2, WireReachability::Unreachable, false),
+                (3, WireReachability::Unknown, false),
+            ],
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+    assert_eq!(snapshot.available, 0b0001);
+    assert_eq!(snapshot.reachable, 0b0011);
+    assert_eq!(snapshot.unreachable, 0b0100);
+}
+
+#[test]
 fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
     let metadata = placement_metadata();
-    metadata.observe_replica_readiness(&[false, true, true]);
+    metadata.observe_replica_readiness(&[false, true, true], 0, 0);
     let first = metadata
         .prepare_request(placement_request(1, "first", 4))
         .unwrap();
@@ -235,7 +257,7 @@ fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive
         .prepare_request(placement_request(2, "second", 2))
         .unwrap();
     assert_eq!(assigned_views(&second), [1, 2]);
-    metadata.observe_replica_readiness(&[true; 3]);
+    metadata.observe_replica_readiness(&[true; 3], 0, 0);
     let returned = metadata
         .prepare_request(placement_request(3, "returned", 2))
         .unwrap();

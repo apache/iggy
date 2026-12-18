@@ -346,6 +346,14 @@ where
         if consensus.awaits_recovery_view() {
             let probe = consensus.storage_view_probe().into_generic().into_frozen();
             let awaited = consensus.recovery_view_awaited();
+            tracing::trace!(
+                target: "iggy.recovery",
+                namespace_raw = group,
+                replica = self.self_id,
+                view,
+                awaited,
+                "Sending recovery probe"
+            );
             for target in (0..self.replica_count).filter(|member| awaited & (1 << member) != 0) {
                 self.send(target, probe.clone()).await;
             }

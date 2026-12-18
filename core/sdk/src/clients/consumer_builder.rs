@@ -23,8 +23,8 @@ use crate::clients::reader_builder::{
 use crate::prelude::IggyConsumer;
 use iggy_common::locking::IggyRwLock;
 use iggy_common::{
-    Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration, NonZeroIggyDuration,
-    PollOptions, PollingStrategy,
+    CommitPolicy, Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration,
+    NonZeroIggyDuration, PollOptions, PollingStrategy,
 };
 use std::sync::Arc;
 
@@ -110,7 +110,7 @@ impl IggyConsumerBuilder {
 
     /// Sets the start of a partition without a position. Defaults to
     /// [`PollingStrategy::next()`]. `init()` refuses a continuation, because it belongs to one
-    /// partition. With [`CommitPolicy::OnRead`](iggy_common::CommitPolicy::OnRead), the start
+    /// partition. With [`CommitPolicy::OnRead`], the start
     /// applies only to a partition without a stored offset. A partition with one resumes after it.
     #[must_use]
     pub fn polling_strategy(self, polling_strategy: PollingStrategy) -> Self {
@@ -120,7 +120,7 @@ impl IggyConsumerBuilder {
         }
     }
 
-    /// Sets the limits of each request and the [`CommitPolicy`](iggy_common::CommitPolicy) of
+    /// Sets the limits of each request and the [`CommitPolicy`] of
     /// the consumer. Defaults to [`PollOptions::wait`] of five seconds: at most 1000 messages and
     /// a 1 MiB reply, and the application commits. A message larger than the reply limit comes
     /// alone in its reply.
@@ -236,6 +236,9 @@ impl IggyConsumerBuilder {
     ///
     /// Only a consumer group reads them: `init()` refuses a standalone consumer. The options of
     /// this builder apply to the group's consumer of each topic. Set them before this call.
+    /// [`do_not_create_consumer_group_if_not_exists`](Self::do_not_create_consumer_group_if_not_exists)
+    /// applies only to the topic in this cluster: the consumer always creates a missing group on
+    /// a shadow topic.
     ///
     /// [`IggyGeoConsumer`]: crate::prelude::IggyGeoConsumer
     #[must_use]
@@ -261,6 +264,10 @@ impl IggyConsumerBuilder {
 
     pub(crate) fn is_group(&self) -> bool {
         self.consumer.kind == ConsumerKind::ConsumerGroup
+    }
+
+    pub(crate) fn commits_on_read(&self) -> bool {
+        self.poll_options.commit == CommitPolicy::OnRead
     }
 
     /// Builds the consumer.

@@ -1060,7 +1060,7 @@ fn the_chain_file(data_path: &Path) -> PathBuf {
     chains.remove(0)
 }
 
-fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+pub fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     files(root)
         .into_iter()
         .filter(|path| path.file_name().is_some_and(|file| file == name))

@@ -364,10 +364,11 @@ impl PartitionIoQuiescence {
 
     /// No job, no local work, and no retirement or interruption under way.
     pub(crate) const fn is_idle(&self) -> bool {
-        self.active.get().is_none()
-            && self.local_work.get() == 0
-            && !self.retiring.get()
-            && !self.interrupted.get()
+        !self.has_work() && !self.retiring.get() && !self.interrupted.get()
+    }
+
+    pub(crate) const fn has_work(&self) -> bool {
+        self.active.get().is_some() || self.local_work.get() != 0
     }
 
     pub(crate) fn set(&self, active: Option<PartitionIoIdentity>) {
@@ -425,7 +426,7 @@ impl PartitionIoQuiescence {
                     "partition writer was interrupted",
                 )));
             }
-            if self.active.get().is_none() && self.local_work.get() == 0 {
+            if !self.has_work() {
                 return Poll::Ready(Ok(()));
             }
             *self.waiter.borrow_mut() = Some(context.waker().clone());

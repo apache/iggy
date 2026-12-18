@@ -78,7 +78,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tracing::{error, info, warn};
+use std::time::Instant;
+use tracing::{error, info, trace, warn};
 
 const PARTITION_INITIALIZATION_DIR: &str = "partition-initialization";
 const RETIREMENT_FENCE_FILE: &str = "retirement.fence";
@@ -708,15 +709,10 @@ async fn load_or_fence(
     else {
         return Ok(None);
     };
-    let prepares_dir = Path::new(&config.get_partition_path(
-        namespace.stream_id(),
-        namespace.topic_id(),
-        namespace.partition_id(),
-    ))
-    .join(format!("prepares-{created_revision}"));
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_path = config.get_partition_path(stream_id, topic_id, namespace.partition_id());
+    let prepares_dir = Path::new(&partition_path).join(format!("prepares-{created_revision}"));
     let ControlFlow::Continue(marker) = scope
         .read_marker(&partition_path, initialization.is_some())
         .await?
@@ -1481,23 +1477,18 @@ async fn load_partition(
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let PartitionLoad {
-        config,
-        namespace,
-        partition_metadata,
-        ..
-    } = load;
+    let started = Instant::now();
+    let config = load.config;
+    let namespace = load.namespace;
+    let revision = load.partition_metadata.created_revision;
     let placement: GroupPlacement = placement.into();
     let replica_count = placement.replica_count();
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
-    let first_initialization =
-        partition_needs_initialization(config, namespace, partition_metadata.created_revision)
-            .await?;
+    let first_initialization = partition_needs_initialization(config, namespace, revision).await?;
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
-    let wal_directory =
-        Path::new(&partition_dir).join(format!("prepares-{}", partition_metadata.created_revision));
+    let wal_directory = Path::new(&partition_dir).join(format!("prepares-{revision}"));
     let unbuilt_learner = check_loaded_history(
         &load,
         partitions_config,
@@ -1517,6 +1508,7 @@ async fn load_partition(
         bus,
     )
     .await?;
+    let opened = Instant::now();
 
     // No prepare-timestamp floor is restored here: the partition consensus
     // journal is non-durable today, so there is no persisted head to observe
@@ -1563,36 +1555,51 @@ async fn load_partition(
         history_published,
     )
     .await?;
+    let log_loaded = Instant::now();
 
     open_partition_persistence(&mut partition, config, Some(recovered_persistence)).await?;
+    let replayed = Instant::now();
     if unbuilt_learner {
         partition.consensus().set_recovery_election_allowed(false);
     }
     if let Some(lost) = lost_chain {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
-    ensure_initial_segment(&mut partition, partitions_config, namespace, true, None).await?;
+    finish_loaded_copy(&load, &mut partition, partitions_config, replica_count).await?;
+    partition.fence_restarted_copy(prior_life);
+    trace!(
+        target: "iggy.recovery",
+        namespace_raw = namespace.inner(),
+        open_us = (opened - started).as_micros(),
+        log_us = (log_loaded - opened).as_micros(),
+        persistence_us = (replayed - log_loaded).as_micros(),
+        finish_us = replayed.elapsed().as_micros(),
+        "Loaded partition from disk"
+    );
+    Ok(partition)
+}
+
+async fn finish_loaded_copy(
+    load: &PartitionLoad<'_>,
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    partitions_config: &PartitionsConfig,
+    replica_count: u8,
+) -> Result<(), ServerError> {
+    let namespace = load.namespace;
+    ensure_initial_segment(partition, partitions_config, namespace, true, None).await?;
     if replica_count == 1 && !partition.durability().is_persisted() {
         partition
             .reanchor_to_offset_frontier(partitions_config)
-            .await
-            .map_err(|error| ServerError::Iggy(Box::new(error)))?;
+            .await?;
     }
-    // Only now does the ceiling see the replayed data and the re-anchored reservation. An offset
-    // whose store the replay does not restore would otherwise stay clamped below its data.
-    if let Err(error) = clamp_consumer_offsets(&partition, namespace).await {
-        partition.stats.zero_out_all();
-        return Err(error.into());
-    }
-    if let Err(error) =
-        record_partition_initialization(config, namespace, partition_metadata.created_revision)
-            .await
-    {
-        partition.stats.zero_out_all();
-        return Err(error);
-    }
-    partition.fence_restarted_copy(prior_life);
-    Ok(partition)
+    // The ceiling must see replayed data and the re-anchored reservation.
+    clamp_consumer_offsets(partition, namespace)
+        .await
+        .inspect_err(|_| partition.stats.zero_out_all())?;
+    let revision = load.partition_metadata.created_revision;
+    record_partition_initialization(load.config, namespace, revision)
+        .await
+        .inspect_err(|_| partition.stats.zero_out_all())
 }
 
 async fn restore_loaded_checkpoint(
@@ -1655,7 +1662,7 @@ async fn check_loaded_history(
     {
         let local = LocalFront {
             front: None,
-            watermark: load.partition_metadata.deleted_up_to_offset,
+            watermark: load.partition_metadata.delete_watermark(),
             floor: None,
             stems_without_log: &[],
         };
@@ -1955,7 +1962,7 @@ async fn recover_loaded_log(
                     .first()
                     .map(|recovered| recovered.segment.start_offset),
                 stems_without_log: recovered.stems_without_log.clone(),
-                watermark: partition_metadata.deleted_up_to_offset,
+                watermark: partition_metadata.delete_watermark(),
                 checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
                 namespace,
                 prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
@@ -2031,7 +2038,7 @@ struct LostChain {
     /// The first offset of the first `.log` segment loading found.
     front: Option<u64>,
     stems_without_log: Vec<u64>,
-    watermark: u64,
+    watermark: Option<u64>,
     /// The first offset of the segment the WAL checkpoint names.
     checkpoint_start: Option<u64>,
     namespace: IggyNamespace,

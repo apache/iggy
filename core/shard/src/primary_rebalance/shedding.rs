@@ -105,16 +105,7 @@ where
         if !pass_due {
             return;
         }
-        let partitions = self.plane.partitions();
-        let led: Vec<IggyNamespace> = partitions
-            .namespaces()
-            .filter(|namespace| {
-                partitions
-                    .peek_by_ns(namespace)
-                    .is_some_and(|partition| partition.consensus().is_primary())
-            })
-            .copied()
-            .collect();
+        let led = self.local_primaries();
         if led.is_empty() {
             *handoff = PrimaryHandoff::Shed {
                 next_pass: now + SHED_PASS_INTERVAL,
@@ -129,12 +120,25 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
             answers_due_at: self.heartbeat_answers_due_at(&led),
-            remaining: led,
+            remaining: led.into(),
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
             answers: HeartbeatAnswers::default(),
         };
+    }
+
+    pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
+        let partitions = self.plane.partitions();
+        partitions
+            .namespaces()
+            .filter(|namespace| {
+                partitions
+                    .peek_by_ns(namespace)
+                    .is_some_and(|partition| partition.consensus().is_primary())
+            })
+            .copied()
+            .collect()
     }
 
     /// What every partition of this node shares when a primary asks for a

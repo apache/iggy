@@ -67,6 +67,7 @@ class MessagesHttpClientSendContextTest {
     private static final String POST_DEFERRED_POLL = "POST /streams/1/topics/2/messages/deferred";
     private static final String DELETE_STREAM = "DELETE /streams/1";
     private static final String STORE_OFFSET = "PUT /streams/1/topics/2/consumer-offsets";
+    private static final String DELETE_OFFSET = "DELETE /streams/1/topics/2/consumer-offsets/7";
     private static final org.apache.iggy.consumergroup.Consumer CONSUMER =
             org.apache.iggy.consumergroup.Consumer.of(7L);
     // A context with incarnation 0 that names an owner and an op, which the server refuses with HistoryUnavailable.
@@ -337,6 +338,63 @@ class MessagesHttpClientSendContextTest {
             assertThat(server.stores.get(2).get("context"))
                     .isEqualTo(MAPPER.readTree("{\"incarnation\": 0, \"owner_generation\": 9, \"metadata_op\": 100}"));
         }
+    }
+
+    @Test
+    void shouldTreatGatewayTimeoutOnOffsetDeleteAsUnknown() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(
+                    exchange -> FakeServer.reply(exchange, 504, FakeServer.error(504, "offset_write_timeout")));
+
+            assertThatThrownBy(() -> deleteOffset(client))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldTreatBadGatewayOnOffsetDeleteAsUnknown() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, 502, "Bad Gateway"));
+
+            assertThatThrownBy(() -> deleteOffset(client))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldNotResendAnUnansweredOffsetDelete() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(HttpExchange::close);
+
+            assertThatThrownBy(() -> deleteOffset(client))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldResendAnOffsetDeleteAfterServiceUnavailable() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, HttpStatus.SC_SERVICE_UNAVAILABLE, ""));
+            deleteOffset(client);
+            assertThat(server.requests).containsExactly(DELETE_OFFSET, DELETE_OFFSET);
+        }
+    }
+
+    private static void deleteOffset(IggyHttpClient client) {
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(1L), CONSUMER);
     }
 
     private static void send(IggyHttpClient client, Partitioning partitioning) {

@@ -225,9 +225,9 @@ where
     /// rewrite that waited for the command.
     pub(crate) long_term_changed: Cell<bool>,
     /// The highest committed truncation watermark a timed pass read from
-    /// metadata for this partition. The watermark only rises, so the one
-    /// metadata holds now is never below it.
-    committed_truncation: u64,
+    /// metadata for this partition, `None` before any. The watermark only
+    /// rises, so the one metadata holds now is never below it.
+    committed_truncation: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,
@@ -535,7 +535,7 @@ where
     /// a per-session counter bounded nothing and a permanent failure cycled
     /// abandon -> repair -> refusal -> re-arm at zero forever. Reset by
     /// [`Self::note_transfer_progress`] and by
-    /// [`Self::note_transfer_rearm_scheduled`]; livelock across attempts is
+    /// [`Self::schedule_transfer_rearm`]. Livelock across attempts is
     /// bounded by [`Self::transfer_failures`] and its exponential backoff.
     transfer_attempts: u32,
     /// Repair stall rounds without progress in [`Self::repair_charged_view`],
@@ -575,15 +575,13 @@ where
     /// at network round-trip rate. Reset only by
     /// [`Self::note_transfer_installed`]; drives the re-arm backoff.
     transfer_failures: u32,
-    /// CONSECUTIVE transient refusals (a peer that cannot serve right now).
-    /// Drives log escalation only -- never the backoff. See
-    /// [`Self::record_transfer_refusal`].
+    /// Transient peer refusals and local rejections of stale offers since
+    /// the last install. Drives warnings and retry priority.
     transfer_refusals: u32,
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
-    /// A scheduled transfer re-arm: try `peer` again once `after_ticks`
-    /// consensus ticks elapse. Owned by the shard tick sweep; while one is
+    /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
     /// Memoized segment-payload checksum state, keyed by segment base offset.
@@ -1728,7 +1726,7 @@ struct ObjectDeletes {
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
     /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: u64 },
+    Sweep { committed_up_to: Option<u64> },
     /// A delete of these segments, as they were queued when it started.
     Delete(Vec<(u64, RetiredSegment)>),
 }

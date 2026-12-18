@@ -973,12 +973,12 @@ pub enum ServerError {
         /// The longest length allowed.
         max: usize,
     },
-    /// `--fresh` could not remove a path of the data directory.
-    #[error("--fresh could not remove the system path at {path}")]
+    /// `--fresh` could not clear the system data directory.
+    #[error("--fresh could not clear the system path at {path}")]
     FreshWipeFailed {
-        /// The path that could not be removed.
+        /// The system path selected for the wipe.
         path: PathBuf,
-        /// The error of the removal.
+        /// The error during path resolution, traversal or deletion.
         #[source]
         source: std::io::Error,
     },
