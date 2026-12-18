@@ -91,15 +91,13 @@ public interface ConsumerOffsetsClient {
     }
 
     /**
-     * Deletes a stored consumer offset. A delete without a partition id is refused. The server deletes the offset of a
-     * consumer group only for the member it assigned the partition to and refuses the delete of an offset that does
-     * not exist.
+     * Deletes a stored consumer offset. The partition id is required. The server refuses to delete an offset that does
+     * not exist, and deletes a consumer group offset only for the member that owns the partition.
      *
-     * <p>Over HTTP, the server refuses the delete for a consumer group, because HTTP keeps no connection and group
-     * membership can change. A stream, topic or consumer name that the server would read as a numeric id is refused
-     * before the request is sent. A delete whose answer is lost is not sent again, because the resend could delete an
-     * offset stored after the first delete. It fails with error 57 (transient not committed), and a read of the offset
-     * tells whether the delete happened.
+     * <p>Over HTTP, the server refuses a consumer group delete, because group membership can change between requests.
+     * A stream, topic or consumer name that the server would read as a numeric id is refused before sending. A delete
+     * whose answer is lost or times out on the server is not resent, because the resend could delete a newer offset.
+     * It fails with error 57 (transient not committed), and the delete can still take effect later.
      */
     void deleteConsumerOffset(StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer);
 }

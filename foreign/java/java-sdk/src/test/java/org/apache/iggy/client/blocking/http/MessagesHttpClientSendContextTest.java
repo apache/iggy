@@ -341,6 +341,35 @@ class MessagesHttpClientSendContextTest {
     }
 
     @Test
+    void shouldTreatGatewayTimeoutOnOffsetDeleteAsUnknown() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(
+                    exchange -> FakeServer.reply(exchange, 504, FakeServer.error(504, "offset_write_timeout")));
+
+            assertThatThrownBy(() -> deleteOffset(client))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldTreatBadGatewayOnOffsetDeleteAsUnknown() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, 502, "Bad Gateway"));
+
+            assertThatThrownBy(() -> deleteOffset(client))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
     void shouldNotResendAnUnansweredOffsetDelete() throws IOException {
         try (var server = new FakeServer();
                 var client = new IggyHttpClient(server.url())) {

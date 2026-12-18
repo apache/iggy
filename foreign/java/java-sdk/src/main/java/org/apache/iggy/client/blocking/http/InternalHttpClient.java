@@ -469,13 +469,23 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
-    /** Sends a write that a resend after a lost answer could apply to newer state, as Rust's SafeResends does. */
+    /**
+     * Sends a write that a resend after a lost answer could apply to newer state. As Rust's SafeResends, a lost
+     * answer or any 5xx but a 503 reports an unknown outcome, because the server can have taken the write.
+     */
     void executeUnrepeatable(ClassicHttpRequest request) {
         var context = HttpClientContext.create();
         context.setAttribute(UNREPEATABLE, Boolean.TRUE);
         executeRequest(request, context, response -> {
-            handleErrorResponse(response);
-            return "";
+            try {
+                handleErrorResponse(response);
+                return "";
+            } catch (IggyException failure) {
+                int status = response.getCode();
+                boolean mayHaveCommitted =
+                        status >= HttpStatus.SC_SERVER_ERROR && status != HttpStatus.SC_SERVICE_UNAVAILABLE;
+                throw mayHaveCommitted ? deferredFailure(true, failure) : failure;
+            }
         });
     }
 
