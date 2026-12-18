@@ -41,7 +41,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
-    TopicRuntimeOptions, check_critical_options,
+    check_critical_options,
 };
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
@@ -54,6 +54,7 @@ use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
     StreamKeyIdentity,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
@@ -77,7 +78,7 @@ struct OwnedPartition {
     topic_id: usize,
     stats: Arc<PartitionStats>,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     /// The peer's log that a partition of a shadow topic follows.
     peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
     identity: StreamKeyIdentity,
@@ -222,7 +223,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
 
 /// Refuse a stored topic that still asks for the removed `enforce_fsync`
 /// option.
-fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
     #[expect(
         clippy::expect_used,
         reason = "a header key parses when it has 1 to 255 bytes, and `enforce_fsync` has 13"
@@ -413,7 +414,7 @@ fn collect_owned_partitions(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: topic.resolved.runtime,
+                            runtime: inner.partition_runtime(topic, partition),
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption
@@ -685,6 +686,11 @@ const _: () = assert!(
         == partitions::DEFAULT_CONSUMER_OFFSETS_MAX
 );
 const _: () = assert!(
+    configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
+        <= iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS,
+    "raise MAX_IMPORT_OFFSETS before raising PARTITION_CONSUMER_OFFSETS_CEILING"
+);
+const _: () = assert!(
     4 * configs::partition::PARTITION_CONSUMER_OFFSETS_CEILING
         <= partitions::CONSUMER_OFFSETS_ENTRIES_MAX as usize,
     "four ceilings fill the transfer decoder's entry budget exactly, with no headroom left; raise \
@@ -818,7 +824,7 @@ fn defer_or_refuse_stream_key(
 
 /// A topic whose critical options this build cannot read is never served, the
 /// way unreadable stream state refuses boot.
-fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
     let unreadable = streams.read(|inner| {
         inner.items.iter().find_map(|(_, stream)| {
             stream.topics.iter().find_map(|(topic_id, topic)| {

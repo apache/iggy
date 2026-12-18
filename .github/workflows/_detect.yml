@@ -463,7 +463,15 @@ jobs:
             };
 
             const rustRuntime = groups.rust.filter(({task}) => task === 'test' || task === 'test-storage-compat');
-            const rustChecks = groups.rust.filter(entry => !rustRuntime.includes(entry));
+            const rustChecks = groups.rust.filter(entry => !rustRuntime.includes(entry)).flatMap(entry => {
+              if (entry.task === 'miri') {
+                return [1, 2].map(partition => ({...entry, partition, partitions: 2}));
+              }
+              if (entry.task === 'test-scaling-compat') {
+                return ['storage', 'upgrade'].map(partition => ({...entry, partition}));
+              }
+              return [entry];
+            });
             const needsRuntime = rustRuntime.length > 0 ||
               groups.conformance.length > 0 || groups.examples.length > 0 ||
               ['python', 'php', 'java', 'cpp'].some(group => groups[group].some(({task}) => task === 'test')) ||

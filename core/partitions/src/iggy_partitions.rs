@@ -147,6 +147,7 @@ where
     /// finds every copy whose acknowledgements still wait.
     unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
     awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
+    changed_tombstones: RefCell<BTreeSet<IggyNamespace>>,
     commit_signals: Rc<crate::types::CommitSignals>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
@@ -351,10 +352,6 @@ pub struct SentReport {
     pub configuration_epoch: u64,
     /// The in-sync nodes of the last status, 0 after a retraction.
     pub in_sync_nodes: u32,
-    /// A hash of the counters of the last status. The counters themselves
-    /// would cost 24 B more per partition. A change that keeps the hash, at
-    /// odds of 2^-64 per check, waits for the next change.
-    pub counters: u64,
     /// The shard tick that last checked the counters.
     pub checked_at: u64,
     /// A placement report went out.
@@ -427,6 +424,7 @@ where
             consumer_group_offsets_dirty: Rc::default(),
             unsettled_history: RefCell::default(),
             awaiting_load: RefCell::default(),
+            changed_tombstones: RefCell::default(),
             commit_signals: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
@@ -1917,6 +1915,12 @@ where
         self.tombstoned.borrow().contains_key(namespace)
     }
 
+    /// Namespaces whose local fence or teardown state changed since the previous reconciliation.
+    #[must_use]
+    pub fn take_changed_tombstones(&self) -> BTreeSet<IggyNamespace> {
+        self.changed_tombstones.take()
+    }
+
     /// Snapshot every tombstoned namespace, including ones never
     /// materialised: a boot-time damage verdict fences a namespace before
     /// any partition exists, so it appears in no other view of this map.
@@ -1928,6 +1932,7 @@ where
     /// shard's runtime (reconciler sets the fence synchronously before
     /// awaiting disk delete).
     pub fn tombstone(&self, namespace: IggyNamespace) {
+        let _: bool = self.changed_tombstones.borrow_mut().insert(namespace);
         self.stop_awaiting_load(&namespace);
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
@@ -1957,6 +1962,7 @@ where
     /// A partition that recovery could not read goes through
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
+        let _: bool = self.changed_tombstones.borrow_mut().insert(namespace);
         self.stop_awaiting_load(&namespace);
         let mut tombstones = self.tombstoned.borrow_mut();
         let fence = tombstones.entry(namespace).or_default();
@@ -2023,6 +2029,7 @@ where
     /// Clear a namespace tombstone. Pump-side hook called from
     /// `ReconcileOp::ConfirmRemove` after the partition is dropped.
     pub fn untombstone(&self, namespace: &IggyNamespace) {
+        let _: bool = self.changed_tombstones.borrow_mut().insert(*namespace);
         let _: Option<Option<PartitionFence>> = self.tombstoned.borrow_mut().remove(namespace);
         self.wake_namespace(*namespace);
     }

@@ -144,7 +144,8 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
                     topic_runtime: TopicRuntimeOptions {
                         tiered_storage,
                         ..TopicRuntimeOptions::default()
-                    },
+                    }
+                    .into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
                 },
@@ -203,7 +204,7 @@ async fn given_a_singleton_target_after_cut_when_rebuilding_without_history_shou
                 created_revision: 7,
                 created_op: 7,
                 created_at_us: 0,
-                runtime_options: TopicRuntimeOptions::default(),
+                runtime_options: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },

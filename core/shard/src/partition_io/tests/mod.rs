@@ -111,6 +111,7 @@ mod commit_batches;
 mod control_frames;
 mod io_lanes;
 mod metadata_repair;
+mod migration_seals;
 mod released_bodies;
 mod repair_donors;
 mod repair_rings;

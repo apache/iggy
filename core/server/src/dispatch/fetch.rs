@@ -24,6 +24,7 @@ use crate::dispatch::authz::{
 };
 
 use crate::dispatch::failure::ClientOrigin;
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::partition::{
     fence_poll_context, polling_consumer_from_wire, refuse_view_routes, resolve_poll_target,
 };
@@ -1253,6 +1254,7 @@ where
         &wire.stream_id,
         &wire.topic_id,
         Some(user_id),
+        ReadEffect::poll(wire.auto_commit),
         |permissioner, user_id, stream_id, topic_id| {
             permissioner.poll_messages(user_id, stream_id, topic_id)
         },

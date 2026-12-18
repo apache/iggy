@@ -36,6 +36,9 @@ impl CommitErrorScope {
             Self::Request => matches!(
                 error,
                 IggyError::FeatureUnavailable
+                    | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
                     | IggyError::InvalidIdentifier
                     | IggyError::TransientNotAccepted
                     | IggyError::HistoryUnavailable
@@ -117,6 +120,9 @@ mod tests {
     fn given_caller_condition_in_a_section_when_classifying_then_should_leave_outcome_unknown() {
         for error in [
             IggyError::FeatureUnavailable,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
             IggyError::DeferredPollCapacityExceeded,
             IggyError::InvalidOffset(0),
         ] {

@@ -32,17 +32,18 @@ use bytes::{Bytes, BytesMut};
 use chrono::Local;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
-    POLL_MESSAGES_CODE,
+    ATTEST_MIGRATION_CODE, DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE,
+    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
+    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
+    GET_USERS_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::cluster::{
-    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+    AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
+    ManageClusterRequest,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
@@ -110,15 +111,15 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
-    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
-    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
-    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
-    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
-    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
-    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
-    descriptors_for, erase_buffer,
+    AdmitClusterNode, AttestMigration, CancelClusterOperation, ClientInfo, ClientInfoDetails,
+    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
+    ClusterOperationSelector, ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails,
+    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError,
+    MetadataChanges, MetadataChangesQuery, MigrationAttestation, NamedPageQuery, OptionSpec,
+    OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning, PersonalAccessTokenInfo,
+    PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
+    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
+    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
@@ -142,8 +143,10 @@ use shard::{
 use crate::dispatch::cluster::{
     ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
 };
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     ConsumerOffsetTarget, fence_poll_context, resolve_consumer_offset_request,
     resolve_poll_request, resolve_primary_consumer_offset_request,
@@ -165,7 +168,7 @@ use crate::http::reads::{
     authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
     await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
     gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
-    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
+    resolve_gate_user, resolve_read_topic, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -927,6 +930,45 @@ pub(in crate::http) async fn get_cluster_identity(
     Json(state.build_cluster_identity())
 }
 
+/// `POST /cluster/migrations/attest`: this node's keyed attestation of the
+/// export decision it applied. Answered locally, never forwarded, because the
+/// verifier needs one answer from each voter.
+pub(in crate::http) async fn attest_cluster_migration(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(query): Query<ConsistencyQuery>,
+    Json(request): Json<AttestMigration>,
+) -> Result<Json<MigrationAttestation>, ReadError> {
+    SendWrapper::new(gate_local_read(
+        &state,
+        &identity,
+        query.consistency,
+        ATTEST_MIGRATION_CODE,
+        Permissioner::manage_cluster,
+    ))
+    .await?;
+    let request = AttestMigrationRequest::from(&request);
+    request
+        .validate()
+        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
+    let response = SendWrapper::new(attest_migration_on_owner(
+        &state.shard,
+        identity.user_id,
+        request,
+    ))
+    .await
+    .map_err(ReadError::Rejected)?;
+    authorize_read(
+        &state,
+        &identity,
+        query.consistency,
+        Permissioner::manage_cluster,
+    )?;
+    MigrationAttestation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
 /// `GET /clients`: list every connected client across all shards as the same
 /// `Vec<ClientInfo>` JSON the legacy server returns.
 ///
@@ -1451,10 +1493,16 @@ async fn poll_messages_impl(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
-            .map_or(Ok(()), |(stream_id, topic_id)| {
-                permissioner.poll_messages(uid, stream_id, topic_id)
-            })
+        resolve_read_topic(
+            &state,
+            uid,
+            &stream_id,
+            &topic_id,
+            ReadEffect::poll(query.auto_commit),
+        )?
+        .map_or(Ok(()), |(stream_id, topic_id)| {
+            permissioner.poll_messages(uid, stream_id, topic_id)
+        })
     };
     SendWrapper::new(gate_local_read(
         &state,
@@ -1727,7 +1775,7 @@ pub(in crate::http) async fn get_consumer_offset(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
+        resolve_read_topic(&state, uid, &stream_id, &topic_id, ReadEffect::Read)?
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             })
@@ -2526,16 +2574,15 @@ pub(in crate::http) async fn get_cluster_members(
     State(state): State<HttpState>,
     identity: Identity,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> Result<Json<ClusterMembers>, ReadError> {
+) -> Result<(HeaderMap, Json<ClusterMembers>), ReadError> {
     let rule = Permissioner::get_cluster_members;
     let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
     let (page, evidence) = SendWrapper::new(read).await?;
     let request = GetClusterMembersRequest { page };
     let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
         .map_err(ReadError::Rejected)?;
-    ClusterMembers::try_from(response)
-        .map(Json)
-        .map_err(ReadError::Rejected)
+    let members = ClusterMembers::try_from(response).map_err(ReadError::Rejected)?;
+    Ok((state.release_headers(), Json(members)))
 }
 
 /// `GET /cluster/operations/active`: the operation in progress, with one
