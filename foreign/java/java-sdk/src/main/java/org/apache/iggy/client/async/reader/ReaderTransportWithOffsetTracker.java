@@ -44,7 +44,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
  * A {@link ReaderTransport} that records the offset of each store that succeeds before the future of the request
- * completes, and forgets it when it sends a delete, as the Rust SDK does. A committing read records its end the same
+ * completes, and forgets it once a delete completes unless the server refused it. A committing read records its end the same
  * way, before the reader takes in the reply, and under {@code OnRead} the reader records each batch that it hands
  * over. Any thread reads the offsets, so each is set before the future that reveals it completes. A cancelled or lost
  * committing read and a store with an unknown outcome record nothing. After a lost read or a seek write with an
@@ -63,7 +63,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
 
     /**
      * The offset of the last store, committing read or batch handed over of {@code partitionId}, or empty before one,
-     * after a delete was sent, and after it was forgotten.
+     * after a delete completed that the server did not refuse, and after it was forgotten.
      */
     Optional<BigInteger> getStoredOffset(long partitionId) {
         return Optional.ofNullable(storedOffsets.get(partitionId));
@@ -120,7 +120,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     void forget(long partition) {
-        storedOffsets.remove(partition);;
+        storedOffsets.remove(partition);
     }
 
     @Override
@@ -133,23 +133,18 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * Forgets the offset before the delete is sent, as the Rust SDK does, since a delete with an unknown outcome or a
-     * cancel can have landed. A refusal leaves the offset on the server, so it comes back unless a newer record
-     * replaced it.
+     * Forgets the offset once the delete completes, unless the server refused it. A delete with an unknown outcome or a
+     * cancel can have landed, so it forgets the offset too, as the Rust SDK does. A refusal leaves the offset on the
+     * server, so the offset stays. A record made while the delete was in flight is newer, so it stays as well.
      */
     @Override
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
-        BigInteger removed = storedOffsets.remove(partition);
-        CompletableFuture<Void> deleted;
-        try {
-            deleted = transport.delete(partition, context);
-        } catch (RuntimeException refused) {
-            restore(partition, removed);
-            throw refused;
-        }
-        return deleted.whenComplete((ignored, error) -> {
-            if (error != null && !unknownOutcome(error) && !(unwrap(error) instanceof CancellationException)) {
-                restore(partition, removed);
+        BigInteger before = storedOffsets.get(partition);
+        return transport.delete(partition, context).whenComplete((ignored, error) -> {
+            boolean mayHaveLanded =
+                    error == null || unknownOutcome(error) || unwrap(error) instanceof CancellationException;
+            if (mayHaveLanded && before != null) {
+                storedOffsets.remove(partition, before);
             }
         });
     }
@@ -252,12 +247,6 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     @Override
     public Optional<TopicDirectory> directory() {
         return transport.directory();
-    }
-
-    private void restore(long partition, BigInteger removed) {
-        if (removed != null) {
-            storedOffsets.putIfAbsent(partition, removed);
-        }
     }
 
     private void recordRead(List<FetchedMessages> sections) {

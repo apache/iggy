@@ -127,22 +127,18 @@ final class ReaderSupport {
      */
     static CompletableFuture<Void> storeBeforeIfStored(
             ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger from, PartitionContext context) {
-        return transport
-                .storedOffset(partitionId)
-                .thenCompose(stored -> {
-                    if (stored.isPresent() ) {
-                        if (stored.get().storedOffset().compareTo(from) >= 0) {
-                            return storeBefore(transport, partitionId, from, context);
-                        } else {
-                            return CompletableFuture.completedFuture(null);
-                        }
-                    } else  {
-                        transport.forget(partitionId);
-                        return CompletableFuture.completedFuture(null);
-                    }
+        return transport.storedOffset(partitionId).thenCompose(stored -> {
+            if (stored.isPresent()) {
+                if (stored.get().storedOffset().compareTo(from) >= 0) {
+                    return storeBefore(transport, partitionId, from, context);
+                } else {
+                    return CompletableFuture.completedFuture(null);
                 }
-                );
-
+            } else {
+                transport.forget(partitionId);
+                return CompletableFuture.completedFuture(null);
+            }
+        });
     }
 
     /**

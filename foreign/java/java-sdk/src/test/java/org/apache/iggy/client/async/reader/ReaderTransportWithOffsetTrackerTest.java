@@ -225,15 +225,15 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(2L)).isEmpty();
     }
 
-    /** As in the Rust SDK, the offset is gone once the delete is sent, and a refusal brings it back. */
+    /** The offset stays while the delete is in flight, and a refusal keeps it. */
     @Test
-    void shouldForgetTheOffsetOnceADeleteIsSentAndBringItBackAtARefusal() throws Exception {
+    void shouldKeepTheOffsetWhileADeleteIsInFlightAndAfterARefusal() throws Exception {
         tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         CompletableFuture<Void> reply = new CompletableFuture<>();
         transport.deleteReply = reply;
 
         CompletableFuture<Void> deleted = tracker.delete(1L, FakeTransport.CONTEXT);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
         transport.offsets.remove(1L);
         reply.complete(null);
 
@@ -261,6 +261,21 @@ class ReaderTransportWithOffsetTrackerTest {
 
         assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyServerException.class);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
+    }
+
+    /** A record made while the delete was in flight is newer than the offset that the delete forgets. */
+    @Test
+    void shouldKeepANewerRecordOverTheOffsetThatASucceededDeleteForgets() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture<Void> reply = new CompletableFuture<>();
+        transport.deleteReply = reply;
+
+        CompletableFuture<Void> deleted = tracker.delete(1L, FakeTransport.CONTEXT);
+        tracker.store(1L, BigInteger.valueOf(9), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        reply.complete(null);
+
+        deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
     }
 
