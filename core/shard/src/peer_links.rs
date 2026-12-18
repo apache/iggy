@@ -690,6 +690,19 @@ impl PeerLinks {
         Err(self.failed(peer, LinkError::ConnectionLost))
     }
 
+    /// [`Self::verified`] with a new identity check, whatever the last one
+    /// said: a cluster can finish an origin recovery after the link checked
+    /// it, in the same session.
+    ///
+    /// # Errors
+    /// As [`Self::verified`].
+    pub async fn check_again(&self, origin: &str) -> Result<VerifiedLink, LinkUnusable> {
+        if let Some(peer) = self.peer(origin) {
+            peer.checked.set(None);
+        }
+        self.verified(origin).await
+    }
+
     /// Report that a call through the link to `origin` failed with `error`,
     /// so the node's status of the link follows what its users see. An
     /// error that says nothing of the link, such as a refusal of one
@@ -701,6 +714,24 @@ impl PeerLinks {
         {
             self.transition(peer, state, &error.to_string());
         }
+    }
+
+    /// Judge the identity that a sign-in on the side of the link to `origin`
+    /// read, which named another cluster than the last check did. The last
+    /// check stands no longer either way.
+    ///
+    /// # Errors
+    /// [`LinkUnusable`] when the identity is not one the link may follow,
+    /// reported as a mismatch where it names another cluster.
+    pub fn admit_separate(
+        &self,
+        origin: &str,
+        identity: &ClusterIdentityResponse,
+    ) -> Result<(), LinkUnusable> {
+        let peer = self.peer(origin).ok_or(LinkUnusable::NotConfigured)?;
+        peer.checked.set(None);
+        let expected = peer.status.get().cluster_uid;
+        self.admit_identity(peer, expected, identity).map(drop)
     }
 
     fn peer(&self, origin: &str) -> Option<&LinkedPeer> {
