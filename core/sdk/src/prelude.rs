@@ -98,6 +98,13 @@ pub use iggy_common::{
     WebSocketClientReconnectionConfig, WebSocketConfig, defaults, locking, topic_option_keys,
 };
 pub use iggy_common::{
+    AttestMigration, BeginImport, BeginMigration, ClusterMigrationBlocker,
+    ClusterMigrationBlockerReason, ClusterMigrationDecision, ClusterMigrationPhase,
+    ClusterMigrationStatus, ClusterUid, DecideMigration, MigrationAttestation, MigrationDecision,
+    MigrationDigest, MigrationId, MigrationOpening, MigrationSignature, OpenImport, PrepareImport,
+    SealMigration,
+};
+pub use iggy_common::{
     Client, ClusterClient, ConsumerGroupClient, ConsumerOffsetClient, MessageClient,
     PartitionClient, PersonalAccessTokenClient, SegmentClient, StreamClient, SystemClient,
     TopicClient, UserClient,

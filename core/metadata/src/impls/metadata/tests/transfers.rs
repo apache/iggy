@@ -668,7 +668,7 @@ async fn given_state_recovery_would_refuse_when_persisting_a_checkpoint_should_w
             metadata.change_log.snapshot(),
         )
         .unwrap();
-    let persisted = coordinator.persist_capture(capture, false).await;
+    let persisted = Box::pin(coordinator.persist_capture(capture, false)).await;
 
     assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
     assert!(!coordinator.snapshot_path().exists());

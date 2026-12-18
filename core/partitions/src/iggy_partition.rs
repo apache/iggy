@@ -193,6 +193,7 @@ where
     /// Whether a link feeds this partition's log with the batches of another
     /// cluster, see [`Self::set_linked`].
     pub(crate) linked: bool,
+    pub(crate) migration_import: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
@@ -1401,6 +1402,14 @@ fn prepare_is_placed(message: &Message<PrepareHeader>) -> bool {
         .is_some_and(iggy_binary_protocol::placement::is_placed)
 }
 
+fn prepare_is_linked(message: &Message<PrepareHeader>) -> bool {
+    message
+        .as_slice()
+        .get(std::mem::size_of::<PrepareHeader>()..)
+        .and_then(iggy_binary_protocol::linked::linked_start)
+        .is_some()
+}
+
 /// Bytes of a message prepare that its segment holds: the whole batch, or the
 /// placed batch that stands in for it.
 fn prepare_body_length(message: &Message<PrepareHeader>) -> u64 {
@@ -1973,3 +1982,4 @@ pub use uploads::UploadDemand;
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
 pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use replication::{ReplicatedOperation, checked_batch_last_offset};

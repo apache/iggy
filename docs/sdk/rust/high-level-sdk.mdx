@@ -246,4 +246,6 @@ Each chunk carries a producer ID, epoch and per-partition sequence. This is sepa
 
 `send_binary_request(code, payload)` sends a raw request through a binary transport. `send_binary_request_to_replica(code, payload, replica_id)` targets a replica. Session-management commands remain restricted so a raw call cannot replace the client's session state. HTTP returns `FeatureUnavailable` for binary calls.
 
+Use `send_binary_request_to_replica_once(code, payload, replica_id)` for a single attempt at a non-replicated request. If the selected replica has no ready link, the method can return `TransientNotAccepted` without sending the command. It does not wait for reconnection or retry. Use `send_binary_request_to_replica` when you want the client to retry within the deadline.
+
 `send_http_request(method, path, body)` sends an HTTP request and returns its raw body. Binary transports return `FeatureUnavailable` for that call. Use typed APIs for commands whose route, ownership or recovery identity the SDK must manage.

@@ -24,6 +24,7 @@ use journal::durable_storage::DurableStorage;
 use partitions::{PartitionPersistence, RetainedPartitionState, WalStorage};
 use server_common::send_messages::decode_prepare_batch_trusted;
 use server_common::sharding::IggyNamespace;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -71,31 +72,46 @@ pub fn reopen(
     persistence
 }
 
+/// Retained state models the segment files and offset tables, so its presence
+/// alone cannot prove the applied prefix survived on a persisted partition.
+pub fn check_persisted(
+    retained: &RetainedPartitionState,
+    persistence: &PartitionPersistence,
+    shortfalls: &Cell<usize>,
+) {
+    if persistence.head() < retained.applied_op {
+        shortfalls.set(shortfalls.get() + 1);
+    }
+}
+
 /// Cut the log that [`reopen`] fitted to what the WAL kept through a power
 /// loss, as boot discards the segment bytes that the durable WAL does not
-/// cover. A WAL that still holds the applied prefix leaves the log as it is. A
-/// WAL that holds none of it leaves an empty log, which is still a recovered
-/// one. The external group offsets stay, as their files do: the boot clamp
-/// removes only the consumer and group offsets of a partition that holds
-/// nothing.
+/// cover. A WAL that still holds the applied prefix leaves the log as it is.
+/// A WAL that holds none of it leaves an empty log. The boot clamp removes
+/// the consumer and group offsets of the empty partition. External group
+/// offsets survive as their files do.
 ///
-/// # Panics
-/// If the WAL kept only a part of the applied prefix. A cut inside it takes a
-/// replay of the WAL into an empty partition, which the harness does not do.
+/// A WAL that kept only part of the applied prefix leaves an empty log and an
+/// empty WAL as well. The derived state at an interior op takes a replay the
+/// harness does not do, so the copy loses more than a server would and
+/// recovers the rest from its peers.
 pub fn lose_unsynced(
     retained: &mut RetainedPartitionState,
-    persistence: &PartitionPersistence,
+    persistence: &Rc<PartitionPersistence>,
     segment_size: IggyByteSize,
+    partial_wal_resets: &Cell<usize>,
 ) {
     let synced = persistence.head();
     if synced >= retained.applied_op {
         return;
     }
-    assert_eq!(
-        synced, 0,
-        "cannot cut a retained log inside its applied prefix (applied op {})",
-        retained.applied_op
-    );
+    if synced > 0 {
+        partial_wal_resets.set(partial_wal_resets.get() + 1);
+        persistence.reset_with_segments(0, None, None, None);
+        if persistence.start() {
+            block_on(Rc::clone(persistence).run());
+        }
+    }
     let external_group_offsets = std::mem::take(&mut retained.external_group_offsets);
     *retained = RetainedPartitionState::empty(segment_size);
     retained.external_group_offsets = external_group_offsets;
@@ -115,7 +131,8 @@ pub fn remove(storage: &SimStorage, namespace: IggyNamespace, incarnation: u64) 
 fn fit_to_wal(retained: &mut RetainedPartitionState, persistence: &PartitionPersistence) -> u64 {
     let journal = &retained.log.journal().inner;
     let held = |op: u64| journal.repair_header(op).map(|header| header.checksum);
-    let first_divergent = (1..=retained.applied_op.min(persistence.head()))
+    let first_comparable = persistence.checkpoint_op().max(1);
+    let first_divergent = (first_comparable..=retained.applied_op.min(persistence.head()))
         .find(|&op| held(op).is_some_and(|checksum| persistence.checksum(op) != Some(checksum)));
     let mut kept = retained.applied_op;
     while kept < retained.head_op
@@ -171,7 +188,14 @@ mod tests {
         retained.consumer_group_offsets = vec![(8, 1)];
         retained.external_group_offsets = vec![(9, 1_000)];
 
-        lose_unsynced(&mut retained, &persistence, IggyByteSize::from(1024 * 1024));
+        let resets = Cell::new(0);
+        lose_unsynced(
+            &mut retained,
+            &persistence,
+            IggyByteSize::from(1024 * 1024),
+            &resets,
+        );
+        assert_eq!(resets.get(), 0);
 
         assert_eq!(retained.applied_op, 0);
         assert_eq!(retained.consumer_offsets, NO_OFFSETS);

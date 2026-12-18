@@ -23,10 +23,12 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.RustSources;
+import org.apache.iggy.client.async.tcp.vsr.VsrRequestEncoder;
 import org.apache.iggy.cluster.ClusterId;
 import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterNodeEndpoint;
+import org.apache.iggy.cluster.ClusterObservation;
 import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
@@ -38,17 +40,22 @@ import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.partition.PartitionRoute;
 import org.apache.iggy.serde.ClusterDeserializer;
 import org.apache.iggy.serde.ClusterSerializer;
+import org.apache.iggy.system.Page;
 import org.apache.iggy.system.PageQuery;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.exc.InvalidFormatException;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,6 +65,17 @@ class ClusterScalingTest {
     private static final BigInteger REVISION = BigInteger.ONE.shiftLeft(53).add(BigInteger.ONE);
     private static final BigInteger HIGH = BigInteger.ONE.shiftLeft(63);
     private static final PageQuery FIRST = PageQuery.builder().build();
+    private static final Map<String, ClusterOperation.State> MIGRATIONS = Map.of(
+            "migration_export_capturing", ClusterOperation.State.IN_PROGRESS,
+            "migration_export_sealing", ClusterOperation.State.IN_PROGRESS,
+            "migration_export_sealed", ClusterOperation.State.IN_PROGRESS,
+            "migration_export_granted", ClusterOperation.State.COMPLETED,
+            "migration_export_aborting", ClusterOperation.State.IN_PROGRESS,
+            "migration_export_aborted", ClusterOperation.State.CANCELLED,
+            "migration_import_closed", ClusterOperation.State.IN_PROGRESS,
+            "migration_import_prepared", ClusterOperation.State.IN_PROGRESS,
+            "migration_import_opened", ClusterOperation.State.COMPLETED,
+            "migration_future_kind", ClusterOperation.State.IN_PROGRESS);
     private static JsonNode fixture;
 
     @BeforeAll
@@ -125,7 +143,7 @@ class ClusterScalingTest {
     void readsOnlyTheNegotiatedLayoutAndMatchesHttp() {
         var operations = fixture.get("operations");
         for (String key : operations.propertyNames()) {
-            if (!key.endsWith("_hex")) {
+            if (!key.endsWith("_hex") || key.startsWith("migration_")) {
                 continue;
             }
             String name = key.substring(0, key.indexOf("_0_12_"));
@@ -143,6 +161,70 @@ class ClusterScalingTest {
                         operations.get("evacuation_removed_0_12_4_hex"),
                         data -> ClusterDeserializer.operation(data, 12291)))
                 .isInstanceOf(IggyMalformedResponseException.class);
+    }
+
+    @Test
+    void readsEveryMigrationOverHttpAsAnUnknownKindAndKeepsOtherEnumsStrict() {
+        var operations = fixture.get("operations");
+        assertThat(operations.propertyNames().stream()
+                        .filter(key -> key.startsWith("migration_") && key.endsWith("_http_json")))
+                .containsExactlyInAnyOrderElementsOf(MIGRATIONS.keySet().stream()
+                        .map(name -> name + "_http_json")
+                        .toList());
+        var revision = new BigInteger("9007199254741038");
+        MIGRATIONS.forEach((name, state) -> {
+            boolean imported = name.startsWith("migration_import");
+            assertThat(ObjectMapperFactory.getInstance()
+                            .treeToValue(operations.get(name + "_http_json"), ClusterOperation.class))
+                    .as(name)
+                    .isEqualTo(new ClusterOperation(
+                            new BigInteger(imported ? "9007199254741043" : "9007199254741033"),
+                            REQUEST,
+                            ClusterOperation.Kind.UNKNOWN,
+                            state,
+                            revision,
+                            imported ? 31 : 4,
+                            BigInteger.valueOf(1_700_000_000_000_000L),
+                            BigInteger.ZERO,
+                            revision,
+                            "0".repeat(32),
+                            ClusterOperation.Blocker.NONE,
+                            new ClusterObservation(
+                                    4,
+                                    BigInteger.TWO,
+                                    0,
+                                    ClusterObservation.Role.PRIMARY,
+                                    BigInteger.valueOf(1_700_000_000_000_500L)),
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            new Page<>(List.of(), Optional.empty())));
+        });
+        var unknownState = ((ObjectNode) operations.get("migration_future_kind_http_json")).deepCopy();
+        unknownState.put("state", "future_state");
+        assertThatThrownBy(() -> ObjectMapperFactory.getInstance().treeToValue(unknownState, ClusterOperation.class))
+                .isInstanceOf(InvalidFormatException.class);
+    }
+
+    @Test
+    void refusesEveryMigrationOverTcpUnderTheProtocolNegotiatedWithAMigrationServer() {
+        var operations = fixture.get("operations");
+        int protocol = VsrRequestEncoder.negotiatedProtocol(
+                fixture.get("protocol").get("migration").asInt());
+        assertThat(protocol).isEqualTo(12293 | (1 << 30));
+        var keys = operations.propertyNames().stream()
+                .filter(key -> key.startsWith("migration_") && key.endsWith("_hex"))
+                .toList();
+        assertThat(keys)
+                .containsExactlyInAnyOrderElementsOf(
+                        Stream.concat(MIGRATIONS.keySet().stream(), Stream.of("migration_export_truncated"))
+                                .map(name -> name + "_0_12_6_hex")
+                                .toList());
+        for (String key : keys) {
+            assertThatThrownBy(() -> read(operations.get(key), data -> ClusterDeserializer.operation(data, protocol)))
+                    .as(key)
+                    .isInstanceOf(IggyMalformedResponseException.class);
+        }
     }
 
     @Test

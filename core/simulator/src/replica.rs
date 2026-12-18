@@ -895,6 +895,13 @@ fn replay_committed_metadata(
             // every op above the floor must mutate the table. A frontier only fences a
             // LIVE table a state transfer just replaced.
             let header = *entry.header();
+            if header.operation == iggy_binary_protocol::Operation::ManageClusterResolved {
+                metadata
+                    .mux_stm
+                    .streams()
+                    .bind_migration_log(metadata.change_log().read(ChangeLog::log_id).flatten())
+                    .expect("metadata replay owns the stream writer");
+            }
             let committed = apply_committed_prepare(
                 &*metadata.mux_stm,
                 &metadata.client_table,

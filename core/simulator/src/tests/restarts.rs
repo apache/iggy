@@ -962,7 +962,7 @@ fn redispatched_solo_request_commits_without_another_inbox_frame() {
     // Skips dispatch, so it carries the watermark dispatch would stamp.
     let request = server_common::MessageBag::try_from(stamp_metadata_watermark(
         &shard,
-        &request.into_generic(),
+        request.into_generic(),
     ))
     .expect("valid send request");
     futures::executor::block_on(shard.on_message(request));

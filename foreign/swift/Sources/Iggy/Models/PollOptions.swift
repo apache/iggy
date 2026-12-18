@@ -46,7 +46,8 @@ enum CommitErrorScope {
         switch self {
         case .request:
             switch code {
-            case .featureUnavailable, .invalidIdentifier, .transientNotAccepted, .invalidSizeBytes, .historyUnavailable, .notPrimary,
+            case .clusterOperationActive, .clusterMigrated, .clusterImportClosed,
+                .featureUnavailable, .invalidIdentifier, .transientNotAccepted, .invalidSizeBytes, .historyUnavailable, .notPrimary,
                 .deferredPollCapacityExceeded, .streamIdNotFound, .streamNameNotFound, .topicIdNotFound, .topicNameNotFound, .partitionNotFound,
                 .tooManyConsumerOffsets, .invalidOffset, .consumerGroupPartitionNotOwned, .tieredReadFailed, .cannotReadMessage:
                 true

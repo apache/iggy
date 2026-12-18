@@ -27,7 +27,6 @@ use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
 use server_common::Message;
 use tracing::{debug, error, warn};
 
-#[cfg(any(test, feature = "simulator"))]
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -37,6 +36,10 @@ use crate::IggyPartition;
 use crate::geo_positions::GeoPositions;
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
+use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
+use crate::migration_seal::{
+    MIGRATION_SEAL, MIGRATION_SEAL_MACHINE, MIGRATION_UNSEAL, MigrationSeal,
+};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::release_activation::{
     RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
@@ -44,6 +47,18 @@ use crate::release_activation::{
 use crate::tiered_floor::TieredFloor;
 use crate::types::FatalCommit;
 
+impl StateMachines {
+    pub(crate) fn register_builtins(&mut self) -> Result<(), RegistrationError> {
+        self.register(Box::new(TieredFloor::default()))?;
+        self.register(Box::new(LongTermLog::default()))?;
+        self.register(Box::new(PeerManifests::default()))?;
+        self.register(Box::new(GeoPositions::default()))?;
+        self.register(Box::new(Handover::default()))?;
+        self.register(Box::new(ReleaseActivation::default()))?;
+        self.register(Box::new(MigrationSeal::default()))?;
+        self.register(Box::new(ImportFence::default()))
+    }
+}
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -76,12 +91,7 @@ where
     /// Returns an error when called twice, or after the partition restored or
     /// applied an op.
     pub fn register_builtin_state_machines(&mut self) -> Result<(), RegistrationError> {
-        self.register_state_machine(Box::new(TieredFloor::default()))?;
-        self.register_state_machine(Box::new(LongTermLog::default()))?;
-        self.register_state_machine(Box::new(PeerManifests::default()))?;
-        self.register_state_machine(Box::new(GeoPositions::default()))?;
-        self.register_state_machine(Box::new(Handover::default()))?;
-        self.register_state_machine(Box::new(ReleaseActivation::default()))
+        self.state_machines.register_builtins()
     }
 
     /// Every registered machine, for a check of the registry itself.
@@ -191,6 +201,26 @@ where
                 ));
             }
         }
+        if (command.kind == MIGRATION_SEAL || command.kind == MIGRATION_UNSEAL)
+            && let Some(refusal) = self.migration_seal_command_refusal(command)
+        {
+            return Some((IggyError::InvalidCommand, refusal));
+        }
+        if command.kind == MIGRATION_IMPORT_FENCE {
+            // Queue promotion cannot revalidate the fence against earlier commits.
+            if !self.consensus().pipeline_is_empty()
+                || !self.pending_consumer_offset_commits.is_empty()
+                || self.local_request_must_queue()
+            {
+                return Some((
+                    IggyError::TransientNotAccepted,
+                    "import writes are still pending",
+                ));
+            }
+            if let Some(refusal) = self.import_fence_command_refusal(command) {
+                return Some((IggyError::InvalidCommand, refusal));
+            }
+        }
         if !self.state_machines_current() {
             return Some((
                 IggyError::TransientNotAccepted,
@@ -225,23 +255,8 @@ where
     }
 
     fn queued_commands(&self) -> usize {
-        self.consensus().with_pipeline(|pipeline| {
-            pipeline
-                .pending_requests()
-                .filter(|request| {
-                    request.message.header().operation == Operation::StateMachineCommand
-                })
-                .count()
-        })
-    }
-
-    /// Check a replicated command before journaling it. Ownership is not
-    /// checked here: a replica that does not own a kind its peers own is
-    /// misconfigured, which the apply turns into a stop instead of a stall.
-    pub(crate) fn check_replicated_command(body: &[u8]) -> Result<(), IggyError> {
-        MachineCommand::decode(body)
-            .map(|_| ())
-            .map_err(|_| IggyError::InvalidCommand)
+        self.consensus()
+            .with_pipeline(consensus::LocalPipeline::queued_command_count)
     }
 
     /// Whether the committed command at `header` is held and well formed, so
@@ -294,8 +309,30 @@ where
             self.state_machines.advance_applied(header.op);
             return true;
         }
+        if header.op > self.state_machines.applied_op()
+            && ((command.kind == MIGRATION_SEAL && !self.migration_seal_checkpoint_fits())
+                || (command.kind == MIGRATION_IMPORT_FENCE && !self.import_fence_checkpoint_fits()))
+        {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                "committed migration barrier does not fit the partition checkpoint"
+            );
+            self.state_machines.advance_applied(header.op);
+            return true;
+        }
+        let unseal_without_space = command.kind == MIGRATION_UNSEAL
+            && self.migration_seal().is_none()
+            && !self.migration_seal_checkpoint_fits();
         match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
+                if unseal_without_space
+                    && let Some(machine) = self
+                        .state_machines
+                        .machine_mut::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+                {
+                    machine.note_unseal_without_space();
+                }
                 if let Some(advance) = advance {
                     self.note_tiered_advance(advance);
                 }
@@ -308,6 +345,12 @@ where
                 }
                 if command.kind == RELEASE_ACTIVATION {
                     self.request_release_activation_checkpoint();
+                }
+                if command.kind == MIGRATION_SEAL {
+                    self.request_migration_seal_checkpoint();
+                }
+                if command.kind == MIGRATION_IMPORT_FENCE {
+                    self.request_import_fence_checkpoint();
                 }
                 true
             }

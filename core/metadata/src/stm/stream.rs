@@ -104,7 +104,8 @@ mod replication;
 mod seeding;
 
 pub(crate) use handlers::{
-    FixedTopic, PatchError, add_partitions, create_topic, patched_options, public_reply_options,
+    FixedTopic, PatchError, add_partitions, committed_topic_options, create_topic, patched_options,
+    public_reply_options,
 };
 
 /// Partition changes the feed in `StreamsInner` keeps. A reader that falls
@@ -232,6 +233,15 @@ impl Partition {
             incarnations: Vec::new(),
             epoch_view: 0,
             transition: None,
+        }
+    }
+
+    /// Earliest offset allowed across a migration even when a consumer delays local trimming.
+    #[must_use]
+    pub const fn migration_start_offset(&self) -> u64 {
+        match self.deleted_up_to_offset {
+            0 => 0,
+            last => last.saturating_add(1),
         }
     }
 
@@ -432,6 +442,7 @@ impl PlacementIndex {
         index
     }
 
+    #[cfg(test)]
     pub(crate) fn layouts(&self, static_roster: u32) -> impl ExactSizeIterator<Item = u32> {
         self.member_masks
             .keys()
@@ -629,12 +640,8 @@ pub struct Topic {
     /// Monotonic group-id counter; never reused so the partition-plane offset
     /// key (keyed by group id) can't be inherited by a recreated group.
     ///
-    /// Ceiling: the partition-plane offset key is `u32`, so a group id must stay
-    /// within `u32::MAX` (the wire rewrite in `the server` clamps past-ceiling
-    /// ids to `u32::MAX` rather than panic). ~4 billion group creates on a
-    /// single topic is unreachable in practice, but the cap is real -- past it
-    /// clamped wire ids all collide on `u32::MAX`, including with a live
-    /// group's offset key.
+    /// The partition-plane offset key is a `u32`. The counter may reach
+    /// one past its maximum, at which point creation refuses new groups.
     pub next_consumer_group_id: u64,
     /// Op of the last apply that changed `next_consumer_group_id` or the group
     /// set. A partition expects one allocation boundary per op, so a reader
@@ -1045,6 +1052,14 @@ struct CounterSample {
 }
 
 impl StatsRegistry {
+    /// Whether any mounted partition has committed producer history on this node.
+    #[must_use]
+    pub fn has_producers(&self) -> bool {
+        lock_entries(&self.partitions)
+            .values()
+            .any(|entry| entry.stats.has_producers())
+    }
+
     /// The partitions this node hears about but does not store.
     #[must_use]
     pub const fn directory(&self) -> &PartitionDirectory {
@@ -1769,7 +1784,43 @@ collect_handlers! {
         BindClusterNode,
         ReportClusterTransition,
     }
-    internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
+    internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt, BindMigrationLog }
+}
+
+/// The committed metadata log that identifies this cluster during migration.
+#[derive(Debug, Clone)]
+pub struct BindMigrationLogRequest(Option<u128>);
+
+impl StateHandler for BindMigrationLogRequest {
+    type State = StreamsInner;
+    fn apply(&self, state: &mut StreamsInner, _: IggyTimestamp) -> ApplyReply {
+        let migration = &mut state.cluster.migration;
+        migration.local_cluster = if migration.is_empty() || migration.local_cluster == self.0 {
+            self.0
+        } else {
+            None
+        };
+        ApplyReply::default()
+    }
+}
+
+impl Streams {
+    /// Bind migration commands to the log that owns the committed prepare.
+    ///
+    /// # Errors
+    /// Returns an error when this shard cannot write metadata.
+    pub fn bind_migration_log(&self, log_id: Option<u128>) -> Result<(), iggy_common::IggyError> {
+        if self.read(|state| state.cluster.migration.local_cluster == log_id) {
+            return Ok(());
+        }
+        self.inner
+            .try_apply(StreamsCommand::BindMigrationLog(
+                BindMigrationLogRequest(log_id),
+                IggyTimestamp::default(),
+                ApplyContext::default(),
+            ))
+            .map_err(|_| iggy_common::IggyError::InvalidConfiguration)
+    }
 }
 
 /// The retirement debts of one committed `FinalizeSession`. Never decoded from
@@ -3263,7 +3314,9 @@ impl FillSnapshot<MetadataCapture> for Streams {
                 inner.items.len(),
             )
         });
-        if root.cluster.activation.requires_activated_snapshot() {
+        if !root.cluster.migration.is_empty() {
+            capture.version = super::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION;
+        } else if root.cluster.activation.requires_activated_snapshot() {
             capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;
         }
         capture.streams = Some(root);

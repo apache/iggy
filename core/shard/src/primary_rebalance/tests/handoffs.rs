@@ -753,6 +753,7 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_th
         CommitReplyEntry::LEAVING
     );
     assert!(!entries[0].acks_fenced());
+    assert!(entries[0].copy_unavailable());
 }
 
 /// A backup declines the handoff of a partition that it could not lead at
@@ -835,6 +836,11 @@ async fn given_a_partition_this_node_did_not_keep_up_with_when_a_primary_heartbe
         let entries = &replies.peers[&SOURCE];
         assert_eq!(entries.len(), 1, "{case}");
         assert_eq!(entries[0].leaving(), declines, "{case}");
+        assert_eq!(
+            entries[0].copy_unavailable(),
+            matches!(case, "commit missing" | "repairing" | "state transfer"),
+            "{case}"
+        );
     }
 }
 
@@ -907,6 +913,11 @@ async fn given_a_batch_of_heartbeats_when_one_partition_lags_should_decline_only
             .await;
 
         let replies = shard.reply_outbox.take().expect("a backup answers");
+        assert!(
+            replies.peers[&SOURCE]
+                .iter()
+                .all(|entry| !entry.copy_unavailable())
+        );
         let declined: Vec<_> = replies.peers[&SOURCE]
             .iter()
             .filter(|entry| entry.leaving())
