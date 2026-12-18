@@ -51,7 +51,9 @@ use std::time::Duration;
 
 use iggy_binary_protocol::codes::GET_CLUSTER_IDENTITY_CODE;
 use iggy_binary_protocol::requests::system::get_cluster_identity::GetClusterIdentityRequest;
-use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::{
+    ClusterIdentityResponse, PeerIdentityResponse,
+};
 use iggy_common::Credentials;
 use peer_link::{LinkError, PeerLink, PeerLinkSettings, PeerSession, PeerTlsSettings};
 use tracing::{info, warn};
@@ -453,7 +455,17 @@ pub struct VerifiedLink {
     link: PeerLink,
     session: PeerSession,
     cluster_uid: u128,
-    predecessors: Rc<[u128]>,
+    recovery: Rc<PeerRecovery>,
+}
+
+/// What the peer's cluster says of the origin recoveries it made.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PeerRecovery {
+    /// The clusters that it succeeds.
+    pub predecessors: Vec<u128>,
+    /// The highest revision that a topic it restored can have, see
+    /// [`PeerIdentityResponse::restored_revision`].
+    pub restored_revision: Option<u64>,
 }
 
 impl VerifiedLink {
@@ -481,11 +493,12 @@ impl VerifiedLink {
         self.cluster_uid
     }
 
-    /// The clusters that the peer took back in an origin recovery, which the
-    /// peer's `cluster_uid` succeeds.
+    /// The origin recoveries of the peer, as its identity named them when
+    /// this session was checked. One that ended since is not in it, see
+    /// [`PeerLinks::check_again`].
     #[must_use]
-    pub fn predecessors(&self) -> &[u128] {
-        &self.predecessors
+    pub fn recovery(&self) -> &PeerRecovery {
+        &self.recovery
     }
 
     /// Whether the link still holds the session that was checked. A caller
@@ -551,8 +564,8 @@ struct LinkedPeer {
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
     checked: Cell<Option<(PeerSession, u128)>>,
-    /// The predecessors that the last check that passed read.
-    predecessors: RefCell<Rc<[u128]>>,
+    /// The recoveries that the last check that passed read.
+    recovery: RefCell<Rc<PeerRecovery>>,
     /// One check at a time. The others wait for its verdict.
     checking: futures::lock::Mutex<()>,
     /// The version of the addresses that built no link, so the log names
@@ -584,7 +597,7 @@ impl PeerLinks {
                     accepted_successor: peer.accepted_successor,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
-                    predecessors: RefCell::new(Rc::from([])),
+                    recovery: RefCell::new(Rc::default()),
                     checking: futures::lock::Mutex::new(()),
                     unbuildable: Cell::new(None),
                 })
@@ -676,7 +689,7 @@ impl PeerLinks {
             let Some(session) = link.session() else {
                 continue;
             };
-            let identity: ClusterIdentityResponse = link
+            let answer: PeerIdentityResponse = link
                 .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
                 .await
                 .map_err(|error| self.failed(peer, error))?;
@@ -685,7 +698,7 @@ impl PeerLinks {
             if link.session() != Some(session) {
                 continue;
             }
-            return self.judge(peer, link, session, &identity);
+            return self.judge(peer, link, session, &answer);
         }
         Err(self.failed(peer, LinkError::ConnectionLost))
     }
@@ -747,7 +760,7 @@ impl PeerLinks {
                 link: link.clone(),
                 session,
                 cluster_uid,
-                predecessors: Rc::clone(&peer.predecessors.borrow()),
+                recovery: Rc::clone(&peer.recovery.borrow()),
             },
         )
     }
@@ -757,19 +770,23 @@ impl PeerLinks {
         peer: &LinkedPeer,
         link: PeerLink,
         session: PeerSession,
-        identity: &ClusterIdentityResponse,
+        answer: &PeerIdentityResponse,
     ) -> Result<VerifiedLink, LinkUnusable> {
+        let identity = &answer.identity;
         let expected = peer.status.get().cluster_uid;
         let cluster_uid = self.admit_identity(peer, expected, identity)?;
-        let predecessors: Rc<[u128]> = Rc::from(identity.predecessors.as_slice());
-        *peer.predecessors.borrow_mut() = Rc::clone(&predecessors);
+        let recovery = Rc::new(PeerRecovery {
+            predecessors: identity.predecessors.clone(),
+            restored_revision: answer.restored_revision,
+        });
+        *peer.recovery.borrow_mut() = Rc::clone(&recovery);
         peer.checked.set(Some((session, cluster_uid)));
         self.transition(peer, LinkState::Connected, &identity.name);
         Ok(VerifiedLink {
             link,
             session,
             cluster_uid,
-            predecessors,
+            recovery,
         })
     }
 

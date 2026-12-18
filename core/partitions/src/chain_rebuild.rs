@@ -64,8 +64,8 @@ pub struct LocalFront<'a> {
     /// The first offset of the first `.log` on disk, `None` without one.
     pub front: Option<u64>,
     /// The truncation watermark metadata committed: the last offset
-    /// retention removed, 0 while it removed nothing.
-    pub watermark: u64,
+    /// retention removed, `None` while it removed nothing.
+    pub watermark: Option<u64>,
     /// The tiered floor, `None` before the first advance.
     pub floor: Option<u64>,
     /// The start offsets of the `.index` and `.anchor` files below the front
@@ -82,11 +82,10 @@ impl LocalFront<'_> {
 }
 
 /// The first offset retention kept under the truncation `watermark`.
-const fn first_kept(watermark: u64) -> u64 {
-    if watermark == 0 {
-        0
-    } else {
-        watermark.saturating_add(1)
+const fn first_kept(watermark: Option<u64>) -> u64 {
+    match watermark {
+        Some(last_removed) => last_removed.saturating_add(1),
+        None => 0,
     }
 }
 
@@ -333,7 +332,7 @@ impl StoreViewRequest {
     /// through `watermark`, may still ask this. Another incarnation or trim
     /// asks another range, or nothing of the store at all.
     #[must_use]
-    pub const fn is_for(&self, created_revision: u64, watermark: u64) -> bool {
+    pub const fn is_for(&self, created_revision: u64, watermark: Option<u64>) -> bool {
         self.prefix.created_revision == created_revision && self.from == first_kept(watermark)
     }
 }
@@ -500,7 +499,7 @@ pub fn rebuild_front(
     let trim_point = if first_start > from {
         Some(first_start - 1)
     } else {
-        (local.watermark > 0).then_some(local.watermark)
+        local.watermark
     };
     let mut records = Vec::with_capacity(walked.len() + input.local_sealed.len() + 1);
     records.extend(trim_point.map(ChainRecord::TrimPoint));

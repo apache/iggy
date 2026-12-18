@@ -245,8 +245,8 @@ namespace Iggy {
          * local retention, the durations and the read cache settings below, and can add partitions
          * but never delete one.
          * `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
-         * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-         * fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+         * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and an
+         * object store only for `tiered_storage`. Every mode fixes both durabilities to `persisted`. A
          * topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
          * mode on a normal topic.
          *

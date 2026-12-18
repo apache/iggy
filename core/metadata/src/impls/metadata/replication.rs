@@ -676,7 +676,10 @@ where
                     | ShadowTopicRequest::RestoreStream { .. }
                     | ShadowTopicRequest::SetReadCache { .. }
                     | ShadowTopicRequest::FollowSuccessor { .. }
-                    | ShadowTopicRequest::SetGeoMode { .. } => return,
+                    | ShadowTopicRequest::SetGeoMode { .. }
+                    | ShadowTopicRequest::StartTiering { .. }
+                    | ShadowTopicRequest::ProveTopics { .. }
+                    | ShadowTopicRequest::FinishRecovery { .. } => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()

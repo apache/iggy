@@ -340,6 +340,7 @@ fn assert_stream_shapes() {
         incarnations: Vec::new(),
         epoch_view: 0,
         transition: None,
+        first_offset_deleted: false,
     };
     let encoded = rmp_serde::to_vec(&partition).unwrap();
     assert_eq!(
@@ -378,6 +379,7 @@ fn assert_stream_shapes() {
         cluster: ClusterState::default(),
         segments: Vec::new(),
         predecessors: std::collections::BTreeSet::new(),
+        restored_revision: None,
     };
     let encoded = rmp_serde::to_vec(&streams).unwrap();
     assert_eq!(
@@ -930,6 +932,7 @@ fn given_format_fourteen_snapshot_when_restoring_should_preserve_options_and_cre
         cluster: ClusterState::default(),
         segments: Vec::new(),
         predecessors: std::collections::BTreeSet::new(),
+        restored_revision: None,
         revision: 0,
         namespace_revision: 0,
         items: vec![(3, stream)],
@@ -961,6 +964,7 @@ fn streams_section(
         cluster: ClusterState::default(),
         segments,
         predecessors: std::collections::BTreeSet::new(),
+        restored_revision: None,
     }
 }
 
@@ -1721,6 +1725,7 @@ fn roundtrip_with_data() {
         cluster: ClusterState::default(),
         segments: Vec::new(),
         predecessors: std::collections::BTreeSet::new(),
+        restored_revision: None,
         revision: 0,
         namespace_revision: 0,
         items: vec![(
@@ -1759,6 +1764,7 @@ fn roundtrip_with_data() {
                             incarnations: Vec::new(),
                             epoch_view: 0,
                             transition: None,
+                            first_offset_deleted: false,
                         }],
                         consumer_groups: Vec::new(),
                         // Nonzero and distinct from every id above so the
@@ -1870,6 +1876,7 @@ fn roundtrip_with_slab_gaps() {
         cluster: ClusterState::default(),
         segments: Vec::new(),
         predecessors: std::collections::BTreeSet::new(),
+        restored_revision: None,
         revision: 0,
         namespace_revision: 0,
         items: vec![

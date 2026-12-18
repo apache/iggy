@@ -255,6 +255,42 @@ public class AsyncClientIntegrationTest extends BaseIntegrationTest {
         }
     }
 
+    @Test
+    void shouldDeleteConsumerOffsetByNumericIds() throws Exception {
+        // given
+        String streamName = "delete-offset-test-" + UUID.randomUUID();
+        StreamId streamId = StreamId.of(streamName);
+        Optional<Long> partitionId = Optional.of(0L);
+        Long consumerId = 7L;
+
+        try {
+            var stream = client.streams().createStream(streamName).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            var topic = client.topics()
+                    .createTopic(streamId, "test-topic", 1L, PERSISTED_TOPIC_OPTIONS)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            client.messages()
+                    .sendMessages(
+                            streamId, TopicId.of(topic.id()), Partitioning.partitionId(0L), List.of(Message.of("test")))
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            client.consumerOffsets()
+                    .storeConsumerOffset(stream.id(), topic.id(), partitionId, consumerId, BigInteger.ZERO)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            // when
+            client.consumerOffsets()
+                    .deleteConsumerOffset(stream.id(), topic.id(), partitionId, consumerId)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            // then
+            assertThat(client.consumerOffsets()
+                            .getConsumerOffset(stream.id(), topic.id(), partitionId, consumerId)
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    .isEmpty();
+        } finally {
+            client.streams().deleteStream(streamId).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
     /** Requires the external server fixture to use a two-slot reply queue. */
     @Test
     @EnabledIfEnvironmentVariable(named = "IGGY_MESSAGE_BUS_CLIENT_QUEUE_CAPACITY", matches = "2")

@@ -890,11 +890,10 @@ fn retention_truncate_request(
 ) -> Option<TruncatePartitionRequest> {
     let committed_up_to = streams
         .with_committed_partition(namespace, |partition| {
-            (partition.created_revision == created_revision)
-                .then_some(partition.deleted_up_to_offset)
+            (partition.created_revision == created_revision).then(|| partition.delete_watermark())
         })
         .flatten()?;
-    (up_to_offset > committed_up_to).then(|| TruncatePartitionRequest {
+    (Some(up_to_offset) > committed_up_to).then(|| TruncatePartitionRequest {
         stream_id: WireIdentifier::numeric(namespace.stream_id() as u32),
         topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
         partition_id: namespace.partition_id() as u32,

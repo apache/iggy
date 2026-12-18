@@ -571,6 +571,11 @@ fn given_a_create_when_validating_geo_options_should_accept_what_its_type_can_ha
         explicit_options(&[
             (OptionKey::TopicType, "geo"),
             (OptionKey::GeoMode, "geo_link"),
+            (OptionKey::TieredStorage, "false"),
+        ]),
+        explicit_options(&[
+            (OptionKey::TopicType, "geo"),
+            (OptionKey::GeoMode, "geo_link"),
             (OptionKey::TieredStorage, "true"),
             (OptionKey::PartitionResizePolicy, "grow_only"),
         ]),
@@ -616,14 +621,6 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
                 (OptionKey::TopicType, "geo"),
                 (OptionKey::GeoMode, "geo_tiered"),
                 (OptionKey::TieredStorage, "true"),
-            ]),
-            topic_option_keys::TIERED_STORAGE,
-        ),
-        (
-            explicit_options(&[
-                (OptionKey::TopicType, "geo"),
-                (OptionKey::GeoMode, "geo_link"),
-                (OptionKey::TieredStorage, "false"),
             ]),
             topic_option_keys::TIERED_STORAGE,
         ),
@@ -797,7 +794,7 @@ fn given_a_normal_topic_when_an_update_names_a_geo_mode_should_refuse_it() {
 }
 
 #[test]
-fn given_a_create_when_admitting_a_geo_link_topic_should_need_an_origin_and_a_ready_cluster() {
+fn given_a_create_when_admitting_a_geo_link_topic_should_need_an_origin_and_no_store() {
     let geo_link = explicit_options(&[
         (OptionKey::TopicType, "geo"),
         (OptionKey::GeoMode, "geo_link"),
@@ -820,10 +817,9 @@ fn given_a_create_when_admitting_a_geo_link_topic_should_need_an_origin_and_a_re
     }
     assert_eq!(
         admit_geo_topic(&geo_link, cluster(false, true)),
-        Err(IggyError::FeatureUnavailable)
+        Ok(()),
+        "only a create that also names tiered_storage waits for the store"
     );
-    // A missing origin never mends itself, so it is named before the
-    // store that a retry can find ready.
     for cluster_ready in [false, true] {
         assert_eq!(
             admit_geo_topic(&geo_link, cluster(cluster_ready, false)),
@@ -901,31 +897,36 @@ fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_pla
 }
 
 #[test]
-fn given_a_stored_geo_link_topic_when_resolving_should_keep_a_tiered_local_log() {
+fn given_a_stored_geo_link_topic_when_resolving_should_keep_a_local_log_that_tiers_as_stored() {
     let stored = |entries: &[(OptionKey, &str)]| -> TopicResolvedOptions {
         TopicResolvedOptions::from(&explicit_options(entries))
     };
 
-    for geo_link in [
-        stored(&[
-            (OptionKey::TopicType, "geo"),
-            (OptionKey::GeoMode, "geo_link"),
-        ]),
-        // A stored value against the mode is ignored, not trusted.
-        stored(&[
-            (OptionKey::TopicType, "geo"),
-            (OptionKey::GeoMode, "geo_link"),
-            (OptionKey::TieredStorage, "false"),
-        ]),
+    for (tiered, geo_link) in [
+        (
+            false,
+            stored(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_link"),
+            ]),
+        ),
+        (
+            true,
+            stored(&[
+                (OptionKey::TopicType, "geo"),
+                (OptionKey::GeoMode, "geo_link"),
+                (OptionKey::TieredStorage, "true"),
+            ]),
+        ),
     ] {
         assert_eq!(geo_link.geo_mode, Some(GeoMode::GeoLink));
         assert_eq!(
             geo_link.partition_resize_policy,
             PartitionResizePolicy::GrowOnly
         );
-        assert!(geo_link.tiered_storage);
+        assert_eq!(geo_link.tiered_storage, tiered);
         let runtime = geo_link.runtime;
-        assert!(runtime.tiered_storage);
+        assert_eq!(runtime.tiered_storage, tiered);
         assert!(runtime.geo_topic);
         assert!(runtime.geo_link_origin);
         assert!(!runtime.geo_link_shadow);
@@ -965,7 +966,7 @@ fn given_a_geo_link_create_when_deriving_defaults_should_store_what_the_mode_fix
     let mut stored = derived;
     stored.extend(explicit);
     let resolved = TopicResolvedOptions::from(&stored);
-    assert!(resolved.tiered_storage);
+    assert!(!resolved.tiered_storage, "off unless the create names it");
     assert_eq!(resolved.runtime.durability, Durability::Persisted);
     assert_eq!(
         resolved.runtime.consumer_offset_durability,
@@ -977,7 +978,7 @@ fn given_a_geo_link_create_when_deriving_defaults_should_store_what_the_mode_fix
     );
     assert_eq!(
         TopicCreateOptions::from_resource_options(&stored).tiered_storage,
-        Some(true)
+        Some(false)
     );
 }
 

@@ -100,7 +100,8 @@ where
 
     /// Stage the timed upload passes of `passes`, the tiered partitions this
     /// shard hosts, each as `(namespace, created_revision, committed_up_to)`:
-    /// the incarnation metadata holds and its truncation watermark. Republish
+    /// the incarnation metadata holds and its truncation watermark, `None` while
+    /// nothing was trimmed. Republish
     /// how far their uploads are behind at `now`.
     ///
     /// The partitions whose local eviction waits for an upload are staged
@@ -110,7 +111,11 @@ where
     /// partitions would take every slot for as long as a backlog lasts. The
     /// partitions that wait for a slot are put in the same order, and keep
     /// their place in the queue when the inbox refuses their pass.
-    pub fn request_upload_passes(&self, passes: &[(IggyNamespace, u64, u64)], now: IggyTimestamp) {
+    pub fn request_upload_passes(
+        &self,
+        passes: &[(IggyNamespace, u64, Option<u64>)],
+        now: IggyTimestamp,
+    ) {
         let partitions = self.plane.partitions();
         let namespaces: Vec<_> = passes.iter().map(|(namespace, ..)| *namespace).collect();
         let mut pacing = self.upload_pacing.borrow_mut();
@@ -152,7 +157,7 @@ where
         );
         drop(pacing);
         for (_, _, (namespace, created_revision, committed_up_to)) in ordered {
-            self.stage_upload_segments(namespace, created_revision, true, Some(committed_up_to));
+            self.stage_upload_segments(namespace, created_revision, true, committed_up_to);
         }
         self.metrics.set_segment_upload_lag(oldest);
     }
@@ -174,7 +179,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        resend_advance: bool,
+        timed: bool,
         committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
@@ -185,7 +190,7 @@ where
             .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
                 namespace,
                 created_revision,
-                resend_advance,
+                timed,
                 committed_up_to,
             }))
             .ok();
@@ -197,7 +202,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        resend_advance: bool,
+        timed: bool,
         committed_up_to: Option<u64>,
     ) where
         MJ: JournalHandle,
@@ -219,11 +224,10 @@ where
             let _: bool = self.settle_undelivered_uploads(namespace, now).await;
             return;
         }
-        if let Some(committed_up_to) = committed_up_to {
+        if timed {
             self.commit_trim_point(namespace, committed_up_to);
         }
-        self.upload_segments_at(namespace, resend_advance, now)
-            .await;
+        self.upload_segments_at(namespace, timed, now).await;
     }
 
     /// Hand the partition of `namespace` the truncation watermark metadata
@@ -234,7 +238,7 @@ where
     ///
     /// The same offset is handed over on every timed pass until a pass
     /// comes with a watermark that covers it.
-    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: u64) {
+    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: Option<u64>) {
         if self.segment_uploader.borrow().is_none() {
             return;
         }

@@ -219,10 +219,11 @@ where
         }
     }
 
-    /// Stage a retention pass for `namespace`, a partition of a tiered topic,
+    /// Stage a retention pass for `namespace`, a partition of a tiered or a
+    /// `geo_link` topic,
     /// on this shard's pump. `created_revision` is the incarnation the policy
     /// belongs to, and `committed_up_to` the truncation watermark metadata
-    /// already holds for it. A refused frame is picked up by the cleaner's
+    /// already holds for it, `None` while nothing was trimmed. A refused frame is picked up by the cleaner's
     /// next tick.
     pub fn request_retain_partition(
         &self,
@@ -231,7 +232,7 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
@@ -250,7 +251,8 @@ where
     }
 
     /// Run a retention pass over `namespace` on the pump: when its partition
-    /// is the incarnation `created_revision` and a tiered primary whose
+    /// is the incarnation `created_revision` and a primary, tiered or of a
+    /// `geo_link` topic, whose
     /// retention removes segments past `committed_up_to`, hand the offset to
     /// shard 0 to commit.
     pub(crate) fn on_retain_partition(
@@ -260,7 +262,7 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) where
         M: StreamsFrontend,
     {
@@ -297,7 +299,7 @@ where
         // enforce it, and committing it again would only wake every
         // reconciler.
         if let Some(up_to_offset) = decision
-            && up_to_offset > committed_up_to
+            && Some(up_to_offset) > committed_up_to
         {
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace,

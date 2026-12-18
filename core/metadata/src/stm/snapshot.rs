@@ -114,8 +114,11 @@ use std::sync::Arc;
 /// so versions 21 through 23 stay readable.
 ///
 /// Version 25: `StreamsSnapshot` gained `predecessors`, the clusters whose geo
-/// topics a recovery restored, as a trailing, defaulted field, so versions 21
-/// through 24 stay readable.
+/// topics a recovery restored, and `restored_revision`, the shadow record of a topic `origin_tiers` and
+/// `unproven`, and `PartitionSnapshot` `first_offset_deleted`, as trailing,
+/// defaulted fields, so versions 21 through 24 stay readable. A cluster before
+/// its first release activation can go back to the previous build, so
+/// `restored_revision` and `first_offset_deleted` are written only once set.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
 /// Snapshot with movement and cancellation records.
 pub const MOVEMENT_SNAPSHOT_FORMAT_VERSION: u32 = 28;
