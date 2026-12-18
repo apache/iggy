@@ -29,6 +29,8 @@ struct ClusterScalingTests {
         #expect(ProtocolVersion.minimum.routeCommand == .getPartitionRoute)
         #expect(ProtocolVersion.placement.routeCommand == .getPartitionEpochRoute)
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 6).negotiated == .current)
+        #expect(ProtocolVersion(major: 0, minor: 12, patch: 7).negotiated == .current)
+        #expect(ProtocolVersion.releaseActivation.negotiated == .releaseActivation)
         let bind = try Requests.bindSession(
             clientID: 1, session: 100, metadataWatermark: 120, bindSecret: [UInt8](repeating: 0x5a, count: Requests.bindSecretSize),
             version: .current)
@@ -69,6 +71,7 @@ struct ClusterScalingTests {
             ("move_partition", .moveClusterPartition(streamID: 3, topicID: 4, partitionID: 5, targetNodes: [31, 1, 2], primaryNode: 31)),
             ("evacuate", .evacuateClusterNode(nodeID: 2)),
             ("redistribute", .redistributeClusterNodes(nodeIDs: [3, 31])),
+            ("redistribute_all_slots", .redistributeClusterNodes(nodeIDs: Array(0..<32))),
             ("replace", .replaceClusterNode(nodeID: 2, spareNodeID: 31)),
             ("maintain", .maintainClusterNode(nodeID: 1)),
             ("promote_voters", .promoteMetadataVoters(nodes: [31, 4], primaryNode: 31)),
@@ -115,20 +118,61 @@ struct ClusterScalingTests {
             #expect(throws: IggyError.self) { try Responses.clusterOperation(bytes.dropLast(), version: version) }
             return try Responses.clusterOperation(bytes[...], version: version)
         }
-        #expect(try status("admission", .minimum) == status("admission", .current))
+        #expect(try status("admission", .minimum) == status("admission", .releaseActivation))
         let removed = try status("evacuation_removed", .placement)
-        #expect(try removed == status("evacuation_removed", .current))
+        #expect(try removed == status("evacuation_removed", .releaseActivation))
         #expect(removed.placement?.stop == .removed(nodeID: 2, incarnation: id, decidedOp: (1 << 63) + 5))
         let maintenance = try status("maintenance_assessed", .placement)
         #expect(maintenance.placement?.stop == .assessed(nodeID: 1, safe: true, primaries: 0, revision: maintenance.revision))
         let metadata = try status("metadata_transition", .placement)
         #expect(metadata.metadata?.targetVoters == [0, 1, 2, 31])
-        let activation = try status("activation_nonempty", .current)
+        let activation = try status("activation_nonempty", .releaseActivation)
         #expect(activation.activation?.blocker?.storageIncarnation == id)
         #expect(activation.groups.items.map(\.namespace) == [7, 42])
         #expect(activation.groups.items.first?.activation?.barrierOp == 101)
         #expect(activation.groups.items.last?.activation?.crossed == false)
         let bytes = golden.bytes("cluster.operations.activation_nonempty_0_12_5")
+        #expect(try Responses.clusterOperation(bytes[...], version: .migration) == activation)
         #expect(throws: IggyError.self) { try Responses.clusterOperation(bytes[...], version: .placement) }
+    }
+
+    @Test func migrationStatusReadsAsAnUnknownKind() throws {
+        #expect(CommandCode.attestMigration.rawValue == 703)
+        #expect(CommandCode.importPartition.rawValue == 704)
+        let states: [(String, ClusterOperationState)] = [
+            ("export_capturing", .inProgress), ("export_sealing", .inProgress), ("export_sealed", .inProgress), ("export_granted", .completed),
+            ("export_aborting", .inProgress), ("export_aborted", .cancelled), ("import_closed", .inProgress), ("import_prepared", .inProgress),
+            ("import_opened", .completed),
+        ]
+        let observation = ClusterObservation(observer: 0, observerRole: .primary, metadataView: 4, configurationEpoch: 2, servedAt: 1_700_000_000_000_500)
+        for (name, state) in states {
+            let importing = name.hasPrefix("import")
+            let bytes = golden.bytes("cluster.operations.migration_\(name)_0_12_6")
+            let expected = ClusterOperation(
+                operationID: revision + (importing ? 50 : 40), requestID: id, kind: .unknown, state: state, revision: revision + 45,
+                nodeID: importing ? 31 : 4, createdAt: 1_700_000_000_000_000, expiresAt: 0, updatedOp: revision + 45, boundIncarnation: .zero,
+                blocker: .none, observation: observation, placement: nil, metadata: nil, activation: nil, groups: Page(items: [], next: nil))
+            #expect(try Responses.clusterOperation(bytes[...], version: .migration) == expected, "\(name)")
+            #expect(throws: IggyError(.invalidFormat)) { try Responses.clusterOperation(bytes[...], version: .releaseActivation) }
+            #expect(throws: IggyError.self) { try Responses.clusterOperation(bytes[...] + [0], version: .migration) }
+            for length in 0..<bytes.count {
+                #expect(throws: IggyError.self) { try Responses.clusterOperation(bytes[..<length], version: .migration) }
+            }
+        }
+        var aborting = golden.bytes("cluster.operations.migration_export_aborting_0_12_6")
+        aborting[286] = 0xff
+        aborting[344] = 0xff
+        aborting[369] = 0xff
+        #expect(try Responses.clusterOperation(aborting[...], version: .migration).kind == .unknown)
+        var future = golden.bytes("cluster.operations.migration_future_kind_0_12_6")
+        #expect(future[140] == 7)
+        #expect(throws: IggyError(.invalidFormat)) { try Responses.clusterOperation(future[...], version: .migration) }
+        future[24] = 20
+        #expect(try Responses.clusterOperation(future[...], version: .migration).kind == .unknown)
+        let truncated = golden.bytes("cluster.operations.migration_export_truncated_0_12_6")
+        #expect(throws: IggyError.self) { try Responses.clusterOperation(truncated[...], version: .migration) }
+        var unnamed = golden.bytes("cluster.operations.admission_0_12_5")
+        unnamed[24] = 0
+        #expect(throws: IggyError(.invalidFormat)) { try Responses.clusterOperation(unnamed[...], version: .migration) }
     }
 }

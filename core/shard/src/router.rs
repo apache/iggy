@@ -42,6 +42,7 @@ use message_bus::{
     ReplicaLinkId, SharedTlsServerConfig,
 };
 use metadata::impls::metadata::PartitionPlacementView;
+use metadata::stm::migration::MigrationGate;
 use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -722,12 +723,12 @@ where
         M: RestorableMetadataStm,
         SB: 'static,
     {
-        self.metrics
-            .record_pump_tick_lateness(std::time::Duration::from_micros(
-                self.bus.monotonic_micros().saturating_sub(tick_due),
-            ));
+        let started = self.bus.monotonic_micros();
+        let lateness = std::time::Duration::from_micros(started.saturating_sub(tick_due));
+        self.metrics.record_pump_tick_lateness(lateness);
+        self.record_pump_tick(lateness);
         self.tick_metadata().await;
-        self.tick_primary_handoff();
+        self.tick_primary_shedding();
         for request in self.handover_submissions() {
             let (reply, _unread) = crate::channel(1);
             self.dispatch_partition_submit(request, reply, None, None)
@@ -751,7 +752,10 @@ where
         // revocation wakes the reconciler each tick. A published
         // fence wakes it once, and retries of an unpublished one
         // stay on its periodic pass.
-        let fence_published = self.plane.partitions().take_fence_published();
+        let partitions = self.plane.partitions();
+        self.metrics
+            .record_retirement_debts_paid(partitions.take_retirement_debts_paid());
+        let fence_published = partitions.take_fence_published();
         let streams = self.plane.metadata().mux_stm.streams();
         if fence_published || streams.has_pending_revocations() {
             let _: bool = self.dispatch_metadata_commit_tick();
@@ -766,6 +770,10 @@ where
         self.expire_held_reads();
         self.tick_deferred_polls();
         self.sweep_readiness_watches();
+        self.metrics
+            .record_pump_tick_duration(std::time::Duration::from_micros(
+                self.bus.monotonic_micros().saturating_sub(started),
+            ));
         None
     }
 
@@ -938,6 +946,17 @@ where
         if fatal.is_none() {
             fatal = self.drain_queued_frames_for_shutdown(loopback_buf).await;
         }
+        tracing::info!(
+            shard = self.id,
+            queued_frames_us = self
+                .bus
+                .monotonic_micros()
+                .saturating_sub(stop_began_micros),
+            partition_io_wait_depth = self.partition_io.wait_depth(),
+            outstanding = self.partition_io.outstanding(),
+            transfers = self.plane.partitions().transfers_inflight(),
+            "starting partition flush during shutdown"
+        );
 
         if fatal.is_some() {
             // Flipped BEFORE the final flush, not after the pump returns: the
@@ -1329,6 +1348,10 @@ where
                 config,
                 permit,
             } => self.install_wss_client(fd, meta, config, permit),
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 self.forward_replica_send(replica_id, msg).await;
             }
@@ -1388,8 +1411,8 @@ where
             LifecycleFrame::MetadataCommitTick => {
                 self.on_metadata_commit_tick();
             }
-            LifecycleFrame::PartitionPlacementViews(reports, statuses) => {
-                self.on_partition_placement_views(&reports, &statuses);
+            LifecycleFrame::PartitionPlacementViews(reports, statuses, confirmed_at) => {
+                self.on_partition_placement_views(&reports, &statuses, confirmed_at);
             }
             LifecycleFrame::PrimaryRebalance(frame) => {
                 self.on_local_rebalance(*frame).await;
@@ -1523,8 +1546,15 @@ where
             LifecycleFrame::LinkedHandover { ticket } => {
                 self.on_linked_handover(ticket).await;
             }
+            LifecycleFrame::MigrationImport(frame) => {
+                self.on_migration_import(frame.namespace, frame.step, frame.reply)
+                    .await;
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
+            }
+            LifecycleFrame::PeerCopyStored(stored) => {
+                self.on_peer_copy_stored(&stored);
             }
             LifecycleFrame::PeerCopyFinished(finished) => {
                 self.on_peer_copy_finished(*finished);
@@ -1794,6 +1824,7 @@ where
         &self,
         reports: &[PartitionPlacementView],
         statuses: &[PartitionStatusEntry],
+        confirmed_at: Instant,
     ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -1802,9 +1833,16 @@ where
         M: RestorableMetadataStm,
     {
         if self.id == 0 {
-            self.plane.metadata().observe_partition_views(reports);
-            self.partition_status_outbox.record(statuses);
-            self.record_partition_statuses(statuses);
+            self.observe_partition_views(reports);
+            self.partition_status_outbox
+                .record_at(statuses, confirmed_at);
+            let metadata = self.plane.metadata();
+            if metadata.consensus.is_some() && !statuses.is_empty() {
+                metadata
+                    .mux_stm
+                    .streams()
+                    .record_local_partition_statuses(statuses, confirmed_at);
+            }
         } else {
             self.metrics.record_frame_drop(
                 frame_drop_variant::PARTITION_PLACEMENT_VIEWS,
@@ -1843,6 +1881,17 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
+        // A fenced partition still belongs to the closed import until this
+        // replica applies the opening for the whole catalog.
+        if self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
+        {
+            return;
+        }
         // Pump-side: the single writer of partition state. The timer
         // task already resolved the retention decision off-pump, so
         // this only mutates, serialized with reads on the same loop.
@@ -2486,6 +2535,7 @@ mod tests {
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,
             size_of_messages_required_to_save: segment_size,
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size,
             preallocate_segments: false,

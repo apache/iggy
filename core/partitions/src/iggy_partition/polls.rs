@@ -153,6 +153,7 @@ where
                 self.encryptor.clone()
             },
             fragments: result.fragments,
+            empty_permit: result.empty_permit,
             current_offset: result.commit_offset,
             replication,
         })
@@ -281,6 +282,9 @@ where
         consumer_id: u32,
         offset: u64,
     ) -> Result<Option<PollReplication>, IggyError> {
+        if self.migration_sealing() {
+            return Err(IggyError::ClusterOperationActive);
+        }
         if !self.auto_commit_admission_ready(kind, consumer_id) {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -317,9 +321,9 @@ where
         {
             return Err(IggyError::TransientNotAccepted);
         }
-        // A payment starts only from an empty pipeline. A consumer committing
-        // on every read would otherwise keep a prepare queued at each pay read
-        // and hold the partition's sessions off until it drained its backlog.
+        // Automatic commits pass the session gate. A consumer committing on
+        // every read would otherwise keep queueing prepares ahead of the
+        // payment, and could fill the request queue it needs a place in.
         if self.owes_session_retirement() {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -343,6 +347,9 @@ where
             return Err(IggyError::TransientNotAccepted);
         }
         let order = self.next_local_request_order()?;
+        if !self.reserve_request_floor(&request) {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if self.local_request_must_queue()
             || self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true)
         {
@@ -355,11 +362,16 @@ where
                 consensus::RequestEntry::with_auto_commit(request, context),
                 order,
             )
-            .map_err(|_| IggyError::TransientNotAccepted)?;
+            .map_err(|_| {
+                self.log.journal().inner.release_drained_floor();
+                IggyError::TransientNotAccepted
+            })?;
             Ok(None)
         } else {
-            self.reserve_consumer_offset(kind, consumer_id)
-                .map_err(|error| self.consumer_offset_capacity_error(error))?;
+            if let Err(error) = self.reserve_consumer_offset(kind, consumer_id) {
+                self.log.journal().inner.release_drained_floor();
+                return Err(self.consumer_offset_capacity_error(error));
+            }
             let prepare = self.pipeline_local_request(request, None, Some(order));
             Ok(Some(PollReplication {
                 prepare,
@@ -399,7 +411,7 @@ where
             return Err(request);
         }
         self.consensus.with_pipeline_mut(|pipeline| {
-            let Some(queued) = pipeline.last_request_mut(|queued| {
+            let Some(mut queued) = pipeline.last_request_mut(|queued| {
                 Self::parse_consumer_offset_request(
                     queued.message.header().operation,
                     &queued.message,
@@ -447,7 +459,7 @@ where
         reason = "`prepare_head` and `prepare_tail` read the front and the back of the same \
                   `prepare_queue`, borrowed for the whole closure, so a head means a tail"
     )]
-    pub(super) fn consumer_offset_is_blocked(
+    pub(crate) fn consumer_offset_is_blocked(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
@@ -742,7 +754,7 @@ where
         error.into()
     }
 
-    pub(super) fn build_poll_auto_commit_request(
+    pub(crate) fn build_poll_auto_commit_request(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,

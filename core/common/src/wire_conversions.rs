@@ -28,9 +28,9 @@ use crate::{
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
     ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataTransition,
-    ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole,
-    ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
-    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterMigrationStatus, ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId,
+    ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
     ClusterReachability, ClusterRequestId, ClusterStoreBlocker, ClusterUid, Consumer,
     ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
@@ -293,6 +293,7 @@ impl From<ClientResponse> for ClientInfo {
             2 => "QUIC",
             3 => "HTTP",
             4 => "WebSocket",
+            ClientResponse::IPC_TRANSPORT => "IPC",
             _ => "Unknown",
         }
         .to_string();
@@ -603,18 +604,40 @@ mirror_wire_enum!(
     Backup,
     Learner
 );
-mirror_wire_enum!(
-    ClusterOperationKind,
-    WireClusterOperationKind,
-    Admission,
-    PartitionMove,
-    Evacuation,
-    Redistribution,
-    Replacement,
-    Maintenance,
-    MetadataMembership,
-    ReleaseActivation
-);
+impl From<WireClusterOperationKind> for ClusterOperationKind {
+    fn from(value: WireClusterOperationKind) -> Self {
+        match value {
+            WireClusterOperationKind::Admission => Self::Admission,
+            WireClusterOperationKind::PartitionMove => Self::PartitionMove,
+            WireClusterOperationKind::Evacuation => Self::Evacuation,
+            WireClusterOperationKind::Redistribution => Self::Redistribution,
+            WireClusterOperationKind::Replacement => Self::Replacement,
+            WireClusterOperationKind::Maintenance => Self::Maintenance,
+            WireClusterOperationKind::MetadataMembership => Self::MetadataMembership,
+            WireClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            WireClusterOperationKind::MigrationExport => Self::MigrationExport,
+            WireClusterOperationKind::MigrationImport => Self::MigrationImport,
+        }
+    }
+}
+impl TryFrom<ClusterOperationKind> for WireClusterOperationKind {
+    type Error = IggyError;
+    fn try_from(value: ClusterOperationKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            ClusterOperationKind::Admission => Self::Admission,
+            ClusterOperationKind::PartitionMove => Self::PartitionMove,
+            ClusterOperationKind::Evacuation => Self::Evacuation,
+            ClusterOperationKind::Redistribution => Self::Redistribution,
+            ClusterOperationKind::Replacement => Self::Replacement,
+            ClusterOperationKind::Maintenance => Self::Maintenance,
+            ClusterOperationKind::MetadataMembership => Self::MetadataMembership,
+            ClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            ClusterOperationKind::MigrationExport => Self::MigrationExport,
+            ClusterOperationKind::MigrationImport => Self::MigrationImport,
+            ClusterOperationKind::Unknown => return Err(IggyError::InvalidFormat),
+        })
+    }
+}
 mirror_wire_enum!(
     ClusterOperationState,
     WireClusterOperationState,
@@ -919,6 +942,10 @@ impl TryFrom<ClusterOperationResponse> for ClusterOperation {
             activation: w
                 .activation
                 .map(ClusterActivationStatus::try_from)
+                .transpose()?,
+            migration: w
+                .migration
+                .map(ClusterMigrationStatus::try_from)
                 .transpose()?,
             groups: page_from_wire(w.groups, ClusterGroupProgress::try_from)?,
         })
@@ -1777,6 +1804,7 @@ mod tests {
             placement: None,
             metadata: None,
             activation: None,
+            migration: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,
@@ -1820,6 +1848,7 @@ mod tests {
             placement: None,
             metadata: Some(transition),
             activation: None,
+            migration: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,

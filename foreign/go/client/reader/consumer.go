@@ -82,9 +82,7 @@ func NewIggyConsumer(
 // Next returns the next message. It fails with a *ReadError for an error of a
 // read, after which the consumer goes on.
 func (c *IggyConsumer) Next(ctx context.Context) (ReceivedMessage, error) {
-	c.mu.Lock()
-	c.countUncountedLocked()
-	c.mu.Unlock()
+	c.countUncounted()
 	message, err := c.take(ctx)
 	if err == nil && c.auto && c.after == iggcon.CommitAfterProcessing {
 		c.mu.Lock()
@@ -109,9 +107,7 @@ func (c *IggyConsumer) Messages(ctx context.Context) iter.Seq2[ReceivedMessage, 
 // Consume runs handler on each message, one after another, until ctx ends,
 // Shutdown, or the first failure of a handler or a read, which it returns.
 func (c *IggyConsumer) Consume(ctx context.Context, handler func(context.Context, ReceivedMessage) error) error {
-	c.mu.Lock()
-	c.countUncountedLocked()
-	c.mu.Unlock()
+	c.countUncounted()
 	for !c.stopping.Load() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -170,9 +166,7 @@ func (c *IggyConsumer) Partitions() []uint32 {
 // moves offsets back and leaves its group as its commit policy says.
 func (c *IggyConsumer) Shutdown(ctx context.Context) error {
 	c.stopping.Store(true)
-	c.mu.Lock()
-	c.countUncountedLocked()
-	c.mu.Unlock()
+	c.countUncounted()
 	return c.reader.Close(ctx)
 }
 
@@ -182,24 +176,62 @@ func (c *IggyConsumer) take(ctx context.Context) (ReceivedMessage, error) {
 			return ReceivedMessage{}, ierror.ErrClientShutdown
 		}
 		c.mu.Lock()
-		if c.batch != nil && c.index < len(c.batch.Messages) {
-			if message, ok := c.handOverLocked(); ok {
-				c.mu.Unlock()
-				return message, nil
-			}
-		}
-		c.batch = nil
+		message, ok := c.takeHeldLocked()
 		c.mu.Unlock()
-		batch, generation, err := c.reader.next(ctx, false)
-		if err != nil {
+		if ok {
+			return message, nil
+		}
+		if err := c.hold(ctx); err != nil {
 			return ReceivedMessage{}, err
 		}
-		c.mu.Lock()
-		c.batch = batch
-		c.generation = generation
-		c.index = 0
-		c.mu.Unlock()
 	}
+}
+
+// hold waits until the consumer, which holds no message, holds one. It hands
+// nothing over, so the message neither counts nor moves the close point of its
+// partition.
+func (c *IggyConsumer) hold(ctx context.Context) error {
+	batch, generation, err := c.reader.next(ctx, false)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.batch = batch
+	c.generation = generation
+	c.index = 0
+	return nil
+}
+
+// takeHeld hands over a message that hold left, without waiting.
+func (c *IggyConsumer) takeHeld() (ReceivedMessage, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	message, ok := c.takeHeldLocked()
+	if ok && c.auto && c.after == iggcon.CommitAfterProcessing {
+		c.uncounted = &message
+	}
+	return message, ok
+}
+
+// countUncounted counts the message handed over last under CommitAfterProcessing.
+func (c *IggyConsumer) countUncounted() {
+	if !c.auto || c.after != iggcon.CommitAfterProcessing {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.countUncountedLocked()
+}
+
+func (c *IggyConsumer) takeHeldLocked() (ReceivedMessage, bool) {
+	if c.batch != nil && c.index < len(c.batch.Messages) {
+		if message, ok := c.handOverLocked(); ok {
+			return message, true
+		}
+	}
+	c.batch = nil
+	return ReceivedMessage{}, false
 }
 
 func (c *IggyConsumer) handOverLocked() (ReceivedMessage, bool) {

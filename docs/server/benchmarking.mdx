@@ -63,6 +63,18 @@ Eight kinds are available, each with a short alias:
    ./target/release/iggy-bench pinned-consumer tcp
    ```
 
+   For a preloaded stream, the low-level `pc` client accepts `--start-offset` and
+   `--offset-pattern sequential` or `random`. Sequential polls continue from the last reply.
+   Random polls sample offsets uniformly with replacement up to the partition's last offset
+   at setup. Warmup resets the sequence before measurement. Each consumer adds its zero-based
+   number to `--seed`, which defaults to zero. This example skips the readiness probe at offset
+   zero and requests one message per poll.
+
+   ```bash
+   ./target/release/iggy-bench --messages-per-batch 1 --message-batches 1000 \
+     --rate-limit 380MB pc -c 1 --start-offset 1 --offset-pattern random --seed 42 tcp
+   ```
+
 3. Pinned producer and consumer (`ppc`), in parallel:
 
    ```bash
@@ -107,6 +119,16 @@ The transport subcommands are `tcp`, `quic`, `http`, and `websocket` (alias `ws`
 ./target/release/iggy-bench pinned-producer tcp --server-address 127.0.0.1:8090
 ```
 
+`tcp` also takes `--ipc`, which moves the connection to the server on the same host to its [shared memory link](/docs/server/shared-memory-link). In a cluster, the connections to the other servers use TCP. The link works on Linux only. The server has it on by default:
+
+```bash
+cargo r --bin iggy-bench -r -- pinned-producer tcp --ipc
+```
+
+With `--ipc`, a producer or consumer starts to measure only when its client uses the link. If a client still uses TCP 20 seconds after the first client started to wait for the link, the bench exits with an error that names the producer or consumer. Set `RUST_LOG=info,iggy::links=debug` to see why the SDK retries or stays on TCP. A busy server triggers a retry after 30 seconds, beyond the benchmark's wait.
+
+After each measured batch, the benchmark checks that the connection stayed on shared memory. A TCP restart or a roster change that removes or replaces the replica on the link invalidates the run, even if the client returns to shared memory within one batch or during warmup. The benchmark names the affected producer or consumer and writes no report. In a producing consumer group, only roles with work wait for the link and check it.
+
 Message count, batch size, message size, and both durability flags precede the kind subcommand. Producer, consumer, stream, and partition counts belong to the selected kind. `iggy-bench --help` and `iggy-bench examples` show the full surface.
 
 ## Storing and comparing results
@@ -122,6 +144,8 @@ When the server address uses `localhost` or `127.0.0.1`, the saved command inclu
 `-o/--output-dir` defaults to `performance_results`. Optional flags (`--remark`, `--gitref`, extra info) annotate the run. Generated charts use the in-repo report library (`core/bench/report`). The runner (`core/bench/runner`) executes benchmarks across Git revisions. You can browse or compare results in the dashboard (`core/bench/dashboard`), the same code that runs the public [benchmark dashboard](https://benchmarks.iggy.apache.org). A prebuilt dashboard image is available: `docker pull apache/iggy-bench-dashboard:edge`.
 
 When deploying the benchmark dashboard behind a reverse proxy, configure the proxy to connect to the dashboard over HTTP/1.1.
+
+Use each group's `latency_distribution.percentiles` in the saved JSON for percentiles across all its batches. The `p999_ms` and `p9999_ms` fields report p99.9 and p99.99 in milliseconds. Older reports omit these two fields. The group summary's `average_p*` fields average individual actor percentiles.
 
 ## Performance
 

@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
@@ -66,10 +66,9 @@ use crate::store_identity::own_cluster_uid;
 
 /// Response header carrying the current VSR view number. Stamped by
 /// `insert_view_header` on success and redirect responses only (never on
-/// errors, and the router suppresses it on `/ping`) while this node has live
-/// consensus. Fill-if-absent: a response relayed from the primary already
-/// carries the SERVING node's view, which must win over the relaying
-/// follower's possibly-stale one.
+/// errors or public probes) while this node has live consensus.
+/// A response relayed from the primary already carries the serving node's
+/// view, which must win over the relaying follower's possibly stale one.
 pub(in crate::http) const VIEW_HEADER: HeaderName = HeaderName::from_static("iggy-view");
 
 /// Response header carrying the SERVING node's applied metadata op, stamped by
@@ -414,6 +413,35 @@ impl HttpOwners {
 }
 
 impl HttpInner {
+    pub(in crate::http) fn release_headers(&self) -> HeaderMap {
+        let cluster = &self.server_config.cluster;
+        let auth = if cluster.enabled && cluster.auth.enabled {
+            "true"
+        } else {
+            "false"
+        };
+        self.shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|streams| {
+                let activation = &streams.cluster.activation;
+                let pending = activation
+                    .active()
+                    .map_or(0, |operation| operation.target_level);
+                let mut headers = HeaderMap::new();
+                let _auth = headers.insert("iggy-replica-auth", HeaderValue::from_static(auth));
+                let _level = headers.insert(
+                    "iggy-activation-level",
+                    HeaderValue::from(activation.level()),
+                );
+                let _pending =
+                    headers.insert("iggy-pending-activation", HeaderValue::from(pending));
+                headers
+            })
+    }
+
     /// True when this shard-0 node is the current VSR metadata primary, i.e.
     /// `primary_index(current_view) == own_replica_id` - the check consensus
     /// `is_primary` already encapsulates over the live view and this replica's

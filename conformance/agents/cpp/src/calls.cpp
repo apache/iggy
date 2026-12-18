@@ -559,6 +559,8 @@ const char *ClusterName(ffi::ClusterOperationKind value) {
             return "maintenance";
         case ffi::ClusterOperationKind::MetadataMembership:
             return "metadata_membership";
+        case ffi::ClusterOperationKind::Unknown:
+            return "unknown";
         case ffi::ClusterOperationKind::ReleaseActivation:
             return "release_activation";
     }

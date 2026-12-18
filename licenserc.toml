@@ -31,7 +31,6 @@ excludes = [
     "**/.idea/**",
     "**/.vscode/**",
     "**/.gradle/**",
-    "**/.svelte-kit/**",
     "**/bin/**",
     "**/obj/**",
     "**/local_data*/**",
@@ -113,11 +112,15 @@ filenames = [
     "Dockerfile.test",
     "Dockerfile.flink2_10-java21",
     "Gemfile",
+    "Makefile.frag",
+    "config.m4",
+    "server.conf.template",
     "justfile",
 ]
 extensions = [
     "bazel",
     "bzl",
+    "conf",
     "feature",
     "http",
     "properties",
@@ -156,7 +159,6 @@ extensions = [
     "html",
     "props",
     "slnx",
-    "svelte",
     "xml",
 ]
 style_out = "xml"

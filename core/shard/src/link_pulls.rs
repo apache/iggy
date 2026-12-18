@@ -354,7 +354,7 @@ where
     }
 
     fn metrics(&self) -> ShardMetrics {
-        self.metrics.clone()
+        ShardMetrics::clone(&self.metrics)
     }
 
     fn peer_links(&self) -> Rc<PeerLinks> {

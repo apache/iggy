@@ -24,10 +24,12 @@ use crate::links::{
     Frame, LateReply, Link, ReplicaLinks, Reply, Target, committing_cancel_requested,
     committing_cancelled, lost_link, pause_before_retry, read_reply,
 };
-use crate::session_owner::{LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner};
-use crate::vsr::{decode_reply_for, reply_commit};
+use crate::session_owner::{
+    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner,
+};
+use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
     DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
@@ -58,7 +60,8 @@ use iggy_binary_protocol::{
 };
 use iggy_common::{
     BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
-    DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey,
+    DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
+    PartitioningKind, RoutedCount, calculate_32,
 };
 use route_cache::RouteCache;
 use std::future::pending;
@@ -66,7 +69,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
 mod route_cache;
@@ -79,6 +82,11 @@ pub const MAX_DEFERRED_REQUESTS_PER_CONSUMER: usize = 32;
 /// instead of 333. Sixteen is a small share of the requests that one link
 /// holds, so the polls and sends of the client keep their room.
 const MAX_ROUTE_LOOKUPS_IN_FLIGHT: usize = 16;
+/// How often a partition write that waits for its reply asks another replica
+/// for the route of its partition. A primary that hands the partition off
+/// and then starves can hold the request until its deadline, while the new
+/// primary answers the same request from its log.
+const ROUTE_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
     pub(crate) static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
@@ -176,17 +184,69 @@ impl OperationDriver {
         &self.session
     }
 
-    pub(crate) fn partition_count(
+    /// What the cached routes of a topic tell a send with `partitioning` about its partition
+    /// count.
+    pub(crate) fn routed_count(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
-    ) -> Option<u32> {
-        self.routes().partition_count(
+        partitioning: &Partitioning,
+    ) -> RoutedCount {
+        let key_hash = (partitioning.kind == PartitioningKind::MessagesKey)
+            .then(|| calculate_32(&partitioning.value));
+        self.routes().routed_count(
+            stream_id,
+            topic_id,
+            key_hash,
+            self.session.fence(),
+            self.session.metadata_watermark(),
+        )
+    }
+
+    /// The partition count of a topic once the route of `partition_id` is usable. The write to
+    /// that partition needs the same lookup, and finds the route in the cache.
+    pub(crate) async fn count_by_route(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        partition_id: u32,
+        deadline: Instant,
+    ) -> Result<u32, IggyError> {
+        let key = PartitionKey {
+            stream_id: stream_id.clone(),
+            topic_id: topic_id.clone(),
+            partition_id,
+        };
+        let lineage = self.session.operation_lineage().lineage();
+        let route = self.route(&key, lineage, deadline).await?;
+        let newest = self.routes().partition_count(
             stream_id,
             topic_id,
             self.session.fence(),
             self.session.metadata_watermark(),
-        )
+        );
+        Ok(newest.unwrap_or(route.partitions_count))
+    }
+
+    /// The incarnation of the first partition of a topic, which no other topic has, or `None`
+    /// without such a topic. Every name of the topic leads to the same one.
+    pub(crate) async fn topic_incarnation(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        deadline: Instant,
+    ) -> Result<Option<u64>, IggyError> {
+        let key = PartitionKey {
+            stream_id: stream_id.clone(),
+            topic_id: topic_id.clone(),
+            partition_id: 0,
+        };
+        let lineage = self.session.operation_lineage().lineage();
+        match self.route(&key, lineage, deadline).await {
+            Ok(route) => Ok(Some(route.incarnation)),
+            Err(error) if is_namespace_miss(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn begin_sign_in(&self) -> Result<ExplicitSignIn<'_>, IggyError> {
@@ -522,6 +582,24 @@ impl OperationDriver {
         payload: Bytes,
         replica_id: u8,
     ) -> Result<Bytes, IggyError> {
+        self.drive(Self::replica_call(code, payload, replica_id)?)
+            .await
+    }
+
+    pub(crate) async fn send_to_replica_once(
+        &self,
+        code: u32,
+        payload: Bytes,
+        replica_id: u8,
+    ) -> Result<Bytes, IggyError> {
+        let call = Self::replica_call(code, payload, replica_id)?;
+        self.drive_with_retries(call, Attempts::Once)
+            .await
+            .map_err(|failure| failure.error)
+            .map(|reply| reply.body)
+    }
+
+    fn replica_call(code: u32, payload: Bytes, replica_id: u8) -> Result<Call, IggyError> {
         if operation_for_code(code) != Operation::NonReplicated
             || matches!(
                 code,
@@ -534,8 +612,12 @@ impl OperationDriver {
         {
             return Err(IggyError::InvalidCommand);
         }
-        self.send(code, payload, RequestTarget::Replica(replica_id))
-            .await
+        Ok(Call::new(
+            code,
+            payload,
+            RequestTarget::Replica(replica_id),
+            operation_deadline(),
+        ))
     }
 
     /// Sends one request and returns the body of its reply. A poll goes
@@ -573,13 +655,26 @@ impl OperationDriver {
     /// `deadline` passes. A proved outcome frees the lane. An operation that
     /// is no longer retained returns the outcome that a replay proved for it.
     pub(crate) async fn resolve(&self, op: u64, deadline: Instant) -> Result<(), IggyError> {
+        self.replay(op, deadline)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::resolve`], which also tells what ended a replay that proved
+    /// no outcome.
+    pub(crate) async fn replay(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
         let (ticket, retained) = match self.session.resume(op, deadline).await {
-            Err(IggyError::OperationNotRetained(_)) => return self.session.proved_outcome(op),
+            Err(IggyError::OperationNotRetained(_)) => {
+                return self.session.proved_outcome(op).map_err(CallFailure::from);
+            }
             resumed => resumed?,
         };
-        self.drive(Call::resumed(ticket, retained, deadline))
-            .await
-            .map(|_| ())
+        self.drive_with_retries(
+            Call::resumed(ticket, retained, deadline),
+            Attempts::UntilDeadline,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Frees the lane of the retained operation `op`. Its outcome stays
@@ -592,7 +687,17 @@ impl OperationDriver {
         self.drive_reply(call).await.map(|reply| reply.body)
     }
 
-    async fn drive_reply(&self, mut call: Call) -> Result<CallReply, IggyError> {
+    async fn drive_reply(&self, call: Call) -> Result<CallReply, IggyError> {
+        self.drive_with_retries(call, Attempts::UntilDeadline)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn drive_with_retries(
+        &self,
+        mut call: Call,
+        attempts: Attempts,
+    ) -> Result<CallReply, CallFailure> {
         let lineage = self.session.operation_lineage().lineage();
         let started = SessionEpoch {
             lineage,
@@ -603,7 +708,7 @@ impl OperationDriver {
                 Ok(body) => {
                     let uncertain_fetch = match call.accept_fetch_reply(&body) {
                         Ok(uncertain) => uncertain,
-                        Err(error) => return Err(call.end(error)),
+                        Err(error) => return Err(call.end(error).into()),
                     };
                     self.refresh_sign_in(&call);
                     call.complete(Ok(()));
@@ -617,28 +722,38 @@ impl OperationDriver {
             };
             call.settle_sent();
             match next {
+                Next::Pause | Next::AwaitLink(_) | Next::Again
+                    if matches!(attempts, Attempts::Once) =>
+                {
+                    return Err(call.expire().into());
+                }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
-                Next::Again => return Err(call.expire()),
+                Next::Again => return Err(call.expire().into()),
                 // The reader of the call cancelled it, so its refusal is the answer.
                 Next::Pause | Next::AwaitLink(_)
                     if call.committing() && committing_cancel_requested() =>
                 {
-                    return Err(call.expire());
+                    return Err(call.expire().into());
                 }
                 Next::Pause => {
                     if !call.pause(pending()).await {
-                        return Err(call.expire());
+                        return Err(call.expire().into());
                     }
                 }
                 Next::AwaitLink(ready_links) => {
                     if !call.pause(link_ready(ready_links)).await {
-                        return Err(call.expire());
+                        return Err(call.expire().into());
                     }
                 }
-                Next::Fail(error) => return Err(call.end(error)),
+                Next::Fail(error) => {
+                    return Err(CallFailure {
+                        cause: Some(Box::new(error.clone())),
+                        error: call.end(error),
+                    });
+                }
                 Next::Committed(error) => {
                     call.complete(Err(error.clone()));
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         }
@@ -737,24 +852,35 @@ impl OperationDriver {
         let deadline = call.deadline;
         let fetch = call.fetch.is_some();
         let committing = call.committing();
-        let (frame, ticket) = call.frame(ticket, context, started.lineage)?;
+        let watched = self.watched_route(call, &hop);
+        let (frame, ticket, partition) = call.frame(ticket, context, started.lineage)?;
         let request = frame.header;
+        // An unbound link closes once a request leaves it unanswered.
+        let watched = partition.zip(watched).filter(|_| request.session != 0);
         // A committing request whose caller leaves gets one reply to its cancel, which settles it.
         let late = ticket
             .settlement()
             .filter(|_| committing)
-            .map(|settlement| -> LateReply {
-                Box::new(move |reply| {
-                    if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
-                        settlement.settle(uncertain);
-                    }
-                })
-            });
-        let result = hop
-            .link
-            .send_settled(frame, deadline, ticket.sent_flag(), late)
+            .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
+        let answered = self
+            .reply_or_move(
+                hop.link
+                    .send_settled(frame, deadline, ticket.sent_flag(), late),
+                watched,
+                started.lineage,
+                deadline,
+            )
             .await;
         let sent = *ticket.sent_flag();
+        let Some(result) = answered else {
+            // The new primary answers the same frame from its log: with the
+            // receipt of a committed op, as not committed while the op waits
+            // in its pipeline, or by admitting it, since an op that the old
+            // primary could still commit is in the log of the new view. The
+            // old link stays, and a late reply finds no waiter.
+            call.uncertain |= sent;
+            return Err(Next::Again);
+        };
         let result = match result {
             Ok(reply) => match self
                 .reply_result(call, &hop, &request, reply, started.lineage)
@@ -781,6 +907,115 @@ impl OperationDriver {
         self.settle(call, &hop, result, sent).await
     }
 
+    /// The route that [`Self::watch_route`] follows while `call` waits for
+    /// its reply on `hop`: that of a replicated partition write that the
+    /// driver routes by epoch routes.
+    fn watched_route(&self, call: &Call, hop: &Hop) -> Option<PartitionEpochRouteResponse> {
+        if call.fetch.is_some()
+            || operation_for_code(call.code) == Operation::NonReplicated
+            || self.session.uses_static_routes()
+        {
+            return None;
+        }
+        hop.route
+    }
+
+    /// The reply that `send` waits for, or `None` once [`Self::watch_route`]
+    /// finds a newer primary of the partition of `watched`.
+    async fn reply_or_move(
+        &self,
+        send: impl Future<Output = Result<Reply, IggyError>>,
+        watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
+        lineage: u64,
+        deadline: Instant,
+    ) -> Option<Result<Reply, IggyError>> {
+        let Some((key, route)) = watched else {
+            return Some(send.await);
+        };
+        tokio::select! {
+            result = send => Some(result),
+            () = self.watch_route(key, route, lineage, deadline) => None,
+        }
+    }
+
+    /// Returns once a replica other than the primary of `route` answers a
+    /// newer position of the history of `key`, which the route cache then
+    /// holds. Asks every [`ROUTE_PROGRESS_INTERVAL`] and never returns while
+    /// the route holds.
+    async fn watch_route(
+        &self,
+        key: &PartitionKey,
+        route: PartitionEpochRouteResponse,
+        lineage: u64,
+        deadline: Instant,
+    ) {
+        loop {
+            sleep(ROUTE_PROGRESS_INTERVAL).await;
+            // Boxed, so the future of every write does not carry a lookup
+            // that only a late reply starts.
+            if Box::pin(self.route_moved(key, route, lineage, deadline)).await {
+                return;
+            }
+        }
+    }
+
+    /// Asks every replica other than the primary of `route` at once for the
+    /// route of `key`, for at most [`ROUTE_PROGRESS_INTERVAL`], until one names
+    /// a newer position that the route cache takes. A silent replica, and one
+    /// that did not learn of the move yet, hides the answer of no other one.
+    async fn route_moved(
+        &self,
+        key: &PartitionKey,
+        route: PartitionEpochRouteResponse,
+        lineage: u64,
+        deadline: Instant,
+    ) -> bool {
+        let Ok(body) = GetPartitionRouteRequest::try_from(key).map(|request| request.to_bytes())
+        else {
+            return false;
+        };
+        let fence = self.session.fence();
+        let answer_by = deadline.min(Instant::now() + ROUTE_PROGRESS_INTERVAL);
+        let mut answers: FuturesUnordered<_> = self
+            .links
+            .ready_replicas()
+            .into_iter()
+            .filter(|replica| *replica != route.primary_replica)
+            .filter_map(|replica| self.links.link(Target::Replica(replica)).ok())
+            .map(|link| {
+                let body = body.clone();
+                async move {
+                    self.read(
+                        &link,
+                        GET_PARTITION_EPOCH_ROUTE_CODE,
+                        body,
+                        lineage,
+                        answer_by,
+                    )
+                    .await
+                }
+            })
+            .collect();
+        while let Some(answer) = answers.next().await {
+            let Some(answer) = answer
+                .ok()
+                .and_then(|reply| PartitionEpochRouteResponse::decode_from(&reply).ok())
+            else {
+                continue;
+            };
+            if answer.incarnation != route.incarnation || position(&answer) <= position(&route) {
+                continue;
+            }
+            let mut routes = self.routes();
+            if self.session.fence() == fence
+                && routes.merge_lookup(key, answer, fence, None).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The result of the reply to an attempt that started in `lineage`. `Break` ends the
     /// attempt with its value, `Continue` goes on to [`Self::settle`].
     async fn reply_result(
@@ -791,6 +1026,7 @@ impl OperationDriver {
         reply: Reply,
         lineage: u64,
     ) -> ControlFlow<Result<Bytes, Next>, Result<Bytes, IggyError>> {
+        call.reply_view = Some(reply_view(&reply.header));
         let Ok(outcome) = decode_reply_for(request, &reply.header, reply.body) else {
             hop.link.close();
             return ControlFlow::Continue(Err(IggyError::Disconnected));
@@ -822,6 +1058,7 @@ impl OperationDriver {
         let bound = self.session.epoch().bound;
         close_if_detached(&hop.link, &outcome.result, bound);
         if outcome.committed && call.uncertain {
+            self.confirm_route(call, hop);
             return ControlFlow::Break(match outcome.result {
                 Ok(body) => self.signed_in(call, hop, body).await,
                 Err(error) => Err(Next::Committed(error)),
@@ -1147,12 +1384,11 @@ impl OperationDriver {
         call.roster_read = self
             .discover_or_reconnect(Target::Replica(replica), &ready_links, call.deadline)
             .await?;
-        Err(if call.roster_read {
-            Next::Again
-        } else if self.links.has_replica(replica) {
-            Next::AwaitLink(ready_links)
-        } else {
-            Next::Pause
+        Err(match (call.roster_read, self.links.has_replica(replica)) {
+            (true, false) => Next::Fail(IggyError::InvalidIdentifier),
+            (true, true) => Next::Again,
+            (false, true) => Next::AwaitLink(ready_links),
+            (false, false) => Next::Pause,
         })
     }
 
@@ -1172,6 +1408,7 @@ impl OperationDriver {
         let error = match result {
             Ok(body) => {
                 self.refused_sections(call, &body);
+                self.confirm_route(call, hop);
                 return self.signed_in(call, hop, body).await;
             }
             Err(error) => error,
@@ -1198,7 +1435,8 @@ impl OperationDriver {
             IggyError::TransientNotAccepted => {
                 call.refusal = error;
                 call.settle_sent();
-                self.refresh(call, hop, Failure::Refused).await;
+                let view = call.reply_view.take();
+                self.refresh(call, hop, Failure::Refused(view)).await;
                 Err(Next::Pause)
             }
             // The caller chose the replica, so its refusal is the answer.
@@ -1307,14 +1545,22 @@ impl OperationDriver {
             }
             match failure {
                 Failure::NotPrimary => routes.not_primary(route, partition_id, fence),
-                Failure::Refused | Failure::LostLink => {
-                    routes.failed(route, partition_id);
-                }
+                Failure::Refused(view) => routes.refused(route, partition_id, view),
+                Failure::LostLink => routes.failed(route, partition_id),
             }
         } else if matches!(failure, Failure::LostLink) {
             let _: bool = self.discover(call.deadline, Some(&hop.link)).await;
         } else {
             let _: bool = self.read_roster(&hop.link, call.deadline).await;
+        }
+    }
+
+    /// Keeps the routes of the primary that answered `call` on `hop` usable.
+    fn confirm_route(&self, call: &Call, hop: &Hop) {
+        if call.partition.is_some()
+            && let Some(route) = &hop.route
+        {
+            self.routes().confirm(route.primary_replica);
         }
     }
 
@@ -1431,7 +1677,8 @@ impl OperationDriver {
     /// Asks one ready replica at a time for the route of `key`, in id order.
     /// The first one is the replica that a refusal named, else the metadata
     /// primary. An answer older than the cached route goes to the next one,
-    /// and so does one without an incarnation, which names no history yet.
+    /// and so does one without an incarnation, which names no history yet. A
+    /// silent replica holds up the next one for [`lookup_deadline`] only.
     /// A lookup that no replica answers usably ends with 58, which the caller
     /// retries until its deadline. A client with no ready replica, no session
     /// and no credentials cannot get a route, because the server refuses it
@@ -1462,10 +1709,11 @@ impl OperationDriver {
         replicas.rotate_left(start);
         let mut refusals = 0;
         let voters = replicas.len();
-        for replica in replicas {
+        for (asked, replica) in replicas.into_iter().enumerate() {
             let Ok(link) = self.links.link(Target::Replica(replica)) else {
                 continue;
             };
+            let answer_by = lookup_deadline(deadline, voters - asked);
             let legacy = self.session.uses_static_routes();
             let code = if legacy {
                 GET_PARTITION_ROUTE_CODE
@@ -1473,7 +1721,7 @@ impl OperationDriver {
                 GET_PARTITION_EPOCH_ROUTE_CODE
             };
             let answer = self
-                .read(&link, code, body.clone(), lineage, deadline)
+                .read(&link, code, body.clone(), lineage, answer_by)
                 .await
                 .and_then(|answer| {
                     if legacy {
@@ -1511,7 +1759,8 @@ impl OperationDriver {
                 Err(error) if is_namespace_miss(&error) => {
                     // A backup can miss metadata that another client just created.
                     // Only the metadata primary can make this miss terminal.
-                    if self.is_metadata_primary(&link, replica, deadline).await {
+                    let roster_by = lookup_deadline(deadline, voters - asked);
+                    if self.is_metadata_primary(&link, replica, roster_by).await {
                         return Err(error);
                     }
                 }
@@ -1609,20 +1858,27 @@ impl OperationDriver {
         }
     }
 
-    /// Reads the roster on a ready link other than the metadata primary,
-    /// after the link to the metadata primary went away.
+    /// Reads the roster on the ready links other than that of the metadata
+    /// primary, after that link went away, until one roster names a new one.
+    /// A silent replica holds up the next one for [`lookup_deadline`] only.
+    /// Returns whether a read succeeded.
     async fn find_metadata_primary(&self, deadline: Instant) -> bool {
-        let primary = self.links.metadata_primary();
-        let other = self
-            .links
-            .ready_replicas()
-            .into_iter()
-            .find(|replica| Some(*replica) != primary);
-        if let Some(link) = other.and_then(|replica| self.links.link(Target::Replica(replica)).ok())
-        {
-            return self.read_roster(&link, deadline).await;
+        let lost = self.links.metadata_primary();
+        let mut others = self.links.ready_replicas();
+        others.retain(|replica| Some(*replica) != lost);
+        let count = others.len();
+        let mut answered = false;
+        for (asked, replica) in others.into_iter().enumerate() {
+            let Ok(link) = self.links.link(Target::Replica(replica)) else {
+                continue;
+            };
+            let answer_by = lookup_deadline(deadline, count - asked);
+            answered |= self.read_roster(&link, answer_by).await;
+            if self.links.metadata_primary() != lost {
+                return true;
+            }
         }
-        false
+        answered
     }
 
     /// Reads the roster on `link`, so the next attempt finds the metadata
@@ -1682,6 +1938,9 @@ struct Call {
     fetch: Option<FetchMessagesRequest>,
     /// The metadata commit that the last reply named.
     reply_commit: u64,
+    /// The view that the reply of this attempt named, until a refusal
+    /// takes it.
+    reply_view: Option<u32>,
 }
 
 struct CallReply {
@@ -1694,6 +1953,23 @@ struct CallReply {
 /// applies the same list to the error id of a deferred poll reply.
 pub const fn fetch_error_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Request.proves_nothing_stored(error)
+}
+
+/// Settles `settlement` with the reply to the cancel of the committing `request`. That reply can
+/// come after the link left the table, so the callback holds `link`.
+fn late_settlement(
+    settlement: FetchSettlement,
+    request: &RequestHeader,
+    fetch: bool,
+    link: Arc<Link>,
+) -> LateReply {
+    let request = *request;
+    Box::new(move |reply| {
+        if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
+            settlement.settle(uncertain);
+        }
+        drop(link);
+    })
 }
 
 /// The targets whose outcome the reply to the cancel of a committing request leaves unknown, or
@@ -1728,6 +2004,37 @@ fn late_uncertain(
 
 const fn fetch_section_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Section.proves_nothing_stored(error)
+}
+
+/// How a call ended without a reply.
+#[derive(Debug)]
+pub struct CallFailure {
+    /// The error of the call, which is its uncertainty once it can have taken effect.
+    pub(crate) error: IggyError,
+    /// What ended the call before its deadline.
+    cause: Option<Box<IggyError>>,
+}
+
+impl CallFailure {
+    /// The refusal that a later replay of the same request meets again.
+    pub(crate) fn refusal(&self) -> Option<&IggyError> {
+        self.cause.as_deref().filter(|cause| {
+            !matches!(
+                cause,
+                IggyError::TransientNotAccepted
+                    | IggyError::TransientNotCommitted
+                    | IggyError::NotPrimary
+                    | IggyError::Unauthenticated
+                    | IggyError::StaleClient
+            ) && !lost_link(cause)
+        })
+    }
+}
+
+impl From<IggyError> for CallFailure {
+    fn from(error: IggyError) -> Self {
+        Self { error, cause: None }
+    }
 }
 
 struct UncertainFetch {
@@ -1777,6 +2084,12 @@ impl Drop for ExplicitSignIn<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Attempts {
+    Once,
+    UntilDeadline,
+}
+
 /// What a call does after an attempt that did not end it.
 enum Next {
     Again,
@@ -1789,7 +2102,8 @@ enum Next {
 
 /// How an attempt failed before a definitive outcome.
 enum Failure {
-    Refused,
+    /// Refused with `TransientNotAccepted` in the view the reply named.
+    Refused(Option<u32>),
     NotPrimary,
     LostLink,
 }
@@ -1890,6 +2204,7 @@ impl Call {
             restarted: false,
             fetch: None,
             reply_commit: 0,
+            reply_view: None,
         }
     }
 
@@ -1921,14 +2236,15 @@ impl Call {
             .map_or(0, |partition| partition.key.partition_id)
     }
 
-    /// The frame of the call and its ticket. The call freezes again only
-    /// after it started over, and only in the `lineage` that it started in.
+    /// The frame of the call, its ticket and the partition of a partition
+    /// call. The call freezes again only after it started over, and only in
+    /// the `lineage` that it started in.
     fn frame(
         &mut self,
         ticket: LaneTicket,
         context: PartitionContext,
         lineage: u64,
-    ) -> Result<(Frame, &mut LaneTicket), Next> {
+    ) -> Result<(Frame, &mut LaneTicket, Option<&PartitionKey>), Next> {
         let payload = self.deferred_payload();
         let ticket = self.ticket.insert(ticket);
         let payload = payload.map_err(|error| {
@@ -1959,7 +2275,8 @@ impl Call {
             // without changing the request identity used to match replies.
             frame.body = payload;
         }
-        Ok((frame, ticket))
+        let partition = self.partition.as_ref().map(|partition| &partition.key);
+        Ok((frame, ticket, partition))
     }
 
     fn deferred_payload(&self) -> Result<Option<Bytes>, IggyError> {
@@ -2123,8 +2440,27 @@ fn patched_username(options: &WireOptions) -> Option<&str> {
         .and_then(|entry| std::str::from_utf8(entry.value).ok())
 }
 
+/// When a route or roster lookup gives up on a replica with `replicas` left to ask, this
+/// one included. Each gets an equal share of the time to `deadline`, at most
+/// [`ROUTE_PROGRESS_INTERVAL`], and the last one gets the rest.
+fn lookup_deadline(deadline: Instant, replicas: usize) -> Instant {
+    let replicas = u32::try_from(replicas).unwrap_or(u32::MAX);
+    if replicas <= 1 {
+        return deadline;
+    }
+    let now = Instant::now();
+    let share = deadline.saturating_duration_since(now) / replicas;
+    now + share.min(ROUTE_PROGRESS_INTERVAL)
+}
+
 const fn is_sign_in(code: u32) -> bool {
     matches!(code, LOGIN_REGISTER_CODE | LOGIN_REGISTER_WITH_PAT_CODE)
+}
+
+/// Where `route` stands in its history: routes of one history order by
+/// configuration epoch, then by view.
+const fn position(route: &PartitionEpochRouteResponse) -> (u64, u32) {
+    (route.configuration_epoch, route.view)
 }
 
 /// Whether a context without an incarnation takes the route incarnation in

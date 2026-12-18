@@ -306,8 +306,8 @@ fn given_a_trailing_replica_when_time_passes_should_keep_its_lag_pending_until_l
         (SINCE + LAG_MAX_MICROS, false),
     ] {
         assert_eq!(
-            announcements.lag_pending(0, now, LAG_MAX_MICROS),
-            pending,
+            announcements.lag_deadline(0, now, LAG_MAX_MICROS),
+            pending.then_some(SINCE + LAG_MAX_MICROS),
             "now {now}"
         );
         assert_eq!(

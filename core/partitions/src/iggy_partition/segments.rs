@@ -31,6 +31,7 @@ use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimesta
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -55,29 +56,7 @@ where
         if batch_count == 0 || !self.log.has_segments() {
             return Ok(None);
         }
-        let bodies_written = self
-            .persistence
-            .as_ref()
-            .filter(|persistence| persistence.segment_checkpoint().is_some())
-            .map(|persistence| {
-                let segment = self.log.active_segment();
-                persistence
-                    .validate_segment_prefix(
-                        &frozen_batches,
-                        segment.start_offset,
-                        segment
-                            .size
-                            .as_bytes_u64()
-                            .checked_add(written)
-                            .ok_or(IggyError::CannotWriteToFile)?,
-                        self.durability().is_persisted(),
-                    )
-                    .map_err(|error| {
-                        warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
-                        IggyError::CannotSyncFile
-                    })
-            })
-            .transpose()?;
+        let bodies_written = self.validated_segment_bytes(&frozen_batches, written)?;
         let messages_writer = self
             .log
             .messages_writers()
@@ -151,6 +130,37 @@ where
             digest,
         };
         Ok(Some(job))
+    }
+
+    fn validated_segment_bytes(
+        &self,
+        frozen_batches: &[Frozen<4096>],
+        written: u64,
+    ) -> Result<Option<u64>, IggyError> {
+        let Some(persistence) = self
+            .persistence
+            .as_ref()
+            .filter(|wal| wal.segment_checkpoint().is_some())
+        else {
+            if self.disk_io() == DiskIo::Direct {
+                warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(),
+                    "direct segment writes require a WAL segment checkpoint");
+                return Err(IggyError::CannotWriteToFile);
+            }
+            return Ok(None);
+        };
+        let segment = self.log.active_segment();
+        let position = segment
+            .size
+            .as_bytes_u64()
+            .checked_add(written)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        persistence.validate_segment_prefix(frozen_batches, segment.start_offset, position, self.durability().is_persisted())
+            .map(Some)
+            .map_err(|error| {
+                warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
+                IggyError::CannotSyncFile
+            })
     }
 
     /// The digest a save `written` bytes into its chunk feeds: the chain's for
@@ -505,7 +515,11 @@ where
         // truncation. A replica that expired segments by itself could drop
         // one that was never uploaded. The origin's manifests alone trim the
         // log of a partition that follows another cluster's.
-        if self.is_tiered() || self.peer_log.is_some() {
+        if self.is_tiered()
+            || self.peer_log.is_some()
+            || self.migration_seal().is_some()
+            || self.imports_open()
+        {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing
@@ -804,7 +818,7 @@ where
     }
 
     pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
-        if self.log.segments().len() < 2 {
+        if self.migration_seal().is_some() || self.log.segments().len() < 2 {
             self.maintenance.retention = None;
             return false;
         }
@@ -836,6 +850,10 @@ where
     }
 
     pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        if self.migration_seal().is_some() {
+            self.maintenance.retention = None;
+            return None;
+        }
         let (segment, storage) = self.log.retire_front()?;
         self.log
             .journal()

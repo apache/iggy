@@ -172,10 +172,13 @@ where
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            poll_completion_capacity,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
-        let poll_completions =
-            poll::completion::PollCompletionLane::new(poll_completion_capacity, &metrics);
         let partition_io = partition_io::PartitionIoLane::new(
             match partition_io_limits {
                 Some(limits) => limits,
@@ -205,11 +208,11 @@ where
             shards_table,
             partition_consensus,
             coordinator,
-            metrics,
+            metrics: Box::new(metrics),
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
+            upload_pacing: Box::new(RefCell::new(upload_pacing::UploadPacing::new(started))),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -255,6 +258,7 @@ where
             state_transfer_offers: RefCell::new(HashMap::new()),
             partition_offer_builds: RefCell::new(HashMap::new()),
             partition_transfer_waiters: RefCell::new(Vec::new()),
+            partition_transfer_claim_deadline: Cell::new(None),
             parked_partition_transfer_requests: RefCell::new(BTreeMap::new()),
             served_segment_cache: RefCell::new(ServedSegmentCache::default()),
             register_forwards: RefCell::new(HashMap::new()),
@@ -267,16 +271,19 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
+            partition_view_moves_inflight: Cell::new(0),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
             primary_handoff: RefCell::default(),
+            pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
             placement_coordinator: RefCell::default(),
             release_activation: RefCell::default(),
+            migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),
@@ -541,6 +548,11 @@ where
         let (_tx, inbox) = channel(1);
         let (_reply_tx, reply_inbox) = channel(1);
         let metrics = crate::metrics::ShardMetrics::for_shard();
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            POLL_COMPLETION_CAPACITY,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
@@ -569,10 +581,7 @@ where
             inbox,
             reply_inbox,
             deferred_polls: poll::deferred::DeferredPolls::new(metrics.deferred_polls.clone()),
-            poll_completions: poll::completion::PollCompletionLane::new(
-                POLL_COMPLETION_CAPACITY,
-                &metrics,
-            ),
+            poll_completions,
             partition_io: partition_io::PartitionIoLane::new(
                 PartitionIoLimits::new(partition_io::DEFAULT_PARTITION_IO_CAPACITY, None)
                     .expect("simulator supports the production partition I/O limits"),
@@ -582,11 +591,11 @@ where
             cooperative_events: Cell::new(0),
             shards_table,
             partition_consensus,
-            metrics,
+            metrics: Box::new(metrics),
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
+            upload_pacing: Box::new(RefCell::new(upload_pacing::UploadPacing::new(started))),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -632,6 +641,7 @@ where
             state_transfer_offers: RefCell::new(HashMap::new()),
             partition_offer_builds: RefCell::new(HashMap::new()),
             partition_transfer_waiters: RefCell::new(Vec::new()),
+            partition_transfer_claim_deadline: Cell::new(None),
             parked_partition_transfer_requests: RefCell::new(BTreeMap::new()),
             served_segment_cache: RefCell::new(ServedSegmentCache::default()),
             register_forwards: RefCell::new(HashMap::new()),
@@ -644,16 +654,19 @@ where
             repair_retry_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             repair_gap_debounce_ticks: Cell::new(partitions::REPAIR_RETRY_TICKS),
             partition_repairs_inflight: Cell::new(0),
+            partition_view_moves_inflight: Cell::new(0),
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
             primary_handoff: RefCell::default(),
+            pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
             placement_coordinator: RefCell::default(),
             release_activation: RefCell::default(),
+            migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),

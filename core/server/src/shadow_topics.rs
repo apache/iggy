@@ -97,7 +97,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use configs::geo::GeoConfig;
-use consensus::MetadataHandle;
+use consensus::{MetadataHandle, VsrConsensus};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
 };
@@ -116,19 +116,20 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::{
     RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys, ShadowRetention, ShadowStream,
     ShadowTopic, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
 };
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
-use partitions::{ExecutorTopicObjects, TopicObjects};
+use partitions::{ExecutorTopicObjects, IggyPartition, TopicObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::peer_links::{PeerLinks, accepts_successor};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::link_topics::{self, Incarnations, LinkListError, LinkListing};
+use crate::link_topics::{self, Incarnations, KnownTopics, LinkListError, LinkListing};
 use crate::shell::{ShellBus, ShellShard};
 
 /// The shortest time between two passes, each of which lists the topic
@@ -181,6 +182,9 @@ struct Settings {
 
 #[derive(Default)]
 struct State {
+    /// The metadata view that this node led as the caught-up primary when
+    /// the pass last ran.
+    view: Option<u32>,
     /// What the pass read of each peer, by origin.
     peers: BTreeMap<String, PeerView>,
     /// What the pass reported once, so the log does not repeat it.
@@ -241,6 +245,9 @@ struct PeerView {
     /// when one first did, in microseconds since the Unix epoch. A view of
     /// a link holds only those that a listing confirmed gone.
     missing_since: BTreeMap<TopicKey, u64>,
+    /// The stream and topic ids that the last listing showed in another mode
+    /// than `geo_link`.
+    other_mode: BTreeSet<(u64, u64)>,
 }
 
 /// Which shadow topics of a peer one view plans.
@@ -368,11 +375,25 @@ impl ShadowTopics {
         if !settings.has_peers && !streams.read(holds_retired_shadow_streams) {
             return;
         }
-        if !metadata.is_caught_up_primary()
-            || metadata.applied_frontier().store_claimed_by_another()
-        {
-            self.stop(shard);
-            return;
+        let view = metadata.consensus.as_ref().map(VsrConsensus::view);
+        let leads = Leadership {
+            caught_up: metadata.is_caught_up_primary(),
+            settled: metadata.is_settled_primary(),
+            claimed: metadata.applied_frontier().store_claimed_by_another(),
+            view,
+        };
+        let gate = leads.gate(self.state.borrow().view);
+        match gate {
+            Gate::Run => {}
+            Gate::Pause => return,
+            Gate::Stop => {
+                self.stop(shard);
+                return;
+            }
+            Gate::Restart => {
+                self.stop(shard);
+                self.state.borrow_mut().view = view;
+            }
         }
         let retired = streams.retired_origins();
         let mut state = self.state.borrow_mut();
@@ -444,6 +465,56 @@ impl ShadowTopics {
     }
 }
 
+/// Whether this node leads the metadata consensus group, as a pass sees it.
+#[derive(Debug, Clone, Copy)]
+struct Leadership {
+    /// The caught-up primary.
+    caught_up: bool,
+    /// The primary of a normal view, however far it is from applying what
+    /// is committed.
+    settled: bool,
+    /// Another cluster claims this cluster's store.
+    claimed: bool,
+    view: Option<u32>,
+}
+
+/// What a pass does, see [`Leadership::gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Run,
+    /// Start nothing and keep what the passes read.
+    Pause,
+    /// Forget what the passes read.
+    Stop,
+    /// Forget what the passes read in an earlier view, then run.
+    Restart,
+}
+
+impl Leadership {
+    /// What a pass does after one that ran in `last_view`. Each commit of
+    /// this node leaves a gap before it applies it, in the view it still
+    /// leads. Forgetting the listings then would make the next one sign in
+    /// on the peer again, which commits there and resets the peer's own
+    /// listings of this node the same way.
+    fn gate(self, last_view: Option<u32>) -> Gate {
+        if self.claimed {
+            return Gate::Stop;
+        }
+        if self.caught_up {
+            return if last_view == self.view {
+                Gate::Run
+            } else {
+                Gate::Restart
+            };
+        }
+        if self.settled && last_view.is_some() && last_view == self.view {
+            Gate::Pause
+        } else {
+            Gate::Stop
+        }
+    }
+}
+
 /// Where a partition of a shadow topic reads its log: the peer's origin, and
 /// the prefix of the partition's incarnation in the peer's store.
 ///
@@ -467,6 +538,28 @@ pub fn peer_log_of(
             created_revision: shadow.created_revision,
         },
     ))
+}
+
+/// A shadow partition holds no peer messages on disk. Both boot and
+/// reconciliation must attach the peer log before publishing the mount.
+pub fn attach_peer_log(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    namespace: IggyNamespace,
+    peer_log: Option<(String, ObjectPrefix)>,
+) -> bool {
+    if let Some((origin, prefix)) = peer_log
+        && let Err(error) = partition.follow_peer_log(origin, prefix)
+    {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            %error,
+            "a partition of a shadow topic cannot follow its peer's log"
+        );
+        return false;
+    }
+    true
 }
 
 /// The peers of `shard` as the identity checks left them.
@@ -525,7 +618,7 @@ fn start_listings<B, MJ, S, SB>(
         listing.running = true;
         listing.next_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
         let incarnations = mem::take(&mut listing.incarnations);
-        let known = shard
+        let (known, recorded) = shard
             .plane
             .metadata()
             .mux_stm
@@ -541,29 +634,40 @@ fn start_listings<B, MJ, S, SB>(
             now: now.as_micros(),
         };
         shard.bus.spawn(async move {
-            task.run(known, incarnations).await;
+            task.run((known, recorded), incarnations).await;
         });
     }
 }
 
 /// The incarnations of the shadow topics of the `geo_link` topics of
-/// `origin` that the peer still holds as far as committed metadata knows.
-fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> BTreeSet<TopicKey> {
-    shadow_streams_of(inner, origin)
-        .filter_map(|(_, stream)| Some((stream.shadow.as_ref()?.stream_id, stream)))
-        .flat_map(|(peer_stream_id, stream)| {
-            stream.topics.iter().filter_map(move |(topic_id, topic)| {
-                let shadow = topic
-                    .shadow
-                    .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())?;
-                Some(TopicKey {
-                    stream_id: peer_stream_id,
-                    topic_id: topic_id as u64,
-                    created_revision: shadow.created_revision,
-                })
-            })
-        })
-        .collect()
+/// `origin` that the peer still holds as far as committed metadata knows,
+/// each with the cluster that its stream came from, and every cluster that
+/// a shadow stream of `origin` came from. The origin is not retired, so its
+/// shadow streams record all of its clusters.
+fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> (KnownTopics, BTreeSet<u128>) {
+    let mut known = KnownTopics::new();
+    let mut recorded = BTreeSet::new();
+    for (_, stream) in shadow_streams_of(inner, origin) {
+        let Some(source) = stream.shadow.as_ref() else {
+            continue;
+        };
+        let _: bool = recorded.insert(source.cluster_uid);
+        for (topic_id, topic) in &stream.topics {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())
+            else {
+                continue;
+            };
+            let key = TopicKey {
+                stream_id: source.stream_id,
+                topic_id: topic_id as u64,
+                created_revision: shadow.created_revision,
+            };
+            let _: Option<u128> = known.insert(key, source.cluster_uid);
+        }
+    }
+    (known, recorded)
 }
 
 /// One listing over the link of a peer.
@@ -580,11 +684,15 @@ struct ListingTask {
 }
 
 impl ListingTask {
-    async fn run(self, known: BTreeSet<TopicKey>, mut incarnations: Incarnations) {
+    async fn run(
+        self,
+        (known, recorded): (KnownTopics, BTreeSet<u128>),
+        mut incarnations: Incarnations,
+    ) {
         let listed = link_topics::list_peer(
             &self.links,
             &self.origin,
-            &known,
+            (&known, &recorded),
             &mut incarnations,
             self.now,
         )
@@ -681,6 +789,7 @@ fn record_listing(
     }
     view.cluster_uid = Some(listing.cluster_uid);
     view.predecessors = listing.predecessors;
+    view.other_mode = listing.other_mode;
     view.stale = false;
     view.complete = true;
 }
@@ -1244,7 +1353,8 @@ fn plan<'a>(
         .each()
         .filter(|(origin, ..)| !inner.retired_origins.contains_key(*origin));
     for (origin, view, sibling) in followed.clone() {
-        if let Some(proposal) = follow_successor(inner, origin, (view, sibling), &mut plan.reports)
+        if let Some(proposal) =
+            follow_successor(inner, origin, (view, sibling), now, &mut plan.reports)
         {
             plan.proposal = Some(proposal);
             return plan;
@@ -1599,10 +1709,14 @@ impl Lineage {
 /// The move also waits for the operator to name the successor where
 /// [`accepts_successor`] asks for it, which a node that restarted needs as
 /// well: its link takes the first cluster it reaches.
+///
+/// A shadow topic whose incarnation the successor lists under another name
+/// is detached at `now` first, see [`detach_reused`].
 fn follow_successor(
     inner: &StreamsInner,
     origin: &str,
     (view, store): (&PeerView, Option<&PeerView>),
+    now: u64,
     reports: &mut Vec<Report>,
 ) -> Option<ShadowTopicRequest> {
     let Share::Linked { with_store } = view.share else {
@@ -1627,6 +1741,9 @@ fn follow_successor(
         });
         return None;
     }
+    if let Some(detach) = detach_reused(inner, origin, predecessor, view, now) {
+        return Some(detach);
+    }
     Some(ShadowTopicRequest::FollowSuccessor {
         source: ShadowStream {
             origin: origin.to_owned(),
@@ -1635,6 +1752,55 @@ fn follow_successor(
         },
         successor,
     })
+}
+
+/// The detach at `now` of a live linked shadow topic of `predecessor` whose
+/// incarnation the link's `view` lists under another topic name. The
+/// successor reused its ids and revision for another topic, whose log the
+/// shadow must not take over once it follows the successor. Geo topics
+/// cannot be renamed, so the same incarnation keeps its name.
+fn detach_reused(
+    inner: &StreamsInner,
+    origin: &str,
+    predecessor: u128,
+    view: &PeerView,
+    now: u64,
+) -> Option<ShadowTopicRequest> {
+    let streams = shadow_streams_of(inner, origin).filter_map(|(stream_id, stream)| {
+        let source = stream.shadow.as_ref()?;
+        (source.cluster_uid == predecessor).then_some((stream_id, stream, source))
+    });
+    for (stream_id, stream, source) in streams {
+        for (topic_id, topic) in &stream.topics {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())
+            else {
+                continue;
+            };
+            let key = TopicKey {
+                stream_id: source.stream_id,
+                topic_id: topic_id as u64,
+                created_revision: shadow.created_revision,
+            };
+            let listed = view.objects.get(&key).and_then(|seen| seen.object.as_ref());
+            let reused = view.other_mode.contains(&(key.stream_id, key.topic_id))
+                || listed.is_some_and(|object| *object.topic_name != *topic.name);
+            if !reused {
+                continue;
+            }
+            return Some(ShadowTopicRequest::DetachTopic {
+                target: ShadowTopicTarget {
+                    stream_id: u32::try_from(stream_id).ok()?,
+                    source: source.clone(),
+                    topic_id: u32::try_from(topic_id).ok()?,
+                    created_revision: shadow.created_revision,
+                },
+                deleted_at: now,
+            });
+        }
+    }
+    None
 }
 
 /// A detach or a removal that committed metadata lacks for `origin`.
@@ -1690,6 +1856,14 @@ fn retire(
                     });
                 }
                 if let Some(object) = view.objects.get(&key).and_then(|seen| seen.object.as_ref()) {
+                    // A topic of another name took the incarnation, as in
+                    // [`detach_reused`], when the link did not list it then.
+                    if *object.topic_name != *topic.name {
+                        return Some(ShadowTopicRequest::DetachTopic {
+                            target: target(),
+                            deleted_at: now,
+                        });
+                    }
                     change.note(origin, lineage.read_as, topic, object, target);
                 }
                 continue;

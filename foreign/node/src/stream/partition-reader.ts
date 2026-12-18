@@ -348,6 +348,11 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   /** A refusal 5009 showed that the assignment may have moved, so the next pass syncs at once. */
   private syncRequested = false;
   /** A read found the member gone, so the next pass joins again before it syncs. */
+  /**
+   * Runs before and after each join that follows the first one, and its error refuses the join. Another stream or
+   * topic can have taken a numeric id while the client had no session.
+   */
+  private rejoinCheck?: () => Promise<void>;
   private memberLost = false;
   /** The pause after the last sync before the next one is due. */
   private syncPause = ASSIGNMENT_SETTLE_PAUSE_MS;
@@ -428,7 +433,50 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * landed anyway keeps its member in the group until the session ends. A
    * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
-  static async open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
+  static open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
+    return PartitionReader.openChecked(getClient, request);
+  }
+
+  /** @internal As `open`, with a check that runs before and after each join that follows the first one. */
+  static async openChecked(
+    getClient: ClientProvider, request: PartitionReaderRequest, rejoinCheck?: () => Promise<void>
+  ): Promise<PartitionReader> {
+    PartitionReader.validate(request);
+    const group = request.consumer.kind === ConsumerKind.Group;
+    const partitions = request.partitions ?? [];
+    const client = await getClient();
+    if (group) {
+      try {
+        await joinGroup(getClient)({
+          streamId: request.streamId, topicId: request.topicId, groupId: request.consumer.id
+        });
+      } catch (error) {
+        // No reader takes this join on, so nobody resolves it later.
+        await PartitionReader.abandonUnknown(getClient, error);
+        throw joinError(error, request.consumer.id);
+      }
+    }
+    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
+    reader.rejoinCheck = rejoinCheck;
+    const onSessionReset = () => {
+      reader.sessionResets += 1;
+      // A reset drops every cached route, and the primaries may have moved meanwhile.
+      reader.routeChanges += 1;
+      // The new session can serve what the old one refused, so each partition reads at once and counts its refusals
+      // again, as at a new epoch of the Rust reader.
+      for (const state of reader.states.values()) {
+        state.lasting = 0;
+        state.retryAt = 0;
+      }
+      reader.wake();
+    };
+    client.on('sessionReset', onSessionReset);
+    reader.detachFromClient = () => client.off?.('sessionReset', onSessionReset);
+    return reader;
+  }
+
+  /** @internal The checks of `open`, which need no server. */
+  static validate(request: PartitionReaderRequest): void {
     pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
     const group = request.consumer.kind === ConsumerKind.Group;
     const partitions = request.partitions ?? [];
@@ -445,34 +493,6 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     const { retryInterval } = request;
     if (retryInterval != null && !(Number.isFinite(retryInterval) && retryInterval > 0))
       throw responseError(0, INVALID_COMMAND, `retryInterval must be a finite number above 0, not ${retryInterval}`);
-    const client = await getClient();
-    if (group) {
-      try {
-        await joinGroup(getClient)({
-          streamId: request.streamId, topicId: request.topicId, groupId: request.consumer.id
-        });
-      } catch (error) {
-        // No reader takes this join on, so nobody resolves it later.
-        await PartitionReader.abandonUnknown(getClient, error);
-        throw joinError(error, request.consumer.id);
-      }
-    }
-    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
-    const onSessionReset = () => {
-      reader.sessionResets += 1;
-      // A reset drops every cached route, and the primaries may have moved meanwhile.
-      reader.routeChanges += 1;
-      // The new session can serve what the old one refused, so each partition reads at once and counts its refusals
-      // again, as at a new epoch of the Rust reader.
-      for (const state of reader.states.values()) {
-        state.lasting = 0;
-        state.retryAt = 0;
-      }
-      reader.wake();
-    };
-    client.on('sessionReset', onSessionReset);
-    reader.detachFromClient = () => client.off?.('sessionReset', onSessionReset);
-    return reader;
   }
 
   /**
@@ -532,6 +552,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         await (signal ? unlessAborted(arrival, signal) : arrival);
       } finally {
         this.waiting -= 1;
+        // Each aborted wait leaves a callback on the promise, which a reader without messages would keep forever.
+        if (this.waiting === 0 && signal?.aborted && this.arrival.promise === arrival) this.notify();
       }
     }
   }
@@ -898,15 +920,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     } finally {
       clearTimeout(timer);
     }
-    if (this.group) {
-      try {
-        await leaveGroup(this.getClient)({ streamId: this.request.streamId, topicId: this.request.topicId,
-          groupId: this.request.consumer.id });
-      } catch (error) {
-        // The session or the member may be gone already, which ends the membership too.
-        await this.abandonLost(error);
-      }
-    }
+    if (this.group) await this.leave();
     this.queue.length = 0;
     if (failure !== undefined) throw failure;
   }
@@ -1183,7 +1197,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
     // The server answers a sync of a member that it does not know with an empty body, so it joins again.
     if (!assignment) {
+      // No read starts until the join passed its check.
+      this.memberLost = true;
       await this.join();
+      this.memberLost = false;
       this.resync = true;
       assignment = await syncGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
       // A failed sync waits for the retry interval, so a member that the server forgets again does not loop on joins.
@@ -1224,6 +1241,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    */
   private async join(): Promise<void> {
     const { streamId, topicId, consumer } = this.request;
+    await this.rejoinCheck?.();
     try {
       await joinGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
     } catch (error) {
@@ -1231,6 +1249,23 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (error instanceof OperationUncertainError) this.memberLost = true;
       await this.abandonLost(error);
       throw error;
+    }
+    try {
+      await this.rejoinCheck?.();
+    } catch (error) {
+      this.memberLost = true;
+      await this.leave();
+      throw error;
+    }
+  }
+
+  private async leave(): Promise<void> {
+    const { streamId, topicId, consumer } = this.request;
+    try {
+      await leaveGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
+    } catch (error) {
+      // The session or the member may be gone already, which ends the membership too.
+      await this.abandonLost(error);
     }
   }
 
@@ -1921,7 +1956,8 @@ export const openReader = (getClient: ClientProvider) =>
 
 type Resolvers = { promise: Promise<void>, resolve: () => void };
 
-const resolvers = (): Resolvers => {
+/** @internal A promise that its holder resolves. */
+export const resolvers = (): Resolvers => {
   let resolve!: () => void;
   const promise = new Promise<void>((settle) => { resolve = settle; });
   return { promise, resolve };

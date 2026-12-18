@@ -48,7 +48,7 @@ mod tests;
 const SEGMENT_VERIFY_INTERVAL: Duration = Duration::from_hours(24);
 
 /// The most segments one job of a verify pass checks.
-const SEGMENT_VERIFY_BATCH_MAX: usize = 64;
+pub const SEGMENT_VERIFY_BATCH_MAX: usize = 64;
 
 /// The most jobs in a row that ask for a segment the store answers with a
 /// transient error. The pass then goes on without it, and asks for it once
@@ -160,6 +160,15 @@ pub enum Finding {
     /// The store holds no object under the key.
     Missing(SegmentObject),
     Diverged(SegmentObject, Divergence),
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(obj) => write!(f, "missing .{} object", obj.extension()),
+            Self::Diverged(obj, why) => write!(f, ".{} object differs: {why}", obj.extension()),
+        }
+    }
 }
 
 impl Finding {

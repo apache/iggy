@@ -24,6 +24,11 @@ use std::str::FromStr;
 /// The options of a TCP connection string. Each key sets the setting of the
 /// same name in `TcpClientConfig`, a key that is not set keeps its default.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one key of the connection \
+              string"
+)]
 pub struct TcpConnectionStringOptions {
     pending_operations: PendingOperationsConfig,
     tls_enabled: bool,
@@ -33,6 +38,7 @@ pub struct TcpConnectionStringOptions {
     reconnection: TcpClientReconnectionConfig,
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
+    ipc_enabled: bool,
 }
 
 impl TcpConnectionStringOptions {
@@ -79,6 +85,12 @@ impl TcpConnectionStringOptions {
     pub const fn nodelay(&self) -> bool {
         self.nodelay
     }
+
+    /// Whether the string asks for the shared memory link, with `ipc=true`.
+    #[must_use]
+    pub const fn ipc_enabled(&self) -> bool {
+        self.ipc_enabled
+    }
 }
 
 impl ConnectionStringOptions for TcpConnectionStringOptions {
@@ -124,6 +136,7 @@ impl TcpConnectionStringOptions {
             reconnection,
             heartbeat_interval,
             nodelay,
+            ipc_enabled: false,
         }
     }
 
@@ -196,6 +209,11 @@ impl TcpConnectionStringOptions {
                     .parse::<bool>()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "ipc" => {
+                self.ipc_enabled = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
             _ => {
                 return Err(IggyError::InvalidConnectionString);
             }
@@ -216,6 +234,7 @@ impl Default for TcpConnectionStringOptions {
             reconnection: TcpClientReconnectionConfig::default(),
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
+            ipc_enabled: false,
         }
     }
 }
@@ -471,5 +490,38 @@ mod tests {
                 Err(IggyError::InvalidConnectionString)
             ));
         }
+    }
+
+    #[test]
+    fn should_leave_ipc_off_by_default() {
+        assert!(!TcpConnectionStringOptions::default().ipc_enabled());
+        assert!(!TcpClientConfig::default().ipc_enabled);
+        for options in ["", "nodelay=true"] {
+            let config = client_config(options).unwrap();
+            assert!(!config.ipc_enabled, "{options}");
+        }
+    }
+
+    #[test]
+    fn should_propagate_ipc_to_tcp_client_config() {
+        assert!(client_config("ipc=true").unwrap().ipc_enabled);
+        assert!(!client_config("ipc=true&ipc=false").unwrap().ipc_enabled);
+    }
+
+    #[test]
+    fn should_reject_invalid_ipc_values() {
+        for value in ["1", "TRUE", "", "yes", " true"] {
+            for suffix in ["", "&ipc=true"] {
+                let options = format!("ipc={value}{suffix}");
+                assert!(
+                    matches!(
+                        client_config(&options),
+                        Err(IggyError::InvalidConnectionString)
+                    ),
+                    "{options}"
+                );
+            }
+        }
+        assert!(client_config("ipc_enabled=true").is_err());
     }
 }

@@ -34,10 +34,12 @@ use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
-    send_non_replicated_deny,
+    send_non_replicated_deny, send_non_replicated_result,
 };
 use crate::dispatch::fetch::fetch_messages;
+use crate::dispatch::import::{ReadEffect, import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
@@ -59,15 +61,17 @@ use consensus::client_table::SessionAttachment;
 use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
-    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
-    GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE,
+    FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
+    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
     SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
+use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, GetPartitionRouteRequest,
@@ -86,6 +90,7 @@ use iggy_binary_protocol::responses::messages::{
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -260,6 +265,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
             | CANCEL_DEFERRED_REQUEST_CODE
             | GET_CONSUMER_OFFSET_CODE
             | GET_SNAPSHOT_FILE_CODE
+            | GET_IPC_KEY_CODE
     ) && lookup_command(code).is_some()
 }
 
@@ -478,6 +484,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     match code {
         CANCEL_DEFERRED_REQUEST_CODE => {}
         PING_CODE => answer_ping(shard, origin, &request).await,
+        GET_IPC_KEY_CODE => serve_ipc_key(shard, read, attachment, watermark).await,
         GET_ME_CODE => serve_get_me(shard, sessions, read, attachment, watermark).await,
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
             serve_personal_access_tokens(shard, sessions, read, attachment, watermark).await;
@@ -501,6 +508,15 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         }
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
+        }
+        ATTEST_MIGRATION_CODE => {
+            serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        IMPORT_PARTITION_CODE => {
+            serve_import_partition(
+                shard, origin, request, user_id, attachment, watermark, reply_cap,
+            )
+            .await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
@@ -556,6 +572,47 @@ async fn answer_ping<B, MJ, S, SB>(
         reply.into_generic().into_frozen(),
         FrameChannel::Reply,
         "ping_reply",
+    )
+    .await;
+}
+
+/// Serve the key of the shared memory link of this server, empty when the
+/// link is off.
+async fn serve_ipc_key<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        ..
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // No permissioner rule: the server moves only a TCP connection
+    // that it holds, so the key gives a client nothing more.
+    if let Err(error) = authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    let key = shard
+        .bus
+        .ipc_key()
+        .map_or_else(String::new, |key| format!("{key}:{:032x}", origin.id));
+    send_non_replicated_bytes(
+        shard,
+        request,
+        origin,
+        Bytes::from(key),
+        FrameChannel::Reply,
+        "ipc_key",
     )
     .await;
 }
@@ -997,6 +1054,114 @@ async fn serve_cluster_read<B, MJ, S, SB>(
     }
 }
 
+/// Attest the export decision this node applied, answered by this node and
+/// never forwarded, so a verifier hears from each node it asks.
+async fn serve_attest_migration<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::manage_cluster);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => match (
+            user_id,
+            AttestMigrationRequest::decode_from(request_body(request)),
+        ) {
+            (Some(user_id), Ok(attest)) => attest_migration_on_owner(shard, user_id, attest)
+                .await
+                .and_then(|attestation| {
+                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+                    Ok(attestation.to_bytes())
+                }),
+            (None, _) => Err(IggyError::Unauthenticated),
+            (Some(_), Err(_)) => Err(IggyError::InvalidCommand),
+        },
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "attest_migration",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Answer an `ImportPartition` request: root runs one step of a closed
+/// migration import on the partition this node leads.
+async fn serve_import_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    user_id: Option<u32>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let header = *request.header();
+    let authorize = || {
+        (user_id == Some(DEFAULT_ROOT_USER_ID))
+            .then_some(())
+            .ok_or(IggyError::Unauthorized)
+    };
+    let result = match authorize_and_hold_read(
+        shard,
+        attachment,
+        IMPORT_PARTITION_CODE,
+        watermark,
+        authorize,
+    )
+    .await
+    {
+        Ok(()) => import_partition(shard, request).await.and_then(|response| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize)?;
+            if !reply_frame_fits(response.encoded_size(), reply_cap) {
+                return Err(IggyError::ReplyTooLarge);
+            }
+            Ok(response.to_bytes())
+        }),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| error.as_code());
+    send_non_replicated_result(
+        shard,
+        &header,
+        origin,
+        result,
+        FrameChannel::Reply,
+        "import_partition",
+    )
+    .await;
+}
+
 /// Serve a read that no other arm names.
 async fn serve_default_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -1337,6 +1502,7 @@ where
             &wire.stream_id,
             &wire.topic_id,
             acting_user_id,
+            ReadEffect::Route,
             |permissioner, user_id, stream_id, topic_id| {
                 permissioner
                     .append_messages(user_id, stream_id, topic_id)
@@ -1741,8 +1907,8 @@ mod tests {
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
         GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-        GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE,
-        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+        GET_IPC_KEY_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE,
+        POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_common::IggyDuration;
     use metadata::AppliedFrontier;
@@ -1906,6 +2072,7 @@ mod tests {
             CANCEL_DEFERRED_REQUEST_CODE,
             GET_CONSUMER_OFFSET_CODE,
             GET_SNAPSHOT_FILE_CODE,
+            GET_IPC_KEY_CODE,
         ] {
             assert!(
                 !read_needs_metadata_frontier(code),

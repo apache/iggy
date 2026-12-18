@@ -124,8 +124,8 @@ extract_cargo_version() {
     # readable file containing `cargo metadata --no-deps --format-version=1`
     # JSON, use it instead of re-forking cargo. This is the fast path used
     # by .github/workflows/_publish_rust_crates.yml's Extract versions and
-    # tags step, which needs 8 version lookups against the same workspace
-    # snapshot and would otherwise pay the cargo metadata cost 8 times.
+    # tags step, which needs 10 version lookups against the same workspace
+    # snapshot and would otherwise pay the cargo metadata cost 10 times.
     # File-based (not env-var-based) because cargo metadata for a 36-crate
     # workspace is ~220 KB, which exceeds Linux's per-env-var limit
     # MAX_ARG_STRLEN (128 KB) and would fail with E2BIG on exec().
@@ -328,9 +328,7 @@ if [[ -z "$COMPONENT" ]]; then
     echo "" >&2
     echo "  --tag             Print the git tag this component would use for its current version." >&2
     echo "  --should-tag      Print 'true' if the current version should produce a git tag, 'false'" >&2
-    echo "                    otherwise (SNAPSHOT or missing tag_pattern). This is the SINGLE" >&2
-    echo "                    source of truth for taggability; publish.yml consults it for every" >&2
-    echo "                    SDK matrix row." >&2
+    echo "                    for Java SNAPSHOTs, PHP development builds or missing tag patterns." >&2
     echo "  --is-pre-release  Print 'true' if the current version is a pre-release/pre-stable" >&2
     echo "                    marker across ANY SDK version scheme (-edge, -rc, .devN, bare rcN)," >&2
     echo "                    'false' otherwise. SINGLE source of truth for the auto-publish and" >&2
@@ -344,7 +342,7 @@ if [[ -z "$COMPONENT" ]]; then
 fi
 
 # Check if component exists
-if ! yq eval ".components.\"$COMPONENT\"" "$CONFIG_FILE" | grep -q .; then
+if ! yq eval -e ".components.\"$COMPONENT\"" "$CONFIG_FILE" >/dev/null; then
     echo "Error: Unknown component '$COMPONENT'" >&2
     echo "" >&2
     echo "Available components:" >&2
@@ -379,18 +377,16 @@ fi
 # publish.yml - otherwise the SDK matrix and the Docker manifests job
 # diverge on what counts as a release.
 #
-# A component is taggable when (a) it declares a tag_pattern in
-# publish.yml and (b) its version is not a -SNAPSHOT placeholder (Java
-# mutable releases). The Docker-only "create_edge_docker_tag stable skip"
-# rule depends on a workflow input, not the version, and stays in the
-# workflow (it layers on top of this result).
+# Java SNAPSHOTs and PHP dev-main follow mutable versions. The stable
+# Docker skip depends on create_edge_docker_tag and stays in the workflow.
 if [[ "$RETURN_SHOULD_TAG" == "true" ]]; then
     TAG_PATTERN=$(get_config "$COMPONENT" "tag_pattern")
     if [[ -z "$TAG_PATTERN" ]]; then
         echo "false"
         exit 0
     fi
-    if [[ "$VERSION" == *-SNAPSHOT ]]; then
+    # Packagist follows dev-main between stable releases. Composer rejects -edge.N.
+    if [[ "$VERSION" == *-SNAPSHOT || ( "$COMPONENT" == sdk-php && ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then
         echo "false"
         exit 0
     fi

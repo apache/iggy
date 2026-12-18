@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::cluster_with_disk_io;
 
 /// Drive a full dispatch-shell round-trip for `seed`: seed a partition
 /// plus its metadata, log a client in against root, produce one message,
@@ -363,16 +364,25 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
                 .map(|replica| sim.offsets(replica, namespace))
                 .collect::<Vec<_>>()
         );
-        for replica in 0..3 {
-            let prepare = retained_prepare(&sim, replica, namespace, committed_op);
-            assert!(
-                prepare
-                    .body()
-                    .windows(PAYLOAD.len())
-                    .any(|bytes| bytes == PAYLOAD),
-                "replica {replica} lost the acknowledged payload at op {committed_op}"
-            );
-        }
+        assert_retained_send(&sim, namespace, committed_op, PAYLOAD);
+    }
+}
+
+fn assert_retained_send(sim: &Simulator, namespace: IggyNamespace, op: u64, payload: &[u8]) {
+    for (replica, node) in sim.replicas.iter().enumerate() {
+        let partitions = node.partition_shard(namespace).plane.partitions();
+        let partition = partitions
+            .get_by_ns(&namespace)
+            .expect("restarted partition");
+        assert_eq!(partition.disk_io(), sim.disk_io, "replica {replica}");
+        let prepare = retained_prepare(sim, replica, namespace, op);
+        assert!(
+            prepare
+                .body()
+                .windows(payload.len())
+                .any(|bytes| bytes == payload),
+            "replica {replica} lost the acknowledged payload at op {op}"
+        );
     }
 }
 
@@ -404,9 +414,21 @@ fn restart_keeps_acknowledged_send_losing(
     crashed: &[u8],
     lost: &[u8],
 ) {
+    for disk_io in DISK_MODES {
+        restart_with_disk_io(durability, crashed, lost, disk_io);
+    }
+}
+
+fn restart_with_disk_io(
+    durability: iggy_common::Durability,
+    crashed: &[u8],
+    lost: &[u8],
+    disk_io: DiskIo,
+) {
     const PROGRESS_STEPS: usize = 4_000;
     const PAYLOAD: &[u8] = b"acknowledged-before-the-crash";
-    let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
+    let (mut sim, client) =
+        cluster_with_disk_io(packet::PacketSimulatorOptions::default().seed, disk_io);
     sim.register_client_with_primary(&client);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.set_partition_durability(namespace, durability);
@@ -423,11 +445,22 @@ fn restart_keeps_acknowledged_send_losing(
             })
         })
         .expect("the fresh partition elects a primary");
-    sim.discover_partition_contexts(&client);
-    let request = client.send_messages(namespace, &[Bytes::from_static(PAYLOAD)]);
-    let committed = submit_and_wait_for_reply(&mut sim, client.client_id(), primary, request);
-    assert_eq!(committed.header().status, 0);
-    let committed_op = committed.header().commit;
+    let send = |sim: &mut Simulator, leader: u8, payload: &'static [u8]| {
+        sim.discover_partition_contexts(&client);
+        let request = client.send_messages(namespace, &[Bytes::from_static(payload)]);
+        let reply = submit_and_wait_for_reply(sim, client.client_id(), leader, request);
+        assert_eq!(reply.header().status, 0);
+        if durability.is_persisted() {
+            let storage = &sim.replicas[usize::from(leader)].partition_storage;
+            assert_eq!(
+                storage.wrote_directly(),
+                disk_io == DiskIo::Direct,
+                "replica {leader}"
+            );
+        }
+        reply.header().commit
+    };
+    let committed_op = send(&mut sim, primary, PAYLOAD);
     let expected = sim
         .offsets(usize::from(primary), namespace)
         .expect("acknowledged partition offsets");
@@ -476,16 +509,7 @@ fn restart_keeps_acknowledged_send_losing(
             .map(|replica| sim.offsets(replica, namespace))
             .collect::<Vec<_>>()
     );
-    for replica in 0..3 {
-        let prepare = retained_prepare(&sim, replica, namespace, committed_op);
-        assert!(
-            prepare
-                .body()
-                .windows(PAYLOAD.len())
-                .any(|bytes| bytes == PAYLOAD),
-            "replica {replica} lost the acknowledged payload at op {committed_op}"
-        );
-    }
+    assert_retained_send(&sim, namespace, committed_op, PAYLOAD);
     assert_eq!(
         gauge_saw_halt,
         durability == iggy_common::Durability::Replicated,
@@ -503,10 +527,7 @@ fn restart_keeps_acknowledged_send_losing(
                 .is_some_and(|state| state.is_primary)
         })
         .expect("a settled group has a primary");
-    sim.discover_partition_contexts(&client);
-    let request = client.send_messages(namespace, &[Bytes::from_static(b"after-restart")]);
-    let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), primary, request);
-    assert_eq!(reply.header().status, 0);
+    assert!(send(&mut sim, primary, b"after-restart") > committed_op);
 }
 
 /// The double crash of #4476: the primary and one backup restart while the
@@ -569,9 +590,10 @@ fn given_every_replica_restarts_with_two_partition_logs_lost_should_settle_and_a
 /// view on the acknowledged send. Catching the awaiting replicas up takes a
 /// partition state transfer, which in-memory storage does not model, so this
 /// stops at the view.
-fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8]) {
+fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8], disk_io: DiskIo) {
     const PROGRESS_STEPS: usize = 4_000;
-    let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
+    let (mut sim, client) =
+        cluster_with_disk_io(packet::PacketSimulatorOptions::default().seed, disk_io);
     sim.register_client_with_primary(&client);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
@@ -677,13 +699,17 @@ fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8]) {
 #[test]
 fn given_full_restart_when_one_replica_awaits_a_state_transfer_should_start_a_view_on_its_empty_vote()
  {
-    full_restart_awaiting_transfer_starts_a_view(&[2]);
+    for disk_io in DISK_MODES {
+        full_restart_awaiting_transfer_starts_a_view(&[2], disk_io);
+    }
 }
 
 #[test]
 fn given_full_restart_when_two_replicas_await_a_state_transfer_should_start_a_view_on_their_empty_votes()
  {
-    full_restart_awaiting_transfer_starts_a_view(&[1, 2]);
+    for disk_io in DISK_MODES {
+        full_restart_awaiting_transfer_starts_a_view(&[1, 2], disk_io);
+    }
 }
 
 /// A backup restarts with its partition files lost while it cannot reach its
@@ -936,7 +962,7 @@ fn redispatched_solo_request_commits_without_another_inbox_frame() {
     // Skips dispatch, so it carries the watermark dispatch would stamp.
     let request = server_common::MessageBag::try_from(stamp_metadata_watermark(
         &shard,
-        &request.into_generic(),
+        request.into_generic(),
     ))
     .expect("valid send request");
     futures::executor::block_on(shard.on_message(request));

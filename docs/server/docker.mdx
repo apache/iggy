@@ -10,6 +10,7 @@ You can easily run the Iggy server with Docker - the official images can be foun
 These properties of the published image matter for deployment:
 
 - The working directory is `/app` and the `iggy-server` and `iggy` binaries are on `PATH` (`/usr/local/bin`). The default data directory `local_data` therefore resolves to `/app/local_data` - **mount your volume there**, or set `IGGY_PATH` and mount that path instead.
+- The image leaves transparent huge pages at the allocator default. To match the [Helm chart](/docs/server/helm#size-the-pod), pass `-e MIMALLOC_ALLOW_THP=0` to `docker run` or set `MIMALLOC_ALLOW_THP=0` in the Compose service environment.
 - The image bakes in no address overrides, so the server binds the loopback defaults (`127.0.0.1`) and is **unreachable from outside the container** even with published ports. Set `IGGY_TCP_ADDRESS=0.0.0.0:8090` (and the equivalent for every other transport you expose) alongside the `-p` flags.
 - The wildcard says nothing about where clients reach the container, so the server refuses to start until `IGGY_NODE_ADVERTISED_ADDRESS` supplies that address. Use `localhost` when the ports are published to the host, the compose service name when the clients are containers on the same network, and the external hostname or load balancer name when they are further away. The value reaches clients through cluster metadata, where it is the endpoint they reconnect through. Cluster mode is the exception: it accepts the wildcard and ignores this variable, because each `cluster.nodes` entry carries the client-facing address of its node. See [Deploy a Cluster](/docs/clustering/deploy).
 
@@ -98,6 +99,16 @@ The `iggy` CLI is on `PATH` in the official image. With the compose example abov
 ```bash
 docker exec -it iggy iggy -u iggy -p Secret123 stream list
 ```
+
+### Shared memory link
+
+A client in another container or on the host can use the [shared memory link](/docs/server/shared-memory-link) of a server in a container only when all of these hold:
+
+- Both sides share `/dev/shm`. Use `--ipc=host`, or mount one volume or one host directory at `/dev/shm` on both sides.
+- Both sides share `/tmp/iceoryx2`. Mount one volume or one host directory there on both sides.
+- `/dev/shm` has room for the [chunk pools](/docs/server/shared-memory-link#memory). Docker gives a container a `/dev/shm` of 64 MB by default. Raise it with `--shm-size`.
+- Both processes run under the same user id. The published image sets no user, so the server runs as root unless you pass `--user`.
+- The seccomp profile of a client container allows the `unshare` system call. The default profile of Docker blocks it, so such a client stays on TCP. See [Umask of the process](/docs/server/shared-memory-link#umask-of-the-process).
 
 ## Helm charts
 

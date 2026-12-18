@@ -28,6 +28,8 @@ use crate::format;
 use crate::forms::{AddPartitionsForm, DeletePartitionsForm, TopicSettingsForm};
 use crate::models::TopicDetails;
 
+use super::MessageOrder;
+
 type TopicResource = Resource<Result<TopicDetails, ApiError>>;
 
 /// Partition changes whose outcome is unknown, as the partitions count each
@@ -228,7 +230,13 @@ fn PartitionsTable(stream_id: u32, topic_id: u32, topic: TopicResource) -> Eleme
                         td { {format::timestamp(partition.created_at)} }
                         td {
                             Link {
-                                to: Route::Messages { stream_id, topic_id, partition_id: partition.id, offset: None },
+                                to: Route::Messages {
+                                    stream_id,
+                                    topic_id,
+                                    partition_id: partition.id,
+                                    offset: None,
+                                    direction: MessageOrder::default(),
+                                },
                                 "Browse messages"
                             }
                         }

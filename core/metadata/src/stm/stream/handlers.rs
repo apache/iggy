@@ -321,7 +321,7 @@ impl StateHandler for CreateTopicWithAssignmentsRequest {
 
 /// Where a topic goes whose create does not pick its id.
 #[derive(Debug, Clone, Copy)]
-pub enum FixedTopic {
+pub enum FixedTopic<'a> {
     /// A shadow topic: at the peer's topic id, serving the peer's
     /// incarnation.
     Shadow {
@@ -336,19 +336,36 @@ pub enum FixedTopic {
         created_revision: u64,
         retired_cluster_uid: u128,
     },
+    /// A topic a migration imports: at the source cluster's topic id.
+    Imported {
+        topic_id: usize,
+        deleted_up_to_offsets: &'a [u64],
+    },
 }
 
-impl FixedTopic {
+impl FixedTopic<'_> {
     const fn topic_id(self) -> usize {
         match self {
-            Self::Shadow { topic_id, .. } | Self::Restored { topic_id, .. } => topic_id,
+            Self::Shadow { topic_id, .. }
+            | Self::Restored { topic_id, .. }
+            | Self::Imported { topic_id, .. } => topic_id,
+        }
+    }
+
+    const fn deleted_up_to_offset(self, partition_id: usize) -> u64 {
+        match self {
+            Self::Imported {
+                deleted_up_to_offsets,
+                ..
+            } => deleted_up_to_offsets[partition_id],
+            Self::Shadow { .. } | Self::Restored { .. } => 0,
         }
     }
 
     const fn shadow(self) -> Option<ShadowTopic> {
         match self {
             Self::Shadow { shadow, .. } => Some(shadow),
-            Self::Restored { .. } => None,
+            Self::Restored { .. } | Self::Imported { .. } => None,
         }
     }
 
@@ -358,7 +375,7 @@ impl FixedTopic {
                 retired_cluster_uid,
                 ..
             } => Some(retired_cluster_uid),
-            Self::Shadow { .. } => None,
+            Self::Shadow { .. } | Self::Imported { .. } => None,
         }
     }
 }
@@ -368,7 +385,7 @@ impl FixedTopic {
 pub fn create_topic(
     state: &mut StreamsInner,
     stream_id: usize,
-    fixed: Option<FixedTopic>,
+    fixed: Option<FixedTopic<'_>>,
     request: &CreateTopicWithAssignmentsRequest,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
@@ -452,13 +469,14 @@ pub fn create_topic(
     if let Some(topic) = stream.topics.get_mut(inserted) {
         let skips_object_deletes = topic.skips_object_deletes();
         for (partition, members) in request.partitions.iter().zip(partition_members) {
+            let id = partition.partition_id as usize;
             let partition = Partition {
-                id: partition.partition_id as usize,
+                id,
                 consensus_group_id: partition.consensus_group_id,
                 created_at: timestamp,
                 created_revision: new_revision,
                 created_view: partition.initial_view,
-                deleted_up_to_offset: 0,
+                deleted_up_to_offset: fixed.map_or(0, |source| source.deleted_up_to_offset(id)),
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
@@ -515,7 +533,7 @@ fn new_topic_stats(
 fn created_topic_id(
     state: &StreamsInner,
     stream_id: usize,
-    fixed: Option<FixedTopic>,
+    fixed: Option<FixedTopic<'_>>,
     request: &CreateTopicWithAssignmentsRequest,
     name_arc: &Arc<str>,
 ) -> ControlFlow<ApplyReply, usize> {
@@ -551,7 +569,7 @@ fn created_topic_id(
 
 /// The options a created topic stores: the derived block, the explicit block
 /// over it, and every typed key at its resolved value.
-fn committed_topic_options(
+pub fn committed_topic_options(
     state: &StreamsInner,
     stream_id: usize,
     request: &CreateTopicWithAssignmentsRequest,

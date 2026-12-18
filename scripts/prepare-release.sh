@@ -52,7 +52,6 @@ RELEASE_PATHS=(
   "Dockerfile"
   "LICENSE"
   "NOTICE"
-  "Package.swift"
   "about.hbs"
   "about.toml"
   "docker-compose.yml"
@@ -65,7 +64,6 @@ RELEASE_PATHS=(
   "gateways"
   "helm"
   "scripts"
-  "web"
 )
 
 # PHP package archives exclude tests, but source releases need them.

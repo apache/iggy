@@ -120,7 +120,7 @@ internal static class ConnectionString
     {
         var addressMatch = AuthorityPattern.Match(serverAddress);
         if (!addressMatch.Success || !ushort.TryParse(addressMatch.Groups[3].Value, NumberStyles.None,
-                CultureInfo.InvariantCulture, out _))
+                CultureInfo.InvariantCulture, out var port) || port == 0)
         {
             throw Invalid();
         }

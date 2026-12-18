@@ -265,6 +265,15 @@ public actor PartitionReader: AsyncSequence {
     /// out and can come back on its own.
     private var canRead = true
     private var joinedGroup = false
+    /// Runs before and after each join that follows the first one, and its
+    /// error refuses the join. Another stream or topic can have taken a
+    /// numeric id while the client had no session.
+    private let rejoinCheck: (@Sendable () async throws -> Void)?
+    private var hasJoined = false
+    /// Set from the start of a join that needs the check until one passes it.
+    /// A join with a lost reply can have landed in another topic, so no read
+    /// starts meanwhile.
+    private var isUnchecked = false
     /// The session of the last join of the reader. For a member that the
     /// application joins, the last session that ``prepare()`` saw.
     private var joinedSessionScope: UInt64?
@@ -359,6 +368,11 @@ public actor PartitionReader: AsyncSequence {
     private var stopped: Set<UInt32> = []
     private var pollCursor: UInt32?
     private var readerWakeup: AsyncStream<Void>.Continuation?
+    /// Set at once when the task that waits in ``waitForArrival()`` is
+    /// cancelled. Its wait ends only once the reader runs it again, and a
+    /// dispatch meanwhile, such as after an empty reply, must not start a
+    /// read that stores offsets for a caller that left.
+    private var waiterCancelled: NIOLockedValueBox<Bool>?
     private(set) var storesWaiting: [UInt32: Int] = [:]
     private var storeWakeups: [AsyncStream<Void>.Continuation] = []
     /// With `onRead`: the seeks in flight of each partition, oldest first. A
@@ -479,7 +493,10 @@ public actor PartitionReader: AsyncSequence {
         case close(deadline: ContinuousClock.Instant)
     }
 
-    init(client: IggyClient, streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration) throws {
+    init(
+        client: IggyClient, streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration,
+        rejoinCheck: (@Sendable () async throws -> Void)? = nil
+    ) throws {
         try configuration.validate(group: consumer.kind == .consumerGroup)
         id = Self.lastReaderID.withLockedValue { last in
             last += 1
@@ -489,6 +506,7 @@ public actor PartitionReader: AsyncSequence {
         self.streamID = streamID
         self.topicID = topicID
         self.consumer = consumer
+        self.rejoinCheck = rejoinCheck
         var configuration = configuration
         if configuration.start.kind == .first {
             // Without a stored offset the server answers `next` from offset zero.
@@ -708,12 +726,7 @@ public actor PartitionReader: AsyncSequence {
         if isGroup, configuration.autoJoinConsumerGroup, (try? await membership.lock()) != nil {
             defer { membership.unlock() }
             joinedGroup = false
-            do {
-                try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
-            } catch {
-                abandonIfUncertain(error)
-                logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
-            }
+            await leaveGroup()
         }
         eventsTask?.cancel()
         eventsTask = nil
@@ -1069,6 +1082,14 @@ public actor PartitionReader: AsyncSequence {
         if isClosed || (joinedGroup && joinedSessionScope == client.core.groupState.sessionScope) {
             return
         }
+        // No sync starts until the join ends.
+        joinedGroup = false
+        let check = hasJoined ? rejoinCheck : nil
+        isUnchecked = check != nil
+        try await check?()
+        // Taken before the join, so a session that replaces this one meanwhile
+        // joins again.
+        let session = client.core.groupState.sessionScope
         do {
             if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
                 guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
@@ -1089,13 +1110,30 @@ public actor PartitionReader: AsyncSequence {
             abandonIfUncertain(error)
             throw error
         }
+        do {
+            try await check?()
+        } catch {
+            await leaveGroup()
+            throw error
+        }
+        hasJoined = true
+        isUnchecked = false
         joinedGroup = true
-        joinedSessionScope = client.core.groupState.sessionScope
+        joinedSessionScope = session
         assignmentSyncPause = nil
         // A refusal of the earlier membership says nothing of this one, so the count of refusals as not owned and every
         // retry wait start again, as at the epoch rewind in the Rust SDK.
         notOwnedRefusals.removeAll()
         pausedUntil.removeAll()
+    }
+
+    private func leaveGroup() async {
+        do {
+            try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
+        } catch {
+            abandonIfUncertain(error)
+            logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
+        }
     }
 
     /// A group write with an unknown outcome blocks every later metadata
@@ -1519,8 +1557,13 @@ public actor PartitionReader: AsyncSequence {
     /// close begins, a pause ends, or the assignment is due for a check.
     private func waitForArrival() async {
         let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let cancelled = NIOLockedValueBox(Task.isCancelled)
         readerWakeup = wakeup
-        defer { readerWakeup = nil }
+        waiterCancelled = cancelled
+        defer {
+            readerWakeup = nil
+            waiterCancelled = nil
+        }
         dispatch()
         guard arrivals.isEmpty else {
             return
@@ -1540,8 +1583,13 @@ public actor PartitionReader: AsyncSequence {
             }
         }
         defer { timer.cancel() }
-        for await _ in wakeups {
-            break
+        await withTaskCancellationHandler {
+            for await _ in wakeups {
+                break
+            }
+        } onCancel: {
+            cancelled.withLockedValue { $0 = true }
+            wakeup.finish()
         }
     }
 
@@ -1605,7 +1653,7 @@ public actor PartitionReader: AsyncSequence {
     /// Starts what the reader can read now, and a due lookup or sync, whether
     /// or not batches wait for ``next()``.
     private func dispatch() {
-        guard !isClosed else {
+        guard !isClosed, !isUnchecked else {
             return
         }
         if isGroup, assignmentSync == nil, joinedGroup || !configuration.autoJoinConsumerGroup, nextAssignmentSync <= .now {
@@ -1637,7 +1685,7 @@ public actor PartitionReader: AsyncSequence {
     /// nothing queued, so the server stores a batch only once it was asked
     /// for.
     private var onDemand: Bool {
-        readerWakeup != nil && arrivals.isEmpty
+        readerWakeup != nil && arrivals.isEmpty && waiterCancelled?.withLockedValue({ $0 }) != true
     }
 
     /// The idle partitions of a group that its fetches read now.

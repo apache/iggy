@@ -87,6 +87,13 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterRevisionChanged
                     | IggyError::ClusterRequestMismatch
                     | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
                     | IggyError::ClusterAdmissionRefused
@@ -293,6 +300,10 @@ pub(in crate::http) enum WriteError {
     /// next request re-register cleanly instead of 401-looping on it.
     Evicted(IggyError),
     Unavailable,
+    /// The body exceeds `http.max_request_size`. Answered with the same 413
+    /// as a forwarding node, so one oversized body gets one status wherever it
+    /// lands.
+    PayloadTooLarge,
 }
 
 impl IntoResponse for WriteError {
@@ -310,6 +321,11 @@ impl IntoResponse for WriteError {
             )
                 .into_response(),
             Self::Unavailable => service_unavailable(),
+            Self::PayloadTooLarge => error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds http.max_request_size",
+            ),
         }
     }
 }
@@ -1076,6 +1092,12 @@ mod tests {
             (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
             (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
             (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (IggyError::ClusterMigrated, StatusCode::CONFLICT),
+            (IggyError::ClusterImportClosed, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMigrationProducerState,
+                StatusCode::CONFLICT,
+            ),
             (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
             (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
             (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),

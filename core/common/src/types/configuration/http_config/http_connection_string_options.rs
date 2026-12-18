@@ -27,6 +27,11 @@ pub struct HttpConnectionStringOptions {
 }
 
 impl ConnectionStringOptions for HttpConnectionStringOptions {
+    /// An HTTP client talks to one endpoint.
+    fn accepts_node_list() -> bool {
+        false
+    }
+
     fn retries(&self) -> Option<u32> {
         Some(self.retries)
     }

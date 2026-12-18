@@ -1,5 +1,9 @@
 # iggy-php
 
+[apache/iggy-php-sdk](https://github.com/apache/iggy-php-sdk) is a mirror of
+[apache/iggy/foreign/php](https://github.com/apache/iggy/tree/master/foreign/php).
+Open issues and pull requests in [apache/iggy](https://github.com/apache/iggy).
+
 PHP extension bindings for [Apache Iggy](https://iggy.apache.org/), built in Rust with
 [`ext-php-rs`](https://github.com/davidcole1340/ext-php-rs).
 
@@ -8,11 +12,11 @@ this extension exposes `Iggy\Client` as a blocking synchronous PHP API. Each cal
 drives the lazy global Tokio runtime and blocks the calling PHP thread until the
 future resolves; it does not provide fiber-aware or non-blocking I/O.
 
-## Requirements
+## Development requirements
 
 - Rust and Cargo
 - PHP 8.3 or newer with `php-config` (non-thread-safe builds only, no ZTS)
-- `cargo-php`
+- `cargo-php` for manual installation and stub generation
 - Composer, for installing PHPUnit
 - Docker, for running the integration test server
 
@@ -24,7 +28,23 @@ export PHP=/opt/homebrew/opt/php/bin/php
 export PHP_CONFIG=/opt/homebrew/opt/php/bin/php-config
 ```
 
-## Build
+## Install with PIE
+
+On Linux and macOS, [PIE](https://github.com/php/pie) builds this extension from source.
+Install Git, Rust, Cargo, Clang with libclang, the PHP development tools (including
+`phpize` and `php-config`), Autoconf and Make. Use a non-thread-safe PHP build.
+The mirror pins the Rust dependencies to the Iggy commit that supplied the SDK.
+
+Once `apache/iggy-php` is registered on Packagist, use `pie install apache/iggy-php`
+for a stable release or `pie install apache/iggy-php:dev-main` for development.
+To use the mirror directly before registration, add it to PIE first.
+
+```sh
+pie repository:add vcs https://github.com/apache/iggy-php-sdk.git
+pie install apache/iggy-php:dev-main
+```
+
+## Build with Cargo
 
 ```sh
 cargo build --release
@@ -46,7 +66,7 @@ in place of its first line and the `= null` default removed from every `public r
 if the checked-in stubs drift from the Rust signatures, so copy its commands when
 regenerating locally.
 
-## Install
+## Install with Cargo
 
 ```sh
 cargo php install --release --yes
@@ -59,37 +79,48 @@ cargo php remove --yes
 cargo php install --release --yes
 ```
 
-Verify PHP can load it:
+Verify PHP can load it. If you used an earlier build, update runtime checks from
+`iggy-php` to `iggy_php`. The Composer package name stays `apache/iggy-php`.
 
 ```sh
-php -r 'var_dump(extension_loaded("iggy-php"));'
+php -r 'var_dump(extension_loaded("iggy_php"));'
 ```
+
+## Releasing
+
+The [mirror workflow](https://github.com/apache/iggy-php-sdk/actions/workflows/mirror.yml)
+checks `apache/iggy` every 15 minutes. Its `main` branch supplies `dev-main`.
+
+Register the mirror once on Packagist. The submitting account must maintain
+[an existing `apache/*` package](https://packagist.org/packages/apache/).
+
+1. Sign in with GitHub and [submit](https://packagist.org/packages/submit)
+   `https://github.com/apache/iggy-php-sdk`. Confirm the name is `apache/iggy-php`.
+2. Check [your package list](https://packagist.org/profile/) for an auto-update warning.
+   If one appears, follow the [GitHub hook instructions](https://packagist.org/about#how-to-update-packages).
+
+The mirror workflow needs no Packagist credentials.
+
+Use `scripts/bump-version.sh sdk-php --strip-edge` in `apache/iggy` to prepare a stable
+version for a vote. After PMC approval and publication of the signed source release,
+run the Publish workflow on the approved commit with `publish_other=php`.
+Check the dry run first, then set `dry_run=false` and `skip_tag_creation=false`.
+The mirror turns `php-sdk-X.Y.Z` into `vX.Y.Z` at that commit's SDK snapshot.
+Keep published tags in place. Release corrections under a new version.
+Packagist reads versions from Git, so leave `composer.json` without a version field.
 
 ## Run Iggy
 
-Use Iggy 0.9.0. When testing unreleased SDK changes, build the server from the
-same source checkout.
+Build the server from the same `apache/iggy` checkout as the SDK. For a PIE
+installation, check out the `rev` pinned in the mirror's `Cargo.toml` for the
+installed version. Run this command from the root of `apache/iggy`.
 
 ```sh
-docker run --rm --name iggy-php-test \
-  --cap-add=SYS_NICE --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-  -p 8090:8090 \
-  -p 3000:3000 \
-  -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
-  -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
-  -e IGGY_ROOT_USERNAME=iggy -e IGGY_ROOT_PASSWORD=iggy \
-  apache/iggy:0.9.0
+cargo run --bin iggy-server -- --with-default-root-credentials
 ```
 
-You can also run a local server from the repository root:
-
-```sh
-cargo run --bin iggy-server -- --fresh --with-default-root-credentials
-```
-
-The root variables bootstrap a new data directory; they do not replace stored
-credentials. Environment credentials override `--with-default-root-credentials`.
-Use `--fresh` only with disposable development data: it deletes local replica state.
+The root variables bootstrap a new data directory and leave stored credentials
+unchanged. Environment credentials override `--with-default-root-credentials`.
 
 The tests assume:
 
@@ -221,7 +252,7 @@ echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_
 
 ## Users
 
-`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](../../docs/server/security.mdx) lists the permissions that they need and grant.
+`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](https://github.com/apache/iggy/blob/master/docs/server/security.mdx) lists the permissions that they need and grant.
 
 ```php
 $stream = $client->createStream('invoices');
@@ -243,6 +274,10 @@ $client->deleteUser('billing');
 - Password changes, permission updates and personal access tokens have no typed method.
 
 ## Tests
+
+Run these commands from `foreign/php` in an `apache/iggy` checkout. Docker builds
+the server from `core/server` and PHPUnit reads fixtures from `core/common` and
+`examples/php`.
 
 Run the Dockerized integration suite:
 
@@ -472,14 +507,14 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `resolveOperation()` returns that error without I/O. `abandonOperation()` explicitly releases all its local blocks while accepting the unknown outcome. Abandonment does not stop the old request.
 
   GetOffset and stateless reads remain available for inspection. Raw partial replies keep wire statuses. A later affected progress call raises code 14009 with the partition and recovery ID. Fetch retention uses a separate bounded pool with the configured operation/byte limits and stores target metadata only.
-- Receipt access follows the server's [session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
+- Receipt access follows the server's [session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
   An unresolved operation cannot recover its receipt after its original session
   ends, even after a new login or account reactivation. A fresh send can duplicate it.
 - Each node counts the messages in its stream, topic and system stats. After a
   successful send, a node that is not the partition primary shows the new count
   only after the next prepare or commit broadcast. When no other write follows,
   this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
-  See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+  See [metadata freshness and counters](https://github.com/apache/iggy/blob/master/core/server/README.md#metadata-freshness-and-counters).
 - Over HTTP a stream, topic, consumer group, user or consumer travels as text in the URL, and the
   server reads text that is a number, such as `"7"` or `"007"`, as the id 7. So an HTTP client refuses a
   name that is a number before it sends anything. Pass the id of such a resource instead.
@@ -519,6 +554,11 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   create or join with an unknown outcome throws its error, and the next `groupReader()`
   or `consumerGroup()` joins again. A join that landed keeps its member in the group
   until the session ends.
+- `geoConsumerGroup()` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its
+  shadow topics as one consumer. Each topic has its own group of the same name, with its own
+  offsets. `iterMessages()` yields `Iggy\GeoReceivedMessage` objects with a `message` and an
+  `origin`, and an error of one topic throws `Iggy\Exception\GeoReadException` with its `origin`
+  and its `stream`.
 - `PartitionReader::next()` waits until a batch arrives. Give `timeout_micros` to
   limit the wait. At the timeout, `next()` returns `null`, and the script gets control
   back. A batch that arrives later stays in the reader for the next call.

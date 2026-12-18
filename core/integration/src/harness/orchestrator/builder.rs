@@ -31,6 +31,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+const VIEW_PROBE_INTERVAL_ENV: &str = "IGGY_CLUSTER_REQUEST_START_VIEW_RETRANSMIT_INTERVAL";
+
 /// Builder for `TestHarness` with fluent configuration API.
 pub struct TestHarnessBuilder {
     test_name: Option<String>,
@@ -259,10 +261,26 @@ impl TestHarnessBuilder {
     ///   a node has no replica port to relay.
     /// - [`TestBinaryError::Io`] when a peer relay cannot bind its listener or
     ///   start its thread.
-    pub fn build(self) -> Result<TestHarness, TestBinaryError> {
+    pub fn build(mut self) -> Result<TestHarness, TestBinaryError> {
         let mut context = TestContext::new(self.test_name, self.cleanup)?;
         context.ensure_created()?;
         let context = Arc::new(context);
+
+        // A fresh cluster has no primary to answer the first five view probes.
+        // Preserve the server timing for explicit topologies and custom configs.
+        if let Some(config) = &mut self.server_config
+            && self.cluster_node_count.is_none()
+            && !self.peer_relays
+            && config.executable_path.is_none()
+            && !config.extra_envs.contains_key("IGGY_CONFIG_PATH")
+            && std::env::var_os("IGGY_TEST_CLUSTER_NODES").is_none()
+            && std::env::var_os(VIEW_PROBE_INTERVAL_ENV).is_none()
+        {
+            config
+                .extra_envs
+                .entry(VIEW_PROBE_INTERVAL_ENV.to_owned())
+                .or_insert_with(|| "200ms".to_owned());
+        }
 
         let (mut servers, peer_relays) = build_servers(
             self.server_config,

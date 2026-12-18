@@ -31,6 +31,9 @@ const CONNECTION_STRING_PREFIX: &str = "iggy+";
 /// `iggy+<transport>://<username>:<password>@<host>:<port>?<options>`, or a
 /// personal access token in place of `<username>:<password>`. `iggy://` means
 /// TCP.
+///
+/// TCP, QUIC and WebSocket accept several `<host>:<port>` nodes of one cluster,
+/// separated by commas, and the client signs in on the first one that answers.
 #[derive(Debug)]
 pub struct ConnectionString<T: ConnectionStringOptions + Default> {
     server_address: String,
@@ -39,7 +42,7 @@ pub struct ConnectionString<T: ConnectionStringOptions + Default> {
 }
 
 impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
-    /// The `host:port` part, or `[ipv6]:port`.
+    /// The `host:port` part, or `[ipv6]:port`, or several of them separated by commas.
     pub fn server_address(&self) -> &str {
         &self.server_address
     }
@@ -99,17 +102,10 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
         }
 
         let server_address = server_and_options[0];
-        if server_address.starts_with('[') {
-            validate_server_address(server_address)
-                .map_err(|_| IggyError::InvalidConnectionString)?;
-        } else {
-            let (host, port) = server_address
-                .split_once(':')
-                .ok_or(IggyError::InvalidConnectionString)?;
-            if host.is_empty() || !port.parse::<u16>().is_ok_and(|port| port != 0) {
-                return Err(IggyError::InvalidConnectionString);
-            }
+        if server_address.contains(',') && !T::accepts_node_list() {
+            return Err(IggyError::InvalidConnectionString);
         }
+        server_address.split(',').try_for_each(validate_endpoint)?;
 
         let connection_string_options;
         if let Some(options) = server_and_options.get(1) {
@@ -137,6 +133,20 @@ impl<T: ConnectionStringOptions + Default> ConnectionString<T> {
             options: connection_string_options,
         })
     }
+}
+
+/// Checks one `host:port` or `[ipv6]:port` of the server address.
+fn validate_endpoint(endpoint: &str) -> Result<(), IggyError> {
+    if endpoint.starts_with('[') {
+        return validate_server_address(endpoint).map_err(|_| IggyError::InvalidConnectionString);
+    }
+    let (host, port) = endpoint
+        .split_once(':')
+        .ok_or(IggyError::InvalidConnectionString)?;
+    if host.is_empty() || !port.parse::<u16>().is_ok_and(|port| port != 0) {
+        return Err(IggyError::InvalidConnectionString);
+    }
+    Ok(())
 }
 
 impl<T: ConnectionStringOptions + Default> FromStr for ConnectionString<T> {
@@ -314,6 +324,45 @@ mod tests {
                 connection_string.options().heartbeat_interval(),
                 NonZeroIggyDuration::from_str("10s").unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn given_several_nodes_when_parsing_should_keep_them_for_every_binary_transport() {
+        let nodes = "10.0.0.2:8090,10.0.0.1:8090,[::1]:8090";
+        let tcp = ConnectionString::<TcpConnectionStringOptions>::new(&format!(
+            "iggy://user:secret@{nodes}"
+        ))
+        .unwrap();
+        assert_eq!(tcp.server_address(), nodes);
+        assert_eq!(TcpClientConfig::from(tcp).server_address, nodes);
+        assert!(
+            ConnectionString::<QuicConnectionStringOptions>::new(&format!(
+                "iggy+quic://user:secret@{nodes}"
+            ))
+            .is_ok()
+        );
+        assert!(
+            ConnectionString::<WebSocketConnectionStringOptions>::new(&format!(
+                "iggy+ws://user:secret@{nodes}"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_several_nodes_when_one_is_invalid_or_the_transport_is_http_should_reject_them() {
+        for value in [
+            "iggy://user:secret@10.0.0.2:8090,10.0.0.1",
+            "iggy://user:secret@10.0.0.2:8090,",
+            "iggy+http://user:secret@10.0.0.2:3000,10.0.0.1:3000",
+        ] {
+            let error = if value.starts_with("iggy+http") {
+                ConnectionString::<HttpConnectionStringOptions>::new(value).unwrap_err()
+            } else {
+                ConnectionString::<TcpConnectionStringOptions>::new(value).unwrap_err()
+            };
+            assert_eq!(error, IggyError::InvalidConnectionString, "{value}");
         }
     }
 

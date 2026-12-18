@@ -33,6 +33,7 @@ use iggy_common::IggyError;
 use mux::MuxLink;
 use quic::QuicLink;
 use rustls::crypto::CryptoProvider;
+use std::fmt;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +45,8 @@ pub mod connect;
 mod dial;
 #[cfg(test)]
 pub mod fake_cluster;
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+pub mod ipc;
 pub mod mux;
 pub mod quic;
 mod replicas;
@@ -111,7 +114,41 @@ pub enum Link {
     Quic(QuicLink),
 }
 
+/// What carries a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A TCP connection to `peer`, plain or TLS.
+    Tcp {
+        peer: SocketAddr,
+    },
+    WebSocket,
+    Quic,
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(dead_code, reason = "only the ipc feature on Linux opens one")
+    )]
+    SharedMemory,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp { .. } => "TCP",
+            Self::WebSocket => "WebSocket",
+            Self::Quic => "QUIC",
+            Self::SharedMemory => "shared memory",
+        })
+    }
+}
+
 impl Link {
+    pub(crate) const fn transport(&self) -> Transport {
+        match self {
+            Self::Mux(link) => link.transport(),
+            Self::Quic(_) => Transport::Quic,
+        }
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         match self {
             Self::Mux(link) => link.no_session_eviction(),
@@ -342,6 +379,11 @@ pub mod test_support {
 
     /// A reply that refuses the request with the status `error`.
     pub fn refusal(request: u64, error: &IggyError) -> Vec<u8> {
+        refusal_in_view(request, error, 0)
+    }
+
+    /// [`refusal`] from a replica in `view`.
+    pub fn refusal_in_view(request: u64, error: &IggyError, view: u32) -> Vec<u8> {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
@@ -349,6 +391,7 @@ pub mod test_support {
             request,
             size: u32::try_from(HEADER_SIZE).unwrap(),
             status: error.as_code(),
+            view,
             ..Default::default()
         };
         bytemuck::bytes_of(&header).to_vec()
@@ -360,6 +403,11 @@ pub mod test_support {
 
     /// A QUIC server on a free local port, and the certificate it presents.
     pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
+        quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] on `address`.
+    pub fn quic_server_on(address: SocketAddr) -> (quinn::Endpoint, CertificateDer<'static>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
@@ -367,7 +415,7 @@ pub mod test_support {
         let config =
             quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
         (
-            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            quinn::Endpoint::server(config, address).unwrap(),
             certificate,
         )
     }

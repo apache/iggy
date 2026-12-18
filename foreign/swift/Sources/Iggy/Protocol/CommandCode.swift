@@ -32,6 +32,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getMe = 20
     case getClient = 21
     case getClients = 22
+    case getIpcKey = 23
     case getUser = 31
     case getUsers = 32
     case createUser = 33
@@ -87,6 +88,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getClusterMembers = 700
     case getClusterOperation = 701
     case manageCluster = 702
+    case attestMigration = 703
+    case importPartition = 704
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -104,6 +107,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getMe: "me"
         case .getClient: "client.get"
         case .getClients: "client.list"
+        case .getIpcKey: "ipc.key"
         case .getUser: "user.get"
         case .getUsers: "user.list"
         case .createUser: "user.create"
@@ -152,6 +156,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getClusterMembers: "cluster.members"
         case .getClusterOperation: "cluster.operation"
         case .manageCluster: "cluster.manage"
+        case .attestMigration: "cluster.attest_migration"
+        case .importPartition: "cluster.import_partition"
         }
     }
 

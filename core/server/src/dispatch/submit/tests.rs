@@ -2122,3 +2122,17 @@ async fn given_relayed_revocation_when_primary_resolved_it_should_propose_nothin
         );
     }
 }
+
+#[test]
+fn given_a_migration_producer_blocker_when_forwarded_should_require_its_own_node() {
+    let report = ReportClusterTransitionRequest::MigrationProducerState {
+        operation_id: 7,
+        namespace: 1,
+        incarnation: 2,
+        configuration_epoch: 3,
+        node: 4,
+        disk: 5,
+    };
+    assert!(reports_for_itself(&report, 4));
+    assert!(!reports_for_itself(&report, 2));
+}

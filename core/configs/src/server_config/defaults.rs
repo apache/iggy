@@ -25,10 +25,12 @@
 
 use super::cluster::{
     ClusterAuthConfig, ClusterConfig, ClusterCoordinatorConfig, ClusterJoinConfig,
-    ClusterNodeConfig, ClusterTlsConfig, TransportPorts,
+    ClusterMigrationConfig, ClusterNodeConfig, ClusterOverloadConfig, ClusterTlsConfig,
+    TransportPorts,
 };
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
+use super::ipc::IpcConfig;
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
 use super::node::NodeConfig;
@@ -78,6 +80,7 @@ impl Default for ServerConfig {
             external_auth: ExternalAuthConfig::default(),
             tiered_storage: TieredStorageConfig::default(),
             geo: GeoConfig::default(),
+            ipc: IpcConfig::default(),
         }
     }
 }
@@ -164,7 +167,9 @@ impl Default for ClusterConfig {
             auth: ClusterAuthConfig::default(),
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            overload: ClusterOverloadConfig::default(),
             join: ClusterJoinConfig::default(),
+            migration: ClusterMigrationConfig::default(),
         }
     }
 }
@@ -250,6 +255,23 @@ impl Default for NodeConfig {
     }
 }
 
+impl Default for IpcConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        let ipc = &SERVER_CONFIG.ipc;
+        Self {
+            enabled: ipc.enabled,
+            chunk_size: ipc
+                .chunk_size
+                .parse()
+                .expect("static_toml ipc.chunk_size must parse as IggyByteSize"),
+        }
+    }
+}
+
 impl Default for PartitionConfig {
     #[expect(
         clippy::expect_used,
@@ -276,6 +298,10 @@ impl Default for PartitionConfig {
                 .expect("embedded repair memory capacity is valid"),
             wal_group_commit_delay_micros: u64::try_from(partition.wal_group_commit_delay_micros)
                 .expect("embedded WAL group commit delay is valid"),
+            disk_io: partition
+                .disk_io
+                .parse()
+                .expect("embedded disk I/O mode is valid"),
             validate_checksum: SERVER_CONFIG.partition.validate_checksum,
             prepare_queue_depth: partition.prepare_queue_depth as usize,
             dedup_clients_max: partition.dedup_clients_max as usize,

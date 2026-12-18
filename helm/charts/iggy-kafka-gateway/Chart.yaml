@@ -18,15 +18,35 @@
 ---
 apiVersion: v2
 name: iggy-kafka-gateway
-description: A Helm chart for the Apache Iggy Kafka gateway, N Kafka brokers in front of an Iggy server or cluster
+description: Run the Apache Iggy Kafka gateway with one or more brokers
 type: application
 version: 0.1.0
-# First gateway build with /ready, which the probes ask.
-appVersion: "0.2.1-edge.1"
+appVersion: "0.2.1-edge.3"
+kubeVersion: ">=1.27.0-0"
+home: https://iggy.apache.org/
+icon: https://raw.githubusercontent.com/apache/iggy/master/assets/logo/SVG/iggy-apache-sygnet-color-lightbg.svg
 sources:
   - https://github.com/apache/iggy
 keywords:
+  - apache
   - iggy
   - kafka
   - gateway
   - streaming
+maintainers:
+  - name: Apache Iggy PMC
+    email: dev@iggy.apache.org
+    url: https://iggy.apache.org/
+annotations:
+  artifacthub.io/category: streaming-messaging
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://iggy.apache.org/docs/server/helm#kafka-gateway
+    - name: Mailing List
+      url: https://iggy.apache.org/community/mailing-lists/
+    - name: Source
+      url: https://github.com/apache/iggy/tree/master/helm/charts/iggy-kafka-gateway
+  artifacthub.io/recommendations: |
+    - url: https://artifacthub.io/packages/helm/apache-iggy/iggy
+    - url: https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors

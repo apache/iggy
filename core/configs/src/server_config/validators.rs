@@ -31,6 +31,7 @@ use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
 use err_trail::ErrContext;
 use iggy_common::{IggyExpiry, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
+use server_common::disk_io::DiskIo;
 use server_common::sharding::{
     CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT, MIN_COMMIT_BATCH_FRAME_SIZE,
     MIN_CONSUMER_SESSION_HEARTBEAT_SIZE,
@@ -81,6 +82,9 @@ impl ServerConfig {
         self.validate_websocket_limits()?;
         self.quic.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate quic config")
+        })?;
+        self.ipc.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
         })?;
         self.validate_session_timeouts()
     }
@@ -160,6 +164,9 @@ impl ServerConfig {
         self.partition.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate partition config")
         })?;
+        if self.partition.disk_io == DiskIo::Direct {
+            self.tiered_storage.validate_direct_cache()?;
+        }
         self.logging.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate logging config")
         })?;
@@ -737,6 +744,26 @@ mod tests {
             config.validate().is_err(),
             "an artifact budget under segment maximum + one frame must refuse boot"
         );
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_section_when_validating_should_reject() {
+        for key in ["chunk_size = \"0\"", "chunk_size = \"4 GiB\""] {
+            let config = config_with_override(&format!("[ipc]\n{key}\n"));
+            assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
+        }
+    }
+
+    /// The link is on by default, and the boot keeps it off without the TCP
+    /// listener and on a system that is not Linux. So neither case may refuse
+    /// boot.
+    #[test]
+    fn given_the_link_on_without_the_tcp_listener_when_validating_should_accept() {
+        let config = config_with_override("[tcp]\nenabled = false\n[ipc]\nenabled = true\n");
+
+        config
+            .validate()
+            .expect("the boot keeps the link off without the TCP listener");
     }
 
     #[test]

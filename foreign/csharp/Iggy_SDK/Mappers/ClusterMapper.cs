@@ -61,6 +61,7 @@ internal ref struct ClusterMapper(ReadOnlySpan<byte> payload)
         var request = reader.U128();
         Check(request != 0);
         var kind = reader.Code<ClusterOperationKind>();
+        Check(kind != ClusterOperationKind.Unknown);
         var state = reader.Code<ClusterOperationState>();
         var revision = reader.U64();
         var node = reader.Node();
