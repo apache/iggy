@@ -59,7 +59,7 @@ use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerCon
 use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -76,8 +76,7 @@ const CLIENT_ID_NONCE_SHIFT: u32 = 48;
 /// mint an id that an earlier boot already handed out.
 const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 
-/// Connection gauges of one shard, shared by its [`TaggedSender`]s and
-/// exported by its metrics.
+/// Placement signals of one shard, shared by its [`TaggedSender`]s.
 #[derive(Debug, Default)]
 pub struct ShardPlacement {
     pub(crate) delegated_clients: Gauge,
@@ -91,6 +90,24 @@ pub struct ShardPlacement {
     /// plus one, or 0 if never. Every shard of the node reads it, see
     /// `IggyShard::primary_probation`.
     pub(crate) primary_lost_at_micros: AtomicU64,
+    partition_tick: AtomicU64,
+    failover_pending: AtomicBool,
+}
+
+impl ShardPlacement {
+    pub(crate) fn record_partition_tick(&self, tick: u64, pending: bool) {
+        self.failover_pending.store(pending, Ordering::Relaxed);
+        // Publish the sweep's vote status before the coordinator counts its tick.
+        self.partition_tick.store(tick, Ordering::Release);
+    }
+
+    pub(crate) fn partition_tick(&self) -> u64 {
+        self.partition_tick.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn failover_pending(&self) -> bool {
+        self.failover_pending.load(Ordering::Relaxed)
+    }
 }
 
 /// Coordinator owned by shard 0 only.

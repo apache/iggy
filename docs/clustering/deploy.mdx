@@ -226,7 +226,13 @@ Before releasing a disk, match the [removal receipt](/docs/sdk/cluster-placement
 
 ## Reset a replica
 
-`iggy-server --fresh` deletes the configured data directory before boot, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision). A static voter can recover data while metadata still names its old disk. Keep `--fresh` out of restart commands. Wiping a quorum of replicas at the same time **destroys committed data**.
+`iggy-server --fresh` deletes **everything inside** the configured data directory on that replica, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision), metadata and partition copies. The directory itself stays in place. If `IGGY_PATH` points at a mount point, every file on that mount is in scope. Use a directory dedicated to Iggy. Wiping a quorum **destroys committed data**. Keep the flag out of restart commands.
+
+If `IGGY_PATH` is a symlink, the server empties its target. It removes symlinks inside the directory without following them. It refuses to clear the filesystem root. Before deleting files, the server checks that it can list every directory in the tree. A failure during deletion can still leave a partially cleared directory.
+
+Loss of the entire metadata directory is outside the automatic recovery guarantee. A static voter can recover data while metadata still names its old disk. Before considering a reset, check that the other voters hold quorum and that every partition on the disk has another recoverable copy. A partition with `replication_factor = 1` can lose its only copy even when the metadata group has quorum.
+
+Restore an admitted node from a consistent backup of its own disk. A reset erases its admission record and storage identity. See [Metadata recovery](/docs/server/storage-engine#metadata-plane) for the recovery checks.
 
 Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
 

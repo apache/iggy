@@ -16,10 +16,12 @@
 // under the License.
 
 use server_common::DiskUsage;
+use server_common::sharding::ShardId;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What the last sample said: nothing yet, room, short, or a disk with no
 /// size.
@@ -63,6 +65,7 @@ pub struct FreeSpaceReserve {
     sampled_baseline_bytes: AtomicU64,
     pending_bytes: AtomicU64,
     transfers: AtomicUsize,
+    recovering_partitions: AtomicUsize,
     transfer_buffers: AtomicU64,
     /// Whether the last sample fit, was short or had no size, for the sampler
     /// to log a change once. Admission reads the estimate instead.
@@ -98,6 +101,7 @@ impl FreeSpaceReserve {
             sampled_baseline_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
             transfers: AtomicUsize::new(0),
+            recovering_partitions: AtomicUsize::new(0),
             transfer_buffers: AtomicU64::new(0),
             sampled_state: AtomicU8::new(NO_SAMPLE),
             refused_requests: AtomicU64::new(0),
@@ -211,6 +215,26 @@ impl FreeSpaceReserve {
     pub fn refused_requests(&self) -> u64 {
         self.refused_requests.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn transfers_inflight(&self) -> usize {
+        self.transfers.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn update_recovering(&self, previous: usize, current: usize) {
+        if current > previous {
+            let _: usize = self
+                .recovering_partitions
+                .fetch_add(current - previous, Ordering::Relaxed);
+        } else if current < previous {
+            let _: usize = self
+                .recovering_partitions
+                .fetch_sub(previous - current, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn recovering_partitions(&self) -> usize {
+        self.recovering_partitions.load(Ordering::Relaxed)
+    }
 }
 
 /// Counts one live transfer session against the transfer caps of its shard
@@ -223,8 +247,114 @@ impl FreeSpaceReserve {
 /// included.
 #[derive(Clone, Debug)]
 pub struct TransferSlot {
-    lease: Rc<TransferLease>,
+    pub(crate) lease: Rc<TransferLease>,
     pub(crate) node_permit: Option<Rc<NodeTransferSlot>>,
+    pub(crate) donor: Option<Rc<DonorTurn>>,
+}
+
+/// The memory limit is fixed at boot. Placement needs it even when a
+/// transfer has returned its permit between retries.
+#[derive(Clone, Debug)]
+pub struct TransferSlots {
+    pub(crate) capacity: usize,
+    pub(crate) available: Arc<AtomicUsize>,
+    pub(crate) receivers: Arc<ShardQueue>,
+    donors: Arc<[Donor; consensus::REPLICAS_MAX]>,
+}
+
+#[derive(Debug, Default)]
+struct Donor {
+    active: AtomicBool,
+    waiting: ShardQueue,
+}
+
+#[derive(Debug, Default)]
+pub struct ShardQueue(Mutex<VecDeque<ShardId>>);
+
+impl ShardQueue {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, VecDeque<ShardId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_waiting(&self, shard: ShardId, waiting: bool) {
+        if waiting {
+            self.lock().push_back(shard);
+        } else {
+            self.lock().retain(|&id| id != shard);
+        }
+    }
+}
+
+impl TransferSlots {
+    /// Share the node's receive capacity across its partition shards.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            available: Arc::new(AtomicUsize::new(capacity)),
+            receivers: Arc::default(),
+            donors: Arc::new(std::array::from_fn(|_| Donor::default())),
+        }
+    }
+
+    pub(crate) fn donor_busy(&self, node: u8, shard: ShardId) -> bool {
+        let Some(donor) = self.donors.get(usize::from(node)) else {
+            return true;
+        };
+        donor.active.load(Ordering::Relaxed)
+            || donor
+                .waiting
+                .lock()
+                .front()
+                .is_some_and(|&next| next != shard)
+    }
+
+    pub(crate) fn donor_waiters(&self, node: u8) -> &ShardQueue {
+        &self.donors[usize::from(node)].waiting
+    }
+}
+
+/// One receiver at a time may renew a donor's reservation. The turn
+/// survives backoff without holding receive memory or disk space.
+#[derive(Debug)]
+pub struct DonorTurn {
+    donors: Option<Arc<[Donor; consensus::REPLICAS_MAX]>>,
+    pub(crate) node: u8,
+    pub(crate) retries: Cell<u32>,
+}
+
+impl DonorTurn {
+    pub(crate) fn acquire(
+        slots: Option<&TransferSlots>,
+        node: u8,
+        shard: ShardId,
+    ) -> Option<Rc<Self>> {
+        if let Some(slots) = slots {
+            let donor = slots.donors.get(usize::from(node))?;
+            let mut queue = donor.waiting.lock();
+            if queue.front().is_some_and(|&next| next != shard)
+                || donor.active.swap(true, Ordering::Relaxed)
+            {
+                return None;
+            }
+            let _: Option<ShardId> = queue.pop_front();
+        }
+        Some(Rc::new(Self {
+            donors: slots.map(|slots| Arc::clone(&slots.donors)),
+            node,
+            retries: Cell::new(0),
+        }))
+    }
+}
+
+impl Drop for DonorTurn {
+    fn drop(&mut self) {
+        if let Some(donors) = &self.donors {
+            donors[usize::from(self.node)]
+                .active
+                .store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -237,7 +367,7 @@ impl Drop for NodeTransferSlot {
 }
 
 #[derive(Debug)]
-struct TransferLease {
+pub struct TransferLease {
     shard: Rc<Cell<usize>>,
     node: Option<Arc<FreeSpaceReserve>>,
     disk: Cell<u64>,
@@ -296,6 +426,7 @@ impl TransferSlot {
                 buffers: Cell::new(0),
             }),
             node_permit,
+            donor: None,
         }
     }
 

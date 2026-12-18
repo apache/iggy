@@ -184,6 +184,119 @@ async fn given_a_refused_reply_when_the_next_probe_arrives_should_carry_its_chan
     assert_eq!(outbox.next_batch(1).0, [retraction]);
 }
 
+#[compio::test]
+async fn given_a_report_backlog_when_probing_should_drain_changes_then_resume_normal_pacing() {
+    const PARTITIONS: usize = STATUS_ENTRIES_PER_FRAME * 2;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = |id| IggyNamespace::new(1, 1, id);
+    let last = namespace(PARTITIONS - 1);
+    streams.seed_namespace(last, last.inner(), 0);
+    let retractions: Vec<_> = (0..PARTITIONS)
+        .map(|id| PartitionStatusEntry {
+            created_revision: streams
+                .created_revision_for_namespace(namespace(id))
+                .unwrap(),
+            ..own_status(namespace(id).inner(), 0, 0)
+        })
+        .collect();
+    shard.record_partition_statuses(&retractions);
+    let outbox = PartitionStatusOutbox::default();
+    let winners: Vec<_> = retractions
+        .iter()
+        .map(|status| PartitionStatusEntry {
+            view: 1,
+            in_sync_nodes: 0b111,
+            ..*status
+        })
+        .collect();
+    outbox.record(&winners);
+
+    let probe = |at| {
+        shard.bus.now.set(Some(at));
+        shard
+            .plan_rebalance_tick(consensus, at)
+            .outgoing
+            .into_iter()
+            .find_map(|(replica, probe)| (replica == SOURCE).then_some(probe))
+    };
+    let start = shard.bus.monotonic_now();
+    let mut at = start;
+    for (changed, expected_mask) in [
+        (STATUS_ENTRIES_PER_FRAME, 0),
+        (STATUS_ENTRIES_PER_FRAME / 2, 0),
+        (STATUS_ENTRIES_PER_FRAME / 2, 0b111),
+        (0, 0b111),
+    ] {
+        let mut reply = probe(at).expect("a full batch of changes warrants a follow-up");
+        reply.replica = SOURCE;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        let (batch, sent) = outbox.next_batch(STATUS_ENTRIES_PER_FRAME);
+        assert_eq!(sent.changes_sent, changed);
+        assert_eq!(batch.len(), STATUS_ENTRIES_PER_FRAME);
+        shard.on_primary_rebalance(reply, batch).await;
+        assert_eq!(
+            streams.partition_status(last).unwrap().in_sync_nodes,
+            expected_mask,
+            "keep the old retraction until superseded"
+        );
+        assert!(probe(at + STATUS_BURST_INTERVAL / 2).is_none());
+        at += STATUS_BURST_INTERVAL;
+    }
+    assert!(at < start + PROBE_INTERVAL);
+    assert!(
+        probe(at).is_none(),
+        "a full quiet cycle must not sustain the burst"
+    );
+    assert!(!shard.primary_rebalance.borrow().eligible[usize::from(SOURCE)]);
+    let remaining = PROBE_INTERVAL.checked_sub(STATUS_BURST_INTERVAL).unwrap();
+    assert!(probe(at + remaining).is_some());
+}
+
+#[compio::test]
+async fn given_busy_voters_when_a_burst_reply_is_lost_should_preserve_probe_fairness_and_freshness()
+{
+    let replicas = u8::try_from(PROBES_PER_TICK + 2).unwrap();
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, replicas, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let start = shard.bus.monotonic_now();
+    let first = shard.plan_rebalance_tick(consensus, start).outgoing;
+    assert_eq!(first.len(), PROBES_PER_TICK);
+    for (replica, mut reply) in first {
+        reply.replica = replica;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        let batch = (0..STATUS_ENTRIES_PER_FRAME)
+            .map(|id| own_status(IggyNamespace::new(1, 1, id).inner(), u32::from(replica), 0))
+            .collect();
+        shard.on_primary_rebalance(reply, batch).await;
+    }
+    let at = start + STATUS_BURST_INTERVAL;
+    let burst = shard.plan_rebalance_tick(consensus, at).outgoing;
+    assert_eq!(burst.len(), PROBES_PER_TICK);
+    assert!(
+        burst.iter().any(|(replica, _)| *replica == replicas - 1),
+        "the first tick skipped this voter"
+    );
+    let (peer, dropped) = burst
+        .into_iter()
+        .find(|(peer, _)| *peer != replicas - 1)
+        .unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    assert!(frontier.partition_requests_allowed(at));
+    let during_timeout = shard.plan_rebalance_tick(consensus, at + PROBE_TIMEOUT);
+    assert!(
+        !during_timeout
+            .outgoing
+            .iter()
+            .any(|(replica, _)| *replica == peer)
+    );
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(state.peers[usize::from(peer)].nonce, Some(dropped.nonce));
+    assert_eq!(state.peers[usize::from(peer)].answered_at, Some(start));
+    assert!(!frontier.partition_requests_allowed(start + FRESHNESS_WINDOW));
+}
+
 /// A peer that does not store a partition routes from what the metadata
 /// primary relays, so a new primary must go out in the next probe rather than
 /// once the cycle through every partition reaches it again.

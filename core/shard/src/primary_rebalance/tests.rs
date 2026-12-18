@@ -263,19 +263,24 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
         PrimaryRebalanceKind::PartitionProbe
     };
     *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
-        view: Some(METADATA_VIEW),
+        view: Some(consensus.view()),
         peers: vec![
             Peer {
                 ready_at: Some(shard.bus.monotonic_now()),
                 ..Peer::default()
             };
-            usize::from(REPLICAS)
+            usize::from(consensus.replica_count())
         ],
-        eligible: vec![true; usize::from(REPLICAS)],
-        backoffs: vec![TargetBackoff::default(); usize::from(REPLICAS)],
+        eligible: vec![true; usize::from(consensus.replica_count())],
+        backoffs: vec![TargetBackoff::default(); usize::from(consensus.replica_count())],
         pending: BTreeMap::from([(
             namespace,
             PendingMove {
+                confirmed: if phase == MovePhase::Probe {
+                    1 << consensus.primary_index(PARTITION_VIEW)
+                } else {
+                    0
+                },
                 plan,
                 probe,
                 phase,

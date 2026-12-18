@@ -2550,23 +2550,22 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
         return None;
     }
     let (view, now) = (consensus.view(), shard.bus.monotonic_now());
-    let available = shard
-        .peer_observations()
-        .iter()
-        .filter(|observation| {
-            let fresh = observation.node == leader
-                || observation
-                    .voter_evidence(view, now, PROBE_TIMEOUT)
-                    .is_some()
-                || matches!(observation.role, GroupRole::Learner { .. });
-            observation.ready
-                && fresh
-                && (observation.node == leader
-                    || observation.reachability == PeerReachability::Reachable)
-        })
-        .filter_map(|observation| 1_u32.checked_shl(u32::from(observation.node)))
-        .fold(0, |mask, bit| mask | bit);
-    let context = metadata.placement_context(available, shard.partition_report_cutoff())?;
+    let peers = shard.peer_observations().into_iter().map(|observation| {
+        if observation.node == leader {
+            return (leader, PeerReachability::Reachable, observation.ready);
+        }
+        let fresh = observation
+            .voter_evidence(view, now, PROBE_TIMEOUT)
+            .is_some()
+            || matches!(observation.role, GroupRole::Learner { .. });
+        let reachability = if observation.reachability == PeerReachability::Reachable && !fresh {
+            PeerReachability::Unknown
+        } else {
+            observation.reachability
+        };
+        (observation.node, reachability, observation.ready)
+    });
+    let context = metadata.placement_context(peers, shard.partition_report_cutoff())?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
         let (status, blocker) = placement_status(inner, record, Some(&context));

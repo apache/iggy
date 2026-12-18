@@ -2451,9 +2451,8 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
-/// Concurrent partition transfers this shard will run as a RECEIVER. A
-/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
-/// via the scheduled re-arm sweep.
+/// Concurrent partition receives per shard and across all shards sharing
+/// the node's transfer reserve. Boot can lower the node limit further.
 pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
 
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
@@ -2768,6 +2767,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays

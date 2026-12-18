@@ -105,7 +105,7 @@ pub(in crate::boot) struct ShardBuild {
     pub shard_handle: ShellShardHandle<Rc<IggyMessageBus>, PrepareJournal, IggySnapshot>,
     /// Owned namespaces left unbuilt, for the reconciler to clean up if their
     /// delete commits before they build.
-    pub unbuilt: Vec<IggyNamespace>,
+    pub unbuilt: Vec<(IggyNamespace, u64)>,
     /// The unbuilt partitions whose segment chain is gone, with what each
     /// asks of the object store, for the reconciler to read.
     pub chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
@@ -448,7 +448,13 @@ async fn load_owned_partitions(
     bus: &Rc<IggyMessageBus>,
     metrics: &ShardMetrics,
     shard_id: u16,
-) -> Result<(Vec<IggyNamespace>, Vec<(IggyNamespace, StoreViewRequest)>), ServerError> {
+) -> Result<
+    (
+        Vec<(IggyNamespace, u64)>,
+        Vec<(IggyNamespace, StoreViewRequest)>,
+    ),
+    ServerError,
+> {
     let owned = collect_owned_partitions(streams, topology, store, shard_id);
     // Snapshot totals were zeroed once on shard 0 before the factory
     // bundle was broadcast (see `MetadataHandoff::Owner`). All shards
@@ -472,10 +478,11 @@ async fn load_owned_partitions(
     } in owned
     {
         let namespace = IggyNamespace::new(stream_id, topic_id, partition_metadata.id);
+        let copy = (namespace, partition_metadata.created_revision);
         // Its configuration is judged against the move and the disk identity,
         // which the reconciler reads.
         if partition_metadata.configuration_epoch != 0 || partition_metadata.transition.is_some() {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let encryptor = match owned_partition_key(
@@ -488,12 +495,12 @@ async fn load_owned_partitions(
         )? {
             OwnedPartitionKey::Build(encryptor) => encryptor,
             OwnedPartitionKey::Defer => {
-                unbuilt.push(namespace);
+                unbuilt.push(copy);
                 continue;
             }
         };
         if storage_recovery_pending {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         let loaded = load_partition_or_fence(
@@ -516,15 +523,8 @@ async fn load_owned_partitions(
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
         }
-        let Some(mut partition) = keep_loaded_partition(
-            loaded,
-            namespace,
-            stream_id,
-            topic_id,
-            partition_metadata.id,
-            &mut unbuilt,
-            &mut chain_rebuilds,
-        )?
+        let Some(mut partition) =
+            keep_loaded_partition(loaded, copy, &mut unbuilt, &mut chain_rebuilds)?
         else {
             continue;
         };
@@ -535,7 +535,7 @@ async fn load_owned_partitions(
         if !attach_peer_log(&mut partition, namespace, peer_log)
             || store.partitions.try_insert(namespace, partition).is_err()
         {
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             continue;
         }
         store.shards_table.insert(
@@ -551,13 +551,14 @@ async fn load_owned_partitions(
 /// `chain_rebuilds` when its segment chain is gone.
 fn keep_loaded_partition(
     loaded: Result<LoadedPartition, ServerError>,
-    namespace: IggyNamespace,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-    unbuilt: &mut Vec<IggyNamespace>,
+    copy: (IggyNamespace, u64),
+    unbuilt: &mut Vec<(IggyNamespace, u64)>,
     chain_rebuilds: &mut Vec<(IggyNamespace, StoreViewRequest)>,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+    let (namespace, _) = copy;
+    let stream_id = namespace.stream_id();
+    let topic_id = namespace.topic_id();
+    let partition_id = namespace.partition_id();
     match loaded {
         Ok((Some(partition), _)) => Ok(Some(partition)),
         Ok((None, _)) => Ok(None),
@@ -574,7 +575,7 @@ fn keep_loaded_partition(
                  reconciler reads the object store for it"
             );
             chain_rebuilds.push((namespace, *request));
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         // A refused claim is a failed superblock write, not damage: the
@@ -590,7 +591,7 @@ fn keep_loaded_partition(
                 "skipping this partition at boot; the reconciler retries its first \
                  offset reservation claim"
             );
-            unbuilt.push(namespace);
+            unbuilt.push(copy);
             Ok(None)
         }
         Err(error) => Err(error),

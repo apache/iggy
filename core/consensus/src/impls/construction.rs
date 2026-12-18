@@ -821,7 +821,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline_used: Cell::new(false),
             prepare_queue_max,
             message_bus,
-            loopback_queue: RefCell::new(VecDeque::with_capacity(prepare_queue_max)),
+            loopback_queue: RefCell::new(VecDeque::new()),
             loopback_notifier: RefCell::new(None),
             start_view_change_from_all_replicas: RefCell::new(BitSet::with_capacity(REPLICAS_MAX)),
             start_view_change_view: Cell::new(0),

@@ -29,7 +29,7 @@ One `iggy-server` binary serves both the single-node and the clustered deploymen
 
 | Flag | Purpose |
 |------|---------|
-| `--fresh` | Delete the data directory before starting. **This wipes all data** on that node. |
+| `--fresh` | **Delete everything inside** `IGGY_PATH` (`local_data` by default) before starting. The directory itself stays in place, even on a mount point. In a cluster, read [Reset a replica](/docs/clustering/deploy#reset-a-replica) first. |
 | `--with-default-root-credentials` | Set the root credentials to `iggy`/`iggy` on first start, unless `IGGY_ROOT_USERNAME`/`IGGY_ROOT_PASSWORD` are already set. Development only. |
 | `--replica-id <N>` | Select this node's entry in `cluster.nodes`. Required when `cluster.enabled = true`. See [Clustering](/docs/clustering/vsr). |
 | `--storage-preflight` | Check stopped replica storage without modifying it. See [storage preflight](/docs/server/upgrading#storage-preflight). |

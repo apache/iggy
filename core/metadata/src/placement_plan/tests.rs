@@ -212,14 +212,17 @@ fn given_a_maintained_node_when_assessing_a_stop_should_name_what_holds_it() {
     racks.racks = vec![Some(0), Some(1), Some(2), Some(0)];
     assert_eq!(assess(&inner, 0, &racks), None);
     racks.racks = vec![Some(0), Some(0), Some(1), Some(1)];
-    assert_eq!(
-        assess(&inner, 0, &racks),
-        Some(blocked(
-            WireClusterBlocker::RackLoss,
-            Some(namespace(0)),
-            Some(2),
-        ))
-    );
+    let rack_loss = Some(blocked(
+        WireClusterBlocker::RackLoss,
+        Some(namespace(0)),
+        Some(2),
+    ));
+    assert_eq!(assess(&inner, 0, &racks), rack_loss);
+    racks.available &= !node_mask(&[2]);
+    racks.reachable = racks.available;
+    assert_eq!(assess(&inner, 0, &racks), None);
+    racks.reachable |= node_mask(&[2]);
+    assert_eq!(assess(&inner, 0, &racks), rack_loss);
     partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[2]).unwrap());
     inner.placement_index = PlacementIndex::build(&inner.items);
     assert_eq!(
@@ -638,12 +641,27 @@ fn given_metadata_voters_when_a_stop_loses_a_rack_should_block() {
     let inner = learner_fixture();
     let mut racks = context(0b1111);
     racks.racks = vec![Some(0), Some(0), Some(1), Some(0)];
+    let assess =
+        |context: &PlacementContext| assess_stop(&inner, 2, STATIC_ROSTER, 0, context).blocker;
+    let rack_loss = Some(blocked(
+        WireClusterBlocker::RackLoss,
+        Some(METADATA_GROUP),
+        Some(2),
+    ));
+    assert_eq!(assess(&racks), rack_loss);
+    racks.available &= !node_mask(&[2]);
     assert_eq!(
-        assess_stop(&inner, 2, STATIC_ROSTER, 0, &racks).blocker,
+        assess(&racks),
+        rack_loss,
+        "the only voter on rack 1 still answers"
+    );
+    racks.available &= !node_mask(&[1]);
+    assert_eq!(
+        assess(&racks),
         Some(blocked(
-            WireClusterBlocker::RackLoss,
+            WireClusterBlocker::UnavailableVoter,
             Some(METADATA_GROUP),
-            Some(2)
+            Some(1)
         ))
     );
 }
@@ -1667,6 +1685,8 @@ fn fill_move_history(inner: &mut StreamsInner, first_phase: MovePhase) {
 fn context(available: u32) -> PlacementContext {
     PlacementContext {
         available,
+        reachable: available,
+        unreachable: !available,
         racks: Vec::new(),
         primaries: [0; SLOTS],
         metadata_primary: None,

@@ -71,7 +71,7 @@ Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING
 
 | Flag | Description |
 |------|-------------|
-| `--fresh`, `-f` | Delete the configured data directory (`local_data` by default, see `IGGY_PATH`) before boot and start on empty state. In cluster mode this wipes **this replica only** and creates a new disk identity. A static voter can receive transferred data while metadata still names its original disk. Recover the [verified disk or a consistent backup](/docs/server/storage-engine#storage-identity-and-revision). Wiping a quorum can destroy committed data. Never put `--fresh` in a service unit. |
+| `--fresh`, `-f` | Empty `IGGY_PATH` (default `local_data`) before boot, keeping the directory or mount point. This wipes **this replica only** and creates a new disk identity. A static voter can receive transferred data while metadata still names its original disk. Recover the [verified disk or a consistent backup](/docs/server/storage-engine#storage-identity-and-revision). Wiping a quorum can destroy committed data. Never put `--fresh` in a service unit. |
 | `--with-default-root-credentials` | Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to `iggy` unless they are already present in the environment. These values initialize the root user only at first creation. Development only. |
 | `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster, unless `cluster.join.enabled = true`: then a value no roster entry lists names the slot this node's admission reserved. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster). |
 | `--storage-preflight` | Inspect the metadata snapshot, committed WAL tail, disk binding, filesystem store claim and assigned partition copies without writing to disk. The check also refuses disks retired by completed placements or released admissions. Check encryption keys and non-filesystem object stores separately. See [storage preflight](/docs/server/upgrading#storage-preflight). |
@@ -351,8 +351,8 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 ### `[data_maintenance.messages]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
-| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition, best-effort. The active segment is never touched, and stored consumer/group offsets can hold back deletion. |
+| --- | ------- | ----------- |
+| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`
@@ -382,7 +382,7 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 ### `[sharding]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| --- | ------- | ----------- |
 | `cpu_allocation` | `"numa:auto"` | Number of shards and their CPU affinity. See syntaxes below. |
 | `pin_cores` | `true` | Pin shard threads to dedicated cores, drawn from the process's allowed CPU set (cooperates with systemd `AllowedCPUs=` and container cpusets). Set `false` on hosts where the server shares cores with other workloads. |
 | `inbox_capacity` | `65536` | Per-shard inbox capacity for consensus, connection setup and reconciliation. |
@@ -395,6 +395,7 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 | `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. A read reserves three equal parts of at least 1 MiB each, and at most `deferred_poll_max_read_bytes` together. A part is the `max_bytes` of the poll. When `min_count` is at most 1 and the poll does not start at a timestamp, a part is its message count at the mean message size of the partition, if that is less, and the poll reads again with its `max_bytes` when the first batch needs more. Reads past it wait, and `deferred_poll_read_waits_total` counts them. Raise it when consumers of tiered or shadow topics fall behind while that counter grows. |
 | `partition_io_capacity` | `16` | Active partition file jobs and results awaiting acceptance per shard, from 1 through 256. |
 | `partition_io_bytes_max` | Derived | Admission ceiling for retained file-job allocations. Omission selects the largest legal job charge, slightly above 4 GiB per shard. |
+| `shutdown_primary_handoff_timeout` | `"15 s"` | Time for a clustered node to hand off partition primaries before the drain, outside the join timeout. Zero skips the handoff. A second stop signal ends it early. At most 600 seconds. |
 | `shutdown_drain_timeout` | `"10 s"` | Per-shard bus drain budget on shutdown. Slow-fsync hosts may need more. |
 | `shutdown_poll_interval` | `"50 ms"` | Poll cadence for the shutdown flag. Must be less than or equal to `shutdown_drain_timeout`. |
 | `shutdown_join_timeout` | `"30 s"` | Hard deadline for joining shard threads at exit. A wedged shard is abandoned with an error log. Must be at least `shutdown_drain_timeout`. |
@@ -430,7 +431,9 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 
 `durability`, `consumer_offset_durability`, segment size, preallocation, and the message/byte flush thresholds are [topic creation options](/docs/server/topic-options). `wal_bytes_max` sizes the persistence machinery without selecting the topic's completion policy.
 
-At boot, the server uses the smaller of host RAM and the cgroup memory limit to size partition budgets. It reserves 25% for the rest of the process. In cluster mode, it also reserves memory for concurrent received transfers before sizing the remaining budgets. Receive concurrency targets half the available host or cgroup memory, with at least one slot and at most four per owning shard.
+At boot, the server uses the smaller of host RAM and the cgroup memory limit to size partition budgets. It reserves 25% for the rest of the process. In cluster mode, the receive budget targets half of that host or cgroup limit, with at least one slot and at most four per owning shard. The server logs this memory budget in slots as `transfer_slots`.
+
+At runtime the node receives at most four transfers at once across all shards, or fewer if `transfer_slots` is lower. Shards take turns fetching missing copies from the same source.
 
 The remaining memory limits both `journal_memory_node_bytes_max` and `wal_reload_node_bytes_max` to 50% each. It limits `repair_memory_bytes_max` to 25% and `transfer_served_cache_bytes_max` to 25% divided by the number of owning shards. Smaller configured values stay unchanged. Boot logs each reduction with its configured and effective values. These budgets do not impose a hard limit on total process memory.
 
@@ -456,7 +459,7 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | `evicted_ring_capacity` | `65536` | Maximum entries per repair ring, up to 65536. Single-replica partitions in direct mode use a separate ring for recent polls only. |
 | `evicted_ring_bytes_max` | `"64 MiB"` | Byte ceiling for the repair ring. Older batches can leave memory and be read from disk. At most 256 MiB. |
 | `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
-| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. Up to four transfers run per owning shard, subject to the node-wide receive limit set at boot. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. Raising `message_bus.max_message_size` alone therefore refuses boot: raise this by the same amount in the same edit. At most `"64 GiB"`. |
+| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. All shards share the node's receive limit. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. If you raise `message_bus.max_message_size`, raise this value by the same amount in the same edit. At most `"64 GiB"`. |
 
 #### Direct I/O
 
@@ -559,14 +562,17 @@ This node's own client-facing identity, and the free space it keeps on its data 
 
 ### `[cluster]`
 
-Cluster mode is configured here but documented in [Clustering](/docs/clustering/vsr). The section contains:
+See [Consensus timing](/docs/clustering/configuration#consensus-timing) for the heartbeat schedule and validation rules.
 
 | Key | Default | One-liner |
-|-----|---------|-----------|
+| --- | ------- | --------- |
 | `enabled` | `false` | Participate in a cluster. Requires `--replica-id` at launch. |
 | `name` | `"iggy-cluster"` | Permanent cluster identity, hashed into every superblock on first boot. Renaming against existing data refuses start. |
-| `heartbeat_timeout` | `"5s"` | Primary liveness window. A silent primary triggers a view change. At least `"2s"` and at least 4 x `commit_broadcast_interval`. |
-| `commit_broadcast_interval` | `"500ms"` | How often the primary broadcasts its commit point. This is the liveness signal. |
+| `commit_heartbeat_grid` | `"100ms"` | Cadence for batching commit heartbeats. |
+| `commit_busy_heartbeat_interval` | `"500ms"` | Heartbeat interval for busy partitions and metadata. |
+| `commit_busy_heartbeat_timeout` | `"5s"` | Busy backup timeout and quorum window for a busy primary. |
+| `commit_idle_heartbeat_interval` | `"1s"` | Heartbeat interval for idle partitions. |
+| `commit_idle_heartbeat_timeout` | `"12s"` | Idle backups wait for the larger of this timeout and the busy timeout before voting. |
 | `prepare_retransmit_interval` | `"250ms"` | Retransmit cadence for unacknowledged prepares. |
 | `view_change_retransmit_interval` | `"500ms"` | Retransmit cadence during a view change. |
 | `view_change_status_timeout` | `"5s"` | Backstop for a stalled view change. Escalates to a fresh election. At least 4 x `view_change_retransmit_interval`. |

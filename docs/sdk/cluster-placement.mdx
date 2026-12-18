@@ -77,7 +77,7 @@ For a group of n voters, let W be the write quorum, E the election quorum and N 
 
 Redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
 
-An evacuation or replacement can finish even if the departing node stops answering. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also stop waiting for the departing node to release its copy.
+An evacuation or replacement can finish even if the departing node becomes unreachable. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also stop waiting for the departing node to release its copy. A node that answers but declines primaries is still reachable and must release its copy.
 
 The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 
@@ -99,7 +99,7 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | --- | --- | --- |
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
-| `unavailable_voter` | A required voter is down or its copy is out of sync. | Check the named node and group, wait for recovery or cancel. |
+| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. | Check the named node and group, wait for recovery or cancel. |
 | `group_busy` | A move, create or delete holds the group, or the stop scan is incomplete or waiting for a current report. | Leave the node running. Wait for fresh evidence or cancel. |
 | `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
@@ -122,6 +122,6 @@ If the verdict is missing, stale or unsafe, leave the node running. For `group_b
 
 The partition primary counts only copies with recent heartbeat replies in its current view. An active move can still require the node, even after its primaries move elsewhere.
 
-A safe assessment requires the node to give up all primary duties. Every group must retain its failure budget and a second copy, and a group spanning multiple racks must keep copies on more than one rack.
+A safe assessment requires the node to give up all primary duties. Every affected group must retain a view-change quorum of ready voters and a second copy. If the reachable voters span multiple racks before the stop, the ready survivors must still span multiple racks.
 
 A maintenance assessment permits a temporary stop only. Preserve the disk and bring the node back with the same data. Check its storage incarnation, role and readiness in a fresh members read before closing the window. If the disk is unavailable, restore the required copy or follow the [recovery procedure](/docs/server/upgrading#upgrade-from-replica-wire-revision-13-to-14) for an interrupted activation.

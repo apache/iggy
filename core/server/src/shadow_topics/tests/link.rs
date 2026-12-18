@@ -60,6 +60,7 @@ fn link_view(
         complete: true,
         missing_since: gone.iter().copied().collect(),
         not_recovered: BTreeSet::new(),
+        other_mode: BTreeSet::new(),
         objects: objects
             .into_iter()
             .map(|object| {
@@ -351,6 +352,7 @@ fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed
             tiered: BTreeSet::from([recreated_key()]),
             gone,
             unlisted: Vec::new(),
+            other_mode: BTreeSet::new(),
         })
     };
 
@@ -1053,6 +1055,59 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
     );
     apply(&mut inner, &prove);
     assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW), None);
+}
+
+#[test]
+fn given_a_successor_that_reused_an_incarnation_for_another_topic_when_planning_should_detach_the_shadow_before_moving_it()
+ {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+    for view in links.values_mut() {
+        for seen in view.objects.values_mut() {
+            if let Some(object) = &mut seen.object {
+                object.topic_name = "payments".to_owned();
+            }
+        }
+    }
+
+    let detach = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert_eq!(
+        detach,
+        Some(ShadowTopicRequest::DetachTopic {
+            target: target(stream_id),
+            deleted_at: NOW,
+        })
+    );
+    apply(&mut inner, &detach.unwrap());
+    assert!(matches!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(ShadowTopicRequest::FollowSuccessor { .. })
+    ));
+}
+
+#[test]
+fn given_a_successor_that_reused_the_ids_for_a_topic_of_another_mode_when_planning_should_detach_the_shadow()
+ {
+    let (inner, stream_id) = adopted_over_the_link();
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+    for view in links.values_mut() {
+        let keys: Vec<TopicKey> = view.objects.keys().copied().collect();
+        for key in keys {
+            let _: Option<Seen> = view.objects.remove(&key);
+            let _: bool = view.other_mode.insert((key.stream_id, key.topic_id));
+        }
+    }
+
+    let detach = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert_eq!(
+        detach,
+        Some(ShadowTopicRequest::DetachTopic {
+            target: target(stream_id),
+            deleted_at: NOW,
+        })
+    );
 }
 
 #[test]
