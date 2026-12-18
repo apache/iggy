@@ -995,8 +995,8 @@ async fn audit_stopped_three_voter_cluster() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires revision 12 and candidate server builds"]
-async fn given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks() {
+#[ignore = "requires source and destination server builds"]
+async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
     restart_three_voter_cluster(true).await;
 }
 
@@ -1135,28 +1135,36 @@ async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn assert_storage_preflight(
+    build: &ServerBuild,
+    node: &integration::harness::ServerHandle,
+    slot: usize,
+) -> String {
+    let refused = build.storage_preflight(node, slot, &extra_static_voter());
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && diagnostic.contains("superblock replica_count in ")
+            && diagnostic.contains(" is 3 but this replica is configured with 4"),
+        "replica {slot} must refuse a target roster it did not form with: {diagnostic}"
+    );
+    let output = build.storage_preflight(node, slot, &HashMap::new());
+    assert!(
+        output.status.success(),
+        "replica {slot}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
+}
+
+#[cfg(target_os = "linux")]
 fn check_stopped_voters(harness: &TestHarness, preflight: Option<&ServerBuild>) {
     for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
         if let Some(build) = preflight {
-            let refused = build.storage_preflight(node, slot, &extra_static_voter());
-            let diagnostic = String::from_utf8_lossy(&refused.stderr);
-            assert!(
-                !refused.status.success()
-                    && diagnostic.contains("superblock replica_count in ")
-                    && diagnostic.contains(" is 3 but this replica is configured with 4"),
-                "replica {slot} must refuse a target roster it did not form with: {diagnostic}"
-            );
-            let output = build.storage_preflight(node, slot, &HashMap::new());
-            assert!(
-                output.status.success(),
-                "replica {slot}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains(&format!("Replica {slot}, storage marker"))
-            );
+            assert_storage_preflight(build, node, slot);
         }
         let meta = node.data_path().join("metadata");
         assert!(meta.join("snapshot.bin").is_file() && meta.join("journal.wal").is_file());

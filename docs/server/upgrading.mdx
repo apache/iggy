@@ -86,6 +86,18 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 
 ## Release compatibility
 
+Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
+
+```json
+{"format":1,"server":"0.10.1-edge.11","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}
+```
+
+The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12293`, is `client_protocol=0.12.5` in the log.
+
+The `checkpoint_*` fields refer to ICO1 partition checkpoints. Adding a compatibility field requires a new `format` number.
+
+A coordinated restart qualifies a specific source and target in that order. It does not establish that the builds can run together or that the old build can read new writes. Keep a backup of the whole cluster at one recovery point.
+
 Run the same server build on every node unless one stable release explicitly lists the other in its compiled compatibility table. The table currently lists no pairs. Edge builds can have the same version string and different replica wire revisions. An identity mismatch produces `incompatible_build`.
 
 The startup log entry `replica handshake identity` reports `release`, `client_protocol`, `replica_wire_revision`, `storage_format` and `compatible_releases`. The last field lists the other releases this build declares compatible.

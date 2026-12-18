@@ -27,6 +27,10 @@ revision_12=0d9cce8920d2925d745ffe59d8aee3f0987db7b7  # PR 5181
 revision_13=e2c6cb2a1c7e64f6db5988f3a68459b56e17ada5  # PR 5296
 revision_14=d0a4133384f64ec927153c770a03d2d0b5e9566e  # PR 5301
 revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
+revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
+revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
+revision_edge_9="server-0.10.1-edge.9"
+revision_edge_10="server-0.10.1-edge.10"
 
 partition=${SCALING_COMPAT_PARTITION:-all}
 case "$partition" in
@@ -72,7 +76,7 @@ readback="$storage::given_baseline_data_directory_when_booted_by_build_under_tes
 marker="$storage::given_a_tiered_data_directory_when_a_baseline_with_another_storage_format_boots_on_it_should_refuse_it_unchanged"
 preflight="$storage::given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation"
 links=cluster::release_compatibility::given_authenticated_replica_links_when_revisions_differ_should_reject_both_slot_assignments
-voters=cluster::partition_move_storage::audit_stopped_three_voter_cluster
+voters=$(<"$repo/core/upgrade/src/stopped_revision_10.txt")
 learner=cluster::membership_admin::audit_bound_learner_across_release_restart
 checkpointed_learner=cluster::membership_admin::given_a_checkpointed_learner_binding_when_restarting_on_another_build_should_keep_the_same_disk
 refused_grants=cluster::membership_admin::given_cancelled_and_expired_grants_when_restarting_on_another_build_should_refuse_both_joiners
@@ -83,6 +87,8 @@ first_geo=server::geo_grow_partitions_fs::audit_old_shadow_first_adopts_after_gr
 existing_geo=server::geo_grow_partitions_fs::given_an_existing_revision_eight_shadow_when_its_origin_grows_should_keep_its_original_partitions
 growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition
 activation=cluster::release_activation
+stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
+chain=$(<"$repo/core/upgrade/src/stopped_chain.txt")
 
 build_server() (
   cd "$1"
@@ -99,8 +105,9 @@ build_tests() (
   cp "$executable" "$3"
 )
 
+
 build_historical() {
-  local revision="$1" ref="$2" tree="$scratch/$1"
+  local revision="${3:-$1}" ref="$2" tree="$scratch/$1"
   local output="$history/$1" target="$scratch/history-target" version
   mkdir -p "$tree" "$output"
   if [[ ! -x "$output/iggy-server" ]] ||
@@ -171,6 +178,8 @@ fi
 history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 passed_cases=0
 refused_cases=0
+evidence_cases=0
+pending_kinds=()
 
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
@@ -216,12 +225,52 @@ run_case() {
       if [[ "$observation" == "revision slots "* ]]; then
         link_endpoints=$((link_endpoints + 1))
       fi
-    done < <(sed -nE 's/^test [^[:space:]]+ \.\.\. //; /^(revision slots|three entry nodes|reopened cluster|voters and learner)/p' "$log")
+    done < <(sed -nE 's/^test [^[:space:]]+ \.\.\. //; /^(revision slots|three entry nodes|reopened cluster|voters and learner|chain )/p' "$log")
     if [[ "$selector" == "$links" && $link_endpoints != 8 ]]; then
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
+    if [[ "$selector" == "$stopped_voters" ]]; then
+      require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
+      require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
+    fi
+    if [[ "$selector" == "$chain" ]]; then
+      check_chain_evidence "$description" "$log"
+    fi
   fi
+}
+
+require_lines() {
+  local description="$1" log="$2" expected="$3" line="$4" found
+  found="$(grep -Fc -- "$line" "$log" || true)"
+  if [[ "$found" != "$expected" ]]; then
+    cat "$log" >&2
+    echo "$description printed '$line' $found times, expected $expected" >&2
+    exit 1
+  fi
+}
+
+# Each boot line names the executable and configuration every slot ran, so a pass from other builds fails.
+check_chain_evidence() {
+  local description="$1" log="$2" boot=0 release label wire slot server config
+  for release in 14 15 16 17 CANDIDATE CANDIDATE 15; do
+    server="AUDIT_CHAIN_${release}_SERVER"
+    config="AUDIT_CHAIN_${release}_CONFIG"
+    label="revision $release"
+    wire="$release"
+    if [[ "$release" == CANDIDATE ]]; then
+      label=candidate
+      wire="$candidate_wire"
+    fi
+    for slot in 0 1 2; do
+      require_lines "$description" "$log" 1 \
+        "chain boot $boot on $label: slot $slot ran ${!server} with ${!config}, replica wire revision $wire, cluster uid "
+    done
+    boot=$((boot + 1))
+  done
+  require_lines "$description" "$log" 6 'refused the target-only roster by the superblock replica count check and passed on every slot'
+  require_lines "$description" "$log" 4 'chain wrong launch: '
+  require_lines "$description" "$log" 1 'chain divergence: the restored branch wrote offsets '
 }
 
 serial_case() {
@@ -237,8 +286,13 @@ wait_for_case() {
   if ! wait "${pending[0]}"; then
     exit 1
   fi
+  if [[ "${pending_kinds[0]}" == evidence ]]; then
+    evidence_cases=$((evidence_cases + 1))
+  else
+    passed_cases=$((passed_cases + 1))
+  fi
   pending=("${pending[@]:1}")
-  passed_cases=$((passed_cases + 1))
+  pending_kinds=("${pending_kinds[@]:1}")
 }
 
 wait_for_cases() {
@@ -254,6 +308,7 @@ candidate_case() {
   set -m
   (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
   pending+=("$!")
+  pending_kinds+=("${4:-matrix}")
   set +m
 }
 
@@ -283,6 +338,12 @@ fi
 if [[ "$partition" != storage ]]; then
   build_historical 14 "$revision_14"
   build_historical 15 "$revision_15"
+  build_historical 16 "$revision_16"
+  build_historical 17 "$revision_17"
+  build_historical edge9 "$revision_edge_9" 17
+  build_historical edge10 "$revision_edge_10" 17
+  "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
+  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -291,6 +352,8 @@ candidate_target="$scratch/candidate"
 mkdir "$candidate_target"
 build_server "$repo" "$candidate_build"
 cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
+# A second path lets the candidate restart onto itself past the distinct-executable check.
+cp "$candidate_target/iggy-server" "$candidate_target/iggy-server-copy"
 build_tests "$repo" "$candidate_build" "$candidate_target/integration"
 candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
@@ -308,14 +371,20 @@ chmod +x "$launcher"
 # Every case names both builds, so reordering cases cannot change a pair.
 select_build() {
   local side="$1" build="$2" server config revision
-  if [[ "$build" == candidate ]]; then
+  if [[ "$build" == candidate || "$build" == candidate-copy ]]; then
     server="$candidate_target/iggy-server"
+    if [[ "$build" == candidate-copy ]]; then
+      server="$candidate_target/iggy-server-copy"
+    fi
     config="$repo/core/server/config.toml"
     revision="$candidate_wire"
   else
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
     revision="$build"
+    if [[ "$build" == edge9 || "$build" == edge10 ]]; then
+      revision=17
+    fi
   fi
   export "AUDIT_${side}_SERVER=$server" "AUDIT_${side}_CONFIG=$config" "AUDIT_${side}_REVISION=$revision"
 }
@@ -323,6 +392,13 @@ select_build() {
 use_pair() {
   select_build OLD "$1"
   select_build NEW "$2"
+}
+
+use_chain() {
+  local build
+  for build in 14 15 16 17 candidate; do
+    select_build "CHAIN_${build^^}" "$build"
+  done
 }
 
 if [[ "$partition" != upgrade ]]; then
@@ -354,7 +430,7 @@ if [[ "$partition" != upgrade ]]; then
 
   use_pair 12 candidate
   candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
-    'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
+    "$stopped_voters"
   use_pair 12 candidate
   candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
   use_pair 12 candidate
@@ -423,3 +499,29 @@ report 'Revision 14 and 15 authenticated replica-link assignments passed.'
 if [[ "$partition" == all ]]; then
   report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
 fi
+
+
+use_chain
+candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
+use_pair 14 15
+candidate_case 'Revision 15 preflight and restart of stopped revision 14 voters' "$stopped_voters" ignored evidence
+use_pair 15 16
+candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
+use_pair 16 17
+candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
+use_pair 17 candidate
+candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
+use_pair edge9 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+use_pair candidate candidate-copy
+candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
+
+wait_for_cases
+
+if [[ $evidence_cases != 8 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 8 cases passed" >&2
+  exit 1
+fi
+report 'Upgrade evidence passed (8 exact test executions including one history through revisions 14 to 17, six stopped restarts and one candidate restart onto itself).'

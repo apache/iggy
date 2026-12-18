@@ -1,0 +1,226 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::matrix::{
+    Interruption, MatrixError, MigrationStep, Qualification, Rollback, StepConditions, StepMode,
+    SupportMatrix,
+};
+use crate::release::{
+    ActivationLevel, CheckpointFormats, ProtocolRange, ReleaseIdentity, ReleaseKey,
+    SnapshotFormats, StorageMarker, WireRevision,
+};
+use iggy_binary_protocol::version::{
+    IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, REPLICA_WIRE_REVISION, pack_protocol_version,
+};
+use std::collections::BTreeSet;
+
+/// The server version of this build.
+///
+/// Before bumping the server version, preserve the published candidate in
+/// [`historical_identities`] and qualify each supported restart with its own
+/// source binary and configuration in the scaling compatibility tests.
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.11";
+/// The storage marker every build line in the catalog writes.
+pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
+/// The metadata snapshot formats this build reads and writes.
+pub const CANDIDATE_SNAPSHOTS: SnapshotFormats = SnapshotFormats {
+    min_readable: 21,
+    written: 25,
+    activated: 26,
+};
+/// The partition checkpoint formats this build reads and writes.
+pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
+    min_readable: 8,
+    written: 9,
+    activated: 10,
+};
+/// The release level this build activates.
+pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
+
+/// The test that restarts one stopped three-voter history through every adjacent revision.
+pub const STOPPED_CHAIN_EVIDENCE: &str = include_str!("stopped_chain.txt").trim_ascii_end();
+/// Preflight and restart of three stopped voters on the selected destination build.
+pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").trim_ascii_end();
+/// The test that restarts stopped revision 10 voters on a later build.
+pub const STOPPED_REVISION_10_EVIDENCE: &str =
+    include_str!("stopped_revision_10.txt").trim_ascii_end();
+/// The candidate build as this source tree defines it.
+///
+/// # Errors
+/// Returns the parse error of a malformed server version.
+pub fn candidate_identity() -> Result<ReleaseIdentity, semver::Error> {
+    Ok(ReleaseIdentity {
+        key: ReleaseKey::parse(CANDIDATE_SERVER_RELEASE, REPLICA_WIRE_REVISION)?,
+        protocol: ProtocolRange {
+            minimum: IGGY_PROTOCOL_VERSION_MIN,
+            maximum: IGGY_PROTOCOL_VERSION,
+        },
+        storage_marker: StorageMarker(METADATA_SEGMENTS_MARKER.to_owned()),
+        snapshots: CANDIDATE_SNAPSHOTS,
+        checkpoints: CANDIDATE_CHECKPOINTS,
+        compatible_releases: BTreeSet::new(),
+        client_table_magic: "ICT6".to_owned(),
+        state_manifest_magic: "ISM1".to_owned(),
+        activation_level: CANDIDATE_ACTIVATION_LEVEL,
+        exporter: false,
+        importer: false,
+    })
+}
+
+/// The historical build lines this catalog knows, oldest first.
+///
+/// # Errors
+/// Returns the parse error of a malformed server version.
+pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
+    let v0_12_3 = pack_protocol_version(0, 12, 3);
+    let v0_12_4 = pack_protocol_version(0, 12, 4);
+    let v0_12_5 = pack_protocol_version(0, 12, 5);
+    let historical = |server: &str, wire, maximum, written, activated, level| {
+        Ok(ReleaseIdentity {
+            key: ReleaseKey::parse(server, wire)?,
+            protocol: ProtocolRange {
+                minimum: v0_12_3,
+                maximum,
+            },
+            storage_marker: StorageMarker(METADATA_SEGMENTS_MARKER.to_owned()),
+            snapshots: SnapshotFormats {
+                min_readable: 21,
+                written,
+                activated,
+            },
+            checkpoints: CheckpointFormats {
+                min_readable: 8,
+                written: 9,
+                activated: if level == 1 { 9 } else { 10 },
+            },
+            compatible_releases: BTreeSet::new(),
+            client_table_magic: "ICT6".to_owned(),
+            state_manifest_magic: "ISM1".to_owned(),
+            activation_level: ActivationLevel(level),
+            exporter: false,
+            importer: false,
+        })
+    };
+    [
+        historical("0.10.1-edge.3", 10, v0_12_3, 23, 23, 1),
+        historical("0.10.1-edge.4", 12, v0_12_4, 24, 24, 1),
+        historical("0.10.1-edge.4", 13, v0_12_4, 25, 25, 1),
+        historical("0.10.1-edge.4", 14, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.4", 15, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The directed steps this build knows, with the evidence behind each.
+///
+/// # Errors
+/// Returns the release parse error or a conflicting catalog entry.
+pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
+    let candidate = candidate_identity()?;
+    let candidate_key = candidate.key.clone();
+    let historical = historical_identities()?;
+    let mut steps = Vec::new();
+    for identity in &historical {
+        let from = &identity.key;
+        let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
+            WireRevision(10) => (Some(12), &[STOPPED_REVISION_10_EVIDENCE]),
+            WireRevision(12) => (Some(13), &[]),
+            WireRevision(13) => (Some(14), &[]),
+            WireRevision(14..=16) => (
+                Some(from.wire.0 + 1),
+                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
+            ),
+            _ => (None, &[]),
+        };
+        if let Some(revision) = next
+            && let Some(to) = historical
+                .iter()
+                .find(|build| build.key.wire == WireRevision(revision))
+        {
+            steps.push(coordinated_restart(
+                from.clone(),
+                to.key.clone(),
+                1,
+                evidence,
+            ));
+        }
+        let direct: &[&str] = match from.wire {
+            WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
+            WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
+            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.4", 17)? => {
+                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE]
+            }
+            WireRevision(17)
+                if *from == ReleaseKey::parse("0.10.1-edge.9", 17)?
+                    || *from == ReleaseKey::parse("0.10.1-edge.10", 17)? =>
+            {
+                &[STOPPED_VOTERS_EVIDENCE]
+            }
+            _ => continue,
+        };
+        if *from != candidate_key {
+            steps.push(coordinated_restart(
+                from.clone(),
+                candidate_key.clone(),
+                1,
+                direct,
+            ));
+        }
+    }
+    steps.push(coordinated_restart(
+        candidate_key.clone(),
+        candidate_key,
+        1,
+        &[STOPPED_VOTERS_EVIDENCE],
+    ));
+    let mut identities = historical;
+    identities.retain(|identity| identity.key != candidate.key);
+    identities.push(candidate);
+    SupportMatrix::new(steps, identities)
+}
+
+/// A coordinated restart step, qualified by the tests that ran it when there are any.
+fn coordinated_restart(
+    from: ReleaseKey,
+    to: ReleaseKey,
+    max_level: u32,
+    evidence: &[&str],
+) -> MigrationStep {
+    MigrationStep {
+        from,
+        to,
+        mode: StepMode::CoordinatedRestart,
+        conditions: StepConditions {
+            requires_replica_auth: false,
+            max_source_level: ActivationLevel(max_level),
+            interruption: Interruption::FullStop,
+            rollback: Rollback::CoordinatedRestore,
+        },
+        qualification: if evidence.is_empty() {
+            Qualification::Unqualified
+        } else {
+            Qualification::Qualified {
+                evidence: evidence.iter().map(|&test| test.to_owned()).collect(),
+            }
+        },
+    }
+}
