@@ -880,15 +880,37 @@ fn given_ids_reused_at_a_lower_revision_than_a_deleted_one_when_listed_should_li
     assert_eq!(peer.committed_op_reads.get(), 1, "settled by the first");
 }
 
+/// The deletes that a listing remembers can name a higher revision than a
+/// live shadow at the same ids, once a recovery reused them.
 #[test]
-fn given_shadows_of_another_cluster_when_the_peer_does_not_name_it_should_check_the_peer_again() {
+fn given_a_delete_at_a_higher_revision_when_the_reused_ids_go_unlisted_should_keep_the_shadow() {
+    let mut incarnations = Incarnations::default();
+    run(&FakePeer::default(), &[key(1, 1, 41)], &mut incarnations).unwrap();
+    let mut peer = FakePeer::default().with_stream(
+        1,
+        "orders",
+        vec![(topic(1, "a", &geo(GeoMode::GeoLink)), 2)],
+    );
+    peer.hidden.insert(1);
+
+    let listing = run(&peer, &[key(1, 1, 2)], &mut incarnations).unwrap();
+
+    assert!(listing.gone.is_empty(), "{:?}", listing.gone);
+    assert_eq!(listing.unlisted, vec![key(1, 1, 2)]);
+}
+
+/// A cluster whose shadows are all detached or read from the store has no
+/// linked topic that names it.
+#[test]
+fn given_a_recorded_cluster_without_linked_shadows_when_the_peer_does_not_name_it_should_check_the_peer_again()
+ {
     const PREDECESSOR: u128 = CLUSTER + 1;
-    let own = KnownTopics::from([(key(1, 1, 41), CLUSTER)]);
-    let foreign = KnownTopics::from([(key(1, 1, 41), CLUSTER), (key(1, 2, 42), PREDECESSOR)]);
+    let own = BTreeSet::from([CLUSTER]);
+    let recorded = BTreeSet::from([CLUSTER, PREDECESSOR]);
 
     assert!(!names_unknown_cluster(&own, CLUSTER, &[]));
-    assert!(names_unknown_cluster(&foreign, CLUSTER, &[]));
-    assert!(!names_unknown_cluster(&foreign, CLUSTER, &[PREDECESSOR]));
+    assert!(names_unknown_cluster(&recorded, CLUSTER, &[]));
+    assert!(!names_unknown_cluster(&recorded, CLUSTER, &[PREDECESSOR]));
 }
 
 #[test]

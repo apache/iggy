@@ -711,8 +711,39 @@ async fn given_a_node_that_stalls_sign_ins_when_connecting_separately_again_shou
     let second = link.connect_separate().await;
 
     assert!(matches!(first, Err(LinkError::Timeout)));
-    assert!(second.unwrap().session().is_some());
+    assert!(second.unwrap().0.session().is_some());
     assert_eq!(healthy.with_operation(Operation::Register).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_stalled_leader_when_reading_over_a_separate_sign_in_should_ask_the_node_that_signed_in()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: bool| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 1))),
+            GET_STREAMS_CODE if stalls => Some(Answer::Silent),
+            _ => echo_streams(request),
+        })
+    };
+    let backup = start(false).await;
+    let leader = start(true).await;
+    addresses
+        .borrow_mut()
+        .extend([backup.address, leader.address]);
+    let link = link_to(&backup);
+    link.connect().await.unwrap();
+
+    let (separate, registrar) = link.connect_separate().await.unwrap();
+    let reply: Text = separate
+        .call_source(&registrar, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(reply, text("streams"));
+    assert_eq!(backup.with_operation(Operation::Register).len(), 2);
+    assert!(leader.with_code(GET_STREAMS_CODE).is_empty());
 }
 
 #[compio::test]

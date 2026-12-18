@@ -218,6 +218,11 @@ impl Incarnations {
             .is_some_and(|deleted| *deleted >= revision)
     }
 
+    /// Whether the peer deleted exactly `revision` of the topic at `ids`.
+    fn deleted_exactly(&self, ids: (u32, u32), revision: u64) -> bool {
+        self.deleted.get(&ids) == Some(&revision)
+    }
+
     /// Record what `listing` proved about the topics of the peer.
     fn settle(&mut self, known: &KnownTopics, listing: &LinkListing) {
         self.covered.retain(|key| known.contains_key(key));
@@ -303,14 +308,20 @@ impl PeerCatalog for PeerLink {
     type Source = ReplySource;
 
     /// Registering a session commits an op, which a session that the link
-    /// holds for long does not. So this signs in once more, on the side.
+    /// holds for long does not. So this signs in once more, on the side, and
+    /// asks the node that signed it in: a backup can sign in while the
+    /// leader stalls.
     fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>> {
         Box::pin(async move {
-            let link = self.connect_separate().await?;
+            let (link, registrar) = self.connect_separate().await?;
             let session = link.session().ok_or(LinkError::ConnectionLost)?;
             let link = link.bound_to(session);
             let identity: Result<ClusterIdentityResponse, LinkError> = link
-                .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
+                .call_source(
+                    &registrar,
+                    GET_CLUSTER_IDENTITY_CODE,
+                    &GetClusterIdentityRequest,
+                )
                 .await;
             if let Err(error) = link.send(LOGOUT_USER_CODE, &LogoutUserRequest).await {
                 debug!(%error, "a session on the peer stays until the peer expires it");
@@ -423,7 +434,8 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 }
 
 /// List the `geo_link` topics of the peer `origin` through this shard's
-/// link, once the cluster it reaches proved to be the peer. `now` stamps the
+/// link, once the cluster it reaches proved to be the peer. `recorded` holds
+/// the clusters of the peer that committed metadata records. `now` stamps the
 /// objects, in microseconds since the Unix epoch.
 ///
 /// # Errors
@@ -433,12 +445,12 @@ impl<T: WireDecode> WireDecode for Maybe<T> {
 pub async fn list_peer(
     links: &PeerLinks,
     origin: &str,
-    known: &KnownTopics,
+    (known, recorded): (&KnownTopics, &BTreeSet<u128>),
     incarnations: &mut Incarnations,
     now: u64,
 ) -> Result<LinkListing, LinkListError> {
     let mut verified = links.verified(origin).await?;
-    if names_unknown_cluster(known, verified.cluster_uid(), verified.predecessors()) {
+    if names_unknown_cluster(recorded, verified.cluster_uid(), verified.predecessors()) {
         verified = links.check_again(origin).await?;
     }
     let link = verified.checked_link();
@@ -462,12 +474,18 @@ pub async fn list_peer(
     Ok(listing)
 }
 
-/// Whether `known` holds a topic of a cluster that is neither the peer's nor
-/// one it names its predecessor. A cluster names the one before it once it
-/// restored a topic, which can come after the link checked its identity.
-fn names_unknown_cluster(known: &KnownTopics, cluster_uid: u128, predecessors: &[u128]) -> bool {
-    known
-        .values()
+/// Whether `recorded` holds a cluster that is neither the peer's nor one it
+/// names its predecessor. A cluster names the one before it once it restored
+/// a topic, which can come after the link checked its identity. A cluster
+/// whose shadows are all detached or read from the store counts too, as the
+/// move of its shadow streams waits for the name.
+fn names_unknown_cluster(
+    recorded: &BTreeSet<u128>,
+    cluster_uid: u128,
+    predecessors: &[u128],
+) -> bool {
+    recorded
+        .iter()
         .any(|source| *source != cluster_uid && !predecessors.contains(source))
 }
 
@@ -589,8 +607,10 @@ async fn list_once(
             listing.gone.push(*key);
             continue;
         };
-        // A node that lags can still list it, which takes no proof back.
-        if incarnations.is_deleted((stream_id, topic_id), key.created_revision) {
+        // A node that lags can still list it, which takes no proof back. Only
+        // the same revision counts: a recovered cluster reuses ids at lower
+        // revisions than one it deleted.
+        if incarnations.deleted_exactly((stream_id, topic_id), key.created_revision) {
             listing.gone.push(*key);
             continue;
         }

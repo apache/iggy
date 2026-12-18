@@ -1555,3 +1555,22 @@ fn given_a_peer_that_switches_its_mode_when_planning_should_make_the_shadow_topi
     }]);
     assert_eq!(planned(&inner, &linked), None);
 }
+
+#[test]
+fn given_an_apply_gap_in_the_view_this_node_leads_when_passing_should_pause_and_keep_what_it_read()
+{
+    let leads = |caught_up, settled, claimed| Leadership {
+        caught_up,
+        settled,
+        claimed,
+        view: Some(4),
+    };
+
+    assert_eq!(leads(false, true, false).gate(Some(4)), Gate::Pause);
+    assert_eq!(leads(true, true, false).gate(Some(4)), Gate::Run);
+    assert_eq!(leads(true, true, false).gate(Some(3)), Gate::Restart);
+    assert_eq!(leads(false, true, false).gate(Some(3)), Gate::Stop);
+    assert_eq!(leads(false, true, false).gate(None), Gate::Stop);
+    assert_eq!(leads(false, false, false).gate(Some(4)), Gate::Stop);
+    assert_eq!(leads(true, true, true).gate(Some(4)), Gate::Stop);
+}

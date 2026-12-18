@@ -45,7 +45,6 @@ use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::mem;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
@@ -214,31 +213,25 @@ impl PeerLink {
         {
             nodes.rotate_left(position);
         }
-        let seeds = mem::replace(
-            &mut settings.addresses,
-            nodes.iter().map(|node| node.address).collect(),
-        );
-        for seed in seeds {
-            if !settings.addresses.contains(&seed) {
-                settings.addresses.push(seed);
-            }
-        }
+        settings.addresses = nodes.iter().map(|node| node.address).collect();
         Self::with_tls(settings, self.inner.tls.clone())
     }
 
-    /// [`Self::separate`], signed in. A node that stalls can use up the
+    /// [`Self::separate`], signed in, with the node whose connection signed
+    /// it in. A call over that connection reads in the new session without
+    /// waiting on a leader that stalls. A node that stalls can use up the
     /// timeout alone, so after one the next call starts at another node.
     ///
     /// # Errors
     /// As [`Self::separate`] and [`Self::connect`].
-    pub async fn connect_separate(&self) -> Result<Self, LinkError> {
+    pub async fn connect_separate(&self) -> Result<(Self, ReplySource), LinkError> {
         let separate = self.separate()?;
-        let connected = separate.connect().await;
+        let connected = separate.refresh_nodes_until(separate.deadline()).await;
         if matches!(connected, Err(LinkError::Timeout)) {
             let next = separate.inner.settings.addresses.get(1).copied();
             self.inner.registrar.set(next);
         }
-        connected.map(|()| separate)
+        connected.map(|source| (separate, source))
     }
 
     fn with_tls(settings: PeerLinkSettings, tls: Option<TlsContext>) -> Result<Self, LinkError> {
@@ -344,30 +337,39 @@ impl PeerLink {
     /// # Errors
     /// Returns the error of the last node tried when none answered.
     pub async fn refresh_nodes(&self) -> Result<(), LinkError> {
-        self.refresh_nodes_until(self.deadline()).await
+        self.refresh_nodes_until(self.deadline()).await.map(drop)
     }
 
-    async fn refresh_nodes_until(&self, deadline: Instant) -> Result<(), LinkError> {
+    /// [`Self::refresh_nodes`], returning the node that answered.
+    async fn refresh_nodes_until(&self, deadline: Instant) -> Result<ReplySource, LinkError> {
         let mut last = LinkError::Unreachable;
         for node in self.nodes_leader_first() {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(LinkError::Timeout)?;
-            let request = std::pin::pin!(self.node_request(
-                &node,
-                GET_CLUSTER_METADATA_CODE,
-                self.read_context(),
-                (&GetClusterMetadataRequest, None),
-                deadline,
-            ));
+            let request = std::pin::pin!(async {
+                let connection = self.connection(&node).await?;
+                self.request_on(
+                    (&node, &connection),
+                    GET_CLUSTER_METADATA_CODE,
+                    self.read_context(),
+                    (&GetClusterMetadataRequest, None),
+                    deadline,
+                )
+                .await
+                .map(|payload| (payload, connection))
+            });
             let answer = compio::time::timeout(remaining, request)
                 .await
                 .map_err(|_| LinkError::Timeout)?;
             match answer {
-                Ok(payload) => {
+                Ok((payload, connection)) => {
                     let roster = ClusterMetadataResponse::decode_from(payload.bytes())?;
                     self.apply_roster(&roster, &node);
-                    return Ok(());
+                    return Ok(ReplySource {
+                        node: Rc::clone(&node),
+                        connection,
+                    });
                 }
                 Err(error) if error.is_retryable() => last = error,
                 Err(error) => return Err(error),
@@ -828,9 +830,7 @@ impl PeerLink {
                 }
                 Err(error) => error,
             };
-            if minimum_metadata_op > 0
-                && (error.is_retryable() || matches!(error, LinkError::Timeout))
-            {
+            if minimum_metadata_op > 0 && error.is_retryable() {
                 self.pass_over_bounded_reader(&node);
             }
             if matches!(error, LinkError::NotPrimary) {
@@ -1422,7 +1422,7 @@ impl PeerLink {
         if self.inner.nodes_known.get() {
             return Ok(());
         }
-        self.refresh_nodes_until(deadline).await
+        self.refresh_nodes_until(deadline).await.map(drop)
     }
 
     async fn leader_moved(&self, refused: &Node, deadline: Instant) {

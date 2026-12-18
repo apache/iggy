@@ -549,6 +549,35 @@ fn given_a_link_that_reaches_the_successor_of_the_recorded_cluster_when_planning
 }
 
 #[test]
+fn given_a_successor_that_reused_an_incarnation_for_another_topic_when_planning_should_detach_the_shadow_before_moving_it()
+ {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let mut links = successor_view(OTHER_CLUSTER, &[PEER_CLUSTER], Some(OTHER_CLUSTER));
+    for view in links.values_mut() {
+        for seen in view.objects.values_mut() {
+            if let Some(object) = &mut seen.object {
+                object.topic_name = "payments".to_owned();
+            }
+        }
+    }
+
+    let detach = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert_eq!(
+        detach,
+        Some(ShadowTopicRequest::DetachTopic {
+            target: target(stream_id),
+            deleted_at: NOW,
+        })
+    );
+    apply(&mut inner, &detach.unwrap());
+    assert!(matches!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(ShadowTopicRequest::FollowSuccessor { .. })
+    ));
+}
+
+#[test]
 fn given_a_peer_whose_store_is_read_when_its_link_reaches_a_successor_should_move_the_shadows_only_once_the_store_names_it()
  {
     let (inner, _) = adopted_over_the_link();
