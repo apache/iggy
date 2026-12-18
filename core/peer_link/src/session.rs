@@ -55,6 +55,15 @@ pub struct PeerSession {
     session: u64,
 }
 
+impl PeerSession {
+    /// The metadata op that registered the session. The peer had committed
+    /// every older op by then.
+    #[must_use]
+    pub const fn registered_op(&self) -> u64 {
+        self.session
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bound {
     pub(crate) client_id: u128,

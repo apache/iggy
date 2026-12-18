@@ -301,6 +301,25 @@ async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_link_only_peer_l
 }
 
 #[tokio::test]
+async fn given_a_geo_link_topic_created_without_partitions_when_it_grows_should_be_adopted_over_the_link()
+ {
+    let pair = started(GeoClusterPair::builder().link_only()).await;
+    let topic_id = create_topic_of(pair.a(), 0).await;
+
+    let client = pair.a().root_client().await.expect("a client");
+    client
+        .create_partitions(
+            &named(STREAM),
+            &Identifier::numeric(topic_id).unwrap(),
+            PARTITIONS,
+        )
+        .await
+        .expect("add the first partitions");
+
+    wait_for_shadow_partitions(pair.b(), topic_id, PARTITIONS).await;
+}
+
+#[tokio::test]
 async fn given_a_geo_link_topic_that_grows_on_its_origin_when_a_peer_reads_only_its_bucket_should_add_the_partitions()
  {
     let pair = started(GeoClusterPair::builder()).await;
@@ -333,6 +352,11 @@ async fn started(builder: GeoClusterPairBuilder) -> GeoClusterPair {
 /// Creates the stream, unless it exists, and the geo topic of `cluster`,
 /// and returns the topic's id.
 async fn create_topic(cluster: &GeoCluster) -> u32 {
+    create_topic_of(cluster, PARTITIONS).await
+}
+
+/// [`create_topic`] with `partitions` partitions.
+async fn create_topic_of(cluster: &GeoCluster, partitions: u32) -> u32 {
     let client = cluster.root_client().await.expect("a client");
     if client
         .get_stream(&named(STREAM))
@@ -346,7 +370,7 @@ async fn create_topic(cluster: &GeoCluster) -> u32 {
             .expect("create the stream");
     }
     cluster
-        .create_geo_topic(&client, &named(STREAM), TOPIC, PARTITIONS)
+        .create_geo_topic(&client, &named(STREAM), TOPIC, partitions)
         .await
         .unwrap_or_else(|error| panic!("{} creates its geo topic: {error}", cluster.origin()))
         .id
