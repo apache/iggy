@@ -90,6 +90,17 @@ where
             .held_through(self.consensus.commit_min())
     }
 
+    /// Whether this replica holds every op that it knows is committed.
+    #[must_use]
+    pub fn holds_known_commits(&self) -> bool {
+        let commit_max = self.consensus.commit_max();
+        self.log
+            .journal()
+            .inner
+            .held_through_until(self.consensus.commit_min(), commit_max)
+            >= commit_max
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
     /// follows the same per-operation durability contract as prepare acks.
     #[must_use]
@@ -104,6 +115,19 @@ where
         }
         let held_through = self.held_through();
         let mut held = self.consensus.commit_min();
+        // Busy also stops retransmits. Only pause a full backup when the
+        // committed prefix it already holds can drain without another ack.
+        let committed = held_through
+            .min(self.consensus.commit_max())
+            .min(self.consensus.sequencer().current_sequence());
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|wal| (held..committed).contains(&wal.head()))
+            && !self.repair_fetch_ready()
+        {
+            return None;
+        }
         let mut received = None;
         while held < held_through {
             let next = held + 1;

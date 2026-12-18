@@ -5,9 +5,24 @@ description: "The experimental PHP SDK, a native extension wrapping the Rust SDK
 
 The Iggy PHP SDK is a native PHP extension built in Rust with [ext-php-rs](https://github.com/davidcole1340/ext-php-rs). It wraps the Rust SDK and exposes a synchronous `Iggy\Client`: each call drives the extension's internal Tokio runtime and blocks the calling PHP thread until the operation completes. The source code is available on [GitHub](https://github.com/apache/iggy/tree/server-0.10.0/foreign/php).
 
-The extension is experimental. It's defined as the `apache/iggy-php` composer package (`php-ext` type). To use it today, build it from the repository source.
+The extension is experimental. It uses the `apache/iggy-php` Composer package (`php-ext` type).
+The [PHP SDK mirror](https://github.com/apache/iggy-php-sdk) provides source builds for
+[PIE](https://github.com/php/pie). The instructions below for server 0.10.0 use Cargo.
 
-## Requirements
+## PIE builds
+
+PIE builds the Rust extension locally on Linux and macOS. You need PHP 8.3 or later
+(non-thread-safe), `phpize`, `php-config`, Git, Rust, Cargo, Clang with libclang,
+Autoconf and Make. The mirror pins the Rust dependencies to the corresponding Iggy commit.
+
+Once registered on Packagist, `pie install apache/iggy-php` selects a stable version.
+For development, `pie install apache/iggy-php:dev-main` follows the mirror's main branch.
+See the [SDK instructions](https://github.com/apache/iggy-php-sdk#install-with-pie) for direct installation.
+
+The extension registers as `iggy_php`. Update `extension_loaded()` and `phpversion()` calls
+when upgrading from an earlier build that registered as `iggy-php`.
+
+## Cargo requirements
 
 - Rust and Cargo
 - PHP 8.3 or newer with `php-config` (non-thread-safe builds only, no ZTS)
@@ -20,8 +35,8 @@ cd foreign/php
 cargo build --release
 cargo php install --release --yes
 
-# Verify PHP can load it
-php -r 'var_dump(extension_loaded("iggy-php"));'
+# Verify PHP can load the SDK
+php -r 'var_dump(class_exists(Iggy\Client::class));'
 ```
 
 Alternatively, skip the install and point PHP at the built library per invocation:
@@ -116,6 +131,43 @@ try {
 `consumeMessages()` requires a finite limit. A callback exception ends the run. With automatic commits after processing, the failed message stays uncounted. `PollOptions` carries the commit policy. Use `CommitPolicy::manual()`, `CommitPolicy::onRead()` or `CommitPolicy::auto(...)`.
 
 `reader()` reads batches from explicit partitions. `groupReader()` reads an existing group's assignment. Close a reader with `close()`. A timeout on `next(timeout_micros)` returns null and keeps a later batch available for the next call.
+
+## Geo topics and their shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. The messages written in another datacenter are in a read-only shadow topic of the same name, such as `payments` in the stream `__shadow_dc-b_orders`. `geoConsumerGroup()` reads the topic in this cluster and each of its shadow topics as one consumer:
+
+```php
+use Iggy\Exception\GeoReadException;
+use Iggy\GeoSources;
+
+$consumer = $client->geoConsumerGroup('billing', 'orders', 'payments', sources: GeoSources::Both);
+// A signal handler or another stop condition sets it to false.
+$running = true;
+try {
+    $messages = $consumer->iterMessages(idle_timeout_micros: 1_000_000);
+    while ($running) {
+        try {
+            foreach ($messages as $received) {
+                $origin = $received->origin->name ?? 'this datacenter';
+                echo "from {$origin}: {$received->message->payload()}", PHP_EOL;
+                $consumer->commit($received->checkpoint());
+                if (!$running) {
+                    break;
+                }
+            }
+        } catch (GeoReadException $error) {
+            // The consumer reads on after an error of one topic.
+            echo "read error: {$error->getMessage()}", PHP_EOL;
+        }
+    }
+} finally {
+    $consumer->shutdown();
+}
+```
+
+`sources` selects the topic in this cluster, its shadow topics, or both, which is the default. `discovery_interval_micros` sets how often the consumer looks for shadow topics that appeared or went away, five seconds by default. The other arguments are those of `consumerGroup()` and apply to the consumer of each topic.
+
+Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit()` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadException` to `seek()` to move a stopped partition. It is null when the search for shadow topics fails. When it reads the topic in this cluster, the call refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## API notes
 

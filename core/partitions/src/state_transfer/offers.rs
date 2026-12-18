@@ -24,6 +24,7 @@ use super::{
 };
 use crate::IggyPartition;
 use crate::journal::RepairTailLease;
+use crate::migration_import::ImportFence;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
 use crate::state_transfer::TransferPeer;
@@ -186,6 +187,13 @@ where
         offsets_wire: &ConsumerOffsetsWire,
         next_offset: u64,
     ) -> Result<Vec<PlannedOffsetWrite>, PartitionInstallError> {
+        let fence = offsets_wire
+            .machines
+            .as_ref()
+            .and_then(ImportFence::from_snapshot)
+            .and_then(ImportFence::next_offset);
+        let frontier = next_offset.max(fence.unwrap_or(0));
+        let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();
         let mut planned =
             Vec::with_capacity(sections.iter().map(|entries| entries.len()).sum::<usize>());
@@ -194,10 +202,10 @@ where
                 .consumer_offsets_dir(kind)
                 .ok_or(PartitionInstallError::NoOffsetDir { kind })?;
             // An external group's value belongs to the external system, so it is never clamped.
-            let clamp = kind != ConsumerKind::ExternalGroup;
+            let clamp = !imports_open && kind != ConsumerKind::ExternalGroup;
             planned.extend(offsets.iter().filter_map(|&(id, offset)| {
                 let value = if clamp {
-                    offset.min(next_offset.checked_sub(1)?)
+                    offset.min(frontier.checked_sub(1)?)
                 } else {
                     offset
                 };
@@ -732,12 +740,19 @@ where
         // and a mid-range error leaves it holding bytes `hashed_len` does not
         // account for, so resuming from it would stamp a checksum over a
         // doubly-fed prefix. Losing the partial pass is the cheap side.
-        hash_segment_range(log_path, hashed_len, target, &mut hasher, None)
-            .await
-            .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
-                start_offset,
-                source,
-            })?;
+        hash_segment_range(
+            log_path,
+            hashed_len,
+            target,
+            &mut hasher,
+            None,
+            self.disk_io(),
+        )
+        .await
+        .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
+            start_offset,
+            source,
+        })?;
         let checksum = (target == size).then(|| hasher.finish());
         let _: Option<SegmentChecksumMemo> = self.segment_checksum_cache.borrow_mut().insert(
             start_offset,

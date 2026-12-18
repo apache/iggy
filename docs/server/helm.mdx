@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.4` from the same checkout | `0.12.5` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.13` from the same checkout | `0.12.6` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -325,7 +325,7 @@ The server disruption budget sets [`minAvailable`](https://kubernetes.io/docs/ta
    iggy_primary members
    ```
 
-3. Open maintenance for voter 2. Copy the operation ID from `maintain`. Immediately before deleting `iggy-2`, require a [live safe-to-stop assessment](/docs/sdk/cluster-placement#stop-a-node). Stop on a blocker, stale evidence or another unavailable voter.
+3. Open maintenance for voter 2. Copy the operation ID from `maintain`. Immediately before deleting `iggy-2`, require a [live safe-to-stop assessment](/docs/sdk/cluster-placement#stop-a-node). If the scan is pending or evidence is stale, leave the Pod running and read the status again. A new primary needs fresh reports. If a voter is named, check its partition copy even if the Pod is ready.
 
    ```bash
    iggy_primary maintain 2
@@ -349,9 +349,12 @@ Back up all claims and external storage roots at the same cutoff. Save the stopp
 
 Confirm that no writer remains and verify each PVC UID and PV against the inventory. This Bash example uses `jq` to create one temporary Pod per stopped voter. It copies the intended image, environment, Secret references and volume mounts from the StatefulSet, mounts the claim read-only and runs `iggy-server --storage-preflight`. Adjust the namespace, name and ordinals together for your release.
 
+Preflight reads partition data one copy at a time. Estimate the time per Pod from the size of the largest claim divided by its sustained read throughput. Add time for scheduling, image download and remote checks. Set the example's `timeout_seconds` accordingly. The example allows two hours per Pod.
+
 ```bash
 (
   set -euo pipefail
+  timeout_seconds=7200
   for id in 0 1 2; do
     pod="iggy-preflight-$id"
     kubectl -n antithesis get sts iggy -o json |
@@ -366,7 +369,7 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
           del(.startupProbe, .livenessProbe, .readinessProbe) |
           .args = ["--storage-preflight", "--replica-id", $id])' |
       kubectl -n antithesis create -f -
-    deadline=$((SECONDS + 300))
+    deadline=$((SECONDS + timeout_seconds))
     while true; do
       phase=$(kubectl -n antithesis get pod "$pod" --request-timeout=10s -o jsonpath='{.status.phase}')
       [[ $phase == Succeeded || $phase == Failed ]] && break
@@ -376,7 +379,7 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
       fi
       sleep 2
     done
-    kubectl -n antithesis logs "$pod"
+    kubectl -n antithesis logs "$pod" > "$pod.log"
     if [[ $phase == Failed ]]; then
       echo "Storage preflight failed for $pod" >&2
       exit 1
@@ -386,7 +389,9 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
 )
 ```
 
-On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings only when the snapshot supplies them. Check identities against the backup inventory and verify external storage separately.
+On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings against the snapshot and the committed metadata WAL. Check identities against the backup inventory and verify external storage separately.
+
+Compare the saved `iggy-preflight-<id>.log` reports from every Pod. Verify the remote objects for each entry under `Chain rebuild unverified` before restarting. For each partition listed under `Awaiting history`, identify a trusted voter with the same partition incarnation and a verified copy that can supply its history. If all copies need history or you cannot confirm a donor, keep the cluster stopped and recover from a consistent backup.
 
 Once every check passes, use the installed chart and run `helm upgrade iggy "$chart" -n antithesis --reuse-values --set server.statefulSet.stopped=false`. [Verify recovery](#verify-recovery) and data before resuming writes.
 
@@ -532,6 +537,14 @@ iggy_cluster members
 ```
 
 Check reachability on the metadata primary and verify that a test write and read succeed. A successful `/ping` proves only that HTTP is up. To roll back, stop every replica and restore the whole backup before starting the old binaries. A Helm rollback alone leaves the newer records on disk.
+
+## Upgrade a cluster to replica wire revision 18
+
+[Revisions 17 and 18](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 18 image.
+
+## Upgrade a cluster to replica wire revision 19
+
+[Revision 19](/docs/server/upgrading#upgrade-from-replica-wire-revision-18-to-19) refuses replica links from revisions 17 and 18. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 19 image.
 
 ## Kafka gateway
 

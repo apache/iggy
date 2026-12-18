@@ -21,7 +21,7 @@ name: iggy
 description: Run the Apache Iggy server and optional Web UI on Kubernetes
 type: application
 version: 0.9.0
-appVersion: "0.10.1-edge.4"
+appVersion: "0.10.1-edge.13"
 kubeVersion: ">=1.18.0-0"
 home: https://iggy.apache.org/
 icon: https://raw.githubusercontent.com/apache/iggy/master/assets/logo/SVG/iggy-apache-sygnet-color-lightbg.svg

@@ -18,8 +18,8 @@
 use crate::iggy_index::IggyIndexCache;
 use crate::iggy_index_writer::IggyIndexWriter;
 use crate::messages_writer::MessagesWriter;
-use crate::poll_plan::SealedSegmentHandle;
-use crate::segment::Segment;
+use crate::poll_plan::{SealedSegmentHandle, SealedSegmentReadState};
+use crate::segment::{Segment, SegmentLocation};
 use iggy_common::IggyByteSize;
 use journal::Journal;
 use server_common::SegmentStorage;
@@ -155,6 +155,7 @@ where
     // cloned into the off-borrow poll plan. Maintained in lockstep with
     // `segments` (push/remove together).
     sealed_read_state: Vec<SealedSegmentHandle>,
+    read_cache: Option<Rc<crate::ReadCache>>,
     // LRU of sealed-segment `start_offset`s (most-recently-used at the front)
     // bounding how many `sealed_read_state` handles stay resident, capped at
     // `SEALED_READ_STATE_CAP`. Keyed by offset (stable), not slot index (which
@@ -182,6 +183,7 @@ where
             messages_writers: Vec::new(),
             index_writers: Vec::new(),
             sealed_read_state: Vec::new(),
+            read_cache: None,
             sealed_lru: VecDeque::with_capacity(SEALED_READ_STATE_CAP + 1),
             newest_placed_end: 0,
             newest_placed_timestamp: 0,
@@ -199,6 +201,31 @@ where
 
     pub const fn segments(&self) -> &Vec<Segment> {
         &self.segments
+    }
+
+    pub(crate) fn set_read_cache(&mut self, cache: Rc<crate::ReadCache>) {
+        self.read_cache = Some(cache);
+    }
+
+    pub(crate) fn read_cache(&self) -> Option<Rc<crate::ReadCache>> {
+        self.read_cache.clone()
+    }
+
+    fn forget_local(&self, handle: &SealedSegmentHandle) {
+        if let Some(cache) = &self.read_cache {
+            cache.forget_local(handle.identity.get());
+        }
+    }
+
+    // Rotation and LRU eviction drop the descriptor but preserve the file's
+    // identity. A reader still holding the old handle can fill only its slots.
+    fn detach_descriptor(&mut self, slot: usize) {
+        let handle = &mut self.sealed_read_state[slot];
+        handle.tracked.set(false);
+        *handle = Rc::new(SealedSegmentReadState {
+            identity: handle.identity.clone(),
+            ..SealedSegmentReadState::default()
+        });
     }
 
     /// The last offset of the newest placed batch a segment held when it
@@ -283,10 +310,7 @@ where
                 .iter()
                 .position(|segment| segment.start_offset == evicted)
             {
-                // Untrack before orphaning so an in-flight poll holding the old
-                // handle stops caching fds into it.
-                self.sealed_read_state[evicted_slot].tracked.set(false);
-                self.sealed_read_state[evicted_slot] = SealedSegmentHandle::default();
+                self.detach_descriptor(evicted_slot);
             }
         }
     }
@@ -305,8 +329,10 @@ where
             return;
         };
         let start_offset = segment.start_offset;
-        self.sealed_read_state[slot].tracked.set(false);
-        self.sealed_read_state[slot] = SealedSegmentHandle::default();
+        if segment.location == SegmentLocation::Remote {
+            self.forget_local(&self.sealed_read_state[slot]);
+        }
+        self.detach_descriptor(slot);
         self.sealed_lru.retain(|&offset| offset != start_offset);
     }
 
@@ -322,10 +348,16 @@ where
     /// unlinked inode stays consistent (see [`Self::retire_front`]).
     pub fn invalidate_sealed_read_state(&mut self) {
         for handle in &self.sealed_read_state {
+            self.forget_local(handle);
             handle.tracked.set(false);
             *handle.fd.borrow_mut() = None;
             *handle.index.borrow_mut() = None;
-            handle.offset_cursor.set(None);
+            handle.index_interval.set(None);
+            handle.continuation.set(None);
+            // A read already waiting on I/O can populate only the old identity.
+            handle
+                .identity
+                .set(crate::remote_blocks::LocalSegmentId::next());
         }
         self.sealed_lru.clear();
     }
@@ -346,7 +378,8 @@ where
         let _: Option<IggyIndexCache> = self.indexes.remove(0);
         let _: Option<Rc<MessagesWriter>> = self.messages_writers.remove(0);
         let _: Option<Rc<IggyIndexWriter>> = self.index_writers.remove(0);
-        let _: SealedSegmentHandle = self.sealed_read_state.remove(0);
+        let handle = self.sealed_read_state.remove(0);
+        self.forget_local(&handle);
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
@@ -368,7 +401,9 @@ where
         let _: Option<Option<IggyIndexCache>> = self.indexes.pop();
         let _: Option<Option<Rc<MessagesWriter>>> = self.messages_writers.pop();
         let _: Option<Option<Rc<IggyIndexWriter>>> = self.index_writers.pop();
-        let _: Option<SealedSegmentHandle> = self.sealed_read_state.pop();
+        if let Some(handle) = self.sealed_read_state.pop() {
+            self.forget_local(&handle);
+        }
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
@@ -396,6 +431,7 @@ where
         let _: Splice<'_, array::IntoIter<Option<Rc<IggyIndexWriter>>, 1>> =
             self.index_writers.splice(slots.clone(), [None]);
         for handle in &self.sealed_read_state[slots.clone()] {
+            self.forget_local(handle);
             handle.tracked.set(false);
         }
         let _: Splice<'_, array::IntoIter<SealedSegmentHandle, 1>> = self

@@ -59,6 +59,7 @@ use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerCon
 use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -75,13 +76,38 @@ const CLIENT_ID_NONCE_SHIFT: u32 = 48;
 /// mint an id that an earlier boot already handed out.
 const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 
-/// Connection gauges of one shard, shared by its [`TaggedSender`]s and
-/// exported by its metrics.
+/// Placement signals of one shard, shared by its [`TaggedSender`]s.
 #[derive(Debug, Default)]
 pub struct ShardPlacement {
     pub(crate) delegated_clients: Gauge,
     /// Replica links installed on the shard. The bus of the shard counts them.
     pub installed_replica_links: Gauge,
+    /// 1 while the message pump of the shard runs too late to lead partitions.
+    /// Every shard of the node reads it, see `IggyShard::node_overloaded`.
+    pub pump_overloaded: Gauge,
+    /// When a partition of the shard last lost its primary on this node in a
+    /// view change the node did not ask for, on the bus clock in microseconds
+    /// plus one, or 0 if never. Every shard of the node reads it, see
+    /// `IggyShard::primary_probation`.
+    pub(crate) primary_lost_at_micros: AtomicU64,
+    partition_tick: AtomicU64,
+    failover_pending: AtomicBool,
+}
+
+impl ShardPlacement {
+    pub(crate) fn record_partition_tick(&self, tick: u64, pending: bool) {
+        self.failover_pending.store(pending, Ordering::Relaxed);
+        // Publish the sweep's vote status before the coordinator counts its tick.
+        self.partition_tick.store(tick, Ordering::Release);
+    }
+
+    pub(crate) fn partition_tick(&self) -> u64 {
+        self.partition_tick.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn failover_pending(&self) -> bool {
+        self.failover_pending.load(Ordering::Relaxed)
+    }
 }
 
 /// Coordinator owned by shard 0 only.
@@ -752,6 +778,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: segment_size,
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size,
                 preallocate_segments: false,

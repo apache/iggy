@@ -16,5 +16,15 @@
 // under the License.
 
 export * from './consumer-stream.js';
-export * from './partition-reader.js';
-export * from './iggy-consumer.js';
+export {
+  DEFAULT_PREFETCH_BYTES, DEFAULT_PREFETCH_MESSAGES, DEFAULT_READER_MAX_WAIT_MS, PartitionReader, ReadError, openReader,
+  type PartitionReaderRequest
+} from './partition-reader.js';
+export {
+  IggyConsumer, openConsumer, openConsumerGroup,
+  type ConsumerGroupRequest, type ConsumerMessage, type ConsumerRequest
+} from './iggy-consumer.js';
+export {
+  GeoReadError, GeoSources, IggyGeoConsumer,
+  type GeoCheckpoint, type GeoConsumerGroupRequest, type GeoConsumerMessage, type GeoOrigin
+} from './iggy-geo-consumer.js';

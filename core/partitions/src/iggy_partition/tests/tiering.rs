@@ -28,7 +28,7 @@ use crate::{SegmentEviction, SegmentLocation};
 
 /// A partition with [`RECEIVER_OPS`] one-message ops and no chain: two sealed
 /// segments and an active one that holds a message.
-async fn untiered_partition() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+pub(super) async fn untiered_partition() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
     Box::pin(untiered_partition_of(Bytes::from_static(b"abcdefgh"))).await
 }
 
@@ -109,9 +109,13 @@ async fn recorded(directory: &Path) -> Vec<(u64, HashSource)> {
             continue;
         };
         let log = directory.join(format!("{:020}.log", segment.start_offset));
-        let on_disk = hash_segment_file(&log.to_string_lossy(), segment.size)
-            .await
-            .unwrap();
+        let on_disk = hash_segment_file(
+            &log.to_string_lossy(),
+            segment.size,
+            server_common::disk_io::DiskIo::Buffered,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (segment.hash, segment.crc32c),
             (on_disk.blake3, on_disk.crc32c),
@@ -278,13 +282,13 @@ async fn given_a_trim_point_above_the_floor_when_asking_what_to_commit_should_of
     let (_directory, partition, trim_point) = Box::pin(tiered_after_local_retention()).await;
     assert!(trim_point > 0);
 
-    assert_eq!(partition.trim_point_to_commit(0), Some(trim_point));
+    assert_eq!(partition.trim_point_to_commit(None), Some(trim_point));
     assert_eq!(
-        partition.trim_point_to_commit(trim_point - 1),
+        partition.trim_point_to_commit(Some(trim_point - 1)),
         Some(trim_point)
     );
-    assert_eq!(partition.trim_point_to_commit(trim_point), None);
-    assert_eq!(partition.trim_point_to_commit(trim_point + 1), None);
+    assert_eq!(partition.trim_point_to_commit(Some(trim_point)), None);
+    assert_eq!(partition.trim_point_to_commit(Some(trim_point + 1)), None);
 }
 
 /// A chain rebuilt from the store takes its trim point from the watermark
@@ -310,18 +314,21 @@ async fn given_a_chain_rebuilt_at_the_committed_watermark_when_asking_what_to_co
     assert_eq!(partition.chain_trim_point(), Some(watermark));
     // A primary that would propose a trim above the watermark.
     assert_eq!(
-        partition.trim_point_to_commit(watermark - 1),
+        partition.trim_point_to_commit(Some(watermark - 1)),
         Some(watermark)
     );
-    assert_eq!(partition.trim_point_to_commit(watermark), None);
-    assert_eq!(partition.object_delete_bound(watermark), Some(watermark));
+    assert_eq!(partition.trim_point_to_commit(Some(watermark)), None);
+    assert_eq!(
+        partition.object_delete_bound(Some(watermark)),
+        Some(watermark)
+    );
 }
 
 #[compio::test]
 async fn given_no_trim_point_when_asking_what_to_commit_should_offer_nothing() {
     let (_directory, mut partition) = Box::pin(untiered_partition()).await;
     assert_eq!(
-        partition.trim_point_to_commit(0),
+        partition.trim_point_to_commit(None),
         None,
         "a partition without a chain"
     );
@@ -329,7 +336,7 @@ async fn given_no_trim_point_when_asking_what_to_commit_should_offer_nothing() {
     Box::pin(enable(&mut partition, PREFIX)).await;
 
     assert_eq!(partition.chain_trim_point(), None);
-    assert_eq!(partition.trim_point_to_commit(0), None);
+    assert_eq!(partition.trim_point_to_commit(None), None);
     // The front is at zero, so nothing holds back the upload either.
     assert!(partition.begin_segment_upload().is_some());
 }
@@ -337,12 +344,12 @@ async fn given_no_trim_point_when_asking_what_to_commit_should_offer_nothing() {
 #[compio::test]
 async fn given_a_backup_with_a_trim_point_when_asking_what_to_commit_should_offer_nothing() {
     let (_directory, mut partition, trim_point) = Box::pin(tiered_after_local_retention()).await;
-    assert_eq!(partition.trim_point_to_commit(0), Some(trim_point));
+    assert_eq!(partition.trim_point_to_commit(None), Some(trim_point));
 
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
 
-    assert_eq!(partition.trim_point_to_commit(0), None);
+    assert_eq!(partition.trim_point_to_commit(None), None);
 }
 
 /// Another replica can still hold the offsets this primary removed before
@@ -355,12 +362,12 @@ async fn given_an_uncommitted_trim_point_when_the_primary_would_upload_should_wa
     assert_eq!(waiting.start_offset, trim_point + 1);
 
     assert!(partition.begin_segment_upload().is_none());
-    partition.note_committed_truncation(trim_point - 1);
+    partition.note_committed_truncation(Some(trim_point - 1));
     assert!(partition.begin_segment_upload().is_none());
 
-    partition.note_committed_truncation(trim_point);
+    partition.note_committed_truncation(Some(trim_point));
     // A pass that carries an older watermark takes nothing back.
-    partition.note_committed_truncation(0);
+    partition.note_committed_truncation(None);
     let (upload, _scope, attempt) = partition.begin_segment_upload().unwrap();
     assert_eq!(upload.record, waiting);
 
@@ -379,7 +386,7 @@ async fn given_an_uncommitted_trim_point_when_the_primary_would_upload_should_wa
     Box::pin(apply(&mut partition, 100, advance)).await;
     assert_eq!(partition.tiered_floor(), Some(waiting.end_offset));
     assert_eq!(
-        partition.trim_point_to_commit(0),
+        partition.trim_point_to_commit(None),
         None,
         "the floor passed the trim point"
     );
@@ -398,7 +405,7 @@ async fn given_a_gap_the_committed_watermark_does_not_cover_when_a_segment_is_st
     );
     assert_eq!(partition.pending_floor_advance(), None);
 
-    partition.note_committed_truncation(trim_point);
+    partition.note_committed_truncation(Some(trim_point));
     assert_eq!(
         partition.pending_floor_advance(),
         Some(AdvanceTieredFloor {
@@ -431,7 +438,7 @@ async fn given_a_floor_past_the_trim_point_when_the_primary_would_upload_should_
     Box::pin(apply(&mut partition, 100, earlier_primary)).await;
     assert!(partition.tiered_floor() > Some(trim_point));
 
-    assert_eq!(partition.trim_point_to_commit(0), None);
+    assert_eq!(partition.trim_point_to_commit(None), None);
     let (upload, _scope, attempt) = partition.begin_segment_upload().unwrap();
     let advance = partition
         .finish_segment_upload(attempt, &upload.record, &Ok(Ok(())))

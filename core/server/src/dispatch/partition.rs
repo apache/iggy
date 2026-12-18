@@ -32,11 +32,13 @@ use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_deny_reply, send_host_frame, send_non_replicated_bytes,
     send_non_replicated_deny, send_result_rejection,
 };
+use crate::dispatch::import::ReadEffect;
+use crate::dispatch::migration::write_placement;
 use crate::dispatch::submit::submit_client_request_on_owner;
 use crate::dispatch::{ClientDrain, ConsumerProgress, InFlight, ProgressKeys};
 use crate::namespace::{resolve_partition_namespace, resolve_partition_request_namespace};
 use crate::reply_frame::{
-    build_consumer_offset_body, build_polled_messages_reply, current_metadata_commit,
+    PollRecords, build_consumer_offset_body, build_polled_messages_reply, current_metadata_commit,
 };
 use crate::shell::{ShellBus, ShellShard};
 use crate::wire::request_body;
@@ -209,7 +211,7 @@ where
     // because it ages the evidence from its previous probe. This limits stale
     // grants while keeping partition traffic independent of metadata consensus.
     let scope = IggyNamespace::from_raw(namespace);
-    if deny_unauthorized(
+    let Some(stored_here) = authorized_placement(
         shard,
         origin,
         &header,
@@ -218,9 +220,9 @@ where
         scope,
     )
     .await
-    {
+    else {
         return PartitionAdmission::Denied;
-    }
+    };
     let attachment = consumer_session
         .map(|(parent, session)| {
             capture_offset_attachment(
@@ -240,7 +242,7 @@ where
             return PartitionAdmission::Denied;
         }
     };
-    if deny_unplaced(shard, origin, &header, scope, namespace, admission_left).await {
+    if deny_unplaced(shard, origin, &header, scope, stored_here, admission_left).await {
         return PartitionAdmission::Denied;
     }
     // A group consumer-offset op carries the group NAME on the wire; the
@@ -351,16 +353,15 @@ async fn deny_unresolved_namespace<B, MJ, S, SB>(
     send_deny_reply(shard, origin, header, error.as_code()).await;
 }
 
-/// Deny a partition request that the acting user may not send. `true`
-/// when it denied the request.
-async fn deny_unauthorized<B, MJ, S, SB>(
+/// Whether this node stores the partition. `None` after sending a denial.
+async fn authorized_placement<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
     header: &RoutedRequestHeader,
     body: &[u8],
     acting_user_id: Option<u32>,
     scope: IggyNamespace,
-) -> bool
+) -> Option<bool>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -384,9 +385,27 @@ where
             "partition request denied by authorization; replying with status"
         );
         send_deny_reply(shard, origin, header, status).await;
-        return true;
+        return None;
     }
-    false
+    let node = shard.replica_topology().self_replica_id;
+    let placement = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|state| write_placement(state, scope, node, header.operation, body));
+    match placement {
+        Ok(stored_here) => Some(stored_here),
+        Err(error) => {
+            debug!(
+                transport_client_id,
+                operation = ?header.operation,
+                "partition request refused while a migration holds the partition"
+            );
+            send_deny_reply(shard, origin, header, error.as_code()).await;
+            None
+        }
+    }
 }
 
 /// Deny a partition request that this node cannot route: a view route,
@@ -397,7 +416,7 @@ async fn deny_unplaced<B, MJ, S, SB>(
     origin: ClientOrigin,
     header: &RoutedRequestHeader,
     scope: IggyNamespace,
-    namespace: u64,
+    stored_here: bool,
     admission_left: impl Fn() -> Duration + Copy,
 ) -> bool
 where
@@ -408,12 +427,13 @@ where
     SB: SuperblockStore + 'static,
 {
     let transport_client_id = origin.id;
+    let namespace = scope.inner();
     if let Err(error) = refuse_view_routes(shard, origin, scope) {
         send_deny_reply(shard, origin, header, error.as_code()).await;
         return true;
     }
     // No routing row is coming for a partition this node does not store.
-    if !crate::namespace::stores_partition(shard, IggyNamespace::from_raw(namespace)) {
+    if !stored_here {
         send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
         return true;
     }
@@ -426,8 +446,7 @@ where
     // this is an admission courtesy that keeps the steady state off that park
     // buffer, not a correctness gate. See `wait_for_partition_routable`, which
     // spells out why asking the owner there is no readiness gate either.
-    if !wait_for_partition_routable(shard, IggyNamespace::from_raw(namespace), admission_left).await
-    {
+    if !wait_for_partition_routable(shard, scope, admission_left).await {
         // The op never reached the partition plane, so it is safe to re-issue
         // anywhere -- the same contract the plane itself answers for a
         // non-primary routing artifact. A status-0 empty reply here would
@@ -949,6 +968,7 @@ pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
         &wire.stream_id,
         &wire.topic_id,
         user_id,
+        ReadEffect::poll(wire.auto_commit),
         |permissioner, uid, stream_id, topic_id| {
             permissioner.poll_messages(uid, stream_id, topic_id)
         },
@@ -1032,6 +1052,7 @@ where
         &wire.poll.stream_id,
         &wire.poll.topic_id,
         Some(user_id),
+        ReadEffect::poll(wire.poll.auto_commit),
         |permissioner, user_id, stream_id, topic_id| {
             permissioner.poll_messages(user_id, stream_id, topic_id)
         },
@@ -1183,6 +1204,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1192,7 +1214,10 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            PollRecords {
+                fragments,
+                empty_permit,
+            },
             encryptor.as_deref(),
         ),
         Some(PartitionReadReply::Rejected(error)) => Err(error),
@@ -1300,6 +1325,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1309,7 +1335,10 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            PollRecords {
+                fragments,
+                empty_permit,
+            },
             encryptor.as_deref(),
         )
         .map_err(|error| {
@@ -1449,6 +1478,7 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
             &wire.stream_id,
             &wire.topic_id,
             user_id,
+            ReadEffect::Read,
             |permissioner, uid, stream_id, topic_id| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             },

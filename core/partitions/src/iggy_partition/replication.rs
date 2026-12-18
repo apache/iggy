@@ -17,8 +17,10 @@
 
 use super::{
     IggyPartition, JournaledMessages, PREPARE_GAP_LOG_INTERVAL_MICROS, PartitionLifecycle,
+    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation,
     journaled_prepare_matches_retransmit, prepare_body_length,
 };
+use crate::state_machine::MachineCommand;
 use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
 use crate::view_fence::ViewWindowVerdict;
 use crate::{AppendResult, PartitionsConfig};
@@ -42,11 +44,83 @@ use tracing::{debug, warn};
 
 use journal::Journal;
 
+pub enum ReplicatedOperation {
+    Append,
+    Send,
+    Offset(PendingConsumerOffsetCommit),
+}
+
+impl TryFrom<&Message<PrepareHeader>> for ReplicatedOperation {
+    type Error = IggyError;
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only partition operations have a replayable body in the partition journal"
+    )]
+    fn try_from(message: &Message<PrepareHeader>) -> Result<Self, Self::Error> {
+        let header = message.header();
+        let body = message.body();
+        match header.operation {
+            operation if operation.is_partition_lifecycle() => {
+                let _: PartitionLifecycle = PartitionLifecycle::decode(operation, body)?;
+            }
+            Operation::StateMachineCommand => {
+                // Command ownership is checked at apply. Replay still requires a valid envelope.
+                let _: MachineCommand<'_> =
+                    MachineCommand::decode(body).map_err(|_| IggyError::InvalidCommand)?;
+            }
+            Operation::RollSegment if body.is_empty() => {}
+            Operation::RetireSession => {
+                let retirement = RetireSessionsRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                if retirement
+                    .identities
+                    .iter()
+                    .any(|identity| is_auto_commit_client(identity.client_id))
+                {
+                    return Err(IggyError::InvalidCommand);
+                }
+            }
+            Operation::SendMessages => return Ok(Self::Send),
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
+                return PendingConsumerOffsetCommit::decode(header, body).map(Self::Offset);
+            }
+            _ => return Err(IggyError::InvalidCommand),
+        }
+        Ok(Self::Append)
+    }
+}
+
+pub fn checked_batch_last_offset(batch: &BatchHeader) -> Result<u64, IggyError> {
+    let delta = batch
+        .message_count
+        .checked_sub(1)
+        .ok_or(IggyError::InvalidCommand)?;
+    batch
+        .base_offset
+        .checked_add(u64::from(delta))
+        .ok_or(IggyError::CannotAppendMessage)
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Whether this replica applied the op of `header` already or holds this
+    /// prepare, so a prepare that arrives again carries nothing new. A replay
+    /// in a newer view rewrites only the view, so the checksum still matches.
+    #[must_use]
+    pub fn holds_prepare(&self, header: &PrepareHeader) -> bool {
+        header.op <= self.consensus.commit_min()
+            || self
+                .log
+                .journal()
+                .inner
+                .header_by_op(header.op)
+                .is_some_and(|held| held.checksum == header.checksum)
+    }
+
     /// # Panics
     /// Panics on a primary when a prepare's op is ahead of the local
     /// sequencer: journaling it would make the next op assignment collide,
@@ -571,6 +645,10 @@ where
     fn record_prepare_gap(&self, header: &PrepareHeader, sequence: u64, message: &'static str) {
         self.prepare_gap_drops
             .set(self.prepare_gap_drops.get().saturating_add(1));
+        if header.op > sequence.saturating_add(1) {
+            self.prepare_gap_skipped_op
+                .set(self.prepare_gap_skipped_op.get().max(header.op));
+        }
         let now = self.consensus().message_bus().monotonic_micros();
         if now < self.prepare_gap_log_after.get() {
             return;
@@ -787,6 +865,15 @@ where
             return Vec::new();
         };
         self.persist_repaired_prefix();
+        // `select_commit` would turn the whole run down, so the primary does not
+        // collect it again for each quorum that advances during the flush.
+        if self.running_flush_blocks_commit(
+            first.op,
+            first.operation == Operation::SendMessages,
+            config,
+        ) {
+            return Vec::new();
+        }
         let through = self.persistence.as_ref().map_or_else(
             || self.consensus.commit_max(),
             |persistence| self.consensus.commit_max().min(persistence.head()),
@@ -858,6 +945,18 @@ where
         if self.view_fenced() && self.recovered_commit < from_op {
             return Vec::new();
         }
+        // `select_commit` would turn the whole run down, so a follower does not
+        // collect it again for each prepare that arrives during the flush.
+        if self.materialization.is_some()
+            && let Some(first) = self.log.journal().inner.header_by_op(from_op)
+            && self.running_flush_blocks_commit(
+                from_op,
+                first.operation == Operation::SendMessages,
+                config,
+            )
+        {
+            return Vec::new();
+        }
         // Stop below the pipeline head. The drain above holds rather than pops
         // when the head is not the op owed next; walking that op out of the
         // journal instead advances `commit_min` past a still-resident entry, and
@@ -894,12 +993,6 @@ where
             .collect()
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only the `Operation`s matched here replicate into a partition journal, the \
-                  partition lifecycle ones by the guard of the first arm, and every other \
-                  operation of the protocol is logged and refused as `InvalidCommand`"
-    )]
     pub(super) async fn apply_replicated_operation(
         &mut self,
         message: Message<PrepareHeader>,
@@ -908,42 +1001,13 @@ where
         let replica_id = self.consensus.replica();
         let namespace_raw = self.consensus.group();
 
-        match header.operation {
-            operation if operation.is_partition_lifecycle() => {
-                let _: PartitionLifecycle = PartitionLifecycle::decode(operation, message.body())?;
+        match ReplicatedOperation::try_from(&message) {
+            Ok(ReplicatedOperation::Append) => {
                 let frozen = message.into_frozen();
                 self.journal_append(frozen.clone()).await?;
                 Ok(frozen)
             }
-            Operation::StateMachineCommand => {
-                Self::check_replicated_command(message.body())?;
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::RollSegment => {
-                if !message.body().is_empty() {
-                    return Err(IggyError::InvalidCommand);
-                }
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::RetireSession => {
-                let retirement = RetireSessionsRequest::decode_from(message.body())
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                if retirement
-                    .identities
-                    .iter()
-                    .any(|identity| is_auto_commit_client(identity.client_id))
-                {
-                    return Err(IggyError::InvalidCommand);
-                }
-                let frozen = message.into_frozen();
-                self.journal_append(frozen.clone()).await?;
-                Ok(frozen)
-            }
-            Operation::SendMessages => {
+            Ok(ReplicatedOperation::Send) => {
                 let frozen = self.append_send_messages_to_journal(message).await?;
                 debug!(
                     target: "iggy.partitions.diag",
@@ -956,11 +1020,11 @@ where
                 );
                 Ok(frozen)
             }
-            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
-                self.apply_replicated_offset_change(message, &header, replica_id, namespace_raw)
+            Ok(ReplicatedOperation::Offset(pending)) => {
+                self.apply_replicated_offset_change(message, &header, pending)
                     .await
             }
-            _ => {
+            Err(error) => {
                 warn!(
                     target: "iggy.partitions.diag",
                     plane = "partitions",
@@ -968,38 +1032,28 @@ where
                     namespace_raw,
                     op = header.op,
                     operation = ?header.operation,
-                    "unexpected replicated partition operation"
+                    %error,
+                    "invalid replicated partition operation"
                 );
-                Err(IggyError::InvalidCommand)
+                Err(error)
             }
         }
     }
 
-    /// Journal a replicated consumer offset store or delete and stage it, under
-    /// the partition write lock.
-    #[expect(
-        clippy::expect_used,
-        reason = "`parse_staged_consumer_offset_commit` decodes a `StoreConsumerOffset` body as a \
-                  `StoreConsumerOffsetRequest` and returns its offset as `Some`, and a body that \
-                  does not decode returned `InvalidCommand` before the match"
-    )]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "`apply_replicated_operation` calls this only for the two consumer offset \
-                  `Operation`s named here, and `parse_staged_consumer_offset_commit` refuses \
-                  every other operation of the protocol as `InvalidCommand` first"
-    )]
+    /// Journal a replicated consumer offset store or delete and stage it under the partition write lock.
     async fn apply_replicated_offset_change(
         &mut self,
         message: Message<PrepareHeader>,
         header: &PrepareHeader,
-        replica_id: u8,
-        namespace_raw: u64,
+        pending: PendingConsumerOffsetCommit,
     ) -> Result<Frozen<4096>, IggyError> {
-        // Replication semantics do not depend on the acknowledgement
-        // byte. Multi-replica `NoAck` requests enter this same path.
-        let (kind, consumer_id, offset, _ack, owner_generation) =
-            Self::parse_staged_consumer_offset_commit(header.operation, &message)?;
+        let PendingConsumerOffsetCommit {
+            kind,
+            consumer_id,
+            mutation,
+            auto_commit,
+            owner_generation,
+        } = pending;
         let write_lock = self.write_lock.clone();
         let _guard = write_lock.lock().await;
 
@@ -1015,31 +1069,32 @@ where
         let frozen = message.into_frozen();
         self.journal_append(frozen.clone()).await?;
 
-        match header.operation {
-            Operation::StoreConsumerOffset => {
+        let offset = match mutation {
+            PendingConsumerOffsetMutation::Upsert(offset) => {
                 self.stage_consumer_offset_upsert(
                     header.op,
                     kind,
                     consumer_id,
-                    offset.expect("store_consumer_offset must include offset"),
-                    is_auto_commit_client(header.client),
+                    offset,
+                    auto_commit,
                 );
+                Some(offset)
             }
-            Operation::DeleteConsumerOffset => {
+            PendingConsumerOffsetMutation::Delete => {
                 self.stage_consumer_offset_delete(header.op, kind, consumer_id);
+                None
             }
-            _ => unreachable!(),
-        }
-        if let Some(pending) = self.pending_consumer_offset_commits.get_mut(&header.op) {
-            pending.owner_generation = owner_generation;
+        };
+        if let Some(staged) = self.pending_consumer_offset_commits.get_mut(&header.op) {
+            staged.owner_generation = owner_generation;
         }
 
         debug!(
             target: "iggy.partitions.diag",
             plane = "partitions",
-            replica = replica_id,
+            replica = self.consensus.replica(),
             op = header.op,
-            namespace_raw,
+            namespace_raw = self.consensus.group(),
             operation = ?header.operation,
             consumer_kind = ?kind,
             consumer_id,

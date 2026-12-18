@@ -18,15 +18,17 @@
 use super::{
     INDEX_SCAN_YIELD_STRIDE, MAX_INDEX_ANCHOR_PROBE_ENTRIES, MAX_RECOVERABLE_BATCH_BYTES,
     PartitionIdentity, PartitionRecoveryError, SCAN_WINDOW_CAPACITY, ScanScratch, batch_verifies,
-    file_scanner::FileScanner, file_scanner::read_scan_window, file_scanner::read_u64_le,
-    header_at, unverified_residue,
+    file_scanner::FileScanner, file_scanner::read_u64_le, header_at, open_messages_file,
+    unverified_residue,
 };
 
 use crate::IggyIndex;
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::io::ReadWindow;
 use compio::fs;
 use compio::io::AsyncReadAtExt;
 use iggy_common::IggyError;
+use server_common::disk_io::DataFile;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE};
 use server_common::yield_to_reactor;
@@ -56,25 +58,25 @@ pub(super) struct IndexValidation {
     pub(super) mappings_match: bool,
 }
 
-/// Buffered log-header reader used while validating sparse index mappings.
+/// Windowed log-header reader used while validating sparse index mappings.
 /// Index positions ascend, so each window moves forward and every log byte is
 /// read at most once even for an index with one entry per batch.
 struct IndexLogScanner<'scan> {
     identity: PartitionIdentity<'scan>,
-    file: &'scan fs::File,
+    file: &'scan DataFile,
     path: &'scan str,
     file_len: u64,
-    window: &'scan mut Vec<u8>,
+    window: &'scan mut ReadWindow,
     window_start: u64,
 }
 
 impl<'scan> IndexLogScanner<'scan> {
     fn new(
         identity: PartitionIdentity<'scan>,
-        file: &'scan fs::File,
+        file: &'scan DataFile,
         path: &'scan str,
         file_len: u64,
-        window: &'scan mut Vec<u8>,
+        window: &'scan mut ReadWindow,
     ) -> Self {
         window.clear();
         Self {
@@ -99,12 +101,12 @@ impl<'scan> IndexLogScanner<'scan> {
         if header_end > self.file_len {
             return Ok(false);
         }
-        let window_end = self.window_start + self.window.len() as u64;
+        let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position < self.window_start || header_end > window_end {
             let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
                 .unwrap_or(SCAN_WINDOW_CAPACITY);
-            self.window.resize(fill, 0);
-            read_scan_window(self.file, self.window, position)
+            self.window
+                .read(self.file, position, fill)
                 .await
                 .map_err(|source| {
                     error!(
@@ -123,14 +125,16 @@ impl<'scan> IndexLogScanner<'scan> {
         }
         let at = usize::try_from(position - self.window_start).unwrap_or(0);
         Ok(
-            BatchHeader::decode(&self.window[at..at + COMMAND_HEADER_SIZE]).is_ok_and(|header| {
-                header.partition_id == self.identity.partition_id as u64
-                    && header.base_offset == offset
-                    && header.base_timestamp == timestamp
-                    && header.message_count > 0
-                    && header.total_size() as u64 <= MAX_RECOVERABLE_BATCH_BYTES
-                    && position.saturating_add(header.total_size() as u64) <= self.file_len
-            }),
+            BatchHeader::decode(&self.window.as_slice()[at..at + COMMAND_HEADER_SIZE]).is_ok_and(
+                |header| {
+                    header.partition_id == self.identity.partition_id as u64
+                        && header.base_offset == offset
+                        && header.base_timestamp == timestamp
+                        && header.message_count > 0
+                        && header.total_size() as u64 <= MAX_RECOVERABLE_BATCH_BYTES
+                        && position.saturating_add(header.total_size() as u64) <= self.file_len
+                },
+            ),
         )
     }
 }
@@ -354,8 +358,8 @@ pub(super) async fn index_is_consistent(
         // Bounded by the window capacity, so the try_from cannot fail.
         let chunk_bytes =
             usize::try_from(chunk_entries).unwrap_or(per_chunk_entries) * IGGY_INDEX_SIZE;
-        index_window.resize(chunk_bytes, 0);
-        read_scan_window(&index_file, index_window, byte_position)
+        index_window
+            .read(&index_file, byte_position, chunk_bytes)
             .await
             .map_err(|source| {
                 error!(
@@ -369,7 +373,7 @@ pub(super) async fn index_is_consistent(
                 );
                 PartitionRecoveryError::from(IggyError::CannotReadFile)
             })?;
-        for entry in index_window.as_chunks::<IGGY_INDEX_SIZE>().0 {
+        for entry in index_window.as_slice().as_chunks::<IGGY_INDEX_SIZE>().0 {
             let entry_offset = read_u64_le(entry, 0);
             let entry_timestamp = read_u64_le(entry, 8);
             let entry_position = read_u64_le(entry, 16);
@@ -427,7 +431,7 @@ async fn open_validation_files(
     identity: PartitionIdentity<'_>,
     index_path: &str,
     messages_path: &str,
-) -> Result<(fs::File, fs::File), PartitionRecoveryError> {
+) -> Result<(DataFile, DataFile), PartitionRecoveryError> {
     let index_file = fs::File::open(index_path)
         .await
         .note_descriptor_exhaustion(|| format!("opening {index_path}"))
@@ -443,22 +447,8 @@ async fn open_validation_files(
             );
             PartitionRecoveryError::from(IggyError::CannotReadFile)
         })?;
-    let messages_file = fs::File::open(messages_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
-        .map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %messages_path,
-                error = %source,
-                "failed to open segment log for sparse index validation"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    Ok((index_file, messages_file))
+    let messages_file = open_messages_file(identity, messages_path).await?;
+    Ok((DataFile::Buffered(index_file), messages_file))
 }
 
 /// Whether the entry breaks the shape every index producer writes: offsets

@@ -90,6 +90,7 @@ use crate::server::tiered_storage_fs::{
 use bytes::Bytes;
 use iggy::prelude::*;
 use iggy_binary_protocol::codec::WireEncode;
+use iggy_binary_protocol::consensus::PrepareHeader;
 use iggy_binary_protocol::primitives::identifier::WireName;
 use iggy_binary_protocol::requests::topics::create_topic::CreateTopicRequest;
 use iggy_common::OptionsProvenance;
@@ -1179,7 +1180,8 @@ fn assert_preflight_handles_damage(source: &Path) {
         ("missing-segment", Some("snapshot I/O error")),
         ("corrupt-segment", Some("snapshot checksum mismatch")),
         ("corrupt-snapshot", Some("snapshot checksum mismatch")),
-        ("torn-wal", Some("leftover bytes shorter than a header")),
+        ("torn-wal", None),
+        ("interior-wal", Some("mid-file WAL corruption")),
     ] {
         let directory = fixture.path().join(case);
         copy_directory(source, &directory);
@@ -1191,6 +1193,14 @@ fn assert_preflight_handles_damage(source: &Path) {
             "missing-segment" => fs::remove_file(local.join(&segment)).unwrap(),
             "corrupt-segment" => flip_first_byte(&local.join(&segment)),
             "corrupt-snapshot" => flip_first_byte(&local.join("snapshot.bin")),
+            "interior-wal" => {
+                let path = local.join("journal.wal");
+                let bytes = fs::read(&path).unwrap();
+                assert!(bytes.len() >= size_of::<PrepareHeader>());
+                let mut damaged = vec![255; size_of::<PrepareHeader>()];
+                damaged.extend_from_slice(&bytes);
+                fs::write(&path, damaged).unwrap();
+            }
             "torn-wal" => {
                 let path = local.join("journal.wal");
                 let mut bytes = fs::read(&path).unwrap();
@@ -1223,8 +1233,25 @@ fn assert_preflight_handles_damage(source: &Path) {
             }
         } else {
             let output = assertion.success().get_output().stdout.clone();
+            let report = String::from_utf8_lossy(&output);
+            if case == "torn-wal" {
+                let cutoff = fs::metadata(source.join("metadata/journal.wal"))
+                    .unwrap()
+                    .len();
+                assert!(
+                    report.contains(&format!(
+                        "Boot would truncate the metadata WAL at byte {cutoff} "
+                    )) && report.contains("leftover bytes shorter than a header"),
+                    "missing tail repair in {report}"
+                );
+            } else {
+                assert!(
+                    !report.contains("Boot would truncate the metadata WAL"),
+                    "{case}: {report}"
+                );
+            }
             assert!(
-                String::from_utf8_lossy(&output).contains("Local metadata preflight passed"),
+                report.contains("Local storage preflight passed"),
                 "{case}: expected the preflight success report"
             );
         }

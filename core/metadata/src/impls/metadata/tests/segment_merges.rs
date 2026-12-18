@@ -1053,7 +1053,9 @@ async fn given_a_listed_file_that_a_merge_finds_damaged_after_a_capture_when_the
     );
     merge_into_a_broken_input(coordinator).await;
 
-    coordinator.persist_capture(changes, false).await.unwrap();
+    Box::pin(coordinator.persist_capture(changes, false))
+        .await
+        .unwrap();
 
     let written = coordinator.checkpoint_segments.borrow().clone();
     assert_eq!(

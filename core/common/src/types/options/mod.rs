@@ -430,7 +430,7 @@ pub fn admit_tiered_storage(
 /// `grow_only` resize policy. A geo topic in the `geo` or `geo_tiered` mode
 /// moves its messages to the object store on its own write path, so it cannot
 /// also tier its local segments. One in the `geo_link` mode is a local log
-/// that always tiers, so it cannot turn `tiered_storage` off. The partitions
+/// that tiers or not, as a normal topic does. The partitions
 /// of a geo topic in any mode can be added and never deleted.
 ///
 /// `explicit` holds the keys the request sets. The rules read the request
@@ -441,8 +441,8 @@ pub fn admit_tiered_storage(
 /// `InvalidOptionValue` naming `geo_mode`, the first duration it sets, or
 /// `partition_resize_policy` when it asks for `grow_only`, when `explicit`
 /// does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
-/// `tiered_storage` when `explicit` sets it against what the mode fixes, and
-/// naming `partition_resize_policy` when `explicit` sets a policy other than
+/// `tiered_storage` when `explicit` turns it on in a mode that does not tier
+/// local segments, and naming `partition_resize_policy` when `explicit` sets a policy other than
 /// `grow_only`.
 pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
     let parsed = TopicCreateOptions::from_resource_options(explicit);
@@ -455,9 +455,8 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
                 (parsed.partition_resize_policy == Some(PartitionResizePolicy::GrowOnly))
                     .then_some(topic_option_keys::PARTITION_RESIZE_POLICY)
             })
-    } else if parsed
-        .tiered_storage
-        .is_some_and(|tiered| tiered != parsed.fixes_tiered_storage())
+    } else if parsed.tiered_storage == Some(true)
+        && !parsed.resolved_geo_mode().is_some_and(GeoMode::may_tier)
     {
         Some(topic_option_keys::TIERED_STORAGE)
     } else if parsed
@@ -490,10 +489,10 @@ pub struct GeoTopicAdmission {
 /// Admit a request that creates a geo topic only in a cluster that can serve
 /// its mode.
 ///
-/// Every mode needs a cluster whose every member can tier topics. A geo
-/// topic's partitions can land on any member, and each of them writes the
-/// topic's messages to the object store: before a send commits in the `geo`
-/// mode, and as sealed segments in the `geo_link` mode.
+/// The `geo` and `geo_tiered` modes need a cluster whose every member can
+/// tier topics. A geo topic's partitions can land on any member, and each of
+/// them writes the topic's messages to the object store. A `geo_link` topic
+/// needs that only to tier, which [`admit_tiered_storage`] rules on.
 ///
 /// A `geo_link` topic also needs the cluster's origin. A peer names the
 /// shadow of the topic after it and checks it against the cluster it
@@ -507,8 +506,8 @@ pub struct GeoTopicAdmission {
 ///
 /// # Errors
 ///
-/// `FeatureUnavailable` when `explicit` asks for a geo topic while
-/// `cluster.cluster_ready` is false. `InvalidConfiguration` when `explicit`
+/// `FeatureUnavailable` when `explicit` asks for a geo topic in another mode
+/// than `geo_link` while `cluster.cluster_ready` is false. `InvalidConfiguration` when `explicit`
 /// asks for a `geo_link` topic in a cluster without an origin.
 pub fn admit_geo_topic(
     explicit: &ResourceOptions,
@@ -519,7 +518,8 @@ pub fn admit_geo_topic(
         return Ok(());
     }
     admit_geo_link_origin(explicit, cluster.has_origin)?;
-    if !cluster.cluster_ready {
+    let needs_store = !parsed.resolved_geo_mode().is_some_and(GeoMode::may_tier);
+    if needs_store && !cluster.cluster_ready {
         return Err(IggyError::FeatureUnavailable);
     }
     Ok(())
@@ -1054,8 +1054,7 @@ impl GeoTopicDurations {
     }
 }
 
-/// What a topic sets for the reads of its data that nodes fetch from the
-/// object store, over the server settings of the same name on each node.
+/// Topic overrides for object store reads and, in direct mode, local segment reads.
 ///
 /// Each is `None` when the topic sets none, and the node then applies its own
 /// setting. Zero is a value: it turns the setting off for the topic.
@@ -1137,11 +1136,12 @@ impl OptionKey {
         GeoTopicDurations::KEYS.contains(&self)
     }
 
-    /// Whether an update can change the key on a geo topic: one of its
-    /// [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its mode,
-    /// which [`validate_geo_mode_switch`] rules on, or how long its local
-    /// segments stay once the long-term segments hold them. A geo topic keeps
-    /// its name and every other option.
+    /// Whether an update can change the key on a geo topic in any mode: one of
+    /// its [`GeoTopicDurations`] or of the [`TopicReadCache`] settings, its
+    /// mode, which [`validate_geo_mode_switch`] rules on, or how long its
+    /// local segments stay once the store holds them. A geo topic keeps its
+    /// name and every other option but the one that
+    /// [`Self::is_updatable_in_geo_mode`] adds.
     #[must_use]
     pub fn is_geo_updatable(self) -> bool {
         self.is_geo_duration()
@@ -1150,6 +1150,14 @@ impl OptionKey {
                 self,
                 Self::GeoMode | Self::LocalRetentionAge | Self::LocalRetentionSize
             )
+    }
+
+    /// Whether an update can change the key on a geo topic in `mode`: one that
+    /// [`Self::is_geo_updatable`] names, or `tiered_storage` in a mode that
+    /// [may tier](GeoMode::may_tier), which an update turns on and never off.
+    #[must_use]
+    pub fn is_updatable_in_geo_mode(self, mode: GeoMode) -> bool {
+        self.is_geo_updatable() || (self == Self::TieredStorage && mode.may_tier())
     }
 }
 
@@ -1500,8 +1508,7 @@ impl From<&ResourceOptions> for TopicResolvedOptions {
             // Admission stores `true` on every `geo_link` topic. Any other
             // stored value is ignored rather than trusted, as a stored
             // resize policy is on a geo topic.
-            tiered_storage: parsed.fixes_tiered_storage()
-                || parsed.tiered_storage.unwrap_or(DEFAULT_TIERED_STORAGE),
+            tiered_storage: parsed.tiered_storage.unwrap_or(DEFAULT_TIERED_STORAGE),
             local_retention_age: if expiry_micros(local_retention_age)
                 > expiry_micros(message_expiry)
             {
@@ -1685,9 +1692,9 @@ pub struct TopicRuntimeOptions {
     /// Age past a segment's first batch at which a batch starts the next
     /// segment. See [`Self::effective_segment_max_age`].
     pub segment_max_age: Option<IggyExpiry>,
-    /// Whether each partition of the topic keeps a chain file. Always true
-    /// for a geo topic in the `geo_link` mode and for the shadow of one,
-    /// whatever the stored `tiered_storage` says.
+    /// Whether each partition of the topic keeps a chain file, which lists
+    /// the sealed segments that it tiers. A geo topic does only in the
+    /// `geo_link` mode, and so does the shadow of one.
     pub tiered_storage: bool,
     /// Whether each partition of the topic places its batches: it replicates
     /// and keeps where the messages of a batch sit in the object store, not
@@ -1707,13 +1714,13 @@ pub struct TopicRuntimeOptions {
     pub geo_topic: bool,
     /// Whether the topic is a geo topic of this cluster in the `geo_link`
     /// mode: each partition keeps a replicated local log that takes the
-    /// sends of clients, acknowledges them without any upload, and tiers its
-    /// sealed segments into this cluster's own store. Peers pull its
-    /// committed messages over the client protocol.
+    /// sends of clients and acknowledges them without any upload. With
+    /// `tiered_storage` it tiers its sealed segments into this cluster's own
+    /// store. Peers pull its committed messages over the client protocol.
     pub geo_link_origin: bool,
     /// Whether the topic is the shadow of a peer's `geo_link` topic: each
     /// partition keeps its own replicated local log, which only the link
-    /// appends to, at the origin's offsets, and which tiers into this
+    /// appends to, at the origin's offsets, and which can tier into this
     /// cluster's own store. It follows no log in the peer's store. Only
     /// [`fix_options_by_mode`] sets it, from the shadow record of the topic,
     /// because the stored options of a shadow topic are those of a normal
@@ -1781,7 +1788,7 @@ impl From<&TopicCreateOptions> for TopicRuntimeOptions {
             size_of_messages_required_to_save: parsed.size_of_messages_required_to_save,
             preallocate_segments: parsed.preallocate_segments,
             segment_max_age: parsed.segment_max_age,
-            tiered_storage: parsed.tiered_storage == Some(true) || parsed.fixes_tiered_storage(),
+            tiered_storage: parsed.tiered_storage == Some(true),
             places_batches: parsed
                 .resolved_geo_mode()
                 .is_some_and(GeoMode::places_batches),
@@ -1857,10 +1864,10 @@ pub struct TopicCreateOptions {
     /// disk. `None` resolves to unlimited, or to a finite `max_topic_size`.
     pub local_retention_size: Option<MaxTopicSize>,
     /// Fixed at creation. `None` resolves to [`TopicType::Normal`]. A geo
-    /// topic needs an object store on every node of the cluster. It refuses
-    /// an encrypted stream, and keeps its name, options and partition count.
-    /// Its mode fixes `tiered_storage`: on in the `geo_link` mode, off in the
-    /// others.
+    /// topic needs an object store on every node of the cluster, except in
+    /// the `geo_link` mode without `tiered_storage`. It refuses an encrypted
+    /// stream, and `tiered_storage` in the other modes, and keeps its name,
+    /// options and partition count.
     pub topic_type: Option<TopicType>,
     /// How a geo topic writes its messages. `None` resolves to
     /// [`GeoMode::Geo`] on a geo topic, and a normal topic refuses any mode.
@@ -1908,13 +1915,12 @@ impl TopicCreateOptions {
         }
     }
 
-    /// Whether the topic's mode makes it tier its sealed segments, whatever
-    /// `tiered_storage` these options name. See
-    /// [`GeoMode::fixes_tiered_storage`].
+    /// Whether the topic's mode makes it tier its sealed segments whatever
+    /// `tiered_storage` these options name. No mode does.
+    #[deprecated(note = "no mode fixes tiered_storage, use GeoMode::may_tier")]
     #[must_use]
-    pub fn fixes_tiered_storage(&self) -> bool {
-        self.resolved_geo_mode()
-            .is_some_and(GeoMode::fixes_tiered_storage)
+    pub const fn fixes_tiered_storage(&self) -> bool {
+        false
     }
 
     /// Encode the present keys as [`Self::to_wire`] does, but leave out each

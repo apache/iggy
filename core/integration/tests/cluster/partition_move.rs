@@ -62,6 +62,7 @@ use iggy_common::{
 };
 #[cfg(target_os = "linux")]
 use integration::harness::disk::read_replicated_consumer_offset;
+use integration::harness::disk::{SegmentReader, installed_payloads_complete};
 use integration::harness::{
     TestBinary, TestHarness, TestServerConfig, wait_for_consumer_group_assignment,
 };
@@ -646,6 +647,20 @@ async fn assert_target_copies_survive_restart(
     ids: (u32, u32),
     served: &[IggyMessage],
 ) {
+    // A quorum can serve the relayed write while the restarted voter is still catching up.
+    let last = [format!("{MOVED_PARTITION}-{}", MESSAGES_RELAYED - 1)];
+    let deadline = Instant::now() + MOVE_BUDGET;
+    for node in &planned.target {
+        let path = harness
+            .node(usize::from(*node))
+            .data_path()
+            .join(&planned.directory);
+        while let Err(missing) = installed_payloads_complete(&path, &last) {
+            assert!(Instant::now() < deadline, "target {node}: {missing}");
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
     // Every target copy stops, then all restart from their own disks.
     for node in &planned.target {
         harness
@@ -656,7 +671,11 @@ async fn assert_target_copies_survive_restart(
     let stored: Vec<_> = planned
         .target
         .iter()
-        .map(|node| segment_bytes(harness, *node, &planned.directory))
+        .map(|node| {
+            let segments = segment_bytes(harness, *node, &planned.directory);
+            assert_local_records(*node, &segments, MESSAGES_RELAYED);
+            segments
+        })
         .collect();
     assert!(
         stored.windows(2).all(|pair| pair[0] == pair[1]),
@@ -913,12 +932,14 @@ async fn records(
 }
 
 fn segment_bytes(harness: &TestHarness, node: u8, directory: &str) -> BTreeMap<String, Vec<u8>> {
-    fs::read_dir(harness.node(usize::from(node)).data_path().join(directory))
+    let root = harness.node(usize::from(node)).data_path();
+    let reader = SegmentReader::new(&root).expect("open this node's segment reader");
+    fs::read_dir(root.join(directory))
         .expect("read the partition directory")
         .map(|entry| entry.expect("a directory entry").path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
         .map(|path| {
-            let bytes = fs::read(&path).expect("read a segment log");
+            let bytes = reader.read(&path).expect("read a segment log");
             let name = path.file_name().expect("a file name").to_string_lossy();
             (name.into_owned(), bytes)
         })

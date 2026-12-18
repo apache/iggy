@@ -944,6 +944,7 @@ async fn given_a_producer_table_when_a_replica_transfers_should_hold_it() {
         .unwrap();
 
     assert_eq!(receiver.producer_entries(), origin.producer_entries());
+    assert!(receiver.stats.has_producers());
     assert_eq!(
         receiver
             .producers

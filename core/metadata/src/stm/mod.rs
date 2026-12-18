@@ -21,7 +21,10 @@ pub mod authz;
 pub mod cluster;
 pub mod consumer_group;
 pub mod id_slab;
+/// Validated install of a migrated catalog at the source cluster's ids.
+pub mod import;
 pub mod lifecycle;
+pub mod migration;
 pub mod mux;
 pub mod partition_directory;
 pub mod placement_operation;
@@ -33,6 +36,8 @@ pub mod stamped_slab;
 pub mod store_duties;
 pub mod stream;
 pub mod user;
+/// Install of migrated users at their ids.
+pub mod user_import;
 pub mod walk;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::{PrepareHeader, WireEncode};

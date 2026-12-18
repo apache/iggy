@@ -77,6 +77,7 @@ pub struct Packet {
     pub(crate) from: ProcessId,
     pub(crate) to: ProcessId,
     pub(crate) message: Message<GenericHeader>,
+    pub(crate) link: Option<message_bus::ReplicaLinkId>,
     /// Tick at which this packet becomes deliverable.
     pub ready_at: u64,
     /// Send order. With [`PacketSimulatorOptions::ordered`], each link
@@ -90,6 +91,7 @@ impl Clone for Packet {
             from: self.from,
             to: self.to,
             message: self.message.deep_copy(),
+            link: self.link,
             ready_at: self.ready_at,
             seq: self.seq,
         }
@@ -565,6 +567,16 @@ impl PacketSimulator {
     /// time in `step()`. If the link is at capacity, a random existing packet
     /// is evicted to make room, unless the network is ordered.
     pub fn submit(&mut self, from: ProcessId, to: ProcessId, message: Message<GenericHeader>) {
+        self.submit_link(from, to, message, None);
+    }
+
+    pub(crate) fn submit_link(
+        &mut self,
+        from: ProcessId,
+        to: ProcessId,
+        message: Message<GenericHeader>,
+        link: Option<message_bus::ReplicaLinkId>,
+    ) {
         let idx = self.link_index(from, to);
         let delay = if self.options.ordered {
             self.options.one_way_delay_min
@@ -575,6 +587,7 @@ impl PacketSimulator {
         let ready_at = self.current_tick.saturating_add(delay);
 
         let packet = Packet {
+            link,
             from,
             to,
             message,

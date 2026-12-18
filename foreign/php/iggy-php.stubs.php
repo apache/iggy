@@ -17,7 +17,7 @@
 // under the License.
 
 
-// Stubs for iggy-php
+// Stubs for iggy_php
 
 namespace Iggy {
     /**
@@ -245,8 +245,8 @@ namespace Iggy {
          * local retention, the durations and the read cache settings below, and can add partitions
          * but never delete one.
          * `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
-         * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-         * fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+         * and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and an
+         * object store only for `tiered_storage`. Every mode fixes both durabilities to `persisted`. A
          * topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
          * mode on a normal topic.
          *
@@ -464,6 +464,40 @@ namespace Iggy {
          * @return \Iggy\JoinGrantSecret
          */
         public static function generateJoinGrantSecret(): \Iggy\JoinGrantSecret {}
+
+        /**
+         * Creates and initializes a consumer group that reads a geo topic together with its shadow
+         * topics, the topics in this cluster that serve the logs of the other datacenters.
+         *
+         * `stream` and `topic` name the topic in this cluster, and the consumer joins a group called
+         * `name` on each topic. `sources` says which of these topics it reads, `GeoSources::Both`
+         * when null, and `discovery_interval_micros` how often it looks for shadow topics that
+         * appeared or went away, 5 seconds when null. The other arguments are those of
+         * `consumerGroup()` and apply to the consumer of each topic. The call waits for the group of
+         * the topic in this cluster and not for those of the shadow topics. It always creates a
+         * missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the
+         * one on the topic in this cluster.
+         *
+         * It throws `InvalidConfiguration` (2) when it reads the topic in this cluster and that is
+         * not a geo topic or its stream is a shadow stream, and `FeatureUnavailable` (5) over HTTP.
+         *
+         * @param string $name
+         * @param mixed $stream
+         * @param mixed $topic
+         * @param \Iggy\GeoSources|null $sources
+         * @param mixed $discovery_interval_micros
+         * @param \Iggy\PollingStrategy|null $polling_strategy
+         * @param \Iggy\PollOptions|null $poll_options
+         * @param mixed $prefetch_bytes
+         * @param mixed $prefetch_messages
+         * @param bool $create_consumer_group_if_not_exists
+         * @param mixed $polling_retry_interval_micros
+         * @param mixed $init_retries
+         * @param mixed $init_retry_interval_micros
+         * @param bool $allow_replay
+         * @return \Iggy\GeoConsumer
+         */
+        public function geoConsumerGroup(string $name, mixed $stream, mixed $topic, ?\Iggy\GeoSources $sources = null, mixed $discovery_interval_micros = null, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\GeoConsumer {}
 
         /**
          * Reads the name, the geo origin and the cluster uid of the cluster that the client talks
@@ -1892,6 +1926,202 @@ namespace Iggy {
     enum Durability: string {
       case Replicated = 'replicated';
       case Persisted = 'persisted';
+    }
+
+    /**
+     * Reads a geo topic and its shadow topics as one consumer, through one consumer group name.
+     * `Client::geoConsumerGroup()` builds one.
+     *
+     * Each topic is a separate log with its own group of that name, its own offsets and its own
+     * partition assignment. Order holds within one origin and partition only. The consumer starts
+     * reading a shadow topic that appears and stops reading one that is gone while the application
+     * iterates. Call `shutdown()` before destroying it.
+     */
+    class GeoConsumer {
+        public function __construct() {}
+
+        /**
+         * Stores the offset of a checkpoint in the topic that handed it over, as
+         * `Consumer::commit()` does. A checkpoint that no topic of this consumer handed over, also
+         * one of a shadow topic that is gone, fails with `InvalidCommand` (3).
+         *
+         * @param \Iggy\Checkpoint $checkpoint
+         * @return void
+         */
+        public function commit(\Iggy\Checkpoint $checkpoint): void {}
+
+        /**
+         * Returns an iterator over the messages of every topic for use with foreach.
+         *
+         * `idle_timeout_micros` and the count of a message under `CommitPolicy::auto()` are those of
+         * `Consumer::iterMessages()`. An error of one topic, or of the search for shadow topics,
+         * throws Iggy\Exception\GeoReadException. The consumer stays usable after it, and a later
+         * foreach over the same iterator reads on.
+         *
+         * @param mixed $idle_timeout_micros
+         * @return \Iggy\GeoMessageIterator
+         */
+        public function iterMessages(mixed $idle_timeout_micros = null): \Iggy\GeoMessageIterator {}
+
+        /**
+         * Counts a checkpoint under `CommitPolicy::auto()` in the topic that handed it over, as
+         * `Consumer::mark()` does.
+         *
+         * @param \Iggy\Checkpoint $checkpoint
+         * @return void
+         */
+        public function mark(\Iggy\Checkpoint $checkpoint): void {}
+
+        /**
+         * Gets the name of the consumer group.
+         *
+         * @return string
+         */
+        public function name(): string {}
+
+        /**
+         * Sets the next read position of a partition in the topic of `origin`, as
+         * `Consumer::seek()` does. Take `origin` from the `GeoReadException` that stopped the
+         * partition. It fails with `InvalidCommand` (3) when the consumer reads no topic of
+         * `origin`, and with `InvalidConfiguration` (2) after `shutdown()`.
+         *
+         * @param \Iggy\GeoOrigin $origin
+         * @param int $partition_id
+         * @param \Iggy\PollingStrategy $start
+         * @return void
+         */
+        public function seek(\Iggy\GeoOrigin $origin, int $partition_id, \Iggy\PollingStrategy $start): void {}
+
+        /**
+         * Shuts down the consumer of each topic, as `Consumer::shutdown()` does: each one stores
+         * what its commit policy says and leaves its group. Every topic shuts down whatever the
+         * others return, and the first error is thrown. A second call does nothing.
+         *
+         * @return void
+         */
+        public function shutdown(): void {}
+
+        /**
+         * Gets the identifier of the stream of the topic in this cluster.
+         *
+         * @return string
+         */
+        public function stream(): string {}
+
+        /**
+         * Gets the identifier of the topic in this cluster.
+         *
+         * @return string
+         */
+        public function topic(): string {}
+    }
+
+    class GeoMessageIterator implements \Iterator {
+        public function __construct() {}
+
+        /**
+         * @return \Iggy\GeoReceivedMessage|null
+         */
+        public function current(): ?\Iggy\GeoReceivedMessage {}
+
+        /**
+         * @return int
+         */
+        public function key(): int {}
+
+        /**
+         * @return void
+         */
+        public function next(): void {}
+
+        /**
+         * Reads the first message, and on a started iterator the message after the last one it
+         * yielded, as a stream has no earlier messages to go back to.
+         *
+         * @return void
+         */
+        public function rewind(): void {}
+
+        /**
+         * @return bool
+         */
+        public function valid(): bool {}
+    }
+
+    /**
+     * Where a message of a `GeoConsumer` was written: the topic in this cluster, or the shadow
+     * topic that serves the log of another datacenter.
+     */
+    class GeoOrigin {
+        /**
+         * Whether the message comes from the topic in this cluster.
+         *
+         * @var bool
+         */
+        public readonly bool $is_local;
+
+        /**
+         * Whether the message comes from a shadow topic.
+         *
+         * @var bool
+         */
+        public readonly bool $is_shadow;
+
+        /**
+         * The origin of the datacenter that wrote the message: the `shadow_origin` of its shadow
+         * stream. Null for the topic in this cluster.
+         *
+         * @var string|null
+         */
+        public readonly ?string $name;
+
+        public function __construct() {}
+    }
+
+    /**
+     * A message that a `GeoConsumer` handed over, with the origin of the message.
+     */
+    class GeoReceivedMessage {
+        /**
+         * The message itself. Its offset and its partition are those of the topic of its origin.
+         *
+         * @var \Iggy\ReceiveMessage
+         */
+        public readonly \Iggy\ReceiveMessage $message;
+
+        /**
+         * Where the message was written. Order holds within one origin and partition.
+         *
+         * @var \Iggy\GeoOrigin
+         */
+        public readonly \Iggy\GeoOrigin $origin;
+
+        public function __construct() {}
+
+        /**
+         * The position after this message, for `GeoConsumer::commit()`.
+         *
+         * @return \Iggy\Checkpoint
+         */
+        public function checkpoint(): \Iggy\Checkpoint {}
+    }
+
+    /**
+     * The topics of a geo topic that a `GeoConsumer` reads.
+     */
+    enum GeoSources: string {
+    /**
+     * The topic in this cluster and each of its shadow topics.
+     */
+      case Both = 'both';
+    /**
+     * Only the topic in this cluster: the messages written in this datacenter.
+     */
+      case LocalOnly = 'local_only';
+    /**
+     * Only the shadow topics: the messages written in the other datacenters.
+     */
+      case ShadowsOnly = 'shadows_only';
     }
 
     /**
@@ -4489,6 +4719,60 @@ namespace Iggy\Exception {
     }
 
     class ConnectionException extends \Iggy\Exception\IggyException {
+        public function __construct() {}
+    }
+
+    /**
+     * A failed read of one topic of a `GeoConsumer`, or of its search for shadow topics. The
+     * consumer stays usable and the other topics read on.
+     *
+     * The code and the previous exception are those of a `ReadException`.
+     */
+    class GeoReadException extends \Iggy\Exception\IggyException {
+        /**
+         * As `is_lasting_refusal` of a `ReadException`.
+         *
+         * @var bool
+         */
+        public readonly bool $is_lasting_refusal;
+
+        /**
+         * As `lost` of a `ReadException`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $lost;
+
+        /**
+         * The origin of the topic of the error, for `GeoConsumer::seek()`. Null for an error of the
+         * consumer itself, such as a listing of the streams that failed.
+         *
+         * @var \Iggy\GeoOrigin|null
+         */
+        public readonly ?\Iggy\GeoOrigin $origin;
+
+        /**
+         * The partition of the error in the topic of `origin`, or null for an error of the whole
+         * topic or of the consumer.
+         *
+         * @var int|null
+         */
+        public readonly ?int $partition_id;
+
+        /**
+         * As `skip` of a `ReadException`.
+         *
+         * @var \Iggy\PollingStrategy|null
+         */
+        public readonly ?\Iggy\PollingStrategy $skip;
+
+        /**
+         * The stream of that topic, which can be a shadow stream. Null when `origin` is null.
+         *
+         * @var string|null
+         */
+        public readonly ?string $stream;
+
         public function __construct() {}
     }
 

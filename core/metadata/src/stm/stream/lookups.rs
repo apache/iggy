@@ -49,6 +49,8 @@ pub struct LinkedShadowSource {
     /// the topic carries, the ones the peer added later included. A fetch
     /// pins it so that a topic the peer created again answers as fenced.
     pub incarnation: u64,
+    /// The topic tiers in the peer, so the peer's store holds its segments.
+    pub tiers: bool,
 }
 
 /// A consumer group under which a peer that pulls a `geo_link` topic keeps
@@ -453,7 +455,7 @@ impl Streams {
 
     /// Where the link pulls the partition of `namespace` from, when it is a
     /// partition of a linked shadow topic that the link still feeds: the
-    /// peer holds the topic, and its origin did not retire.
+    /// peer is known to hold the topic, and its origin did not retire.
     #[must_use]
     pub fn linked_shadow_source(&self, namespace: IggyNamespace) -> Option<LinkedShadowSource> {
         self.inner.read(|inner| {
@@ -463,9 +465,7 @@ impl Streams {
                 .as_ref()
                 .filter(|source| !inner.retired_origins.contains_key(&source.origin))?;
             let topic = stream.topics.get(namespace.topic_id())?;
-            let shadow = topic
-                .shadow
-                .filter(|shadow| shadow.is_linked() && !shadow.is_detached())?;
+            let shadow = topic.shadow.filter(ShadowTopic::follows_link)?;
             let _: &Partition = find_partition(&topic.partitions, namespace.partition_id())?;
             Some(LinkedShadowSource {
                 origin: source.origin.clone(),
@@ -473,6 +473,7 @@ impl Streams {
                 stream_id: source.stream_id,
                 topic_id: u32::try_from(namespace.topic_id()).ok()?,
                 incarnation: shadow.created_revision,
+                tiers: topic.origin_tiers(),
             })
         })
     }

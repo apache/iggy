@@ -76,6 +76,7 @@ pub fn owner_with_repair_memory(
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size,
         preallocate_segments: false,
@@ -149,7 +150,7 @@ fn advance_to(shard: &PlacementShard, tick: u64) {
 fn receive(
     inbox: &Receiver<ShardFrame>,
 ) -> (Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>) {
-    let ShardFrame::Lifecycle(LifecycleFrame::PartitionPlacementViews(reports, statuses)) =
+    let ShardFrame::Lifecycle(LifecycleFrame::PartitionPlacementViews(reports, statuses, _)) =
         inbox.try_recv().expect("placement report queued")
     else {
         panic!("expected partition placement observations");
@@ -189,7 +190,7 @@ async fn given_a_quiet_backup_when_ticks_advance_should_report_its_view_once() {
 }
 
 #[compio::test]
-async fn given_a_quiet_acting_primary_when_it_becomes_eligible_should_report_once() {
+async fn given_a_quiet_acting_primary_when_eligible_should_reconfirm_its_mask() {
     let (shard, inbox) = owner(1);
     let namespace = insert(&shard, 0, 7, 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
@@ -209,16 +210,18 @@ async fn given_a_quiet_acting_primary_when_it_becomes_eligible_should_report_onc
         statuses[0].in_sync_nodes, 0,
         "a primary is in sync with itself"
     );
-    assert_quiet_until(&shard, &inbox, 4 * interval());
+    advance_to(&shard, 2 * interval() + 1);
+    publish(&shard);
+    assert_eq!(receive(&inbox).1, statuses);
 }
 
 #[compio::test]
-async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_report_each_once() {
+async fn given_an_idle_primary_when_a_peer_never_replied_should_report_only_itself() {
     let (shard, inbox) = owner(1);
     let namespace = insert(&shard, 0, 7, 0);
     publish(&shard);
     let (_, statuses) = receive(&inbox);
-    assert_eq!(statuses[0].in_sync_nodes, 0b111);
+    assert_eq!(statuses[0].in_sync_nodes, 0b001);
 
     // A view change that ends between two checks: replica 0 leads views 0
     // and 3, and the shard keeps what it sent.
@@ -237,10 +240,10 @@ async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_repo
             .iter()
             .map(|status| (status.view, status.in_sync_nodes))
             .collect::<Vec<_>>(),
-        [(3, 0b111)],
+        [(3, 0b001)],
         "the same nodes in sync"
     );
-    assert_quiet_until(&shard, &inbox, interval());
+    assert_quiet_until(&shard, &inbox, interval() - 1);
 
     let partition = partitions.get_by_ns(&namespace).unwrap();
     let frame = Message::<GenericHeader>::new(size_of::<GenericHeader>()).into_frozen();
@@ -252,17 +255,10 @@ async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_repo
             .is_err()
     );
     publish(&shard);
-    let (reports, statuses) = receive(&inbox);
-    assert!(reports.is_empty(), "the view did not move");
-    assert_eq!(
-        statuses
-            .iter()
-            .map(|status| (status.view, status.in_sync_nodes))
-            .collect::<Vec<_>>(),
-        [(3, 0b101)],
-        "node 1 left the in-sync nodes"
-    );
-    assert_quiet_until(&shard, &inbox, 3 * interval());
+    assert!(inbox.is_empty());
+    advance_to(&shard, interval());
+    publish(&shard);
+    assert_eq!(receive(&inbox).1[0].in_sync_nodes, 1);
 }
 
 #[compio::test]
@@ -292,8 +288,8 @@ async fn given_moving_counters_when_ticking_should_report_them_at_most_once_per_
 }
 
 #[compio::test]
-async fn given_unchanged_counters_when_intervals_pass_should_report_only_after_retention_moves_them()
- {
+async fn given_unchanged_counters_when_intervals_pass_should_refresh_the_mask_and_report_retention()
+{
     const SIZE_BYTES: u64 = 4096;
     const RETAINED_BYTES: u64 = 1024;
     let (shard, inbox) = owner(1);
@@ -303,12 +299,14 @@ async fn given_unchanged_counters_when_intervals_pass_should_report_only_after_r
     publish(&shard);
     let (_, statuses) = receive(&inbox);
     let reported = statuses[0];
-    assert_quiet_until(&shard, &inbox, 3 * interval());
+    advance_to(&shard, 3 * interval());
+    publish(&shard);
+    assert_eq!(receive(&inbox).1, statuses);
 
     // Retention removes bytes and commits nothing.
     partition.stats.decrement_size_bytes(RETAINED_BYTES);
     let mut statuses = Vec::new();
-    for tick in 3 * interval() + 1..=6 * interval() {
+    for tick in 3 * interval() + 1..=4 * interval() {
         advance_to(&shard, tick);
         publish(&shard);
         if !inbox.is_empty() {
@@ -559,6 +557,38 @@ async fn given_a_quiet_backup_that_owes_retirement_when_report_ticks_pass_should
         while inbox.try_recv().is_ok() {}
     }
     assert_eq!(shard.metrics.partitions_owing_retirement_value(), 1);
+}
+
+#[compio::test]
+async fn given_a_committed_gap_on_a_disconnected_peer_when_ticks_run_should_sleep_until_retry() {
+    let (shard, inbox) = owner(1);
+    let namespace = insert(&shard, 0, 7, 0);
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    let op = 1;
+    let peer = 2;
+    assert!(consensus.admit_replication(peer, op, 1, consensus::ReplicationSend::Live));
+    consensus.record_replication_failure(peer, op);
+    consensus.sequencer().set_sequence(op);
+    consensus.advance_commit_max(op);
+    consensus.advance_commit_min(op);
+    // Let the first eager heartbeat and its placement report leave.
+    let grid_ticks = consensus.heartbeat_schedule().grid_ticks;
+    let mut scratch = Vec::new();
+    for _ in 0..=grid_ticks {
+        assert!(shard.tick_partitions(&mut scratch).await.is_none());
+        while inbox.try_recv().is_ok() {}
+    }
+    let now = partitions.tick_clock().now();
+    let sleeper = partitions.sleeper(0, now).expect("waiting for the retry");
+    let consensus = sleeper.partition.consensus();
+    assert!(!consensus.replication_is_idle());
+    assert!(consensus.member_lag_pending(consensus::MEMBER_LAG_MAX));
+    assert_eq!(sleeper.wake_at.micros, consensus.replication_deadline());
+    assert!(sleeper.wake_at.tick > now + 1);
+    let visits = shard.metrics.partition_tick_visits_value();
+    assert!(shard.tick_partitions(&mut scratch).await.is_none());
+    assert_eq!(shard.metrics.partition_tick_visits_value(), visits);
 }
 
 /// A quiet partition costs a visit per timeout, not a visit per tick.

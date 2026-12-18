@@ -19,6 +19,7 @@ use crate::{
     RUNTIME,
     consumer::Consumer as ConsumerHandle,
     ffi,
+    geo_consumer::GeoConsumer,
     messages::{Checkpoint, Continuation},
     pending_poll::PendingPoll,
     reader::PartitionReader,
@@ -27,8 +28,8 @@ use crate::{
 use bytes::Bytes;
 use iggy::prelude::{
     AutoLogin as RustAutoLogin, Client as IggyConnectionClient, ClusterClient, Consumer,
-    ConsumerGroupClient, ConsumerOffsetClient, Identifier as RustIdentifier,
-    IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder,
+    ConsumerGroupClient, ConsumerOffsetClient, GeoSources, Identifier as RustIdentifier,
+    IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder, IggyConsumerBuilder,
     IggyDuration as RustIggyDuration, IggyMessage, MessageClient,
     NonZeroIggyDuration as RustNonZeroIggyDuration, OptionsScope as RustOptionsScope,
     PartitionClient, Partitioning, Permissions as RustPermissions, PersonalAccessTokenClient,
@@ -673,16 +674,65 @@ impl Client {
     ) -> Result<Box<ConsumerHandle>, String> {
         *error_info = ffi::ErrorInfo::default();
         let fail = |error: String| format!("Could not build consumer '{name}': {error}");
-        let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(fail)?;
-        let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(fail)?;
+        let mut consumer = self
+            .consumer_builder(&name, stream_id, topic_id, group, options)
+            .map_err(fail)?
+            .build();
+        RUNTIME
+            .block_on(consumer.init())
+            .inspect_err(|error| error_info.record(error))
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(Box::new(ConsumerHandle::new(consumer)))
+    }
+
+    pub fn geo_consumer(
+        &self,
+        name: String,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        geo_options: ffi::GeoConsumerOptions,
+        options: ffi::ConsumerOptions,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Box<GeoConsumer>, String> {
+        *error_info = ffi::ErrorInfo::default();
+        let fail = |error: String| format!("Could not build geo consumer '{name}': {error}");
+        let mut builder = self
+            .consumer_builder(&name, stream_id, topic_id, true, options)
+            .map_err(fail)?
+            .with_shadows()
+            .sources(GeoSources::try_from(geo_options.sources).map_err(fail)?);
+        if geo_options.has_discovery_interval {
+            let interval = Duration::from_micros(geo_options.discovery_interval_micros);
+            let interval =
+                RustNonZeroIggyDuration::new(interval).map_err(|error| fail(error.to_string()))?;
+            builder = builder.discovery_interval(interval);
+        }
+        let mut consumer = builder.build();
+        RUNTIME
+            .block_on(consumer.init())
+            .inspect_err(|error| error_info.record(error))
+            .map_err(|error| fail(error.to_string()))?;
+        Ok(Box::new(GeoConsumer::new(consumer)))
+    }
+
+    fn consumer_builder(
+        &self,
+        name: &str,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        group: bool,
+        options: ffi::ConsumerOptions,
+    ) -> Result<IggyConsumerBuilder, String> {
+        let rust_stream_id = RustIdentifier::try_from(stream_id)?;
+        let rust_topic_id = RustIdentifier::try_from(topic_id)?;
         // The builders take names, so the stream and topic identifiers replace them.
         let builder = if group {
-            self.inner.consumer_group(&name, &name, &name)
+            self.inner.consumer_group(name, name, name)
         } else {
-            self.inner.consumer(&name, &name, &name)
+            self.inner.consumer(name, name, name)
         };
         let mut builder = builder
-            .map_err(|error| fail(error.to_string()))?
+            .map_err(|error| error.to_string())?
             .stream(rust_stream_id)
             .topic(rust_topic_id);
         if !group {
@@ -692,12 +742,10 @@ impl Client {
             builder = builder.do_not_create_consumer_group_if_not_exists();
         }
         if options.has_start {
-            builder =
-                builder.polling_strategy(PollingStrategy::try_from(options.start).map_err(fail)?);
+            builder = builder.polling_strategy(PollingStrategy::try_from(options.start)?);
         }
         if options.has_poll_options {
-            builder =
-                builder.poll_options(PollOptions::try_from(options.poll_options).map_err(fail)?);
+            builder = builder.poll_options(PollOptions::try_from(options.poll_options)?);
         }
         if options.has_prefetch_bytes {
             builder = builder.prefetch_bytes(options.prefetch_bytes);
@@ -708,12 +756,7 @@ impl Client {
         if options.allow_replay {
             builder = builder.allow_replay();
         }
-        let mut consumer = builder.build();
-        RUNTIME
-            .block_on(consumer.init())
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| fail(error.to_string()))?;
-        Ok(Box::new(ConsumerHandle::new(consumer)))
+        Ok(builder)
     }
 
     pub fn reader(

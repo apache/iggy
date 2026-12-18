@@ -249,9 +249,7 @@ impl GcsStore {
         from: &str,
         to: &str,
     ) -> ObjectStoreError {
-        let not_implemented = status == StatusCode::NOT_IMPLEMENTED
-            || error.reason.eq_ignore_ascii_case("notImplemented");
-        if not_implemented {
+        if super::not_implemented(status, error) {
             return ObjectStoreError::Unsupported(format!(
                 "server-side copies: {}",
                 super::detail(status, error)

@@ -203,6 +203,27 @@ impl MetadataTransitionDriver {
                 BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op
             );
             let step = self.next_step(cluster, record, &local);
+            if !record.is_confirmed() || !matches!(step, MetadataStep::Idle) {
+                tracing::trace!(
+                    target: "iggy.placement",
+                    node = self.node,
+                    request_id = record.request_id,
+                    operation_id = record.operation_id,
+                    updated_op = record.updated_op,
+                    phase = ?record.phase,
+                    promoted_nodes = record.promoted_nodes(),
+                    staged_nodes = record.staged_nodes,
+                    ?local,
+                    step = match step {
+                        MetadataStep::Idle => "Idle",
+                        MetadataStep::Record(_) => "Record",
+                        MetadataStep::Report(_) => "Report",
+                        MetadataStep::Cut(_) => "Cut",
+                        MetadataStep::Enter { .. } => "Enter",
+                    },
+                    "Metadata voter transition"
+                );
+            }
             Some((record.operation_id, recover_storage, step))
         });
         let Some((operation_id, recover_storage, step)) = transition else {

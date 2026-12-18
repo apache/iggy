@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
-use crate::clients::reader::membership::Membership;
+use crate::clients::reader::membership::{Membership, RejoinCheck};
 use crate::clients::reader::progress::{Progress, same_incarnation_and_owner};
 use crate::clients::reader::{Config, Hold, PartitionReader, ReadError, Shared};
 use crate::clients::reader_builder::ReaderBuilder;
@@ -451,6 +451,18 @@ impl IggyConsumer {
     /// The id of the reader whose stamp the checkpoints of this consumer carry.
     pub(crate) fn reader_id(&self) -> u64 {
         self.state.progress.reader()
+    }
+
+    /// As [`PartitionReader::end_wait`].
+    pub(crate) fn end_wait(&self) -> bool {
+        self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
+    /// As [`Membership::check_rejoins`].
+    pub(crate) fn check_rejoins(&self, check: RejoinCheck) {
+        if let Some(membership) = &self.membership {
+            membership.check_rejoins(check);
+        }
     }
 
     /// Whether the client is up or comes back without the caller.

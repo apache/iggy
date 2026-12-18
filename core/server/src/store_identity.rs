@@ -256,8 +256,11 @@ where
 
 /// The clusters whose geo topics a recovery restored into committed
 /// metadata, each once, in ascending order: the ones this cluster succeeded
-/// in an origin recovery, also after those topics are gone.
-pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+/// in an origin recovery, also after those topics are gone. With the revision
+/// that the last of these recoveries ended at.
+pub fn recovered_predecessors<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+) -> (Vec<u128>, Option<u64>)
 where
     B: ShellBus,
     SB: SuperblockStore,
@@ -267,7 +270,7 @@ where
         .metadata()
         .mux_stm
         .streams()
-        .read(predecessors_of)
+        .read(|inner| (predecessors_of(inner), inner.restored_revision))
 }
 
 fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {
@@ -1297,6 +1300,14 @@ mod tests {
         for request in restore_requests(THEIRS) {
             assert_eq!(request.apply(&mut inner, now).code, 0);
         }
+        let finish = ShadowTopicRequest::FinishRecovery {
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: THEIRS,
+                stream_id: 0,
+            },
+        };
+        assert_eq!(finish.apply(&mut inner, now).code, 0);
 
         // What a committed delete of the topic leaves.
         inner.items.make_mut(0, 1).unwrap().topics.remove(0);

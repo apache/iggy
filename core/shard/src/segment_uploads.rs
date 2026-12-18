@@ -24,7 +24,8 @@
 //!
 //! A pass comes from the cleaner's timer, from a segment that sealed, or from
 //! an upload that stored. Whether it starts an upload is up to the shard's
-//! byte budget and the partition's wait after a failure.
+//! upload slots and the partition's wait after a failure. A partition that
+//! found no slot starts when an upload ends, in the order they asked.
 //!
 //! Only the timed pass carries the truncation watermark metadata holds. A
 //! primary whose own retention removed offsets that nothing committed as
@@ -32,7 +33,7 @@
 //! committed, since its floor advance would declare those offsets stored.
 
 use crate::shards_table::ShardsTable;
-use crate::upload_pacing::{LagChange, UPLOAD_LAG_ALARM};
+use crate::upload_pacing::{LagChange, PacedReads, UploadLimits};
 use crate::{
     FinishedSegmentUpload, IggyShard, LifecycleFrame, MetadataSubmit, RestorableMetadataStm,
     ShardFrame, channel,
@@ -44,9 +45,10 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::tiered_floor::AdvanceTieredFloor;
-use partitions::{IggyPartition, SegmentUploader};
+use partitions::{IggyPartition, SegmentUploader, UploadPace};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::cmp::Reverse;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -70,6 +72,23 @@ where
         self.segment_uploader.borrow().clone()
     }
 
+    /// Set how many uploads of sealed segments run at once on this shard, and
+    /// the bytes of the segments they send. A larger segment uploads alone.
+    pub fn set_segment_upload_limits(&self, uploads: usize, bytes: u64) {
+        self.upload_pacing
+            .borrow_mut()
+            .set_limits(UploadLimits { uploads, bytes });
+    }
+
+    /// What the uploader of this shard asks before each read of a segment.
+    pub fn segment_upload_pace(&self) -> Rc<dyn UploadPace>
+    where
+        B: Clone,
+    {
+        let budget = Rc::clone(&self.upload_pacing.borrow().budget);
+        Rc::new(PacedReads::new(self.bus.clone(), budget))
+    }
+
     /// Stage an upload pass for the partition `namespace` names now on this
     /// shard's pump. A refused frame is picked up by the cleaner's next tick.
     pub fn request_upload_segments(&self, namespace: IggyNamespace) {
@@ -81,32 +100,43 @@ where
 
     /// Stage the timed upload passes of `passes`, the tiered partitions this
     /// shard hosts, each as `(namespace, created_revision, committed_up_to)`:
-    /// the incarnation metadata holds and its truncation watermark. Republish
+    /// the incarnation metadata holds and its truncation watermark, `None` while
+    /// nothing was trimmed. Republish
     /// how far their uploads are behind at `now`.
     ///
     /// The partitions whose local eviction waits for an upload are staged
-    /// first: the shard's byte budget goes to the passes that run first, and
-    /// those partitions hold disk they are configured to give back.
-    pub fn request_upload_passes(&self, passes: &[(IggyNamespace, u64, u64)], now: IggyTimestamp) {
+    /// first: the shard's upload slots go to the passes that run first, and
+    /// those partitions hold disk they are configured to give back. Among
+    /// equals the one furthest behind goes first. In a fixed order the first
+    /// partitions would take every slot for as long as a backlog lasts. The
+    /// partitions that wait for a slot are put in the same order, and keep
+    /// their place in the queue when the inbox refuses their pass.
+    pub fn request_upload_passes(
+        &self,
+        passes: &[(IggyNamespace, u64, Option<u64>)],
+        now: IggyTimestamp,
+    ) {
         let partitions = self.plane.partitions();
         let namespaces: Vec<_> = passes.iter().map(|(namespace, ..)| *namespace).collect();
         let mut pacing = self.upload_pacing.borrow_mut();
-        pacing.retain(&namespaces);
+        pacing.retain(&namespaces, self.bus.monotonic_now());
+        let alarm = pacing.lag_alarm();
         let mut oldest = Duration::ZERO;
-        let mut unhurried = Vec::with_capacity(passes.len());
-        for &(namespace, created_revision, committed_up_to) in passes {
+        let mut ordered = Vec::with_capacity(passes.len());
+        for &pass in passes {
+            let (namespace, ..) = pass;
             let Some(partition) = partitions.get_by_ns(&namespace) else {
-                unhurried.push((namespace, created_revision, committed_up_to));
+                ordered.push((false, Duration::ZERO, pass));
                 continue;
             };
             let lag = partition.upload_lag(now).unwrap_or_default();
             oldest = oldest.max(lag);
-            match pacing.observe_lag(namespace, lag) {
+            match pacing.observe_lag(namespace, lag, alarm) {
                 Some(LagChange::Raised) => tracing::warn!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     lag_secs = lag.as_secs(),
-                    alarm_secs = UPLOAD_LAG_ALARM.as_secs(),
+                    alarm_secs = alarm.as_secs(),
                     "segment uploads are behind"
                 ),
                 Some(LagChange::Recovered) => tracing::info!(
@@ -117,20 +147,17 @@ where
                 ),
                 None => {}
             }
-            if partition.eviction_awaits_upload(now) {
-                self.stage_upload_segments(
-                    namespace,
-                    created_revision,
-                    true,
-                    Some(committed_up_to),
-                );
-            } else {
-                unhurried.push((namespace, created_revision, committed_up_to));
-            }
+            ordered.push((partition.eviction_awaits_upload(now), lag, pass));
         }
+        ordered.sort_by_key(|&(eviction_waits, lag, _)| Reverse((eviction_waits, lag)));
+        pacing.reorder(
+            ordered
+                .iter()
+                .map(|&(_, _, (namespace, created_revision, _))| (namespace, created_revision)),
+        );
         drop(pacing);
-        for (namespace, created_revision, committed_up_to) in unhurried {
-            self.stage_upload_segments(namespace, created_revision, true, Some(committed_up_to));
+        for (_, _, (namespace, created_revision, committed_up_to)) in ordered {
+            self.stage_upload_segments(namespace, created_revision, true, committed_up_to);
         }
         self.metrics.set_segment_upload_lag(oldest);
     }
@@ -152,7 +179,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        resend_advance: bool,
+        timed: bool,
         committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
@@ -163,7 +190,7 @@ where
             .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
                 namespace,
                 created_revision,
-                resend_advance,
+                timed,
                 committed_up_to,
             }))
             .ok();
@@ -175,7 +202,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        resend_advance: bool,
+        timed: bool,
         committed_up_to: Option<u64>,
     ) where
         MJ: JournalHandle,
@@ -197,11 +224,10 @@ where
             let _: bool = self.settle_undelivered_uploads(namespace, now).await;
             return;
         }
-        if let Some(committed_up_to) = committed_up_to {
+        if timed {
             self.commit_trim_point(namespace, committed_up_to);
         }
-        self.upload_segments_at(namespace, resend_advance, now)
-            .await;
+        self.upload_segments_at(namespace, timed, now).await;
     }
 
     /// Hand the partition of `namespace` the truncation watermark metadata
@@ -212,7 +238,7 @@ where
     ///
     /// The same offset is handed over on every timed pass until a pass
     /// comes with a watermark that covers it.
-    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: u64) {
+    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: Option<u64>) {
         if self.segment_uploader.borrow().is_none() {
             return;
         }
@@ -261,9 +287,9 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let Some(uploader) = self.segment_uploader.borrow().clone() else {
+        if self.segment_uploader.borrow().is_none() {
             return;
-        };
+        }
         let advance_sent = self.settle_undelivered_uploads(namespace, now).await;
 
         let partitions = self.plane.partitions();
@@ -278,20 +304,60 @@ where
             self.submit_floor_advance(request).await;
         }
 
+        let Some(partition) = partitions.get_by_ns(&namespace) else {
+            return;
+        };
+        let demand = partition.upload_demand(self.bus.realtime_micros().into());
+        self.upload_pacing
+            .borrow_mut()
+            .note_demand(namespace, demand, now);
+        self.start_upload(namespace, partition.created_revision(), false, now);
+    }
+
+    /// Start the uploads of the partitions that wait for a slot, as far as
+    /// slots are free.
+    fn start_waiting_uploads(&self, now: Instant) {
+        loop {
+            let next = self.upload_pacing.borrow_mut().next_waiting();
+            let Some((namespace, created_revision)) = next else {
+                return;
+            };
+            self.start_upload(namespace, created_revision, true, now);
+        }
+    }
+
+    /// Start the next upload of `namespace`, when its partition is the
+    /// incarnation `created_revision` and the shard's pacing admits it.
+    /// `in_turn` says that the partition waited and its turn came.
+    fn start_upload(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        in_turn: bool,
+        now: Instant,
+    ) {
+        let Some(uploader) = self.segment_uploader.borrow().clone() else {
+            return;
+        };
         // Looked up first: an upload that cannot report back is not started.
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;
         };
-        let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+        let Some(partition) = self
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace)
+            .filter(|partition| partition.created_revision() == created_revision)
+        else {
             return;
         };
-        let created_revision = partition.created_revision();
-        // A refusal starts nothing and stages nothing: the next pass asks
-        // again, so an empty budget or a failing store is not polled.
         let admit = |bytes| {
-            self.upload_pacing
-                .borrow_mut()
-                .admit(namespace, created_revision, bytes, now)
+            let mut pacing = self.upload_pacing.borrow_mut();
+            if in_turn {
+                pacing.admit_in_turn(namespace, created_revision, bytes, now)
+            } else {
+                pacing.admit(namespace, created_revision, bytes, now)
+            }
         };
         let Some((upload, scope, attempt)) = partition.begin_segment_upload_if(admit) else {
             return;
@@ -363,7 +429,7 @@ where
     /// attempt, counted from `now`. A cancelled upload says nothing about the
     /// store, so it changes no wait. Neither does the result of an attempt
     /// the partition gave up: the attempt that replaced it is the one whose
-    /// outcome counts.
+    /// outcome counts. Every result frees the slot its upload held.
     async fn settle_segment_upload(&self, finished: FinishedSegmentUpload, now: Instant) -> bool
     where
         MJ: JournalHandle,
@@ -371,6 +437,9 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
+        self.upload_pacing
+            .borrow_mut()
+            .upload_ended(finished.record.size);
         let request = self
             .plane
             .partitions()
@@ -399,6 +468,7 @@ where
                 )?;
                 self.floor_advance_request(finished.namespace, partition, &advance)
             });
+        self.start_waiting_uploads(now);
         let Some(request) = request else {
             return false;
         };

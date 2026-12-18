@@ -52,6 +52,7 @@ iggy = { workspace = true, features = ["ipc"] }
 iggy_binary_protocol = { workspace = true }
 nonzero_lit = { workspace = true }
 rand = { workspace = true }
+rand_xoshiro = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 sysinfo = { workspace = true }

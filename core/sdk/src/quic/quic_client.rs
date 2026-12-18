@@ -22,7 +22,7 @@ use crate::quic::skip_server_verification::SkipServerVerification;
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, QuicConnectionStringOptions,
-    TransportProtocol, validate_server_address,
+    TransportProtocol, validate_server_addresses,
 };
 use iggy_common::{IggyError, QuicClientConfig};
 use quinn::crypto::rustls::QuicClientConfig as QuinnQuicClientConfig;
@@ -31,7 +31,6 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
 use tracing::error;
 
 /// QUIC client whose replica links share one session and operation driver.
@@ -101,7 +100,7 @@ impl QuicClient {
     /// `client_address` is not a socket address, and [`IggyError::InvalidConfiguration`] when a
     /// QUIC limit is out of range or the TLS setup fails.
     pub fn create(config: Arc<QuicClientConfig>) -> Result<Self, IggyError> {
-        validate_server_address(&config.server_address)?;
+        validate_server_addresses(&config.server_address)?;
         let _: SocketAddr = config
             .client_address
             .parse()
@@ -114,7 +113,7 @@ impl QuicClient {
         let links = ReplicaLinks::new(
             Dialer::Quic {
                 config: Arc::clone(&config),
-                endpoint: OnceCell::new(),
+                endpoints: Box::default(),
                 client_config,
             },
             config.server_address.clone(),
