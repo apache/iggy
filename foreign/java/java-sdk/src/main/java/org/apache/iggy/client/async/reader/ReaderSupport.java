@@ -168,6 +168,10 @@ final class ReaderSupport {
         return targets;
     }
 
+    static boolean needsProbe(Partition partition, PollingStrategy strategy) {
+        return strategy.kind() == PollingKind.Next && partition.received == null && partition.baseline == null;
+    }
+
     /** Polls {@code strategy} without a store. A {@code Last} poll asks for the count of the reader. */
     static CompletableFuture<PolledMessages> checkPoll(
             ReaderTransport transport, PollOptions options, long id, PollingStrategy strategy, Duration maxWait) {

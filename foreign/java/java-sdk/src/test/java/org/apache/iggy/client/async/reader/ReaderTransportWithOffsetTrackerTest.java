@@ -19,20 +19,27 @@
 
 package org.apache.iggy.client.async.reader;
 
+import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
+import org.apache.iggy.message.Message;
+import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.BytesDeserializer;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -74,9 +81,12 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(4L)).isEmpty();
     }
 
-    /** The server keeps a higher stored offset over the end of a committing read from an explicit offset. */
+    /**
+     * The server keeps a higher stored offset over the end of a committing read from an explicit offset, but as the
+     * Rust SDK records the batch of each read, the end of the read counts.
+     */
     @Test
-    void shouldKeepAHigherStoredOffsetOverTheEndOfACommittingReadBelowIt() throws Exception {
+    void shouldTakeTheEndOfACommittingReadFromAnOffsetAlsoBelowAHigherStoredOffset() throws Exception {
         tracker.store(1L, BigInteger.valueOf(99), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         CompletableFuture<List<FetchedMessages>> below =
@@ -84,7 +94,7 @@ class ReaderTransportWithOffsetTrackerTest {
         transport.nextRead().answer(section(1, 5, 6));
         below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(99));
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(6));
         assertThat(transport.offsets).containsEntry(1L, 99L);
 
         CompletableFuture<List<FetchedMessages>> above =
@@ -192,9 +202,12 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.ONE);
     }
 
-    /** A write with an unknown outcome can have moved the offset either way, so the recorded 7 stays. */
+    /**
+     * A store with an unknown outcome can have moved the offset either way, so the recorded 7 stays. A delete with an
+     * unknown outcome can have landed, so as in the Rust SDK its 7 is gone.
+     */
     @Test
-    void shouldKeepTheRecordedOffsetAfterAWriteWithAnUnknownOutcome() throws Exception {
+    void shouldKeepTheRecordedOffsetAfterAStoreWithAnUnknownOutcomeButNotAfterSuchADelete() throws Exception {
         PartitionContext context = FakeTransport.CONTEXT;
         tracker.store(1L, BigInteger.valueOf(7), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         tracker.store(2L, BigInteger.valueOf(7), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -209,7 +222,111 @@ class ReaderTransportWithOffsetTrackerTest {
         tracker.storedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(7));
-        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.valueOf(7));
+        assertThat(tracker.getStoredOffset(2L)).isEmpty();
+    }
+
+    /** As in the Rust SDK, the offset is gone once the delete is sent, and a refusal brings it back. */
+    @Test
+    void shouldForgetTheOffsetOnceADeleteIsSentAndBringItBackAtARefusal() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture<Void> reply = new CompletableFuture<>();
+        transport.deleteReply = reply;
+
+        CompletableFuture<Void> deleted = tracker.delete(1L, FakeTransport.CONTEXT);
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        transport.offsets.remove(1L);
+        reply.complete(null);
+
+        assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .as("the server refuses a delete of a missing offset")
+                .hasCauseInstanceOf(IggyServerException.class);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
+    }
+
+    /** A record made while the delete was in flight is newer than the offset that its refusal would bring back. */
+    @Test
+    void shouldKeepANewerRecordOverTheOffsetThatARefusedDeleteBringsBack() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture<Void> reply = new CompletableFuture<>();
+        transport.deleteReply = reply;
+
+        CompletableFuture<Void> deleted = tracker.delete(1L, FakeTransport.CONTEXT);
+        tracker.store(1L, BigInteger.valueOf(9), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        transport.offsets.remove(1L);
+        reply.complete(null);
+
+        assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyServerException.class);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
+    }
+
+    /** A cancelled delete does not tell whether it landed, so as in the Rust SDK the offset stays gone. */
+    @Test
+    void shouldKeepTheOffsetForgottenAfterACancelledDelete() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture<Void> reply = new CompletableFuture<>();
+        transport.deleteReply = reply;
+
+        CompletableFuture<Void> deleted = tracker.delete(1L, FakeTransport.CONTEXT);
+        assertThat(reply.cancel(false)).isTrue();
+
+        assertThatThrownBy(() -> deleted.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(CancellationException.class);
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /** The offset is forgotten only when it is the last delivered message, as the Rust SDK does after a loss. */
+    @Test
+    void shouldForgetOnlyTheOffsetOfTheLastDeliveredMessage() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(5), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        tracker.forgetDelivered(1L, null);
+        tracker.forgetDelivered(1L, delivered(4));
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+
+        tracker.forgetDelivered(1L, delivered(5));
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /** As in the Rust SDK, a batch counts as soon as the reader is about to hand it over. */
+    @Test
+    void shouldRecordTheEndOfABatchBeforeItIsHandedOver() {
+        tracker.recordHandOver(batch(5));
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+    }
+
+    /** The undo of a batch that no caller took puts the value from before back, also when there was none. */
+    @Test
+    void shouldPutTheValueFromBeforeBackWhenAHandOverIsUndone() throws Exception {
+        tracker.recordHandOver(batch(5)).run();
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+
+        tracker.store(1L, BigInteger.valueOf(3), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        tracker.recordHandOver(batch(5)).run();
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(3));
+    }
+
+    /** A write between the hand-over and its undo stays, since it came later. */
+    @Test
+    void shouldKeepALaterWriteWhenAHandOverIsUndone() {
+        Runnable undo = tracker.recordHandOver(batch(5));
+        tracker.recordMove(1L, PollingStrategy.offset(BigInteger.valueOf(8)));
+
+        undo.run();
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(7));
+    }
+
+    /** Only {@code OnRead} stores with a read, so under another policy a hand-over records nothing. */
+    @Test
+    void shouldRecordNothingForAHandOverUnderManual() {
+        ReaderTransportWithOffsetTracker manual =
+                new ReaderTransportWithOffsetTracker(transport, CommitPolicy.manual());
+
+        manual.recordHandOver(batch(5)).run();
+
+        assertThat(manual.getStoredOffset(1L)).isEmpty();
     }
 
     /** A lost read records nothing, and a later read from the next offset records its end. */
@@ -235,6 +352,19 @@ class ReaderTransportWithOffsetTrackerTest {
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
+    }
+
+    /** The checkpoint of the message of partition 1 at {@code offset}, as the reader delivers it. */
+    private static Checkpoint delivered(long offset) {
+        return batch(offset).checkpoint().orElseThrow();
+    }
+
+    /** A batch of the message of partition 1 at {@code offset}, as the reader hands it over. */
+    private static PolledMessages batch(long offset) {
+        FetchedMessages section = section(1, offset);
+        List<Message> messages = new ArrayList<>();
+        BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
+        return new PolledMessages(1L, section.currentOffset(), 1L, messages, section.context());
     }
 
     /** Cancels a committing read of partitions 1 to 4 that the tracker tracks, as the close does. */

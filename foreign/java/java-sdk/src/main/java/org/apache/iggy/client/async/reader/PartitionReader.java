@@ -80,6 +80,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
+import static org.apache.iggy.client.async.reader.ReaderSupport.needsProbe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
 import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
@@ -939,10 +940,6 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
-    private static boolean needsProbe(Partition partition, PollingStrategy strategy) {
-        return strategy.kind() == PollingKind.Next && partition.received == null && partition.baseline == null;
-    }
-
     /** Under {@code OnRead} the reader reads only for a waiting {@link #next()}, so it stores only what it hands over. */
     private boolean demanded() {
         waiters.removeIf(waiter -> waiter.future.isDone());
@@ -1066,9 +1063,6 @@ public final class PartitionReader implements AutoCloseable {
                                 return false;
                             }
                             takeLookup(partition, stored);
-                            if (stored.isEmpty()) {
-                                transport.forget(partition.id);
-                            }
                             return stored.isPresent();
                         },
                         loop)
@@ -1368,6 +1362,9 @@ public final class PartitionReader implements AutoCloseable {
      */
     private void lose(Partition partition, long now) {
         remember(partition, expected(partition), partition.context);
+        if (partitions.get(partition.id) == partition) {
+            transport.forgetDelivered(partition.id, partition.delivered);
+        }
         partition.retryAt = now + retryIntervalNanos;
     }
 
@@ -1704,7 +1701,9 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
+            Runnable undoHandoverRecord = transport.recordHandOver(entry.batch);
             if (!waiter.complete(entry.batch)) {
+                undoHandoverRecord.run();
                 queue.addFirst(entry);
                 continue;
             }

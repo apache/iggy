@@ -24,6 +24,7 @@ import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
@@ -31,6 +32,7 @@ import org.apache.iggy.message.CommitEvery;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
+import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +53,7 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.RETRY_INTE
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.assignment;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.closeGroupReader;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.loseTheSecondRead;
+import static org.apache.iggy.client.async.reader.PartitionReaderTest.member;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.next;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,25 +130,15 @@ class PartitionReaderLastStoredOffsetTest {
     }
 
     /**
-     * Another member deleted the stored offset while the partition was away. The start then finds no stored offset, so
-     * the read from the start offset reports its own end, below the 4 of the earlier assignment.
+     * Another member deleted the stored offset while the partition was away. As in the Rust SDK, the partition that
+     * comes back keeps the 4 of its earlier assignment, and the read from the start offset reports its own end.
      */
     @Test
     void shouldReportTheReadFromTheStartAfterThePartitionCameBackWithoutAStoredOffsetUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(true);
-        PartitionReader reader = PartitionReader.builder(transport)
-                .start(PollingStrategy.offset(BigInteger.ZERO))
-                .options(ON_READ)
-                .retryInterval(RETRY_INTERVAL)
-                .build()
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        PartitionReader reader = memberFromZero(transport);
         try {
-            assignment(transport, 1L);
-            readAndHandOver(transport, reader, 0, 1, 2, 3, 4);
-            assignment(transport);
-            transport.offsets.remove(1L);
-            assignment(transport, 1L);
-            await(() -> reader.partitions().contains(1L));
+            comeBackWithoutAStoredOffset(transport, reader, 0, 1, 2, 3, 4);
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
 
             CompletableFuture<PolledMessages> polled = reader.next();
@@ -156,6 +149,158 @@ class PartitionReaderLastStoredOffsetTest {
 
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
             assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /** With the default start too, a partition that comes back keeps its earlier value until it reads, as in Rust. */
+    @Test
+    void shouldKeepTheEarlierValueOfAPartitionThatCameBackWithTheNextStartUntilItsFirstReadUnderOnRead()
+            throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, ON_READ);
+        try {
+            comeBackWithoutAStoredOffset(transport, reader, 0, 1, 2, 3, 4);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
+
+            CompletableFuture<PolledMessages> polled = reader.next();
+            Read read = transport.nextRead();
+            assertThat(read.targets().get(1L).kind()).isEqualTo(PollingKind.Next);
+            read.answer(section(1, 0, 1));
+            polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+            assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /**
+     * A partition came back without a stored offset, and a seek before its first read stored with an unknown outcome
+     * that did not land. As the Rust SDK records the batch, the read from the start then reports its own end over the
+     * 4 of the earlier assignment.
+     */
+    @Test
+    void shouldReportTheReadFromTheStartAfterASeekWithAnUnknownOutcomeOfAPartitionThatCameBackUnderOnRead()
+            throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = memberFromZero(transport);
+        try {
+            comeBackWithoutAStoredOffset(transport, reader, 0, 1, 2, 3, 4);
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+
+            assertThatThrownBy(() -> reader.seek(1L, PollingStrategy.offset(BigInteger.TEN))
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyOperationException.class);
+            // The fake takes the worst case of an unknown outcome, and this write did not land.
+            transport.offsets.remove(1L);
+
+            CompletableFuture<PolledMessages> polled = reader.next();
+            Read read = transport.nextRead();
+            assertThat(read.targets()).containsEntry(1L, PollingStrategy.offset(BigInteger.ZERO));
+            read.answer(section(1, 0, 1));
+            polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+            assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /**
+     * The reply of a read that stored up to 5 was lost. It can have stored past the delivered 1, so as in the Rust SDK
+     * the 1 is forgotten. The next read from the next offset returns no messages and stores nothing, then the gap read
+     * hands 2 to 5 over without a store, and that batch counts once its caller gets it. No read from the next offset
+     * returned messages since, so the loss stays open, and as in the Rust SDK the close stores the delivered 5 again.
+     */
+    @Test
+    void shouldReportWhatALostReadStoredOnceTheGapReadHandsItOverUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            CompletableFuture<PolledMessages> pending = loseTheSecondRead(transport, reader);
+            CompletableFuture<Optional<BigInteger>> seen = pending.thenApply(batch -> reader.lastStoredOffset(1L));
+            transport.offsets.put(1L, 5L);
+            await(() -> reader.lastStoredOffset(1L).isEmpty());
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+
+            transport.nextRead().answer(FakeTransport.empty(1, 6));
+            Read gap = transport.nextRead();
+            assertThat(gap.commit()).isFalse();
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+            gap.answer(section(1, 2, 3, 4, 5));
+
+            assertThat(seen.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).contains(BigInteger.valueOf(5));
+            assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        assertThat(transport.stores).containsExactly(new Store(1, 5));
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    /**
+     * A seek write with an unknown outcome can have stored past the delivered 1, so as in the Rust SDK the 1 is
+     * forgotten.
+     */
+    @Test
+    void shouldForgetTheDeliveredOffsetAfterASeekWriteWithAnUnknownOutcomeUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            readAndHandOver(transport, reader, 0, 1);
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+
+            assertThatThrownBy(() -> reader.seek(1L, PollingStrategy.offset(BigInteger.TEN))
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyOperationException.class);
+
+            await(() -> reader.lastStoredOffset(1L).isEmpty());
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * The partition left and came back with the 1 of its earlier assignment while a seek write of that assignment was
+     * in flight. As in the Rust SDK, the unknown outcome of that write leaves the value of the current assignment.
+     */
+    @Test
+    void shouldKeepTheValueOfTheCurrentAssignmentAfterASeekWriteOfAnEarlierOneWithAnUnknownOutcomeUnderOnRead()
+            throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, ON_READ);
+        try {
+            assignment(transport, 1L);
+            readAndHandOver(transport, reader, 0, 1);
+            CompletableFuture<Void> storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> abandonReply = new CompletableFuture<>();
+            transport.storeReply = storeReply;
+            transport.abandonReply = abandonReply;
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+            reader.seek(1L, PollingStrategy.offset(BigInteger.TEN));
+            await(() -> !transport.sent.isEmpty());
+
+            assignment(transport);
+            await(() -> !reader.partitions().contains(1L));
+            assignment(transport, 1L);
+            await(() -> reader.partitions().contains(1L));
+            storeReply.complete(null);
+            await(() -> transport.abandoned.contains(42L));
+            abandonReply.complete(null);
+            // A seek of a partition that the reader does not read fails on the reader thread after the loss of the
+            // write.
+            assertThatThrownBy(() -> reader.seek(2L, PollingStrategy.offset(BigInteger.ONE))
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyValidationException.class);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
         } finally {
             closeGroupReader(reader, transport);
         }
@@ -598,6 +743,30 @@ class PartitionReaderLastStoredOffsetTest {
 
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
         assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    /** A group member under {@code OnRead} whose partitions start at offset 0 without a stored offset. */
+    private static PartitionReader memberFromZero(FakeTransport transport) throws Exception {
+        return PartitionReader.builder(transport)
+                .start(PollingStrategy.offset(BigInteger.ZERO))
+                .options(ON_READ)
+                .retryInterval(RETRY_INTERVAL)
+                .build()
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Assigns partition 1, hands over a read of {@code offsets}, then moves the partition away and back while another
+     * member deletes its stored offset.
+     */
+    private static void comeBackWithoutAStoredOffset(FakeTransport transport, PartitionReader reader, long... offsets)
+            throws Exception {
+        assignment(transport, 1L);
+        readAndHandOver(transport, reader, offsets);
+        assignment(transport);
+        transport.offsets.remove(1L);
+        assignment(transport, 1L);
+        await(() -> reader.partitions().contains(1L));
     }
 
     private static PollOptions auto(CommitEvery every, CommitAfter after) {
