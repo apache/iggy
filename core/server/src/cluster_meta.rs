@@ -267,6 +267,7 @@ impl ClusterRoster {
                 node.status = node_status_for_discovery(
                     node.replica_id,
                     local_node,
+                    primary,
                     local_normal,
                     maintained,
                     observations,
@@ -339,9 +340,16 @@ const fn role_for(primary_index: Option<u8>, replica_id: u8) -> ClusterNodeRole 
     }
 }
 
+/// Only the metadata primary probes its peers, so a backup has no
+/// observation of the primary. A backup stays normal only while the
+/// heartbeats of that primary keep its view-change timer from firing, so
+/// its own normal status is the evidence that the primary is alive. Clients
+/// move to a leader only when it reads healthy, and a client of a backup
+/// would otherwise never find one.
 fn node_status_for_discovery(
     node_id: u8,
     local_node: u8,
+    primary: Option<u8>,
     local_normal: bool,
     maintained_mask: u32,
     observations: &[PeerObservation],
@@ -356,6 +364,13 @@ fn node_status_for_discovery(
             ClusterNodeStatus::Healthy
         } else {
             ClusterNodeStatus::Starting
+        };
+    }
+    if local_normal && primary == Some(node_id) && primary != Some(local_node) {
+        return if is_maintained {
+            ClusterNodeStatus::Maintenance
+        } else {
+            ClusterNodeStatus::Healthy
         };
     }
     if let Some(observation) = observations.iter().find(|obs| obs.node == node_id) {
@@ -650,20 +665,49 @@ mod tests {
     #[test]
     fn given_no_current_probe_when_discovering_peers_should_only_report_local_health() {
         assert_eq!(
-            node_status_for_discovery(1, 0, true, 0, &[]),
+            node_status_for_discovery(1, 0, Some(0), true, 0, &[]),
             ClusterNodeStatus::Unknown
         );
         assert_eq!(
-            node_status_for_discovery(0, 0, false, 0, &[]),
+            node_status_for_discovery(0, 0, Some(0), false, 0, &[]),
             ClusterNodeStatus::Starting
         );
         assert_eq!(
-            node_status_for_discovery(0, 0, true, 1, &[]),
+            node_status_for_discovery(0, 0, Some(0), true, 1, &[]),
             ClusterNodeStatus::Maintenance
         );
         assert_eq!(
-            node_status_for_discovery(0, 0, true, 0, &[]),
+            node_status_for_discovery(0, 0, Some(0), true, 0, &[]),
             ClusterNodeStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn given_a_normal_backup_when_discovering_peers_should_report_its_primary_healthy() {
+        assert_eq!(
+            node_status_for_discovery(0, 1, Some(0), true, 0, &[]),
+            ClusterNodeStatus::Healthy
+        );
+        assert_eq!(
+            node_status_for_discovery(0, 1, Some(0), true, 1, &[]),
+            ClusterNodeStatus::Maintenance
+        );
+    }
+
+    #[test]
+    fn given_a_backup_outside_a_normal_view_when_discovering_peers_should_not_vouch_for_any_primary()
+     {
+        assert_eq!(
+            node_status_for_discovery(0, 1, Some(0), false, 0, &[]),
+            ClusterNodeStatus::Unknown
+        );
+        assert_eq!(
+            node_status_for_discovery(0, 1, None, true, 0, &[]),
+            ClusterNodeStatus::Unknown
+        );
+        assert_eq!(
+            node_status_for_discovery(2, 1, Some(0), true, 0, &[]),
+            ClusterNodeStatus::Unknown
         );
     }
 
