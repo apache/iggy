@@ -333,7 +333,6 @@ type PartitionReader struct {
 	partitions      map[uint32]*partition
 	seekGenerations map[uint32]uint64
 	queue           []entry
-	waiting         int
 	changed         chan struct{}
 	groups          [][]uint32
 	regroup         bool
@@ -343,6 +342,10 @@ type PartitionReader struct {
 	serves          uint64
 	reads           int
 	refreshing      bool
+	// waiters holds the context of each Next that waits. Under OnRead only a
+	// waiter whose context is live demands a read, because a cancelled one
+	// leaves only once it takes the mutex again.
+	waiters []*context.Context
 	// unchecked is set from a lost membership until a join passes the rejoin
 	// check. A join with a lost reply can have landed in another topic, so no
 	// read starts meanwhile.
@@ -532,7 +535,8 @@ func (r *PartitionReader) next(ctx context.Context, delivers bool) (*iggcon.Poll
 			r.signal()
 			return head.batch, head.generation, nil
 		}
-		r.waiting++
+		waiter := &ctx
+		r.waiters = append(r.waiters, waiter)
 		changed := r.changed
 		r.mu.Unlock()
 		r.signal()
@@ -540,13 +544,22 @@ func (r *PartitionReader) next(ctx context.Context, delivers bool) (*iggcon.Poll
 		case <-changed:
 		case <-ctx.Done():
 			r.mu.Lock()
-			r.waiting--
+			r.leaveLocked(waiter)
 			r.mu.Unlock()
 			return nil, 0, ctx.Err()
 		}
 		r.mu.Lock()
-		r.waiting--
+		r.leaveLocked(waiter)
 	}
+}
+
+func (r *PartitionReader) leaveLocked(waiter *context.Context) {
+	r.waiters = slices.DeleteFunc(r.waiters, func(other *context.Context) bool { return other == waiter })
+}
+
+// demandedLocked reports whether a Next waits for a read under OnRead.
+func (r *PartitionReader) demandedLocked() bool {
+	return slices.ContainsFunc(r.waiters, func(waiter *context.Context) bool { return (*waiter).Err() == nil })
 }
 
 // Mark counts a checkpoint that this reader delivered, under CommitAuto. With
@@ -1021,6 +1034,10 @@ func (r *PartitionReader) loop() {
 func (r *PartitionReader) pump() time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.pumpLocked()
+}
+
+func (r *PartitionReader) pumpLocked() time.Duration {
 	if r.closed {
 		return r.config.retryInterval
 	}
@@ -1046,7 +1063,7 @@ func (r *PartitionReader) pump() time.Duration {
 		// with the last good groups while a lookup runs or after it failed.
 		r.readSinglesLocked(now)
 		// Under OnRead each read stores its batch, so the reads go only on demand.
-		if len(r.groups) > 0 && (!r.onRead || (r.waiting > 0 && len(r.queue) == 0)) {
+		if len(r.groups) > 0 && (!r.onRead || (r.demandedLocked() && len(r.queue) == 0)) {
 			r.readGroupsLocked(now)
 		}
 	}
@@ -1462,7 +1479,7 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if failure != nil || r.closed || r.waiting == 0 {
+	if failure != nil || r.closed || !r.demandedLocked() {
 		return nil, failure
 	}
 	prepared := make([]iggcon.FetchMessagesTarget, 0, len(targets))

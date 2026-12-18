@@ -220,17 +220,7 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    * once the consumer stopped. Rejects with every `ReadError`, and with the reason of `signal` once that aborts.
    */
   async hold({ signal }: { signal?: AbortSignal } = {}): Promise<boolean> {
-    if (this.holds(this.current)) return true;
-    this.current = undefined;
-    try {
-      const batch = await this.reader.next({ signal });
-      this.index = 0;
-      this.current = batch;
-      return true;
-    } catch (error) {
-      if (this.stopped && !(error instanceof ReadError)) return false;
-      throw error;
-    }
+    return await this.nextBatch({ signal, throwsRetried: true }) !== undefined;
   }
 
   /** @internal Hands over a message that `hold` left, without a wait. */
@@ -238,12 +228,24 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     return !this.stopped && this.holds(this.current) ? this.hand(this.current, this.index++) : undefined;
   }
 
-  private async nextBatch(): Promise<PolledBatch | undefined> {
+  /**
+   * The batch that holds the next message, undefined once the consumer stopped. An error that the reader retries goes to
+   * `onError` unless `throwsRetried`, for a geo consumer that reports it itself.
+   */
+  private async nextBatch(
+    { signal, throwsRetried = false }: { signal?: AbortSignal, throwsRetried?: boolean } = {}
+  ): Promise<PolledBatch | undefined> {
     while (true) {
+      if (this.holds(this.current)) return this.current;
+      this.current = undefined;
       try {
-        return await this.hold() ? this.current : undefined;
+        const batch = await this.reader.next({ signal });
+        this.index = 0;
+        this.current = batch;
+        return batch;
       } catch (error) {
-        if (!isRetried(error)) throw error;
+        if (this.stopped && !(error instanceof ReadError)) return undefined;
+        if (throwsRetried || !isRetried(error)) throw error;
         this.onError?.(error);
       }
     }

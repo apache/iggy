@@ -482,9 +482,13 @@ the origin and the stream of the topic that failed.
 
 ```typescript
 const consumer = await client.geoConsumerGroup({ name: 'billing', streamId: 'orders', topicId: 'payments' });
-for await (const { origin, message, checkpoint } of consumer) {
-  await handle(origin, message);
-  await consumer.commit(checkpoint);
+try {
+  for await (const { origin, message, checkpoint } of consumer) {
+    await handle(origin, message);
+    await consumer.commit(checkpoint);
+  }
+} finally {
+  await consumer.shutdown();
 }
 ```
 

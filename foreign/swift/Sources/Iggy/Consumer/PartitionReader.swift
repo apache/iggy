@@ -368,6 +368,11 @@ public actor PartitionReader: AsyncSequence {
     private var stopped: Set<UInt32> = []
     private var pollCursor: UInt32?
     private var readerWakeup: AsyncStream<Void>.Continuation?
+    /// Set at once when the task that waits in ``waitForArrival()`` is
+    /// cancelled. Its wait ends only once the reader runs it again, and a
+    /// dispatch meanwhile, such as after an empty reply, must not start a
+    /// read that stores offsets for a caller that left.
+    private var waiterCancelled: NIOLockedValueBox<Bool>?
     private(set) var storesWaiting: [UInt32: Int] = [:]
     private var storeWakeups: [AsyncStream<Void>.Continuation] = []
     /// With `onRead`: the seeks in flight of each partition, oldest first. A
@@ -1552,8 +1557,13 @@ public actor PartitionReader: AsyncSequence {
     /// close begins, a pause ends, or the assignment is due for a check.
     private func waitForArrival() async {
         let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let cancelled = NIOLockedValueBox(Task.isCancelled)
         readerWakeup = wakeup
-        defer { readerWakeup = nil }
+        waiterCancelled = cancelled
+        defer {
+            readerWakeup = nil
+            waiterCancelled = nil
+        }
         dispatch()
         guard arrivals.isEmpty else {
             return
@@ -1573,8 +1583,13 @@ public actor PartitionReader: AsyncSequence {
             }
         }
         defer { timer.cancel() }
-        for await _ in wakeups {
-            break
+        await withTaskCancellationHandler {
+            for await _ in wakeups {
+                break
+            }
+        } onCancel: {
+            cancelled.withLockedValue { $0 = true }
+            wakeup.finish()
         }
     }
 
@@ -1670,7 +1685,7 @@ public actor PartitionReader: AsyncSequence {
     /// nothing queued, so the server stores a batch only once it was asked
     /// for.
     private var onDemand: Bool {
-        readerWakeup != nil && arrivals.isEmpty
+        readerWakeup != nil && arrivals.isEmpty && waiterCancelled?.withLockedValue({ $0 }) != true
     }
 
     /// The idle partitions of a group that its fetches read now.

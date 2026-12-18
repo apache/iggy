@@ -43,6 +43,7 @@ const MAX_REFUSAL_BACKOFF_SHIFT = 4;
 const SHADOW_STREAM_PREFIX = '__shadow_';
 const INVALID_CONFIGURATION = 2;
 const INVALID_COMMAND = 3;
+const MAX_NUMERIC_ID = 2 ** 32 - 1;
 const STREAM_ID_NOT_FOUND = 1009;
 const TOPIC_ID_NOT_FOUND = 2010;
 /** The stream or the topic does not exist, by its id or by its name. */
@@ -208,7 +209,8 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   /** The shadow streams that join, leave or refused, by id, because a peer can rename a stream. */
   private readonly joining = new Set<number>();
   private readonly removing = new Set<number>();
-  private readonly refused = new Map<number, { attempts: number, retryAt: number }>();
+  /** A refusal belongs to the stream of that name and origin, as another origin can take the id. */
+  private readonly refused = new Map<number, { name: string, origin: string, attempts: number, retryAt: number }>();
   /** The joins and the shutdowns of topics, which the shutdown waits for. */
   private readonly work = new Set<Promise<void>>();
   /** The failed shutdowns of topics once the shutdown of this consumer started. */
@@ -274,14 +276,15 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     while (true) {
       this.settleLastHanded();
       let message: GeoConsumerMessage | undefined;
+      let demanded = false;
       try {
         while (!this.closing && !(message = this.take())) {
-          this.demand();
+          demanded = this.demand() || demanded;
           await this.changed.promise;
         }
       } finally {
         // Otherwise a read could store offsets after the loop got its message.
-        if (this.onRead) for (const log of this.logs) log.pause?.();
+        if (demanded) this.pause();
       }
       if (!message) return;
       yield message;
@@ -363,7 +366,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     this.rename(names);
     const shadows = found.filter(({ name, origin }) => name === `${SHADOW_STREAM_PREFIX}${origin}_${names.stream}`);
     this.listed = new Map(shadows.map((shadow) => [shadow.id, shadow]));
-    for (const id of [...this.refused.keys()]) if (!this.listed.has(id)) this.refused.delete(id);
+    for (const [id, refusal] of [...this.refused]) {
+      const listed = this.listed.get(id);
+      if (listed?.name !== refusal.name || listed.origin !== refusal.origin) this.refused.delete(id);
+    }
     const opened = new Set<number>();
     for (const log of [...this.logs]) {
       if (!log.shadow) continue;
@@ -442,10 +448,12 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   }
 
   /** Reports the first refusal of a shadow, and tries it again after a wait that grows with each refusal. */
-  private refuse(origin: GeoOrigin, { id, name }: ShadowStream, error: unknown): void {
-    const attempts = this.refused.get(id)?.attempts ?? 0;
+  private refuse(origin: GeoOrigin, shadow: ShadowStream, error: unknown): void {
+    const { id, name } = shadow;
+    const previous = this.refused.get(id);
+    const attempts = previous?.name === name && previous.origin === shadow.origin ? previous.attempts : 0;
     const wait = this.discoveryInterval * 2 ** Math.min(attempts, MAX_REFUSAL_BACKOFF_SHIFT);
-    this.refused.set(id, { attempts: attempts + 1, retryAt: Date.now() + wait });
+    this.refused.set(id, { name, origin: shadow.origin, attempts: attempts + 1, retryAt: Date.now() + wait });
     if (attempts === 0) this.report(new GeoReadError(error, origin, name));
   }
 
@@ -523,15 +531,29 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     log.resume = undefined;
   }
 
-  /** Lets every log whose reads store offsets read until the loop has a message. */
-  private demand(): void {
-    if (!this.onRead) return;
+  /**
+   * Lets every log whose reads store offsets read until the loop has a message. True when a log was let to read, so
+   * `pause` has a read to end.
+   */
+  private demand(): boolean {
+    if (!this.onRead) return false;
+    let resumed = false;
     for (const log of this.logs) {
       if (!log.resume || log.missing) continue;
       const controller = new AbortController();
       log.pause = () => controller.abort();
       log.resume(controller.signal);
       log.resume = undefined;
+      resumed = true;
+    }
+    return resumed;
+  }
+
+  /** Ends the reads that `demand` started. */
+  private pause(): void {
+    for (const log of this.logs) {
+      log.pause?.();
+      log.pause = undefined;
     }
   }
 
@@ -582,6 +604,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     if (index < this.turn) this.turn -= 1;
     log.dropped = true;
     log.pause?.();
+    log.pause = undefined;
     log.resume?.();
     if (this.lastHanded !== log) this.retire(log);
     else if (log.shadow) this.removing.add(log.shadow.streamId);
@@ -717,6 +740,10 @@ export const openGeoConsumerGroup = (getClient: ClientProvider) =>
     // Every reader takes this copy, so a later change of the caller reaches none.
     const copy = { ...request, start: structuredClone(request.start), options: structuredClone(request.options) };
     const { name, streamId, topicId, start, options } = copy;
+    // The serializer writes NaN as 0 and drops a fraction, which would name another stream or topic.
+    for (const id of [streamId, topicId])
+      if (typeof id === 'number' && !(Number.isInteger(id) && id >= 0 && id <= MAX_NUMERIC_ID))
+        throw responseError(0, INVALID_COMMAND, `a numeric identifier must be an integer of 0 to ${MAX_NUMERIC_ID}, not ${id}`);
     for (const id of [streamId, topicId, name]) serializeIdentifier(id);
     PartitionReader.validate({ streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options });
     return IggyGeoConsumer.open(catalogOf(getClient, copy), copy);

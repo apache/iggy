@@ -216,6 +216,9 @@ func (c *IggyConsumer) takeHeld() (ReceivedMessage, bool) {
 
 // countUncounted counts the message handed over last under CommitAfterProcessing.
 func (c *IggyConsumer) countUncounted() {
+	if !c.auto || c.after != iggcon.CommitAfterProcessing {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.countUncountedLocked()

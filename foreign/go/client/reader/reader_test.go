@@ -794,7 +794,7 @@ func queued(reader *PartitionReader) int {
 func waiting(reader *PartitionReader) int {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	return reader.waiting
+	return len(reader.waiters)
 }
 
 func next(t *testing.T, reader *PartitionReader) *iggcon.PolledMessage {
@@ -1083,6 +1083,43 @@ func TestPartitionReader_ReadsOnDemandUnderOnReadAndReadsAgainWhatALostReplyStor
 	client.mu.Lock()
 	assert.Equal(t, []uint64{42}, client.abandoned)
 	client.mu.Unlock()
+}
+
+// A cancelled Next leaves the waiters only once it takes the mutex again, so
+// the test holds the mutex across the cancel and the pump.
+func TestPartitionReader_StartsNoReadForACancelledNextThatStillWaitsUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	first := make(chan *iggcon.PolledMessage, 1)
+	go func() {
+		batch, _ := reader.Next(context.Background())
+		first <- batch
+	}()
+	client.nextRead(t).answer(section(1, 0, 1))
+	assert.Equal(t, []uint64{0, 1}, offsets(<-first))
+
+	reader.mu.Lock()
+	reader.partitions[1].retryAt = time.Now().Add(time.Hour)
+	reader.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := reader.Next(ctx)
+		cancelled <- err
+	}()
+	require.Eventually(t, func() bool { return waiting(reader) == 1 }, testTimeout, time.Millisecond)
+	require.True(t, client.readsNothingFor(100*time.Millisecond))
+
+	reader.mu.Lock()
+	cancel()
+	reader.partitions[1].retryAt = time.Time{}
+	reader.pumpLocked()
+	inFlight := reader.partitions[1].inFlight
+	reader.mu.Unlock()
+	assert.False(t, inFlight, "a committing read would store a batch that no Next takes")
+	assert.ErrorIs(t, <-cancelled, context.Canceled)
+	assert.True(t, client.readsNothingFor(300*time.Millisecond))
 }
 
 func TestPartitionReader_CommitsADeliveredCheckpointUnderManualAndRefusesOneUnderOnRead(t *testing.T) {

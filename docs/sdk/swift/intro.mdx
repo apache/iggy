@@ -76,18 +76,26 @@ A geo topic exists in each datacenter under the same stream and topic name. The 
 ```swift
 let consumer = try client.geoConsumerGroup(
     name: "billing", streamID: "orders", topicID: "payments", sources: .both)
-try await consumer.initialize()
-while true {
-    do {
-        guard let received = try await consumer.next() else { break }
-        print("from \(received.origin): \(received.message.payloadString)")
-        try await consumer.commit(received.checkpoint)
-    } catch let error as GeoReadError {
-        // The consumer reads on after an error of one topic.
-        print("read error: \(error)")
+do {
+    try await consumer.initialize()
+    while true {
+        do {
+            guard let received = try await consumer.next() else { break }
+            print("from \(received.origin): \(received.message.payloadString)")
+            try await consumer.commit(received.checkpoint)
+        } catch let error as GeoReadError {
+            // The consumer reads on after an error of one topic.
+            print("read error: \(error)")
+        }
     }
+} catch {
+    await consumer.shutdown()
+    throw error
 }
+await consumer.shutdown()
 ```
+
+The shutdown leaves the group of each topic, also when the loop ends with an error.
 
 | Parameter | Default | Behavior |
 | --- | --- | --- |

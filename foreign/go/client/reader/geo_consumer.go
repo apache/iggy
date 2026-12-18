@@ -232,9 +232,21 @@ type geoLog struct {
 	checking bool
 }
 
+// refusedShadow is the retry state of a shadow stream id. Another origin can
+// take a freed id, so the state holds only for the stream that it names.
 type refusedShadow struct {
+	name     string
+	origin   string
 	attempts int
 	retryAt  time.Time
+}
+
+// resetFor starts the retries again when shadow is another stream than the
+// refused one, so its first refusal is reported and it is joined at once.
+func (r *refusedShadow) resetFor(shadow shadowStream) {
+	if r.name != shadow.name || r.origin != shadow.origin {
+		*r = refusedShadow{name: shadow.name, origin: shadow.origin}
+	}
 }
 
 // NewIggyGeoConsumer starts a consumer of the geo topic topicId of streamId in
@@ -544,8 +556,10 @@ func (g *IggyGeoConsumer) search(ctx context.Context) {
 	for _, shadow := range shadows {
 		g.listed[shadow.id] = shadow
 	}
-	for id := range g.refused {
-		if _, listed := g.listed[id]; !listed {
+	for id, refused := range g.refused {
+		if shadow, listed := g.listed[id]; listed {
+			refused.resetFor(shadow)
+		} else {
 			delete(g.refused, id)
 		}
 	}
@@ -652,6 +666,9 @@ func (g *IggyGeoConsumer) refuseLocked(shadow shadowStream, err error) {
 	if refused == nil {
 		refused = &refusedShadow{}
 		g.refused[shadow.id] = refused
+	}
+	refused.resetFor(shadow)
+	if refused.attempts == 0 {
 		g.logger.Warn("A geo consumer cannot read a shadow stream", "consumer", g.name, "stream", shadow.name, "error", err)
 		g.reportLocked(&GeoReadError{Origin: &GeoOrigin{name: shadow.origin}, Stream: shadow.name, Err: err})
 	}
@@ -756,7 +773,8 @@ func (g *IggyGeoConsumer) demandLocked() {
 }
 
 // pauseLocked ends the waits that demandLocked started. Without it a read could
-// store offsets after the Next that asked for messages returned.
+// store offsets after the Next that asked for messages returned. The reader
+// stops reading for a cancelled wait at once, before the wait itself ends.
 func (g *IggyGeoConsumer) pauseLocked() {
 	if !g.onRead {
 		return

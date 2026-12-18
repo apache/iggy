@@ -518,13 +518,24 @@ err = consumer.Shutdown(ctx)
 ```go
 consumer, err := reader.NewIggyGeoConsumer(ctx, client, stream, topic, iggcon.NewGroupConsumer(group),
     reader.GeoOptions{Sources: reader.GeoSourcesBoth})
-for message, err := range consumer.Messages(ctx) {
-    if err != nil {
-        continue // an error of one topic, or the end of ctx
-    }
-    err = consumer.Commit(ctx, message.Checkpoint)
+if err != nil {
+    return err
 }
-err = consumer.Shutdown(context.WithoutCancel(ctx))
+defer consumer.Shutdown(context.WithoutCancel(ctx))
+for message, err := range consumer.Messages(ctx) {
+    var readError *reader.GeoReadError
+    if errors.As(err, &readError) {
+        // The consumer reads on after an error of one topic.
+        log.Printf("read error: %v", readError)
+        continue
+    }
+    if err != nil {
+        return err
+    }
+    if err := consumer.Commit(ctx, message.Checkpoint); err != nil {
+        return err
+    }
+}
 ```
 
 `SendBinaryRequest` sends codes 106 and 109 as they are and refuses code 108. External implementations, wrappers and mocks of `contracts.Client` implement `PollMessages` with its options.

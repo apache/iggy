@@ -91,8 +91,16 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     private struct Refusal {
+        /// The stream that refused. Another stream that takes its id starts
+        /// a record of its own.
+        let name: String
+        let origin: String
         var attempts: Int
         var retryAt: ContinuousClock.Instant
+
+        func isOf(_ shadow: ShadowStream) -> Bool {
+            name.hasSameBytes(as: shadow.name) && origin.hasSameBytes(as: shadow.origin)
+        }
     }
 
     /// The name of the consumer group on each topic.
@@ -534,7 +542,7 @@ public actor IggyGeoConsumer: AsyncSequence {
         rename(names)
         let shadows = found.filter { $0.name.hasSameBytes(as: "\(Self.shadowStreamPrefix)\($0.origin)_\(names.stream)") }
         listed = Dictionary(shadows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        refused = refused.filter { listed[$0.key] != nil }
+        refused = refused.filter { entry in listed[entry.key].map { entry.value.isOf($0) } ?? false }
         var opened: Set<UInt32> = []
         for log in logs {
             guard let opening = log.shadow else {
@@ -635,9 +643,10 @@ public actor IggyGeoConsumer: AsyncSequence {
     /// Reports the first refusal of `shadow`, and tries it again after a wait
     /// that grows with each refusal.
     private func refuse(_ shadow: ShadowStream, _ error: any Error) {
-        let attempts = refused[shadow.id]?.attempts ?? 0
+        let attempts = refused[shadow.id].flatMap { $0.isOf(shadow) ? $0.attempts : nil } ?? 0
         let backoff = 1 << Swift.min(attempts, Self.maxRefusalBackoffShift)
-        refused[shadow.id] = Refusal(attempts: attempts + 1, retryAt: .now + discoveryInterval * backoff)
+        refused[shadow.id] = Refusal(
+            name: shadow.name, origin: shadow.origin, attempts: attempts + 1, retryAt: .now + discoveryInterval * backoff)
         if attempts == 0 {
             logger.warning("A geo consumer cannot read the shadow stream \(shadow.name)", metadata: metadata(error: error))
             report(GeoReadError(origin: .shadow(shadow.origin), stream: shadow.name, error: error))

@@ -30,7 +30,7 @@ use iggy_common::{
     IggyTimestamp, NamedPageQuery, PageQuery, PollingStrategy, StreamClient, TopicClient,
     TopicType,
 };
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::future::poll_fn;
@@ -245,8 +245,10 @@ impl From<GeoReadError> for IggyError {
 /// call of either that the caller drops part way keeps its work in the consumer, and the next
 /// call goes on from there.
 ///
+/// [`read`](Self::read) waits for the next message and can be cancelled. The consumer is also
+/// a [`Stream`].
+///
 /// ```rust,no_run
-/// use futures_util::StreamExt;
 /// use iggy::prelude::*;
 ///
 /// # async fn handle(message: &IggyMessage) -> Result<(), IggyError> { Ok(()) }
@@ -259,7 +261,7 @@ impl From<GeoReadError> for IggyError {
 ///     .build();
 /// consumer.init().await?;
 /// let mut outcome = Ok(());
-/// while let Some(received) = consumer.next().await {
+/// while let Some(received) = consumer.read().await {
 ///     let received = match received {
 ///         Ok(received) => received,
 ///         Err(error) => {
@@ -309,6 +311,10 @@ pub struct IggyGeoConsumer {
     joining: BTreeSet<u32>,
     /// Shadow streams that refused to open, by id.
     refused: HashMap<u32, Refused>,
+    /// The shadow streams that the last successful search listed, by id. A join, a refusal
+    /// and an open log count only for the stream that it lists under the same id, name and
+    /// origin: a peer can rename its stream, and another origin can take a free id.
+    listed: BTreeMap<u32, ShadowStream>,
     /// The errors of logs whose consumer reported its stream or topic missing, by the key of
     /// the log. A check after the next search drops each one that is gone, and reports the
     /// others.
@@ -358,6 +364,7 @@ impl IggyGeoConsumer {
             joins: FuturesUnordered::new(),
             joining: BTreeSet::new(),
             refused: HashMap::new(),
+            listed: BTreeMap::new(),
             missing: HashMap::new(),
             checks: FuturesUnordered::new(),
             checking: BTreeSet::new(),
@@ -702,21 +709,7 @@ impl IggyGeoConsumer {
     }
 
     fn start_search(&self) -> BoxFuture<'static, Result<Listing, IggyError>> {
-        let now = Instant::now();
-        let open = self
-            .logs
-            .iter()
-            .filter_map(|log| Some((log.key, log.shadow.as_ref()?.stream.clone())))
-            .collect();
-        let skipped = self
-            .refused
-            .iter()
-            .filter(|(_, refused)| refused.retry_at > now)
-            .map(|(stream, _)| *stream)
-            .chain(self.joining.iter().copied())
-            .chain(self.removing.iter().copied())
-            .collect();
-        search(Arc::clone(&self.catalog), open, skipped).boxed()
+        search(Arc::clone(&self.catalog)).boxed()
     }
 
     fn apply_search(&mut self, found: Result<Listing, IggyError>) {
@@ -734,14 +727,24 @@ impl IggyGeoConsumer {
             }
             Ok(listing) => {
                 self.listing_failed = false;
-                self.refused
-                    .retain(|stream, _| listing.listed.contains(stream));
-                for key in listing.gone {
-                    if let Some(index) = self.logs.iter().position(|log| log.key == key) {
-                        self.drop_shadow(index);
-                    }
-                }
                 let names = self.refresh_names(listing.names);
+                self.listed = listing
+                    .shadows
+                    .into_iter()
+                    .map(|shadow| (shadow.id, shadow))
+                    .collect();
+                let listed = &self.listed;
+                self.refused.retain(|id, refused| {
+                    listed.get(id).is_some_and(|shadow| refused.is_of(shadow))
+                });
+                // Also the logs that a join opened while the search ran.
+                while let Some(index) = self.logs.iter().position(|log| {
+                    log.shadow
+                        .as_ref()
+                        .is_some_and(|open| self.listed.get(&open.stream.id) != Some(&open.stream))
+                }) {
+                    self.drop_shadow(index);
+                }
                 for log in &self.logs {
                     let Some(shadow) = &log.shadow else {
                         continue;
@@ -759,7 +762,13 @@ impl IggyGeoConsumer {
                         );
                     }
                 }
-                for shadow in listing.new {
+                let new: Vec<ShadowStream> = self
+                    .listed
+                    .values()
+                    .filter(|shadow| self.may_join(shadow.id, now))
+                    .cloned()
+                    .collect();
+                for shadow in new {
                     let _: bool = self.joining.insert(shadow.id);
                     self.joins
                         .push(join(Arc::clone(&self.catalog), shadow, names.topic.clone()).boxed());
@@ -771,6 +780,21 @@ impl IggyGeoConsumer {
             Some(sleep) => sleep.as_mut().reset(next),
             None => self.next_search = Some(Box::pin(sleep_until(next))),
         }
+    }
+
+    /// Whether a search may start the join of the listed shadow stream `id` at `now`: no log
+    /// reads it, no join or shutdown of it runs, and no refusal of it waits for its retry.
+    fn may_join(&self, id: u32, now: Instant) -> bool {
+        !self.joining.contains(&id)
+            && !self.removing.contains(&id)
+            && self
+                .refused
+                .get(&id)
+                .is_none_or(|refused| refused.retry_at <= now)
+            && self
+                .logs
+                .iter()
+                .all(|log| log.shadow.as_ref().is_none_or(|open| open.stream.id != id))
     }
 
     /// Keeps the names that a search found, which change when the builder named the stream or
@@ -806,10 +830,10 @@ impl IggyGeoConsumer {
                 joined,
             } = join;
             let _: bool = self.joining.remove(&shadow.id);
-            // A search during the join can have found the stream or the topic under a new name.
+            // A search during the join can have found the stream or the topic under a new name,
+            // also one that only the peer gave its stream.
             let current = self.names.as_ref().is_some_and(|names| {
-                names.topic == topic_name
-                    && shadow.name == shadow_stream_name(&shadow.origin, &names.stream)
+                names.topic == topic_name && self.listed.get(&shadow.id) == Some(&shadow)
             });
             match joined {
                 Joined::Opened(_, consumer) if !current => self.close_shadow(shadow, consumer),
@@ -858,10 +882,17 @@ impl IggyGeoConsumer {
     /// with each refusal.
     fn refuse(&mut self, shadow: ShadowStream, error: IggyError) {
         let now = Instant::now();
-        let refused = self.refused.entry(shadow.id).or_insert(Refused {
+        let fresh = || Refused {
+            name: shadow.name.clone(),
+            origin: shadow.origin.clone(),
             attempts: 0,
             retry_at: now,
-        });
+        };
+        let refused = self.refused.entry(shadow.id).or_insert_with(fresh);
+        // Another stream took the id, so its refusals start over.
+        if !refused.is_of(&shadow) {
+            *refused = fresh();
+        }
         if refused.attempts == 0 {
             warn!(
                 "Geo consumer: {} cannot read the shadow stream: {} of origin: {}. {error}",
@@ -916,7 +947,8 @@ impl IggyGeoConsumer {
             let Some(key) = self.ready.pop() else {
                 break Poll::Pending;
             };
-            let Some(index) = self.logs.iter().position(|log| log.key == key) else {
+            // The logs keep the order of their increasing keys.
+            let Ok(index) = self.logs.binary_search_by_key(&key, |log| log.key) else {
                 continue;
             };
             let log = &mut self.logs[index];
@@ -1001,6 +1033,17 @@ impl IggyGeoConsumer {
         }
     }
 
+    /// The next message or error, as [`StreamExt::next`] gives it. With
+    /// `CommitPolicy::OnRead`, a read that the caller drops before it yields, such as the loser
+    /// of a `select!`, stops the logs from reading on: a read then would commit messages that
+    /// nobody waits for, and a rebalance could move them beyond a rewind.
+    pub const fn read(&mut self) -> GeoRead<'_> {
+        GeoRead {
+            consumer: self,
+            yielded: false,
+        }
+    }
+
     /// For the language bindings: the caller stopped waiting without a result. With
     /// `CommitPolicy::OnRead`, no log starts another read until the next poll, as after a
     /// message. A read would commit messages that nobody waits for.
@@ -1042,6 +1085,32 @@ impl Stream for IggyGeoConsumer {
             consumer.pause_logs();
         }
         item
+    }
+}
+
+/// The future of [`IggyGeoConsumer::read`].
+#[must_use = "futures do nothing unless polled"]
+pub struct GeoRead<'a> {
+    consumer: &'a mut IggyGeoConsumer,
+    yielded: bool,
+}
+
+impl Future for GeoRead<'_> {
+    type Output = Option<Result<GeoReceivedMessage, GeoReadError>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let read = self.get_mut();
+        let polled = read.consumer.poll_next_unpin(cx);
+        read.yielded |= polled.is_ready();
+        polled
+    }
+}
+
+impl Drop for GeoRead<'_> {
+    fn drop(&mut self) {
+        if !self.yielded {
+            self.consumer.end_wait();
+        }
     }
 }
 
@@ -1110,8 +1179,17 @@ impl ArcWake for LogWake {
 }
 
 struct Refused {
+    /// The name and the origin of the refused stream.
+    name: String,
+    origin: String,
     attempts: u32,
     retry_at: Instant,
+}
+
+impl Refused {
+    fn is_of(&self, shadow: &ShadowStream) -> bool {
+        self.name == shadow.name && self.origin == shadow.origin
+    }
 }
 
 /// Where a geo consumer is between `new` and the end of `shutdown`. A step that waits keeps its
@@ -1210,11 +1288,7 @@ struct Listing {
     /// The names of the stream and the topic at the time of the search.
     names: TopicNames,
     /// Every listed shadow stream of the stream.
-    listed: BTreeSet<u32>,
-    /// Shadow streams to join.
-    new: Vec<ShadowStream>,
-    /// The keys of the logs whose shadow stream is no longer listed under the same id and name.
-    gone: Vec<u64>,
+    shadows: Vec<ShadowStream>,
 }
 
 /// The consumer of one topic of a geo consumer: an [`IggyConsumer`], or a fake in the tests.
@@ -1776,36 +1850,15 @@ async fn shut_down(
 /// Looks up the names, lists the streams, and sorts the shadow streams of the topic. `open`
 /// has the key of each shadow log and the stream that it reads, and `skipped` the ids of the
 /// shadow streams not to join now: joining, closing, or refused and not due again.
-async fn search(
-    catalog: Arc<dyn LogCatalog>,
-    open: Vec<(u64, ShadowStream)>,
-    skipped: BTreeSet<u32>,
-) -> Result<Listing, IggyError> {
+async fn search(catalog: Arc<dyn LogCatalog>) -> Result<Listing, IggyError> {
     let names = catalog.names().await?;
     let found = catalog.shadow_streams().await?;
-    let shadows: Vec<ShadowStream> = found
+    let shadows = found
         .iter()
         .filter(|shadow| shadow.name == shadow_stream_name(&shadow.origin, &names.stream))
         .cloned()
         .collect();
-    let gone = open
-        .iter()
-        .filter(|(_, shadow)| !shadows.contains(shadow))
-        .map(|(key, _)| *key)
-        .collect();
-    let listed = shadows.iter().map(|shadow| shadow.id).collect();
-    let new = shadows
-        .into_iter()
-        .filter(|shadow| {
-            !skipped.contains(&shadow.id) && open.iter().all(|(_, opened)| opened.id != shadow.id)
-        })
-        .collect();
-    Ok(Listing {
-        names,
-        listed,
-        new,
-        gone,
-    })
+    Ok(Listing { names, shadows })
 }
 
 /// Whether `shadow` still holds its topic under the name `topic`. An error other than a missing

@@ -481,9 +481,13 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
             .Where(shadow => shadow.Name == $"{SHADOW_STREAM_PREFIX}{shadow.Origin}_{names.Stream}")
             .ToList();
         _listed = shadows.ToDictionary(shadow => shadow.Id);
-        foreach (var gone in _refused.Keys.Where(id => !_listed.ContainsKey(id)).ToList())
+        // Another origin can take the id of a refused stream between two searches, and its refusals count anew.
+        foreach (var stale in _refused
+                     .Where(entry => !_listed.TryGetValue(entry.Key, out var shadow) || shadow != entry.Value.Shadow)
+                     .Select(entry => entry.Key)
+                     .ToList())
         {
-            _refused.Remove(gone);
+            _refused.Remove(stale);
         }
 
         var opened = new HashSet<uint>();
@@ -611,9 +615,9 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     /// </summary>
     private void Refuse(ShadowStream shadow, Exception error)
     {
-        if (!_refused.TryGetValue(shadow.Id, out var refused))
+        if (!_refused.TryGetValue(shadow.Id, out var refused) || refused.Shadow != shadow)
         {
-            refused = new RefusedShadow();
+            refused = new RefusedShadow(shadow);
             _refused[shadow.Id] = refused;
             _logger.LogWarning(error, "The geo consumer {Consumer} cannot read the shadow stream {Stream}.", Name,
                 shadow.Name);
@@ -844,18 +848,22 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
     /// <summary>
     ///     Ends the waits that <see cref="Demand" /> started. Otherwise a read could store offsets after the receive
-    ///     loop got its message.
+    ///     loop got its message. Returns the cancels, which the caller awaits outside the gate.
     /// </summary>
-    private void Pause()
+    private List<Task> Pause()
     {
+        var pausing = new List<Task>();
         foreach (var log in _logs)
         {
             if (log.Demand is { } demand)
             {
                 log.Demand = null;
                 log.Pausing = demand.CancelAsync();
+                pausing.Add(log.Pausing);
             }
         }
+
+        return pausing;
     }
 
     private async ValueTask<GeoReceivedMessage?> NextAsync(CancellationToken token)
@@ -915,10 +923,16 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         {
             if (_onRead)
             {
+                List<Task> pausing;
                 lock (_gate)
                 {
-                    Pause();
+                    pausing = Pause();
                 }
+
+                // A reader sees the cancel through a linked token, whose callback runs only after CancelAsync
+                // returns. Until then an idle reader could fetch again and store the offsets of messages that the
+                // application never got.
+                await Task.WhenAll(pausing);
             }
         }
 
@@ -1090,8 +1104,10 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
 
     private sealed record Found(GeoTopicNames Names, IReadOnlyList<ShadowStream> Shadows, Exception? Error);
 
-    private sealed class RefusedShadow
+    /// <summary>The stream that refused, by its name and origin too, because another origin can reuse its id.</summary>
+    private sealed class RefusedShadow(ShadowStream shadow)
     {
+        internal readonly ShadowStream Shadow = shadow;
         internal int Attempts;
         internal long RetryAt;
     }

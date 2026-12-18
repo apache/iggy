@@ -327,6 +327,24 @@ async fn given_reads_that_commit_when_the_wait_ends_should_ask_no_log_for_messag
     assert!(!local.is_waiting() && !shadowed.is_waiting());
 }
 
+#[tokio::test]
+async fn given_reads_that_commit_when_a_read_is_dropped_before_it_yields_should_ask_no_log_for_messages()
+ {
+    let catalog = FakeCatalog::default();
+    let shadow = catalog.add_shadow(DC_B);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let (local, shadowed) = (catalog.log(STREAM), catalog.log(&shadow));
+    local.on_read.store(true, Ordering::SeqCst);
+    shadowed.on_read.store(true, Ordering::SeqCst);
+
+    assert!(consumer.read().now_or_never().is_none());
+
+    assert!(!local.is_waiting() && !shadowed.is_waiting());
+    local.send(0, 0..1);
+    let read = consumer.read().now_or_never();
+    assert!(matches!(read, Some(Some(Ok(_)))), "{read:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_local_only_when_shadows_exist_should_read_the_local_topic_and_never_list_the_streams()
  {
@@ -880,6 +898,49 @@ async fn given_a_stream_renamed_while_a_shadow_joins_when_the_join_ends_should_c
 
     assert!(read.is_err(), "the consumer yielded {read:?}");
     assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_shadow_stream_that_only_the_peer_renames_while_it_joins_when_the_join_ends_should_close_its_consumer_and_read_nothing()
+ {
+    let catalog = FakeCatalog::default();
+    let old = catalog.add_shadow(DC_B);
+    let gate = catalog.hold_opens(&old);
+    catalog.queue(&old, 0, 0..1);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    // The id still holds the topic, under the peer's new stream name.
+    catalog.world().shadows[0].name = shadow_stream_name(DC_B, "invoices");
+    assert!(timeout(INTERVAL * 2, consumer.next()).await.is_err());
+
+    gate.open();
+    let read = timeout(INTERVAL * 2, consumer.next()).await;
+
+    assert!(read.is_err(), "the consumer yielded {read:?}");
+    assert!(catalog.log(&old).is_shut_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_refused_shadow_whose_id_another_origin_takes_when_it_refuses_too_should_report_its_first_refusal()
+ {
+    let catalog = FakeCatalog::default();
+    let refusing = catalog.add_shadow(DC_B);
+    catalog
+        .world()
+        .refusals
+        .insert(refusing.clone(), IggyError::Unauthorized);
+    let mut consumer = catalog.initialized(GeoSources::Both).await;
+    let first = next_error(&mut consumer).await;
+    catalog.remove_shadow(&refusing);
+    let taking = catalog.add_shadow(DC_C);
+    catalog
+        .world()
+        .refusals
+        .insert(taking, IggyError::Unauthorized);
+
+    let second = next_error(&mut consumer).await;
+
+    assert_eq!(first.origin.as_ref().and_then(GeoOrigin::name), Some(DC_B));
+    assert_eq!(second.origin.as_ref().and_then(GeoOrigin::name), Some(DC_C));
 }
 
 #[tokio::test]

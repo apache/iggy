@@ -153,6 +153,43 @@ public sealed class IggyGeoConsumerTests
     }
 
     [Fact]
+    public async Task given_reads_that_store_offsets_when_a_loop_gets_a_message_should_stop_the_idle_readers_first()
+    {
+        var local = new FakeLog { CancelLag = TimeSpan.FromMilliseconds(300) };
+        var catalog = new FakeCatalog { Local = local, Shadows = { ["dc-b"] = new FakeLog(1) } };
+        await using var consumer = await StartAsync(catalog, onRead: true);
+        await UntilAsync(() => consumer.Origins.Count == 2);
+
+        Assert.True(Assert.Single(await ReceiveAsync(consumer, 1)).Origin.IsShadow);
+        local.Push(0u);
+        await Task.Delay(Discovery * 3, Token);
+
+        Assert.Equal((1, 0), (local.Canceled, local.Holds));
+    }
+
+    [Fact]
+    public async Task given_a_refused_stream_id_that_another_origin_takes_when_searching_should_report_its_refusal()
+    {
+        var catalog = new FakeCatalog
+        {
+            Shadows = { ["dc-b"] = new FakeLog(1) },
+            OpenError = new InvalidOperationException("refused")
+        };
+        var errors = new ConcurrentQueue<GeoReadException>();
+        await using var consumer = await StartAsync(catalog, errors: errors);
+        await UntilAsync(() => catalog.Opened >= 3);
+
+        lock (catalog.ListGate)
+        {
+            catalog.Shadows.TryRemove("dc-b", out _);
+            catalog.Shadows["dc-c"] = new FakeLog(2);
+        }
+
+        await UntilAsync(() => errors.Count == 2);
+        Assert.Equal(["dc-b", "dc-c"], errors.Select(error => error.Origin?.Name));
+    }
+
+    [Fact]
     public async Task given_a_shadow_that_returns_when_its_old_consumer_still_leaves_should_join_after_it()
     {
         var old = new FakeLog { ShutdownRelease = new TaskCompletionSource() };
@@ -537,6 +574,12 @@ public sealed class IggyGeoConsumerTests
             }
         }
 
+        /// <summary>
+        ///     Delays the cancel of a wait, as the linked token of a real reader does, whose callback runs after the
+        ///     cancel returns.
+        /// </summary>
+        internal TimeSpan CancelLag { get; init; }
+
         internal int Canceled { get; private set; }
         internal int Commits { get; private set; }
         internal int Counted { get; private set; }
@@ -568,7 +611,13 @@ public sealed class IggyGeoConsumerTests
 
                 try
                 {
-                    await _arrived.WaitAsync(token);
+                    using var lagged = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+                    await using var registration = token.Register(() =>
+                    {
+                        Thread.Sleep(CancelLag);
+                        lagged.Cancel();
+                    });
+                    await _arrived.WaitAsync(lagged.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -665,6 +714,9 @@ public sealed class IggyGeoConsumerTests
         private int _opened;
 
         internal bool Closed { get; private set; }
+
+        /// <summary>Held while a test changes the shadows, so that no listing sees half of the change.</summary>
+        internal object ListGate { get; } = new();
         internal DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UnixEpoch.AddDays(1);
         internal bool IsGeo { get; init; } = true;
         internal Exception? ListError { get; set; }
@@ -711,13 +763,19 @@ public sealed class IggyGeoConsumerTests
         public Task<IReadOnlyList<ShadowStream>> ListShadowStreamsAsync(CancellationToken token)
         {
             Interlocked.Increment(ref _listings);
-            return ListError is { } error
-                ? Task.FromException<IReadOnlyList<ShadowStream>>(error)
-                : Task.FromResult<IReadOnlyList<ShadowStream>>(
+            if (ListError is { } error)
+            {
+                return Task.FromException<IReadOnlyList<ShadowStream>>(error);
+            }
+
+            lock (ListGate)
+            {
+                return Task.FromResult<IReadOnlyList<ShadowStream>>(
                 [
                     new ShadowStream(99, "__shadow_dc-z_invoices", "dc-z"),
                     .. Shadows.Keys.Select(origin => new ShadowStream(SHADOW_ID, $"__shadow_{origin}_{Stream}", origin))
                 ]);
+            }
         }
 
         public Task<ShadowTopic?> FindTopicAsync(ShadowStream shadow, string topic, CancellationToken token)

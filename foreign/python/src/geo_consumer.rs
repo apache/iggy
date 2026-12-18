@@ -242,7 +242,13 @@ impl IggyGeoConsumer {
         let start = start.inner;
         let mut stopping = self.stopping.subscribe();
         future_into_py(py, async move {
-            let seek = async { inner.lock().await.seek(&origin, partition_id, start).await };
+            let seek = async {
+                let mut consumer = inner.lock().await;
+                // A cancelled iteration whose end of wait waits for this lock would otherwise
+                // let the other logs read and commit for as long as the seek retries.
+                consumer.end_wait();
+                consumer.seek(&origin, partition_id, start).await
+            };
             // A seek can retry for as long as it has no owner to ask, and the shutdown needs
             // its lock.
             let stopped = stopping.wait_for(|stopping| *stopping);
@@ -306,15 +312,17 @@ impl IggyGeoConsumer {
 }
 
 impl IggyGeoConsumer {
+    /// The shutdown runs in a task of its own, so a cancel of the awaiting coroutine, as
+    /// asyncio does to `__aexit__` at the end of a program, does not leave a member in a group
+    /// until its session ends.
     fn shutting_down(&self) -> impl Future<Output = PyResult<()>> + use<> {
         let _: bool = self.stopping.send_replace(true);
         let inner = Arc::clone(&self.inner);
+        let shutdown = get_runtime().spawn(async move { inner.lock().await.shutdown().await });
         async move {
-            inner
-                .lock()
+            shutdown
                 .await
-                .shutdown()
-                .await
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
                 .map_err(to_runtime_error)
         }
     }
@@ -387,9 +395,15 @@ struct Waiting(Option<Arc<Mutex<RustIggyGeoConsumer>>>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(consumer) = self.0.take() {
-            drop(get_runtime().spawn(async move { consumer.lock().await.end_wait() }));
+        let Some(consumer) = self.0.take() else {
+            return;
+        };
+        // A seek can hold the lock for long, and it ends the wait itself first.
+        if let Ok(locked) = consumer.try_lock() {
+            locked.end_wait();
+            return;
         }
+        drop(get_runtime().spawn(async move { consumer.lock().await.end_wait() }));
     }
 }
 

@@ -421,6 +421,30 @@ func TestIggyGeoConsumer_ReportsAShadowThatItCannotOpenOnceAndTriesItAgain(t *te
 	require.NoError(t, err, "later refusals are not reported again")
 }
 
+func TestIggyGeoConsumer_ReportsTheRefusalOfAnotherOriginThatTookARefusedStreamID(t *testing.T) {
+	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": newFakeLog(1)})
+	catalog.openErr["dc-b"] = errTest
+	consumer := startGeo(t, catalog, GeoSourcesBoth)
+	_, err := nextGeo(t, consumer)
+	require.ErrorIs(t, err, errTest)
+	require.Eventually(t, func() bool {
+		catalog.mu.Lock()
+		defer catalog.mu.Unlock()
+		return catalog.opened["dc-b"] >= 3
+	}, testTimeout, time.Millisecond)
+
+	catalog.change(func() {
+		catalog.shadows = map[string]*fakeLog{"dc-c": newFakeLog(2)}
+		catalog.openErr = map[string]error{"dc-c": errTest}
+	})
+	_, err = nextGeo(t, consumer)
+
+	var geoError *GeoReadError
+	require.ErrorAs(t, err, &geoError)
+	assert.Equal(t, &GeoOrigin{name: "dc-c"}, geoError.Origin)
+	assert.Equal(t, shadowOf("dc-c"), geoError.Stream)
+}
+
 func TestIggyGeoConsumer_ReportsAFailedListingOnceAndFindsTheShadowsLater(t *testing.T) {
 	catalog := newFakeCatalog(newFakeLog(), map[string]*fakeLog{"dc-b": newFakeLog(1)})
 	catalog.listErr = errTest

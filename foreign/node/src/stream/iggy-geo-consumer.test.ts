@@ -335,6 +335,13 @@ describe('IggyGeoConsumer', () => {
       await assert.rejects(openGroup({ ...request, ...names }), /between 1 and 255 bytes/);
   });
 
+  it('refuses a numeric identifier that is not an integer before it sends a request', async () => {
+    const openGroup = openGeoConsumerGroup(() => assert.fail('a request went out'));
+    const request = { name: 'billing', streamId: 1, topicId: 2 };
+    for (const ids of [{ streamId: NaN }, { streamId: 1.5 }, { topicId: NaN }, { topicId: 2.5 }])
+      await assert.rejects(openGroup({ ...request, ...ids }), hasCode(INVALID_COMMAND));
+  });
+
   it('joins a shadow that returned only after its old consumer left', async () => {
     let release = () => {};
     const old = new FakeLog();
@@ -382,6 +389,19 @@ describe('IggyGeoConsumer', () => {
 
     assert.equal((await receive(consumer, 1))[0].origin.kind, 'shadow');
     assert.deepEqual(errors.map(({ stream }) => stream), ['__shadow_dc-b_orders']);
+  });
+
+  it('reports the refusal of another origin that took the id of a refused shadow', async () => {
+    const catalog = new FakeCatalog(new FakeLog(), { 'dc-b': new FakeLog(1) });
+    catalog.openError = new Error('refused');
+    const { errors } = await open(catalog);
+    await until(() => catalog.opened >= 3);
+
+    catalog.shadows.delete('dc-b');
+    catalog.shadows.set('dc-c', new FakeLog(2));
+
+    await until(() => errors.length === 2);
+    assert.deepEqual(errors.map(({ stream }) => stream), ['__shadow_dc-b_orders', '__shadow_dc-c_orders']);
   });
 
   it('reports a failed listing once and finds the shadows later', async () => {
