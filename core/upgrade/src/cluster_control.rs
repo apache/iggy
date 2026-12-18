@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::assessment::GroupEvidence;
+use crate::deployment::TlsSettings;
 use crate::ids::{ClusterLifetime, DiskIncarnation, MetadataPosition, NodeSlot};
 use crate::release::ActivationLevel;
 use async_trait::async_trait;
@@ -26,7 +28,7 @@ use iggy::prelude::{
     Stats, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, UserClient,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -312,6 +314,11 @@ pub enum ControlError {
 /// The server operations the rolling controller needs.
 #[async_trait]
 pub trait ClusterControl: Send + Sync {
+    /// Read all partition groups under one stable membership and placement.
+    async fn partition_groups(
+        &self,
+        members: &MembersView,
+    ) -> Result<Vec<GroupEvidence>, ControlError>;
     /// Read release evidence at this membership revision on its primary.
     async fn release_state(&self, members: &MembersView) -> Result<ReleaseState, ControlError>;
     /// The metadata log lifetime of the cluster.
@@ -371,6 +378,84 @@ pub struct ClusterEndpoint {
     pub http: Option<String>,
     /// The HTTP path serving the partition recovery gauges.
     pub metrics_path: String,
+    /// Trust settings of the TCP listener.
+    pub tcp_tls: Option<TlsSettings>,
+    /// Trust settings of the HTTPS listener.
+    pub http_tls: Option<TlsSettings>,
+}
+
+impl ClusterEndpoint {
+    pub(crate) fn tcp_config(&self) -> TcpClientConfig {
+        TcpClientConfig {
+            server_address: self.tcp.clone(),
+            tls_enabled: self.tcp_tls.is_some(),
+            tls_validate_certificate: true,
+            tls_domain: self
+                .tcp_tls
+                .as_ref()
+                .map_or_else(String::new, |settings| settings.server_name.clone()),
+            tls_ca_file: self
+                .tcp_tls
+                .as_ref()
+                .and_then(|settings| settings.ca_file.clone()),
+            nodelay: true,
+            reconnection: TcpClientReconnectionConfig {
+                enabled: false,
+                ..TcpClientReconnectionConfig::default()
+            },
+            ..TcpClientConfig::default()
+        }
+    }
+
+    fn http_client(&mut self, timeout: Duration) -> Result<reqwest::Client, ControlError> {
+        let invalid = |reason: &str| {
+            ControlError::Refused(ControlFailure::Supervisor(self.slot, reason.to_owned()))
+        };
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(tls) = self.http_tls.as_ref() {
+            let base = self
+                .http
+                .as_mut()
+                .ok_or_else(|| invalid("missing HTTPS endpoint"))?;
+            let mut url =
+                reqwest::Url::parse(base).map_err(|_| invalid("invalid HTTPS endpoint"))?;
+            if url.scheme() != "https" || tls.server_name.is_empty() {
+                return Err(invalid("TLS requires HTTPS and a server name"));
+            }
+            builder = builder.https_only(true);
+            if let Some(ca_file) = &tls.ca_file {
+                let roots =
+                    std::fs::read(ca_file).map_err(|_| invalid("cannot read HTTPS trust roots"))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&roots)
+                    .map_err(|_| invalid("invalid HTTPS trust roots"))?;
+                if certs.is_empty() {
+                    return Err(invalid("empty HTTPS trust roots"));
+                }
+                builder = builder.tls_certs_only(certs);
+            }
+            if url.host_str() != Some(tls.server_name.as_str()) {
+                let address = base
+                    .strip_prefix("https://")
+                    .and_then(|address| address.parse().ok())
+                    .ok_or_else(|| {
+                        invalid("an HTTPS name override requires an IP address and port")
+                    })?;
+                url.set_host(Some(&tls.server_name))
+                    .map_err(|_| invalid("invalid HTTPS server name"))?;
+                let host = url
+                    .domain()
+                    .ok_or_else(|| invalid("the HTTPS server name must be a DNS name"))?;
+                builder = builder.resolve(host, address);
+                url.as_str().trim_end_matches('/').clone_into(base);
+            }
+        }
+        builder
+            .build()
+            .map_err(|error| ControlError::Refused(ControlFailure::from(error)))
+    }
 }
 
 /// A user name and password. The password never appears in output.
@@ -387,7 +472,7 @@ pub struct SdkClusterControl {
     endpoints: Vec<ClusterEndpoint>,
     credentials: Credentials,
     timeout: Duration,
-    http: reqwest::Client,
+    http: BTreeMap<NodeSlot, reqwest::Client>,
     lifetime: OnceLock<ClusterLifetime>,
     sessions: Mutex<BTreeMap<NodeSlot, Arc<TcpClient>>>,
     tokens: Mutex<BTreeMap<NodeSlot, String>>,
@@ -443,15 +528,20 @@ impl SdkClusterControl {
     /// # Errors
     /// Returns [`ControlError::Refused`] when the HTTP client cannot be built.
     pub fn new(
-        endpoints: Vec<ClusterEndpoint>,
+        mut endpoints: Vec<ClusterEndpoint>,
         credentials: Credentials,
         timeout: Duration,
     ) -> Result<Self, ControlError> {
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| ControlError::Refused(ControlFailure::from(error)))?;
+        let mut http = BTreeMap::new();
+        for endpoint in &mut endpoints {
+            let client = endpoint.http_client(timeout)?;
+            if http.insert(endpoint.slot, client).is_some() {
+                return Err(ControlError::Refused(ControlFailure::Supervisor(
+                    endpoint.slot,
+                    "duplicate HTTP endpoint".into(),
+                )));
+            }
+        }
         Ok(Self {
             endpoints,
             credentials,
@@ -516,15 +606,7 @@ impl SdkClusterControl {
         if let Some(session) = self.sessions.lock().await.get(&endpoint.slot) {
             return Ok(Arc::clone(session));
         }
-        let config = TcpClientConfig {
-            server_address: endpoint.tcp.clone(),
-            nodelay: true,
-            reconnection: TcpClientReconnectionConfig {
-                enabled: false,
-                ..TcpClientReconnectionConfig::default()
-            },
-            ..TcpClientConfig::default()
-        };
+        let config = endpoint.tcp_config();
         let client = TcpClient::create(Arc::new(config)).map_err(ControlError::from)?;
         self.bounded(client.connect()).await?;
         let _: IdentityInfo = self
@@ -671,6 +753,8 @@ impl SdkClusterControl {
         }
         let response = self
             .http
+            .get(&slot)
+            .ok_or(ControlError::Refused(ControlFailure::Unavailable(slot)))?
             .post(format!("{base}{LOGIN_PATH}"))
             .json(&LoginBody {
                 username: &self.credentials.username,
@@ -699,6 +783,8 @@ impl SdkClusterControl {
         let token = self.login_http(slot, base).await?;
         let response = self
             .http
+            .get(&slot)
+            .ok_or(ControlError::Refused(ControlFailure::Unavailable(slot)))?
             .get(format!("{base}{path}"))
             .bearer_auth(token)
             .send()
@@ -784,6 +870,7 @@ impl SdkClusterControl {
             .text()
             .await
             .map_err(ControlError::from)?;
+        verify_gauge_coverage(&metrics, slot)?;
         let gauge = |name: &'static str| {
             gauge_sum(&metrics, name).ok_or(ControlError::Evidence(ControlFailure::MissingGauge(
                 slot, name,
@@ -801,6 +888,16 @@ impl SdkClusterControl {
 
 #[async_trait]
 impl ClusterControl for SdkClusterControl {
+    async fn partition_groups(
+        &self,
+        members: &MembersView,
+    ) -> Result<Vec<GroupEvidence>, ControlError> {
+        for endpoint in &self.endpoints {
+            self.forget(endpoint.slot).await;
+        }
+        crate::restart::rolling_inventory(self, members, &self.endpoints).await
+    }
+
     async fn release_state(&self, members: &MembersView) -> Result<ReleaseState, ControlError> {
         let slot = members.observer;
         let (base, _) = self.http_endpoint(slot)?;
@@ -991,6 +1088,53 @@ impl ClusterControl for SdkClusterControl {
     ) -> Result<NodeEvidence, ControlError> {
         self.local_evidence(slot, floor, Some(expected_pid)).await
     }
+}
+
+fn verify_gauge_coverage(metrics: &str, slot: NodeSlot) -> Result<(), ControlError> {
+    let names = [
+        AWAITING_LOAD_GAUGE,
+        STORAGE_RECOVERING_GAUGE,
+        UNTRUSTED_LOG_GAUGE,
+    ];
+    let mut seen = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
+    let mut shards = BTreeSet::new();
+    let missing = |name| ControlError::Evidence(ControlFailure::MissingGauge(slot, name));
+    for line in metrics
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+    {
+        let Some((name, rest)) = line.split_once('{') else {
+            continue;
+        };
+        let Some((labels, _)) = rest.split_once('}') else {
+            continue;
+        };
+        let Some(shard) = labels.split(',').find_map(|value| {
+            value
+                .trim()
+                .strip_prefix("shard=\"")
+                .and_then(|label| label.strip_suffix('"'))
+        }) else {
+            continue;
+        };
+        let shard = shard.parse::<u16>().map_err(|_| missing("shard"))?;
+        let _added = shards.insert(shard);
+        if let Some(position) = names.iter().position(|gauge| *gauge == name)
+            && !seen[position].insert(shard)
+        {
+            return Err(missing(names[position]));
+        }
+    }
+    if shards.is_empty() || shards.iter().copied().map(usize::from).ne(0..shards.len()) {
+        return Err(missing("shard"));
+    }
+    for (name, actual) in names.into_iter().zip(seen) {
+        if shards != actual {
+            return Err(missing(name));
+        }
+    }
+    Ok(())
 }
 
 impl From<&ClusterMembers> for MembersView {
@@ -1193,12 +1337,42 @@ pub fn gauge_sum(metrics: &str, name: &str) -> Option<i64> {
     found.then_some(total)
 }
 
-#[cfg(test)]
-pub(crate) mod fake;
+#[cfg(any(test, feature = "simulator"))]
+#[expect(
+    missing_docs,
+    reason = "fault injection controls are only built for simulator and unit tests"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "a poisoned fake deployment or a failed fault fixture must fail its test"
+)]
+/// Deterministic cluster control and process executor for controller fault tests.
+pub mod fake;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn given_partial_or_duplicate_shard_coverage_when_surveying_should_refuse_it() {
+        let mut metrics = String::new();
+        for shard in [0, 1] {
+            for gauge in [
+                AWAITING_LOAD_GAUGE,
+                STORAGE_RECOVERING_GAUGE,
+                UNTRUSTED_LOG_GAUGE,
+            ] {
+                writeln!(metrics, "{gauge}{{shard=\"{shard}\"}} 0").unwrap();
+            }
+        }
+        let slot = NodeSlot(2);
+        verify_gauge_coverage(&metrics, slot).unwrap();
+        let incomplete = metrics.replace("partitions_untrusted_log{shard=\"1\"} 0", "");
+        assert!(verify_gauge_coverage(&incomplete, slot).is_err());
+        metrics.push_str("partitions_untrusted_log{shard=\"1\"} 0\n");
+        assert!(verify_gauge_coverage(&metrics, slot).is_err());
+    }
 
     #[test]
     fn given_identical_cluster_names_when_a_second_endpoint_has_another_uid_should_refuse_it() {

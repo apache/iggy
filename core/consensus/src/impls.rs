@@ -1666,6 +1666,14 @@ where
     // * `replica.log_view ≥ replica.log_view_durable`
     // * `replica.log_view = 0` when replica_count=1.
     log_view: Cell<u32>,
+    /// Current configuration epoch, mirrored from `installed` so const gates
+    /// can compare it against [`Self::configuration_epoch_durable`] without
+    /// borrowing `installed`.
+    configuration_epoch: Cell<u64>,
+    /// The configuration epoch last made durable in the superblock.
+    /// A newly entered epoch must persist before this replica sends any
+    /// view-scoped message in it.
+    configuration_epoch_durable: Cell<u64>,
     /// The `view` last made durable in the superblock. `view_durable <= view`; a
     /// view-scoped message must not leave until they are equal, or a crash could
     /// recover an older view than one this replica already acted in (split brain).

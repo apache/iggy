@@ -379,11 +379,45 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 },
             ));
         }
-        if awaits_recovery || duty.is_some() {
+        let transferred = duty.is_none() && self.transfer_store_duty(shard, verified);
+        if awaits_recovery || duty.is_some() || transferred {
             delay.min(RETRY_INTERVAL)
         } else {
             delay
         }
+    }
+
+    fn transfer_store_duty(&self, shard: &ServerShard, verified: bool) -> bool {
+        let metadata = shard.plane.metadata();
+        let streams = metadata.mux_stm.streams();
+        let fenced_duty = {
+            let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
+            streams.read(|inner| {
+                inner.cluster.fenced_store_owner_report(
+                    self.node,
+                    self.static_roster,
+                    inner,
+                    verified,
+                    metadata.is_caught_up_primary(),
+                    sustained_unreachable,
+                )
+            })
+        };
+        if let Some((owner, owner_duty)) = fenced_duty {
+            info!(
+                root = self.layout.root(),
+                owner,
+                ?owner_duty,
+                "fenced departing store owner duty transferred to verified successor"
+            );
+            shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: owner,
+                    duty: owner_duty,
+                },
+            ));
+        }
+        fenced_duty.is_some()
     }
 
     /// Wait `delay` before the next check. Ends early once `streams` holds

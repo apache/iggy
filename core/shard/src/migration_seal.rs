@@ -140,10 +140,11 @@ where
                         }
                         if operation.import().is_some() {
                             Some(SealStep::Fence { node, target })
-                        } else if partitions
-                            .get_by_ns(&namespace)
-                            .is_some_and(|copy| copy.migration_has_producers(target))
-                        {
+                        } else if partitions.get_by_ns(&namespace).is_some_and(|copy| {
+                            copy.migration_has_producers(target)
+                                && (!state.cluster.migration.transfers_producers()
+                                    || copy.migration_producers().is_none())
+                        }) {
                             (group.producer_slots & bit == 0)
                                 .then_some(SealStep::ProducerState { node, target })
                         } else {

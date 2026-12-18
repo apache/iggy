@@ -101,7 +101,11 @@ enum Command {
     /// Continue a halted plan once its recovery choice was taken.
     Resume,
     /// Stop dispatching, finish the step in flight and close its window.
-    Cancel,
+    Cancel {
+        /// Close only the orphan maintenance window with this assessment fingerprint.
+        #[arg(long)]
+        orphan: Option<String>,
+    },
     /// Pause clients first. Stop every slot, back up, rehearse, select and start the target build together.
     Restart(Box<RestartArguments>),
     /// Copy a stopped tree byte for byte into a new generation directory.
@@ -460,7 +464,23 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
         Command::Roll(arguments) => roll(&deployment, arguments).await,
         Command::Status(arguments) => status(&deployment, &arguments),
         Command::Resume => resume(&deployment).await,
-        Command::Cancel => cancel(&deployment).await,
+        Command::Cancel { orphan: None } => cancel(&deployment).await,
+        Command::Cancel {
+            orphan: Some(fingerprint),
+        } => {
+            let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
+            migrate::ensure_available(&deployment)?;
+            let coordinated =
+                ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(&deployment))?;
+            if let Some(plan) = coordinated.open_plan() {
+                return Err(CommandError::CoordinatedPlanOpen(plan.generation.0));
+            }
+            let closed = controller(&deployment, journal)?
+                .close_orphan(&fingerprint)
+                .await?;
+            print(&format!("Closed {closed}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Restart(arguments) => restart(&deployment, *arguments).await,
         Command::Stage(arguments) => stage(&arguments),
         Command::Select(arguments) => select(&deployment, &arguments),
@@ -941,10 +961,29 @@ fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCo
     if !arguments.json && arguments.json_version.is_none() {
         print(&format!("Journal {}", deployment.journal.display()))?;
     }
-    let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
-    let rolling = state.open_plan().or_else(|| state.latest_plan());
-    let restarts = ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?;
-    let coordinated = restarts.open_plan().or_else(|| restarts.latest_plan());
+    let state = ControlJournal::<RollingPlan>::inspect_prefix(&deployment.journal)?;
+    let restarts =
+        ControlJournal::<CoordinatedPlan>::inspect_prefix(&coordinated_journal(deployment))?;
+    let diagnostics: Vec<_> = [
+        state.diagnostic(),
+        restarts.diagnostic(),
+        migrate::diagnostic(deployment)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !diagnostics.is_empty() {
+        if arguments.json || arguments.json_version.is_some() {
+            print(&serde_json::to_string_pretty(
+                &serde_json::json!({"journal_damage":diagnostics}),
+            )?)?;
+        } else {
+            print(&diagnostics.join("\n"))?;
+        }
+        return Ok(ExitCode::from(REFUSED));
+    }
+    let rolling = state.state().latest_plan();
+    let coordinated = restarts.state().latest_plan();
     if arguments.json_version == Some(2) {
         let migration = migrate::status(deployment)?;
         print(&serde_json::to_string_pretty(&JournalStatus {
@@ -990,7 +1029,7 @@ fn describe_restart(plan: &PlanState<CoordinatedPlan>) -> String {
             Some(upgrade::journal::StepOutcome::Coordinated(outcome)) => {
                 <&'static str>::from(outcome)
             }
-            Some(outcome) => <&'static str>::from(outcome),
+            Some(outcome) => outcome.description(),
         };
         lines.push(format!("{} {effect} ({outcome}).", step.intent.step));
     }
@@ -1280,9 +1319,11 @@ fn pinned(
         .chain([candidate_identity()?])
         .find(|identity| &identity.key == release)
         .ok_or_else(|| CommandError::UnknownRelease(release.to_owned()))?;
+    let digest = digest_file(executable)?;
+    Supervisor::check_declared(executable, digest, &identity)?;
     Ok(PinnedBuild {
         executable: executable.to_path_buf(),
-        digest: digest_file(executable)?,
+        digest,
         identity,
         proof: IdentityProof::Declared,
         configuration,
@@ -1453,10 +1494,10 @@ fn describe(plan: &PlanState<RollingPlan>) -> String {
         ),
     ];
     for step in &plan.steps {
-        let outcome = step
-            .outcome
-            .as_ref()
-            .map_or("outcome unknown", <&'static str>::from);
+        let outcome = step.outcome.as_ref().map_or(
+            "outcome unknown",
+            upgrade::journal::StepOutcome::description,
+        );
         lines.push(format!(
             "{} {} on {}: {outcome}.",
             step.intent.step, step.intent.effect, step.intent.target.slot

@@ -634,6 +634,7 @@ fn given_a_new_transfer_when_replaying_a_retire_intent_should_refuse_it() {
     let mut journal = accepted(directory.path());
     let plan = journal.state().open_plan().unwrap();
     let intent = MigrationIntent {
+        deadline_us: None,
         generation: plan.generation,
         step: plan.next_migration_step(),
         request: RequestKey(1),
@@ -730,6 +731,8 @@ async fn given_a_verified_target_when_the_source_journal_disappears_should_remai
 
 fn voter(slot: u8, path: &Path) -> SlotSettings {
     SlotSettings {
+        tcp_tls: None,
+        http_tls: None,
         slot,
         executable: PathBuf::new(),
         data_directory: PathBuf::new(),

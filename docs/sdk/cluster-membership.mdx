@@ -65,7 +65,7 @@ A bound learner follows the metadata group without voting in it. Promote learner
 | Operation | Rust and Python method | HTTP route | What it does |
 | --- | --- | --- | --- |
 | Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Appends bound learners to the current voter set. |
-| Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Takes one voter out of the group. The node stays a member of the cluster. |
+| Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Removes the vote and fences the old disk. Its admission can remain bound. |
 
 Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`.
 
@@ -77,7 +77,11 @@ If a static voter loses its disk, stop replacement writers and preserve all copi
 
 `get_cluster_operation` reports each change with kind `metadata_membership`. A client on binary protocol 0.12.3 reads only admissions and gets `ReplyNeedsNewerProtocol` (99) for a metadata voter change.
 
-The operation's `metadata` field holds the phase (`staging`, `cut_committed` or `confirmed`), the voters before and after, the target primary and the promoted nodes that staged. The operation is `in_progress` until the metadata group confirms the target configuration and `completed` after. A node's `committed_role` shows the result.
+The operation's `metadata` field shows the source and target voters, the target primary and the promoted nodes that staged. During `staging`, the source still owns the group. The metadata primary checks that the next voter group can write and elect a primary. It can refuse the request with `ClusterAdmissionRefused` or hold an authorized change before the cut. Read the primary's membership page and restore contact with the missing voters.
+
+To cancel an authorized change, call `cancel_cluster_operation` with the voter change's operation ID, a new request ID and the current revision. A committed cancellation leaves the old voter set in force and stops a placement waiting for that change. If the cut committed first, the new group must confirm. Wait for the operation to become `completed` and check each `committed_role`. A timeout cannot settle a race between cancellation and the cut.
+
+An initial roster slot keeps its original disk binding until the cluster releases that slot. An admitted node also has an admission grant. A removed disk cannot regain its vote through promotion, even while its admission remains bound. A promotion of that disk returns `ClusterNotBoundLearner`. Complete evacuation or replacement before admitting a fresh disk under a new grant.
 
 To scale out, admit the node and wait for it to bind its disk. Promote it explicitly or let [redistribution](/docs/sdk/cluster-placement) promote it before moving partitions. To scale in, evacuate the node. Evacuation moves its copies and removes its metadata vote last. Wait for the removal receipt before releasing the disk.
 
@@ -123,25 +127,27 @@ A topic with a different replica count fails with `InvalidReplicationFactor`. Be
 
 Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
 
-A partition with retained idempotent producer history cannot migrate. The receiving server checks only its own copies before admitting a new export or seal and returns `ClusterMigrationProducerState` (15059) when it finds such history. An in-flight producer batch may still commit. If a partition retains producer state when it seals, its replicas withhold their receipts. Abort the export to resume service. Waiting for the partition to become idle does not discard its deduplication history.
+Use root for every migration action. Protocol 0.12.7 adds a preparation verification key, a pause deadline and a signed proof. Pass the Ed25519 public key in `BeginMigration.verifier`. Keep the private key with the supervisor. An export without a verifier can abort, but it cannot grant authority.
 
-From `begin_migration`, every catalog, user and token change returns `ClusterOperationActive`. This includes password and permission changes, updates to streams and topics, segment deletion and partition truncation. Idempotent sends return `ClusterMigrationProducerState` (15059) during capture. Other sends and offset commits continue.
+From `begin_migration`, every catalog, user and token change returns `ClusterOperationActive`. This includes password and permission changes, updates to streams and topics, segment deletion and partition truncation. Ordinary sends and offset commits continue.
 
-A partition stored on other nodes may still hold producer history. A `ProducerState` blocker during sealing identifies the copy. Abort the export and address the retained history before trying again.
+A supervised export preserves the original offsets, producer epochs, retry windows and expiry timestamps. It accepts up to 60 KiB of encoded producer state per partition. An export without this support can return `ClusterMigrationProducerState` (15059). A `ProducerState` blocker identifies a copy that cannot supply a seal receipt. Waiting for an idle producer does not discard its history.
+
+Before sealing, check the retained range on every source replica. If the range differs, repair the missing prefix or abort. A `RangeConflict` during sealing names the conflicting replica. Clients that cannot decode the blocker receive `ReplyNeedsNewerProtocol`.
 
 Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the export reaches `Sealed`.
 
 Offset commits can still change during capture. Copy each offset table once, after the source seals.
 
-Before issuing a grant request, you can abort the export. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
+Set `SealMigration.deadline_us` to the absolute deadline in Unix microseconds. The current primary can request an abort at expiry. A pending grant request alone cannot establish the decision. If a grant reply is lost, resolve the original request before taking any other action. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
 
-After the final copy, grant the export with its sealed manifest, the evidence digest and the target root. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
+After the final copy, read the fenced destination and compare it with the source. Supply the sealed manifest, evidence digest, target root and `DecideMigration.proof`. Sign the preparation with `MigrationSignature::sign_preparation` and the original key. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
 
 After a grant or abort, `attest_migration(node_id, &request)` asks one source voter for proof of its decision. For HTTP, send `POST /cluster/migrations/attest` directly to each voter. Each voter authenticates its own reply with keyed BLAKE3 and the key from `cluster.migration.attestation_key_file`. A voter without a key returns `FeatureUnavailable`.
 
 ## Import a cluster
 
-Use an empty destination with three metadata voters and authenticated replica links. Keep application clients away from the destination until it opens. The closed and prepared phases block application traffic with `ClusterImportClosed` (15058). Some catalog and routing reads remain available under their usual permissions. Only root can install the catalog, messages and offsets and read back the imported partition data.
+Use an empty destination with three metadata voters and authenticated replica links. Keep application clients away from the destination until it opens. The closed and prepared phases block application traffic with `ClusterImportClosed` (15058). Some catalog and routing reads remain available under their usual permissions. Only root can install the catalog, messages and offsets and read back the imported partition data. A signed abort closes the destination generation permanently, including after a restart.
 
 Use a root connection over TCP, QUIC or WebSocket for the transfer. Neither `ImportCatalog` nor `ImportPartition` has an HTTP route or a dedicated SDK method. In Rust, use `IggyClient::send_binary_request` with `ManageCluster` (702) for the `ImportCatalog` action. Send `ImportPartition` (704) to the partition primary with `IggyClient::send_binary_request_to_replica`. If it returns `NotPrimary`, refresh the primary before retrying.
 

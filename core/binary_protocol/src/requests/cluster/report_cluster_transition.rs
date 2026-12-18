@@ -52,6 +52,15 @@ use std::borrow::Cow;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
+    /// The primary requests an abort after the pause deadline.
+    MigrationExpired {
+        /// Export to resolve.
+        operation_id: u64,
+        /// Attempt that owns the seal.
+        generation: u64,
+        /// Original deadline in Unix microseconds.
+        deadline_us: u64,
+    },
     /// A static roster node records the disk it runs on, once.
     BindStaticDisk {
         /// Configured node slot whose disk is bound.
@@ -75,6 +84,22 @@ pub enum ReportClusterTransitionRequest {
         cut_checksum: u128,
         /// View in which the source primary proposed the cut.
         cut_view: u32,
+    },
+    /// The source configuration of a partition move committed an explicit
+    /// abandonment before any cut committed.
+    MoveAbandoned {
+        /// Id of the cluster operation this report settles.
+        operation_id: u64,
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Creation revision that distinguishes a recreated partition.
+        partition_incarnation: u64,
+        /// Configuration epoch of the group in which abandonment committed.
+        source_epoch: u64,
+        /// Committed op of the abandonment command in the source log.
+        abandon_op: u64,
+        /// Checksum of the abandonment prepare header, or 0 after state transfer.
+        abandon_checksum: u128,
     },
     /// The target configuration committed its first op. `acked_nodes` holds
     /// bit `n` for each target node known to store it.
@@ -296,6 +321,13 @@ pub enum WireStoreDuty {
         /// Retired node whose store namespace was checked.
         replica: u8,
     },
+    /// The metadata primary proved a departing store owner is fenced and
+    /// transferred its claim and/or object sweep duties to `successor`.
+    /// Never relayed.
+    FencedOwnerReleased {
+        /// Surviving node taking over the claim and/or remaining objects.
+        successor: Option<u8>,
+    },
 }
 
 /// One step of a placement operation.
@@ -345,11 +377,13 @@ const TRANSFER_CLAIM_DUTY: u8 = 2;
 const CLAIM_RELEASED_DUTY: u8 = 3;
 const OBJECTS_SETTLED_DUTY: u8 = 4;
 const NAMESPACE_SWEPT_DUTY: u8 = 5;
+const FENCED_OWNER_RELEASED_DUTY: u8 = 6;
 const NO_SUCCESSOR: u8 = u8::MAX;
 
 const KIND_SIZE: usize = 1;
 const BIND_STATIC_DISK_SIZE: usize = 1 + 16;
 const CUT_COMMITTED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 16 + 4;
+const MOVE_ABANDONED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 16;
 const CONFIRMED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 4;
 const RELEASED_SIZE: usize = 8 + 1 + 16;
 const STAGED_SIZE: usize = 8 + 8 + 8 + 8 + 4;
@@ -373,6 +407,8 @@ impl ReportClusterTransitionRequest {
         match self {
             Self::BindStaticDisk { .. } => WireClusterTransitionKind::BindStaticDisk,
             Self::CutCommitted { .. } => WireClusterTransitionKind::CutCommitted,
+            Self::MoveAbandoned { .. } => WireClusterTransitionKind::MoveAbandoned,
+            Self::MigrationExpired { .. } => WireClusterTransitionKind::MigrationExpired,
             Self::Confirmed { .. } => WireClusterTransitionKind::Confirmed,
             Self::Released { .. } => WireClusterTransitionKind::Released,
             Self::BoundSourceReleased { .. } => WireClusterTransitionKind::BoundSourceReleased,
@@ -406,6 +442,7 @@ impl ReportClusterTransitionRequest {
             Some(
                 BIND_STATIC_DISK_SIZE
                     | CUT_COMMITTED_SIZE
+                    | MOVE_ABANDONED_SIZE
                     | CONFIRMED_SIZE
                     | RELEASED_SIZE
                     // Also `STAGED_SIZE`, which has the same length.
@@ -424,6 +461,13 @@ impl ReportClusterTransitionRequest {
     const fn move_header(&self) -> Option<(u64, u64, u64, u64)> {
         match *self {
             Self::CutCommitted {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch: epoch,
+                ..
+            }
+            | Self::MoveAbandoned {
                 operation_id,
                 namespace,
                 partition_incarnation,
@@ -456,6 +500,7 @@ impl ReportClusterTransitionRequest {
             | Self::ActivationCrossed { .. }
             | Self::FinishActivation { .. }
             | Self::OrderMetadataActivationBarrier { .. }
+            | Self::MigrationExpired { .. }
             | Self::MigrationProducerState { .. }
             | Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
@@ -467,6 +512,7 @@ impl ReportClusterTransitionRequest {
         match self {
             Self::BindStaticDisk { .. } => BIND_STATIC_DISK_SIZE,
             Self::CutCommitted { .. } => CUT_COMMITTED_SIZE,
+            Self::MoveAbandoned { .. } => MOVE_ABANDONED_SIZE,
             Self::Confirmed { .. } => CONFIRMED_SIZE,
             Self::Released { .. } | Self::BoundSourceReleased { .. } => RELEASED_SIZE,
             Self::Staged { .. } => STAGED_SIZE,
@@ -496,6 +542,7 @@ impl ReportClusterTransitionRequest {
             Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
                 FINISH_ACTIVATION_SIZE
             }
+            Self::MigrationExpired { .. } => 24,
             Self::MigrationProducerState { .. } => MIGRATION_PRODUCER_STATE_SIZE,
             Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
@@ -516,6 +563,12 @@ fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> 
         }),
         NAMESPACE_SWEPT_DUTY => Ok(WireStoreDuty::NamespaceSwept {
             replica: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
+        }),
+        FENCED_OWNER_RELEASED_DUTY => Ok(WireStoreDuty::FencedOwnerReleased {
+            successor: match read_u8(buf, at + 1)? {
+                NO_SUCCESSOR => None,
+                node => Some(check_node_id(node, at + 1)?),
+            },
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WireStoreDuty",
@@ -581,6 +634,14 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u64_le(cut_op);
                 buf.put_u128_le(cut_checksum);
                 buf.put_u32_le(cut_view);
+            }
+            Self::MoveAbandoned {
+                abandon_op,
+                abandon_checksum,
+                ..
+            } => {
+                buf.put_u64_le(abandon_op);
+                buf.put_u128_le(abandon_checksum);
             }
             Self::Confirmed {
                 confirm_op,
@@ -686,6 +747,15 @@ impl WireEncode for ReportClusterTransitionRequest {
             | Self::OrderMetadataActivationBarrier { generation } => {
                 buf.put_u64_le(generation);
             }
+            Self::MigrationExpired {
+                operation_id,
+                generation,
+                deadline_us,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(generation);
+                buf.put_u64_le(deadline_us);
+            }
             Self::MigrationProducerState {
                 operation_id,
                 namespace,
@@ -751,6 +821,7 @@ impl WireStoreDuty {
             Self::ClaimReleased => (CLAIM_RELEASED_DUTY, None),
             Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
             Self::NamespaceSwept { replica } => (NAMESPACE_SWEPT_DUTY, Some(replica)),
+            Self::FencedOwnerReleased { successor } => (FENCED_OWNER_RELEASED_DUTY, successor),
         };
         buf.put_u8(code);
         buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
@@ -814,6 +885,14 @@ impl WireDecode for ReportClusterTransitionRequest {
                 cut_op: read_u64_le(buf, at + 32)?,
                 cut_checksum: read_u128_le(buf, at + 40)?,
                 cut_view: read_u32_le(buf, at + 56)?,
+            },
+            WireClusterTransitionKind::MoveAbandoned => Self::MoveAbandoned {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                partition_incarnation: read_u64_le(buf, at + 16)?,
+                source_epoch: read_u64_le(buf, at + 24)?,
+                abandon_op: read_u64_le(buf, at + 32)?,
+                abandon_checksum: read_u128_le(buf, at + 40)?,
             },
             WireClusterTransitionKind::Confirmed => Self::Confirmed {
                 operation_id: read_u64_le(buf, at)?,
@@ -900,6 +979,11 @@ impl WireDecode for ReportClusterTransitionRequest {
                     generation: read_u64_le(buf, at)?,
                 }
             }
+            WireClusterTransitionKind::MigrationExpired => Self::MigrationExpired {
+                operation_id: read_u64_le(buf, at)?,
+                generation: read_u64_le(buf, at + 8)?,
+                deadline_us: read_u64_le(buf, at + 16)?,
+            },
             WireClusterTransitionKind::MigrationProducerState => Self::MigrationProducerState {
                 operation_id: read_u64_le(buf, at)?,
                 namespace: read_u64_le(buf, at + 8)?,

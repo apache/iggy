@@ -588,9 +588,10 @@ where
     /// The writer of a manifest this replica builds: its view, in no cluster
     /// lifetime yet. The shard that publishes it names its own, see
     /// [`ManifestWriter::cluster_uid`].
-    const fn manifest_writer(&self) -> ManifestWriter {
+    fn manifest_writer(&self) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: 0,
+            configuration_epoch: self.consensus().configuration_epoch(),
             view: self.consensus().view(),
         }
     }
@@ -940,6 +941,7 @@ mod tests {
     fn writer(view: u32) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: CLUSTER,
+            configuration_epoch: 0,
             view,
         }
     }
@@ -1222,6 +1224,7 @@ mod tests {
         let wire = Wire::default();
         let retired = ManifestWriter {
             cluster_uid: 7,
+            configuration_epoch: 0,
             view: 40,
         };
         let mut body = PartitionManifest::decode(&manifest_of(40, 10)).unwrap();

@@ -878,6 +878,7 @@ async fn assert_migration_mutations_refused(
     let replies = [
         client
             .begin_migration(&BeginMigration {
+                verifier: None,
                 request_id: request_id(),
                 expected_revision,
                 migration_id,
@@ -887,6 +888,7 @@ async fn assert_migration_mutations_refused(
             .await,
         client
             .seal_migration(&SealMigration {
+                deadline_us: None,
                 request_id: request_id(),
                 expected_revision,
                 operation_id,
@@ -894,6 +896,7 @@ async fn assert_migration_mutations_refused(
             .await,
         client
             .decide_migration(&DecideMigration {
+                proof: None,
                 request_id: request_id(),
                 expected_revision,
                 operation_id,

@@ -281,6 +281,7 @@ async fn given_a_stale_incarnation_when_checking_primary_should_wait_for_its_rep
                 unstable: false,
                 view_started: true,
                 primary: !backup,
+                epoch: 0,
                 incarnation: Some(revision),
             };
             let expected = if revision != REPLACEMENT_REVISION {
@@ -529,4 +530,39 @@ async fn replacement_history_invalidates_pending_manual_poll() {
             IggyError::TransientNotAccepted
         ))
     ));
+}
+
+#[compio::test]
+async fn given_a_partition_status_when_epoch_changes_or_source_seals_should_reject_poll() {
+    let owner = owner(&["message"]).await;
+    let request = request(&owner, 1, false, false);
+    let sealed_status = PartitionStatus {
+        deleted: false,
+        backup: false,
+        unstable: true,
+        view_started: true,
+        primary: true,
+        epoch: 1,
+        incarnation: Some(CREATED_REVISION),
+    };
+    assert_eq!(
+        sealed_status.check(
+            namespace(),
+            true,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        ),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(
+        sealed_status.check(
+            namespace(),
+            false,
+            &request.metadata,
+            request.consumer,
+            |_| None,
+        ),
+        Err(IggyError::TransientNotAccepted)
+    );
 }

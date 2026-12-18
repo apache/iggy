@@ -19,7 +19,8 @@ use crate::commit_batch;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm};
 use consensus::{
-    ConfigurationEpoch, Consensus, GroupConfiguration, LearnerSet, MetadataHandle, PartitionsHandle,
+    ConfigurationEpoch, Consensus, GroupConfiguration, LearnerSet, MetadataHandle,
+    PartitionsHandle, quorum_replication, quorum_view_change,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -28,7 +29,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
-use partitions::handover::{AppliedCut, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
+use partitions::handover::{AppliedCut, GroupAbandon, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
 use partitions::{IggyPartition, PartitionIncarnation};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -44,6 +45,8 @@ const STEP_RESEND_INTERVAL: Duration = Duration::from_millis(500);
 /// How far a learner may trail the commit point for the drain to begin. The
 /// drain stops new writes while the learners catch up the rest.
 const STAGED_LAG_OPS: u64 = 64;
+/// Freshness window for checking retained target voters before a cut.
+const TARGET_READY_LAG_MAX: Duration = Duration::from_secs(5);
 /// A learner that misses the cut can repair from a retained source.
 const LEARNER_CUT_WAIT: Duration = Duration::from_secs(10);
 
@@ -185,6 +188,8 @@ enum Step {
     Staged,
     Cut,
     CutReport,
+    Abandon,
+    AbandonReport,
     Confirm,
     Witness,
 }
@@ -252,7 +257,8 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if partition.created_revision() != record.partition_incarnation
+        if record.phase == MovePhase::Cancelling
+            || partition.created_revision() != record.partition_incarnation
             || consensus.is_learner()
             || consensus.configuration_epoch() != record.source.epoch
         {
@@ -270,6 +276,9 @@ where
         }
         partition.retain_staged(|node| learners.learner(node).is_some());
         let staged = learners.learners().len();
+        if staged > 0 {
+            partition.log.journal().inner.set_repair_retention(true);
+        }
         match consensus.register_learners(learners) {
             Ok(()) => info!(
                 operation_id = record.operation_id,
@@ -318,6 +327,9 @@ where
                 continue;
             }
             partition.retain_staged(|_| false);
+            if consensus.replica_count() == 1 && partition.has_partition_dir() {
+                partition.log.journal().inner.set_repair_retention(false);
+            }
             if let Err(error) = consensus.register_learners(LearnerSet::default()) {
                 warn!(
                     namespace_raw = namespace.inner(),
@@ -339,6 +351,24 @@ where
         }
         let mut handovers = self.handovers.borrow_mut();
         let installed = partition.consensus().configuration_epoch();
+        // A committed or already-journaled cut takes precedence over store,
+        // membership, staging, and cancellation checks so committed decisions
+        // always report and prepared cuts resolve before reopening.
+        if matches!(record.phase, MovePhase::Staging | MovePhase::Cancelling)
+            && installed == record.source.epoch
+            && !partition.consensus().is_learner()
+        {
+            if let Some(report) = cut_report(record, partition) {
+                partition.end_handover_drain();
+                return report_once(&mut handovers, record, Step::CutReport, now, report);
+            }
+            if partition.open_cut().is_some() {
+                return HandoverAction::Idle;
+            }
+        }
+        if record.phase == MovePhase::Cancelling {
+            return drive_cancellation(&mut handovers, record, partition, now);
+        }
         if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
             let verified = self
                 .plane
@@ -354,30 +384,46 @@ where
             // A learner copies the source and takes no step until the cut.
             MovePhase::Staging if partition.consensus().is_learner() => HandoverAction::Idle,
             MovePhase::Staging if installed == record.source.epoch => {
-                if let Some(report) = cut_report(record, partition) {
-                    partition.end_handover_drain();
-                    return report_once(&mut handovers, record, Step::CutReport, now, report);
-                }
-                drive_cut(&mut handovers, record, namespace, partition, now)
+                let target_eligibility = self
+                    .plane
+                    .metadata()
+                    .mux_stm
+                    .streams()
+                    .read(|streams| target_membership_blocker(&streams.cluster, record));
+                drive_cut(
+                    &mut handovers,
+                    record,
+                    namespace,
+                    partition,
+                    target_eligibility,
+                    now,
+                )
             }
             MovePhase::CutCommitted {
                 cut_op,
                 cut_checksum,
                 target_view,
                 ..
+            }
+            | MovePhase::Confirmed {
+                cut_op,
+                cut_checksum,
+                target_view,
+                ..
             } => {
                 if installed == record.source.epoch {
-                    if !learners_hold_cut(&mut handovers, record, partition, now) {
-                        return HandoverAction::Idle;
+                    if matches!(record.phase, MovePhase::Confirmed { .. })
+                        || learners_hold_cut(&mut handovers, record, partition, now)
+                    {
+                        enter_target(
+                            record,
+                            namespace,
+                            partition,
+                            cut_op,
+                            cut_checksum,
+                            target_view,
+                        );
                     }
-                    enter_target(
-                        record,
-                        namespace,
-                        partition,
-                        cut_op,
-                        cut_checksum,
-                        target_view,
-                    );
                     return HandoverAction::Idle;
                 }
                 if installed != record.target.epoch {
@@ -386,33 +432,13 @@ where
                 if let Some(witness) = witness_report(record, partition) {
                     return report_once(&mut handovers, record, Step::Witness, now, witness);
                 }
-                confirm(&mut handovers, record, partition, now)
-            }
-            MovePhase::Confirmed { .. } if installed == record.target.epoch => {
-                witness_report(record, partition).map_or(HandoverAction::Idle, |witness| {
-                    report_once(&mut handovers, record, Step::Witness, now, witness)
-                })
-            }
-            // A target member that missed the entry before the target
-            // confirmed enters late from the same recorded cut.
-            MovePhase::Confirmed {
-                cut_op,
-                cut_checksum,
-                target_view,
-                ..
-            } if installed == record.source.epoch => {
-                enter_target(
-                    record,
-                    namespace,
-                    partition,
-                    cut_op,
-                    cut_checksum,
-                    target_view,
-                );
+                if matches!(record.phase, MovePhase::CutCommitted { .. }) {
+                    return confirm(&mut handovers, record, partition, now);
+                }
                 HandoverAction::Idle
             }
             MovePhase::Staging
-            | MovePhase::Confirmed { .. }
+            | MovePhase::Cancelling
             | MovePhase::Completed
             | MovePhase::Abandoned => {
                 partition.end_handover_drain();
@@ -422,11 +448,77 @@ where
     }
 }
 
+fn drive_cancellation<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &mut IggyPartition<B, SB>,
+    now: Instant,
+) -> HandoverAction {
+    partition.end_handover_drain();
+    if partition.consensus().configuration_epoch() != record.source.epoch
+        || partition.consensus().is_learner()
+    {
+        return HandoverAction::Idle;
+    }
+    let abandon = GroupAbandon {
+        authorized_op: record.operation_id,
+        source_epoch: ConfigurationEpoch::from(record.source.epoch),
+        namespace: record.namespace,
+        incarnation: record.partition_incarnation,
+        target_digest: consensus::metadata_target_digest(
+            record.target.epoch,
+            &record.target.members,
+            &record.target.incarnations,
+            record.primary_node,
+        ),
+    };
+    if let Some(applied) = partition
+        .handover()
+        .and_then(|state| state.abandoned_move(record.operation_id))
+    {
+        if applied.abandon != abandon || applied.checksum == 0 {
+            return HandoverAction::Idle;
+        }
+        let report = ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: record.operation_id,
+            namespace: record.namespace,
+            partition_incarnation: record.partition_incarnation,
+            source_epoch: record.source.epoch,
+            abandon_op: applied.op,
+            abandon_checksum: applied.checksum,
+        };
+        return report_once(handovers, record, Step::AbandonReport, now, report);
+    }
+    let consensus = partition.consensus();
+    if !consensus.is_primary() || !consensus.is_normal() {
+        return HandoverAction::Idle;
+    }
+    if !handovers.step_due(record.operation_id, Step::Abandon, now) {
+        return HandoverAction::Idle;
+    }
+    let request_id = handovers.next_request();
+    match partition.abandon_request(&abandon, request_id) {
+        Ok(request) => HandoverAction::Submit(request),
+        Err(error) => {
+            warn!(
+                operation_id = record.operation_id,
+                namespace_raw = record.namespace,
+                %error,
+                "Partition {} cannot encode the abandonment of move {}.",
+                record.namespace,
+                record.operation_id
+            );
+            HandoverAction::Idle
+        }
+    }
+}
+
 fn drive_cut<B, SB>(
     handovers: &mut Handovers,
     record: &MoveRecord,
     namespace: IggyNamespace,
     partition: &mut IggyPartition<B, SB>,
+    membership_blocker: Option<&'static str>,
     now: Instant,
 ) -> HandoverAction
 where
@@ -453,13 +545,25 @@ where
         }
         return HandoverAction::Idle;
     };
-    let staged = |node| partition.learner_staged(node, STAGED_LAG_OPS);
+    let staged = |node| {
+        partition.learner_staged(node, STAGED_LAG_OPS)
+            && consensus.message_bus().replica_is_up(node)
+    };
     if let Some(report) = staged_report(record, staged) {
         return report_once(handovers, record, Step::Staged, now, report);
     }
-    let blocker = cut_blocker(record, staged);
+    let ready_retained = consensus
+        .confirmed_in_sync_nodes(TARGET_READY_LAG_MAX)
+        .unwrap_or(0);
+    let blocker = membership_blocker.or_else(|| {
+        cut_blocker_with_readiness(record, staged, |node| {
+            ready_retained & node_mask(&[node]) != 0
+        })
+    });
     if blocker.is_none() {
         let _: bool = handovers.blocked.remove(&record.operation_id);
+    } else {
+        partition.end_handover_drain();
     }
     let deadline = partition.handover_drain_deadline();
     match drain_step(
@@ -517,16 +621,26 @@ where
         DrainStep::Hold => return HandoverAction::Idle,
         DrainStep::Cut => {}
     }
+    propose_cut(handovers, record, partition, &cut, now)
+}
+
+fn propose_cut<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+    cut: &GroupCut,
+    now: Instant,
+) -> HandoverAction {
     if !handovers.step_due(record.operation_id, Step::Cut, now) {
         return HandoverAction::Idle;
     }
     let request = handovers.next_request();
-    match partition.cut_request(&cut, request) {
+    match partition.cut_request(cut, request) {
         Ok(request) => HandoverAction::Submit(request),
         Err(error) => {
             warn!(
                 operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
+                namespace_raw = record.namespace,
                 %error,
                 "The cut of move {} cannot be encoded.",
                 record.operation_id
@@ -552,17 +666,18 @@ fn enter_target<B, SB>(
     if !record.target.members.contains(&node) {
         return;
     }
-    // Metadata proves the committed frontier even after the learner loses its source primary,
-    // but a suffix it journaled must chain to the recorded cut, so a divergent one never applies.
-    if partition.consensus().is_learner() && !partition.commit_through_cut(cut_op, cut_checksum) {
+    // A retained voter can miss the final commit heartbeat when the source primary
+    // enters the target first. The same checksum walk protects learners and voters.
+    if !partition.commit_through_cut(cut_op, cut_checksum) {
         return;
     }
-    let Some((applied, header)) = partition.committed_cut() else {
+    let Some((applied, checksum, _)) = partition.committed_cut() else {
         return;
     };
     if applied.cut.authorized_op != record.operation_id
         || applied.op != cut_op
-        || header.checksum != cut_checksum
+        || checksum != cut_checksum
+        || Some(applied.cut) != group_cut(record)
     {
         return;
     }
@@ -623,16 +738,16 @@ where
     SB: SuperblockStore,
 {
     let _: AppliedCut = partition.handover().and_then(Handover::open_cut)?;
-    let (applied, header) = partition.committed_cut()?;
-    (applied.cut.authorized_op == record.operation_id).then_some(
+    let (applied, checksum, view) = partition.committed_cut()?;
+    (Some(applied.cut) == group_cut(record)).then_some(
         ReportClusterTransitionRequest::CutCommitted {
             operation_id: record.operation_id,
             namespace: record.namespace,
             partition_incarnation: record.partition_incarnation,
             source_epoch: record.source.epoch,
             cut_op: applied.op,
-            cut_checksum: header.checksum,
-            cut_view: header.view,
+            cut_checksum: checksum,
+            cut_view: view,
         },
     )
 }
@@ -721,8 +836,34 @@ fn drain_step(staged: bool, deadline: Option<Instant>, drained: bool, now: Insta
     }
 }
 
-/// The designated primary must stage before the target can start.
-fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'static str> {
+/// Check committed metadata membership and disk identity for every target node.
+fn target_membership_blocker(
+    cluster: &metadata::stm::cluster::ClusterState,
+    record: &MoveRecord,
+) -> Option<&'static str> {
+    if record.target.members.len() != record.target.incarnations.len() {
+        return Some("the target configuration is missing disk identities");
+    }
+    for (&node, &expected) in record
+        .target
+        .members
+        .iter()
+        .zip(&record.target.incarnations)
+    {
+        if let Err(reason) = cluster.target_voter_eligible(node, expected) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// The designated primary must stage before the target can start, and enough
+/// target members must be freshly ready to commit and elect in the target.
+fn cut_blocker_with_readiness(
+    record: &MoveRecord,
+    staged: impl Fn(u8) -> bool,
+    retained_ready: impl Fn(u8) -> bool,
+) -> Option<&'static str> {
     let holds_history = |node: u8| record.source.members.contains(&node) || staged(node);
     if !holds_history(record.primary_node) {
         return Some("the first target primary has not staged the history yet");
@@ -735,7 +876,35 @@ fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'sta
     {
         return Some("an incoming target member has not staged the history yet");
     }
+    let target_ready = |node: u8| {
+        if record.source.members.contains(&node) {
+            retained_ready(node)
+        } else {
+            staged(node)
+        }
+    };
+    if !target_ready(record.primary_node) {
+        return Some("the first target primary is not freshly ready in the current view");
+    }
+    let Ok(target_len) = u8::try_from(record.target.members.len()) else {
+        return Some("the target configuration exceeds maximum group size");
+    };
+    let required = quorum_replication(target_len).max(quorum_view_change(target_len));
+    let ready_count = record
+        .target
+        .members
+        .iter()
+        .filter(|member| target_ready(**member))
+        .count();
+    if ready_count < required {
+        return Some("fewer target members are freshly ready than required to commit and elect");
+    }
     None
+}
+
+#[cfg(test)]
+fn cut_blocker(record: &MoveRecord, staged: impl Fn(u8) -> bool) -> Option<&'static str> {
+    cut_blocker_with_readiness(record, staged, |_| true)
 }
 
 fn staged_report(
@@ -913,6 +1082,34 @@ mod tests {
         assert_eq!(group_cut(&record), None);
     }
 
+    #[test]
+    fn given_a_retained_target_primary_not_ready_when_checking_cut_should_block() {
+        let record = move_record(&[0, 1, 2], &[0, 1, 3], 1);
+
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 3, |node| node == 0),
+            Some("the first target primary is not freshly ready in the current view")
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 3, |node| node == 0 || node == 1),
+            None
+        );
+    }
+
+    #[test]
+    fn given_four_targets_with_too_few_ready_members_when_checking_cut_should_block() {
+        let record = move_record(&[0, 1, 2, 3], &[0, 1, 2, 4], 4);
+
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 4, |node| node == 0),
+            Some("fewer target members are freshly ready than required to commit and elect")
+        );
+        assert_eq!(
+            cut_blocker_with_readiness(&record, |node| node == 4, |node| node == 0 || node == 1),
+            None
+        );
+    }
+
     fn move_record(source: &[u8], target: &[u8], primary_node: u8) -> MoveRecord {
         MoveRecord {
             operation_id: OPERATION,
@@ -937,6 +1134,8 @@ mod tests {
             acked_nodes: 0,
             released_nodes: 0,
             store_checks: BTreeMap::new(),
+            waived_nodes: 0,
+            abandonment: None,
             created_at_us: 0,
             updated_op: 0,
             staged_nodes: 0,

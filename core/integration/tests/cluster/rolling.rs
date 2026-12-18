@@ -19,10 +19,10 @@
 
 #![cfg(target_os = "linux")]
 use iggy::prelude::{
-    Client, Consumer, Durability, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage,
-    MessageClient, Partitioning, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
-    StreamDetails, TcpClient, TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails,
-    UserClient,
+    BatchProducer, Client, Consumer, Durability, Identifier, IdentityInfo, IggyError, IggyExpiry,
+    IggyMessage, MessageClient, Partitioning, PollOptions, PollingStrategy, StreamClient,
+    StreamCreateOptions, StreamDetails, TcpClient, TcpClientConfig, TopicClient,
+    TopicCreateOptions, TopicDetails, UserClient,
 };
 use integration::harness::{ClusterPortReserver, IpAddrKind, TestServerConfig, cargo_bin_path};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,12 +38,16 @@ use tokio::time::{Instant, sleep};
 use upgrade::assessment::{Assessment, AssessmentRequest, ControlProof, Supervision, assess};
 use upgrade::catalog::{compiled_matrix, historical_identities};
 use upgrade::cluster_control::{
-    ClusterControl, ClusterEndpoint, Credentials, NodeHealth, SdkClusterControl,
+    ClusterControl, ClusterEndpoint, ControlError, ControlFailure, Credentials, NodeHealth,
+    SdkClusterControl,
 };
+use upgrade::deployment::TlsSettings;
 use upgrade::ids::{DiskIncarnation, NodeSlot, PlanGeneration};
 use upgrade::journal::ControlJournal;
-use upgrade::matrix::{DeploymentProfile, StepMode};
-use upgrade::release::{ActivationLevel, ReleaseIdentity, ReportedIdentity, WireRevision};
+use upgrade::matrix::{DeploymentProfile, MigrationStep, Qualification, StepMode, SupportMatrix};
+use upgrade::release::{
+    ActivationLevel, LinkVerdict, ReleaseIdentity, ReportedIdentity, WireRevision,
+};
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
     deployment_observation, rolling_plan, survey,
@@ -67,13 +71,104 @@ const TEXT_BUSY: i32 = 26;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service() {
     let server = cargo_bin_path("iggy-server").expect("prebuilt server");
-    let mut cluster = Cluster::start(&server).await;
     let target = selected(&server);
+    roll_every_order(&target, &target, &compiled_matrix().expect("catalog")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the isolated build pair from scaling-compat.sh"]
+async fn given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger() {
+    let build = |name: &str| {
+        selected(Path::new(
+            &std::env::var_os(name).expect("two-build fixture"),
+        ))
+    };
+    let first = build("AUDIT_OLD_SERVER");
+    let second = build("AUDIT_NEW_SERVER");
+    assert_ne!(first.digest, second.digest);
+    assert_ne!(first.identity.key, second.identity.key);
+    assert_eq!(first.identity.link(&second.identity), LinkVerdict::Listed);
+    assert_eq!(second.identity.link(&first.identity), LinkVerdict::Listed);
+    let baseline = compiled_matrix().expect("catalog");
+    let conditions = baseline
+        .steps()
+        .iter()
+        .find(|step| step.mode == StepMode::Rolling)
+        .expect("same-build rolling conditions")
+        .conditions
+        .clone();
+    let step = |from: &SelectedExecutable, to: &SelectedExecutable| {
+        MigrationStep{
+        from:from.identity.key.clone(),
+        to:to.identity.key.clone(),
+        mode:StepMode::Rolling,
+        conditions:conditions.clone(),
+        qualification:Qualification::Qualified{evidence:vec!["cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger".to_owned()]},
+    }
+    };
+    let fixture = SupportMatrix::new(
+        vec![step(&first, &second), step(&second, &first)],
+        [first.identity.clone(), second.identity.clone()],
+    )
+    .expect("test-only release pair");
+    roll_every_order(&first, &second, &fixture).await;
+}
+
+async fn ready_survey(cluster: &mut Cluster) -> Survey {
+    let deadline = Instant::now() + BOOT_BUDGET;
+    loop {
+        let result = survey(&cluster.control, &mut cluster.executor).await;
+        match result {
+            Ok(observed)
+                if observed.recovering.is_empty()
+                    && observed
+                        .members
+                        .members
+                        .iter()
+                        .all(|member| member.health == NodeHealth::Ready)
+                    && observed
+                        .partitions
+                        .iter()
+                        .all(|part| part.eligible == part.voters) =>
+            {
+                return observed;
+            }
+            Ok(observed) if !observed.missing_evidence.is_empty() => {
+                panic!("invalid survey: {:?}", observed.missing_evidence)
+            }
+            Ok(_)
+            | Err(RollingError::Cluster(
+                ControlError::RevisionChanged
+                | ControlError::NoPrimary(
+                    ControlFailure::NotPrimary(_) | ControlFailure::Unavailable(_),
+                ),
+            )) => {}
+            Err(error) => panic!("survey failed: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no stable survey before startup budget"
+        );
+        sleep(POLL).await;
+    }
+}
+
+async fn roll_every_order(
+    first: &SelectedExecutable,
+    second: &SelectedExecutable,
+    matrix: &SupportMatrix,
+) {
+    let mut cluster = Cluster::start(&first.path).await;
     let journal = cluster.root.path().join("journal");
     send_round(&cluster, 0).await;
-    let initial = survey(&cluster.control, &mut cluster.executor)
-        .await
-        .expect("survey");
+    let initial = ready_survey(&mut cluster).await;
+    assert_eq!(initial.partitions.len(), 1);
+    let mut changed = first.clone();
+    changed.digest = upgrade::ids::Digest::of(b"changed executable");
+    assert!(matches!(
+        initial.check_target(&changed),
+        Err(upgrade::rolling::InvalidPlan::DifferentExecutable(_))
+    ));
     let initial_disks = disks(&initial);
     let mut boots: BTreeMap<NodeSlot, _> = initial
         .processes
@@ -82,10 +177,9 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
         .collect();
 
     for (round, order) in (1..).zip(orders()) {
-        let surveyed = survey(&cluster.control, &mut cluster.executor)
-            .await
-            .expect("survey");
-        let assessment = assessment(&surveyed, &target);
+        let target = if round % 2 == 1 { second } else { first };
+        let surveyed = ready_survey(&mut cluster).await;
+        let assessment = assessment(&surveyed, target, matrix);
         let plan = rolling_plan(&surveyed, target.clone(), Some(order.clone())).expect("plan");
         let (journal, _) = ControlJournal::<RollingPlan>::open(&journal).expect("journal");
         let mut controller = RollingController::new(
@@ -97,7 +191,15 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
         );
         let _: PlanGeneration = controller.accept(plan, &assessment).expect("accept");
 
-        let progress = controller.drive(false).await;
+        let progress = if first.digest == second.digest {
+            controller.drive(false).await
+        } else {
+            let (rolled, ()) = tokio::join!(
+                controller.drive(false),
+                send_during_roll(&cluster.clients, round)
+            );
+            rolled
+        };
 
         let (_, control, executor) = controller.into_parts();
         cluster.control = control;
@@ -107,9 +209,7 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
             RollProgress::Completed,
             "order {order:?}"
         );
-        let after = survey(&cluster.control, &mut cluster.executor)
-            .await
-            .expect("survey");
+        let after = ready_survey(&mut cluster).await;
         assert_eq!(
             disks(&after),
             initial_disks,
@@ -140,8 +240,12 @@ async fn given_three_voters_of_one_build_when_rolling_every_order_should_return_
             .iter()
             .map(|(slot, process)| (*slot, process.boot))
             .collect();
-        expect_messages(&cluster, round).await;
-        send_round(&cluster, round).await;
+        if first.digest == second.digest {
+            expect_messages(&cluster, round).await;
+            send_round(&cluster, round).await;
+        } else {
+            expect_messages(&cluster, round + 1).await;
+        }
     }
     expect_messages(&cluster, 7).await;
 }
@@ -160,7 +264,7 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
     let before = survey(&cluster.control, &mut cluster.executor)
         .await
         .expect("survey");
-    let assessment = assessment(&before, &target);
+    let assessment = assessment(&before, &target, &compiled_matrix().expect("catalog"));
     let plan = rolling_plan(&before, target, None).expect("plan");
     let (journal, _) =
         ControlJournal::<RollingPlan>::open(&cluster.root.path().join("journal")).expect("journal");
@@ -197,12 +301,59 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
     assert_eq!(members.active_operation, None, "no window was opened");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_private_tls_roots_when_surveying_should_verify_the_tcp_and_http_names() {
+    let server = cargo_bin_path("iggy-server").expect("prebuilt server");
+    let tls = TlsSettings {
+        server_name: "localhost".to_owned(),
+        ca_file: Some(certificate("iggy_ca_cert.pem")),
+    };
+    let mut cluster = Cluster::start_with_tls(&server, Some(tls.clone())).await;
+    let observed = ready_survey(&mut cluster).await;
+    assert!(observed.missing_evidence.is_empty());
+    assert_eq!(observed.processes.len(), usize::from(VOTERS));
+    let wrong = TlsSettings {
+        server_name: "wrong.invalid".to_owned(),
+        ..tls.clone()
+    };
+    let wrong_root = TlsSettings {
+        ca_file: Some(certificate("iggy_cert.pem")),
+        ..tls
+    };
+    for invalid in [wrong, wrong_root] {
+        let mut endpoints = cluster.endpoints.clone();
+        for endpoint in &mut endpoints {
+            endpoint.tcp_tls = Some(invalid.clone());
+            endpoint.http_tls = Some(invalid.clone());
+        }
+        let refused = SdkClusterControl::new(
+            endpoints,
+            Credentials::new(ROOT.to_owned(), ROOT.to_owned()),
+            Duration::from_secs(3),
+        )
+        .expect("client");
+        assert!(refused.members().await.is_err());
+        assert!(refused.node_evidence(NodeSlot(0)).await.is_err());
+    }
+}
+
+fn certificate(file: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../certs")
+        .join(file)
+        .canonicalize()
+        .expect("certificate")
+        .display()
+        .to_string()
+}
+
 /// Three supervised voters on their own disks.
 struct Cluster {
     _reaper: Reaper,
     _ports: ClusterPortReserver,
     root: TempDir,
     clients: BTreeMap<NodeSlot, String>,
+    endpoints: Vec<ClusterEndpoint>,
     control: SdkClusterControl,
     executor: LocalExecutor,
 }
@@ -215,6 +366,10 @@ struct Reaper {
 
 impl Cluster {
     async fn start(server: &Path) -> Self {
+        Self::start_with_tls(server, None).await
+    }
+
+    async fn start_with_tls(server: &Path, tls: Option<TlsSettings>) -> Self {
         let root = TempDir::new().expect("cluster root");
         let config = TestServerConfig::builder()
             .quic_enabled(false)
@@ -232,25 +387,45 @@ impl Cluster {
                 http: node.http.expect("HTTP"),
             })
             .collect();
-        let launches: Vec<SlotLaunch> = (0..VOTERS)
+        let mut launches: Vec<SlotLaunch> = (0..VOTERS)
             .map(|slot| launch(root.path(), &addresses, slot, server))
             .collect();
+        let scheme = if tls.is_some() {
+            for entry in &mut launches {
+                for protocol in ["HTTP", "TCP"] {
+                    for (field, value) in [
+                        ("ENABLED", "true".to_owned()),
+                        ("CERT_FILE", certificate("iggy_cert.pem")),
+                        ("KEY_FILE", certificate("iggy_key.pem")),
+                    ] {
+                        let _old = entry
+                            .environment
+                            .insert(format!("IGGY_{protocol}_TLS_{field}"), value);
+                    }
+                }
+            }
+            "https"
+        } else {
+            "http"
+        };
         let clients = (0..)
             .zip(&addresses)
             .map(|(slot, node)| (NodeSlot(slot), node.tcp.to_string()))
             .collect();
-        let endpoints = addresses
+        let endpoints: Vec<_> = addresses
             .iter()
             .zip(0..)
             .map(|(node, slot)| ClusterEndpoint {
+                tcp_tls: tls.clone(),
+                http_tls: tls.clone(),
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
-                http: Some(format!("http://{}", node.http)),
+                http: Some(format!("{scheme}://{}", node.http)),
                 metrics_path: "/rolling-metrics".to_owned(),
             })
             .collect();
         let control = SdkClusterControl::new(
-            endpoints,
+            endpoints.clone(),
             Credentials::new(ROOT.to_owned(), ROOT.to_owned()),
             Duration::from_secs(10),
         )
@@ -261,6 +436,7 @@ impl Cluster {
             _ports: ports,
             root,
             clients,
+            endpoints,
             control,
             executor: LocalExecutor::new(supervisor, STOP_GRACE, POLL),
         };
@@ -425,9 +601,9 @@ fn selected(executable: &Path) -> SelectedExecutable {
     }
 }
 
-fn assessment(survey: &Survey, target: &SelectedExecutable) -> Assessment {
+fn assessment(survey: &Survey, target: &SelectedExecutable, matrix: &SupportMatrix) -> Assessment {
     assess(
-        &compiled_matrix().expect("catalog"),
+        matrix,
         &AssessmentRequest {
             target: target.identity.key.clone(),
             profile: DeploymentProfile {
@@ -496,6 +672,7 @@ async fn send_round(cluster: &Cluster, round: u32) {
             .expect("create the stream");
         let options = TopicCreateOptions {
             partitions_count: Some(1),
+            replication_factor: Some(u32::from(VOTERS)),
             message_expiry: Some(IggyExpiry::NeverExpire),
             messages_required_to_save: Some(1),
             durability: Durability::Persisted,
@@ -525,6 +702,41 @@ async fn send_round(cluster: &Cluster, round: u32) {
             Err(IggyError::TransientNotAccepted) if Instant::now() < deadline => sleep(POLL).await,
             Err(error) => panic!("round {round} was not acknowledged: {error}"),
         }
+    }
+}
+
+async fn send_during_roll(clients: &BTreeMap<NodeSlot, String>, round: u32) {
+    let stream = Identifier::named(STREAM).expect("stream");
+    let topic = Identifier::named(TOPIC).expect("topic");
+    let deadline = Instant::now() + BOOT_BUDGET;
+    for sequence in 0..MESSAGES_PER_ROUND {
+        let index = round * MESSAGES_PER_ROUND + sequence;
+        let producer = BatchProducer::new(u64::from(round), 0, sequence).expect("test producer");
+        'retry: loop {
+            assert!(Instant::now() < deadline, "no confirmation for {index}");
+            for address in clients.values() {
+                let write = async {
+                    let client = TcpClient::create(Arc::new(TcpClientConfig {
+                        server_address: address.clone(),
+                        ..TcpClientConfig::default()
+                    }))?;
+                    client.connect().await?;
+                    let _login = client.login_user(ROOT, ROOT).await?;
+                    let mut batch =
+                        vec![IggyMessage::from_str(&format!("message-{index}")).expect("message")];
+                    client
+                        .send_producer_messages(&stream, &topic, PARTITION, producer, &mut batch)
+                        .await
+                };
+                if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(3), write).await {
+                    assert_eq!(reply.confirmations.len(), 1);
+                    assert_eq!(reply.confirmations[0].base_offset, u64::from(index));
+                    break 'retry;
+                }
+            }
+            sleep(POLL).await;
+        }
+        sleep(POLL).await;
     }
 }
 

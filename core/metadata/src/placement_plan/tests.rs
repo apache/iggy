@@ -1667,6 +1667,7 @@ fn fill_move_history(inner: &mut StreamsInner, first_phase: MovePhase) {
 fn context(available: u32) -> PlacementContext {
     PlacementContext {
         available,
+        sustained_unreachable: 0,
         racks: Vec::new(),
         primaries: [0; SLOTS],
         metadata_primary: None,

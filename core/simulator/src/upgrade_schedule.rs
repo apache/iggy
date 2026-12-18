@@ -58,6 +58,7 @@ use crate::storage::StorageOperation;
 use crate::workload::TransientRejection;
 use crate::{Simulator, setup_reply_is_transient};
 
+mod controller;
 mod evidence;
 mod transfer;
 mod trim;
@@ -2566,7 +2567,11 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
         })
         .filter_map(|observation| 1_u32.checked_shl(u32::from(observation.node)))
         .fold(0, |mask, bit| mask | bit);
-    let context = metadata.placement_context(available, shard.partition_report_cutoff())?;
+    let context = metadata.placement_context(
+        available,
+        shard.sustained_unreachable_nodes_mask(),
+        shard.partition_report_cutoff(),
+    )?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
         let (status, blocker) = placement_status(inner, record, Some(&context));

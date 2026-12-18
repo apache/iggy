@@ -18,7 +18,7 @@
 use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
-use consensus::MetadataHandle;
+use consensus::{BootstrapEndpoint, GroupConfiguration, MetadataBootstrap, MetadataHandle};
 use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
 use message_bus::replica::auth;
@@ -136,6 +136,51 @@ impl JoinAuthority for ServerJoinAuthority {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         }
         let streams = metadata.mux_stm.streams();
+        if request.operation_id == 0 {
+            if !metadata.is_caught_up_primary() {
+                return JoinDecision::Refused(JoinRefusal::Unavailable);
+            }
+            return streams.read(|inner| {
+                let certificate = |slot: u8| {
+                    shard
+                        .bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        })
+                };
+                let expected = inner
+                    .cluster
+                    .admissions
+                    .values()
+                    .rev()
+                    .find(|bound| {
+                        bound.slot.get() == request.slot
+                            && bound.bound_incarnation == request.storage_incarnation
+                    })
+                    .and_then(|bound| bound.certificate)
+                    .or_else(|| certificate(request.slot));
+                if expected.is_some() && expected != presented_certificate {
+                    return JoinDecision::Refused(JoinRefusal::Consumed);
+                }
+                removal_evidence(
+                    &inner.cluster,
+                    self.cluster_id,
+                    &self.static_members,
+                    request.slot,
+                    request.storage_incarnation,
+                    certificate,
+                )
+                .map_or(
+                    JoinDecision::Refused(JoinRefusal::UnknownOperation),
+                    JoinDecision::Removed,
+                )
+            });
+        }
         let record = streams.admission(request.operation_id);
         if record.as_ref().is_some_and(|entry| {
             entry.certificate.is_some() && entry.certificate != presented_certificate
@@ -181,6 +226,81 @@ impl JoinAuthority for ServerJoinAuthority {
             }
         }
     }
+}
+
+/// Returns encoded committed [`MetadataBootstrap`] evidence proving that
+/// `(slot, disk)` was removed from the metadata group, or `None` when the
+/// cluster has no committed removal matching that exact slot and disk.
+fn removal_evidence(
+    cluster: &ClusterState,
+    cluster_id: u128,
+    static_members: &[DirectoryMember],
+    slot: u8,
+    disk: StorageIncarnation,
+    certificate: impl Fn(u8) -> Option<[u8; 32]>,
+) -> Option<Vec<u8>> {
+    if !disk.is_bound() {
+        return None;
+    }
+    let record = cluster.removed_metadata_voter(slot)?;
+    let member_index = record
+        .source
+        .members
+        .iter()
+        .position(|member| *member == slot)?;
+    let expected_disk = if record.source.epoch == 0 {
+        cluster.static_binding(slot)?
+    } else {
+        *record.source.incarnations.get(member_index)?
+    };
+    if expected_disk != disk {
+        return None;
+    }
+    let source = GroupConfiguration::try_from(&record.source).ok()?;
+    let target = GroupConfiguration::try_from(&record.target).ok()?;
+    let mut endpoints: Vec<BootstrapEndpoint> = record
+        .target
+        .members
+        .iter()
+        .copied()
+        .zip(record.target.incarnations.iter().copied())
+        .filter_map(|(target_slot, incarnation)| {
+            let (endpoint, cert) = cluster
+                .bound_nodes()
+                .find(|admission| admission.slot.get() == target_slot)
+                .and_then(|admission| {
+                    Some((admission.endpoint.replica_target()?, admission.certificate))
+                })
+                .or_else(|| {
+                    static_members
+                        .iter()
+                        .find(|peer| {
+                            peer.slot == target_slot
+                                && cluster.released_slots() & (1 << target_slot) == 0
+                        })
+                        .map(|peer| (peer.endpoint.clone(), certificate(target_slot)))
+                })?;
+            Some(BootstrapEndpoint {
+                slot: target_slot,
+                endpoint,
+                storage_incarnation: incarnation,
+                certificate: cert,
+            })
+        })
+        .collect();
+    endpoints.sort_by_key(|endpoint| endpoint.slot);
+    let bootstrap = MetadataBootstrap {
+        cluster: cluster_id,
+        node: slot,
+        operation_id: record.operation_id,
+        source,
+        target,
+        primary: record.primary_node,
+        phase: record.phase,
+        directory_revision: record.operation_id,
+        endpoints,
+    };
+    Some(bootstrap.to_bytes())
 }
 
 pub(super) fn static_members(config: &ServerConfig) -> Vec<DirectoryMember> {

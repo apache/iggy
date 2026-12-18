@@ -20,7 +20,7 @@ use clap::{ArgGroup, Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
     AdvertisedAddress, ClusterNodeId, ClusterRequestId, ClusterUid, IggyDuration, JoinGrantSecret,
-    MAX_ADMISSION_TTL_US, MigrationDigest, MigrationId, ReplicaEndpointError,
+    MAX_ADMISSION_TTL_US, MigrationDigest, MigrationId, MigrationSignature, ReplicaEndpointError,
 };
 use std::net::IpAddr;
 
@@ -164,6 +164,9 @@ pub enum ClusterMigrationAction {
 #[derive(Debug, Clone, Args)]
 #[command(group = ArgGroup::new("migration_retry").arg("request_id").requires("migration_id"))]
 pub struct ClusterMigrationBeginArgs {
+    /// Ed25519 public key for the preparation proof, 64 hex characters
+    #[clap(long)]
+    pub(crate) verifier: Option<MigrationDigest>,
     /// Uid of the target cluster, 32 hex characters
     pub(crate) target_cluster: ClusterUid,
     /// Attempt number, above every finished attempt of this cluster
@@ -187,6 +190,9 @@ pub struct ClusterMigrationStepArgs {
 /// Arguments for the grant of an export.
 #[derive(Debug, Clone, Args)]
 pub struct ClusterMigrationGrantArgs {
+    /// Signature of the destination preparation, 128 hex characters
+    #[clap(long)]
+    pub(crate) proof: Option<MigrationSignature>,
     /// Id of the export operation
     pub(crate) operation_id: u64,
     /// Digest of the archived grant evidence, 64 hex characters

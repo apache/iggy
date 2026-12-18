@@ -1599,6 +1599,13 @@ where
         }
     }
 
+    /// Whether this partition is backed by an on-disk directory rather than
+    /// purely in-memory storage.
+    #[must_use]
+    pub const fn has_partition_dir(&self) -> bool {
+        self.partition_dir.is_some()
+    }
+
     pub(crate) fn partition_dir(&self) -> Option<String> {
         if self.partition_dir.is_some() {
             return self.partition_dir.clone();

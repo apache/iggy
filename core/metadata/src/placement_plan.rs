@@ -52,6 +52,9 @@ const STOP_GROUPS_PER_READ: usize = 4096;
 pub struct PlacementContext {
     /// Bit `n` for each node that answers and is ready.
     pub available: u32,
+    /// Bit `n` for each node that missed enough probe rounds to be classified
+    /// as sustained unreachable (distinct from unknown or a single missed probe).
+    pub sustained_unreachable: u32,
     /// The rack of each node, by node id.
     pub racks: Vec<Option<u32>>,
     /// Partitions each node leads, by node id.
@@ -192,11 +195,12 @@ pub fn plan_slice(
     if inner.placement_settlement(record).is_some() {
         return PlacementPlan::Step(WirePlacementStep::Settle);
     }
-    // A leaving node that no longer answers holds no confirmed move back.
+    // Only a leaving node proven sustained unreachable (not merely unknown or
+    // transiently silent) may be waived on a confirmed move.
     if let Some(node) = record
         .kind
         .leaving_node()
-        .filter(|node| context.available & node_mask(&[*node]) == 0)
+        .filter(|node| context.sustained_unreachable & node_mask(&[*node]) != 0)
         && let Some(move_id) = inner
             .cluster
             .moves
@@ -805,7 +809,7 @@ fn next_merged_group(
 #[must_use]
 pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
     let (phase, cut_op, confirm_op) = match record.phase {
-        MovePhase::Staging => (WireGroupMovePhase::Staging, 0, 0),
+        MovePhase::Staging | MovePhase::Cancelling => (WireGroupMovePhase::Staging, 0, 0),
         MovePhase::CutCommitted { cut_op, .. } => (WireGroupMovePhase::CutCommitted, cut_op, 0),
         MovePhase::Confirmed {
             cut_op, confirm_op, ..
@@ -825,7 +829,9 @@ pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
         witnesses_needed: u8::try_from(record.target.members.len()).unwrap_or(u8::MAX),
         witnesses_present: record.acked_nodes,
         missing_nodes: match record.phase {
-            MovePhase::Staging => record.incoming_nodes() & !record.staged_nodes,
+            MovePhase::Staging | MovePhase::Cancelling => {
+                record.incoming_nodes() & !record.staged_nodes
+            }
             _ if record.is_active() => target_nodes & !record.acked_nodes,
             MovePhase::CutCommitted { .. }
             | MovePhase::Confirmed { .. }
@@ -852,6 +858,7 @@ pub fn metadata_transition_status(
         BootstrapPhase::Confirmed {
             cut_op, confirm_op, ..
         } => (WireGroupMovePhase::Confirmed, cut_op, confirm_op),
+        BootstrapPhase::Cancelled => (WireGroupMovePhase::Abandoned, 0, 0),
     };
     WireMetadataTransitionStatus {
         phase,
@@ -1406,7 +1413,7 @@ fn reserved_copies(inner: &StreamsInner) -> [u64; SLOTS] {
     for record in inner.cluster.moves.values().filter(|record| {
         matches!(
             record.phase,
-            MovePhase::Staging | MovePhase::CutCommitted { .. }
+            MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
         )
     }) {
         let source = node_mask(&record.source.members);

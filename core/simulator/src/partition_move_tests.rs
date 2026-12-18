@@ -44,6 +44,8 @@ use crate::stale_prepare_commit_tests::polled;
 use crate::unservable_op_view_change_tests::set_link_drops;
 use crate::{PartitionConsensusState, Simulator, setup_reply_is_transient};
 
+mod scaling;
+
 const STREAM: &str = "moves";
 const TOPIC: &str = "moved";
 const COPIES: u32 = 3;
@@ -285,73 +287,11 @@ fn run_move(seed: u64, nodes: u8, fault: Fault, choose: impl Fn(&[u8], &[u8]) ->
         moving.send_until_acked();
     }
     moving.settle(fault);
-    moving.check(fault, cut_op);
+    moving.check(fault, cut_op, moving.record(operation_id).target.epoch);
 }
 
 fn placed(seed: u64, nodes: u8, choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>) -> Moving {
-    let (mut sim, client) = sized_cluster(seed, nodes, 1);
-    sim.bind_static_disks();
-    sim.register_client_with_primary(&client);
-    for request in [
-        client.create_stream(STREAM),
-        client.create_topic_with_factor(STREAM, TOPIC, 1, Some(COPIES)),
-    ] {
-        commit_write(&mut sim, client.client_id(), 0, request);
-    }
-    let namespace = sim.replicas[0].shards[0]
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .namespace_from_partition(
-            &WireIdentifier::named(STREAM).expect("stream name"),
-            &WireIdentifier::named(TOPIC).expect("topic name"),
-            0,
-        )
-        .expect("the topic has one partition");
-    // `init_partition` seeds a namespace a replica has not applied yet as
-    // stored on every node, so each replica applies the create first.
-    let created = |sim: &Simulator| {
-        sim.replicas.iter().all(|replica| {
-            let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-            streams.created_revision_for_namespace(namespace).is_some()
-        })
-    };
-    for _ in 0..SETUP_STEPS {
-        if created(&sim) {
-            break;
-        }
-        sim.step();
-    }
-    assert!(created(&sim), "every replica applies the topic create");
-    let streams = sim.replicas[0].shards[0].plane.metadata().mux_stm.streams();
-    let source: Vec<u8> = streams
-        .members_for_namespace(namespace)
-        .flatten()
-        .expect("a placed partition lists its members")
-        .nodes()
-        .to_vec();
-    let idle: Vec<u8> = (0..nodes).filter(|node| !source.contains(node)).collect();
-    let target = choose(&source, &idle);
-    let primary_node = *target
-        .iter()
-        .find(|node| !source.contains(node))
-        .or_else(|| target.first())
-        .expect("the target names a node");
-    MOVED_GROUP.set(namespace.inner());
-    DONATED_CUT.set(false);
-    sim.init_partition(namespace);
-    Moving {
-        sim,
-        client,
-        namespace,
-        source,
-        target,
-        primary_node,
-        acks: Vec::new(),
-        sends: 0,
-        drain_deadline: None,
-    }
+    placed_with_copies(seed, nodes, COPIES, choose)
 }
 
 impl Held {
@@ -410,7 +350,11 @@ impl Moving {
     fn admit(&mut self) -> u64 {
         for _ in 0..SETUP_STEPS {
             let movement = MoveClusterPartition {
-                request_id: ClusterRequestId::generate().expect("request id"),
+                request_id: ClusterRequestId::try_from(
+                    (u128::from(self.namespace.inner()) << 64)
+                        | (u128::from(self.streams().cluster_revision()) + 1),
+                )
+                .expect("request id"),
                 expected_revision: self.streams().cluster_revision(),
                 stream_id: u32::try_from(self.namespace.stream_id()).expect("stream id"),
                 topic_id: u32::try_from(self.namespace.topic_id()).expect("topic id"),
@@ -688,10 +632,19 @@ impl Moving {
             .expect("a target backup")
     }
 
-    fn check(&mut self, fault: Fault, cut_op: u64) {
-        let source_epoch = self.acks.first().map_or(0, |ack| ack.epoch);
+    fn check(&mut self, fault: Fault, cut_op: u64, target_epoch: u64) {
+        assert_eq!(
+            self.acks.last().map(|ack| ack.epoch),
+            Some(target_epoch),
+            "the new voters must acknowledge a write"
+        );
         for ack in &self.acks {
-            if ack.epoch == source_epoch {
+            assert!(
+                ack.epoch <= target_epoch,
+                "unexpected epoch {} above {target_epoch}",
+                ack.epoch
+            );
+            if ack.epoch < target_epoch {
                 assert!(
                     ack.op <= cut_op,
                     "{fault:?}: the source acknowledged {} at op {} past its cut at {cut_op}",
@@ -731,6 +684,11 @@ impl Moving {
                     "{fault:?}: node {node} serves {served:?}, which loses or reorders an acknowledged send"
                 );
             }
+            assert_eq!(
+                served_acked.next(),
+                None,
+                "{fault:?}: node {node} duplicated an acknowledged send: {served:?}"
+            );
         }
         for node in self
             .source
@@ -941,4 +899,262 @@ fn is_moved_prepare_ok(packet: &Packet) -> bool {
         )
         .group
             == MOVED_GROUP.get()
+}
+
+fn placed_with_copies(
+    seed: u64,
+    nodes: u8,
+    copies: u32,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Moving {
+    let (mut sim, client) = sized_cluster(seed, nodes, 1);
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    placed_in(sim, client, copies, choose)
+}
+
+fn placed_in(
+    mut sim: Simulator,
+    client: SimClient,
+    copies: u32,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Moving {
+    let nodes = sim.replica_count;
+    for request in [
+        client.create_stream(STREAM),
+        client.create_topic_with_factor(STREAM, TOPIC, 1, Some(copies)),
+    ] {
+        commit_write(&mut sim, client.client_id(), 0, request);
+    }
+    let namespace = sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .namespace_from_partition(
+            &WireIdentifier::named(STREAM).expect("stream name"),
+            &WireIdentifier::named(TOPIC).expect("topic name"),
+            0,
+        )
+        .expect("the topic has one partition");
+    let created = |sim: &Simulator| {
+        sim.replicas.iter().all(|replica| {
+            let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+            streams.created_revision_for_namespace(namespace).is_some()
+        })
+    };
+    for _ in 0..SETUP_STEPS {
+        if created(&sim) {
+            break;
+        }
+        sim.step();
+    }
+    assert!(created(&sim), "every replica applies the topic create");
+    let streams = sim.replicas[0].shards[0].plane.metadata().mux_stm.streams();
+    let source: Vec<u8> = streams
+        .members_for_namespace(namespace)
+        .flatten()
+        .expect("a placed partition lists its members")
+        .nodes()
+        .to_vec();
+    let idle: Vec<u8> = (0..nodes).filter(|node| !source.contains(node)).collect();
+    let target = choose(&source, &idle);
+    let primary_node = *target
+        .iter()
+        .find(|node| !source.contains(node))
+        .or_else(|| target.first())
+        .expect("the target names a node");
+    MOVED_GROUP.set(namespace.inner());
+    DONATED_CUT.set(false);
+    sim.init_partition(namespace);
+    Moving {
+        sim,
+        client,
+        namespace,
+        source,
+        target,
+        primary_node,
+        acks: Vec::new(),
+        sends: 0,
+        drain_deadline: None,
+    }
+}
+
+fn verify_retained_primary_down_across_rotations(fault: Fault) {
+    for rotation in 0..3 {
+        let mut moving = placed(SHARED_SEED, 4, &|source, idle| {
+            let mut target = source.to_vec();
+            target[2] = idle[0];
+            target.rotate_left(rotation);
+            target
+        });
+        for _ in 0..SENDS_BEFORE {
+            moving.send_until_acked();
+        }
+        let operation_id = moving.admit();
+        let mut armed = false;
+        let mut stopped = None;
+        let mut served = false;
+        let mut cut_op = None;
+        for step in 0..MOVE_STEPS {
+            let record = moving.record(operation_id);
+            if let MovePhase::CutCommitted { cut_op: op, .. }
+            | MovePhase::Confirmed { cut_op: op, .. } = record.phase
+            {
+                cut_op = Some(op);
+            }
+            if !armed {
+                armed = moving.arm(fault, &record);
+            }
+            if armed
+                && stopped.is_none()
+                && let Some(fired) = moving.trigger(fault, &record)
+            {
+                let victim = fired.crashed[0];
+                moving.sim.replica_crash(victim);
+                stopped = Some(victim);
+            }
+            if step % 200 == 0
+                && moving.try_send()
+                && stopped.is_some()
+                && moving
+                    .acks
+                    .last()
+                    .is_some_and(|ack| ack.epoch == record.target.epoch)
+            {
+                served = true;
+                break;
+            }
+            moving.sim.step();
+        }
+        let victim = stopped.expect("fault fired and crashed the source primary");
+        assert!(
+            served,
+            "{fault:?} rotation {rotation} target {:?}: surviving target quorum never served while node {victim} stayed down; record={:?}, states={:?}",
+            moving.target,
+            moving.record(operation_id),
+            moving.states()
+        );
+        moving.sim.replica_restart(victim);
+        let finished = (0..MOVE_STEPS).any(|_| {
+            moving.sim.step();
+            moving.record(operation_id).phase == MovePhase::Completed
+        });
+        assert!(
+            finished,
+            "{fault:?} rotation {rotation}: move did not finish after restarting node {victim}; record={:?}, states={:?}",
+            moving.record(operation_id),
+            moving.states()
+        );
+        moving.send_until_acked();
+        moving.settle(Fault::None);
+        moving.check(
+            Fault::None,
+            cut_op.expect("cut committed"),
+            moving.record(operation_id).target.epoch,
+        );
+    }
+}
+
+#[test]
+fn given_a_retained_primary_when_stopped_after_journaling_should_serve_on_survivors() {
+    verify_retained_primary_down_across_rotations(Fault::CutCommitUnknown);
+}
+
+#[test]
+fn given_a_retained_primary_when_stopped_after_cut_report_should_serve_on_survivors() {
+    verify_retained_primary_down_across_rotations(Fault::SourcePrimaryAfterCut);
+}
+
+#[test]
+fn given_one_copy_when_moving_quiet_and_under_load_should_complete_and_keep_messages() {
+    for send_every in [None, Some(5usize)] {
+        let mut moving = placed_with_copies(SHARED_SEED, 3, 1, &|_, idle| vec![idle[0]]);
+        for _ in 0..SENDS_BEFORE {
+            moving.send_until_acked();
+        }
+        let op = moving.admit();
+        let mut cut = None;
+        for step in 0..MOVE_STEPS {
+            let record = moving.record(op);
+            match record.phase {
+                MovePhase::CutCommitted { cut_op, .. } | MovePhase::Confirmed { cut_op, .. } => {
+                    cut = Some(cut_op);
+                }
+                MovePhase::Completed => break,
+                MovePhase::Staging => {}
+                MovePhase::Cancelling | MovePhase::Abandoned => {
+                    panic!("a single copy move was cancelled")
+                }
+            }
+            if let Some(interval) = send_every
+                && step % interval == 0
+            {
+                moving.try_send();
+            }
+            moving.sim.step();
+        }
+        assert_eq!(
+            moving.record(op).phase,
+            MovePhase::Completed,
+            "single-copy move (send_every={send_every:?}) did not complete: {:?}, states={:?}",
+            moving.record(op),
+            moving.states()
+        );
+        moving.send_until_acked();
+        moving.settle(Fault::None);
+        let cut_op = cut.expect("cut");
+        let target = moving.target[0];
+        let source_epoch = moving.acks.first().map_or(0, |ack| ack.epoch);
+        for ack in &moving.acks {
+            if ack.epoch <= source_epoch {
+                assert!(
+                    ack.op <= cut_op,
+                    "source acknowledged {} at op {} past cut {cut_op}",
+                    ack.payload,
+                    ack.op
+                );
+            } else {
+                assert!(
+                    ack.op > cut_op,
+                    "target acknowledged {} at op {} at or below cut {cut_op}",
+                    ack.payload,
+                    ack.op
+                );
+            }
+        }
+        assert_eq!(
+            moving.with_copy(target, |copy| copy
+                .handover()
+                .and_then(Handover::last_cut)
+                .map(|cut| cut.op)),
+            Some(Some(cut_op))
+        );
+        let max_acked_op = moving.acks.iter().map(|ack| ack.op).max().unwrap_or(0);
+        let target_commit = moving
+            .with_copy(target, |copy| copy.consensus().commit_min())
+            .unwrap_or(0);
+        assert!(
+            target_commit >= max_acked_op,
+            "target commit_min {target_commit} below max acked op {max_acked_op}"
+        );
+        for ack in &moving.acks {
+            let present = moving.with_copy(target, |copy| {
+                !copy
+                    .log
+                    .journal()
+                    .inner
+                    .repair_headers_in(ack.op..=ack.op)
+                    .is_empty()
+            });
+            assert_eq!(
+                present,
+                Some(true),
+                "target lost acknowledged op {} ({})",
+                ack.op,
+                ack.payload
+            );
+        }
+        assert_eq!(moving.state(moving.source[0]), None);
+    }
 }

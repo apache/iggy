@@ -51,6 +51,7 @@ impl TryFrom<u8> for ClusterNodeStatus {
             v if v == Self::Stopping as u8 => Ok(Self::Stopping),
             v if v == Self::Unreachable as u8 => Ok(Self::Unreachable),
             v if v == Self::Maintenance as u8 => Ok(Self::Maintenance),
+            v if v == Self::Unknown as u8 => Ok(Self::Unknown),
             _ => Err(IggyError::InvalidCommand),
         }
     }

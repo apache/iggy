@@ -905,15 +905,21 @@ impl HttpInner {
         client_ip: Option<IpAddr>,
     ) -> ClusterMetadata {
         let metadata = self.shard.plane.metadata();
-        let primary = metadata
-            .consensus
-            .as_ref()
-            .and_then(consensus::VsrConsensus::advertised_primary_node);
+        let consensus = metadata.consensus.as_ref();
+        let primary = consensus.and_then(consensus::VsrConsensus::advertised_primary_node);
+        let local_normal = consensus.is_none_or(consensus::VsrConsensus::is_normal);
+        let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
+            self.shard.peer_observations()
+        } else {
+            Vec::new()
+        };
         metadata.mux_stm.streams().read(|streams| {
             self.roster.voter_metadata(
                 &streams.cluster,
                 self.shard.replica_topology().self_replica_id,
                 primary,
+                local_normal,
+                &observations,
                 client_ip,
             )
         })

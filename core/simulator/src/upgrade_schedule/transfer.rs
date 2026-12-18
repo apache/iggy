@@ -30,7 +30,10 @@ use iggy_binary_protocol::{Command, Operation, WireDecode, WireEncode, WireIdent
 use iggy_common::{
     ClusterMigrationDecision, MigrationAttestation, MigrationDecision as SignedDecision,
 };
-use iggy_common::{Durability, IggyError, MigrationOpening, PollingStrategy, TopicCreateOptions};
+use iggy_common::{
+    Durability, IggyError, MigrationOpening, MigrationSignature, PollingStrategy,
+    TopicCreateOptions,
+};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
@@ -179,6 +182,11 @@ impl Transfer {
         let target_cluster = target.sim.cluster_uid().expect("target UID");
         assert_ne!(source_cluster, target_cluster);
         let export = source.begin_transfer(&WireClusterAction::BeginMigration {
+            verifier: Some(
+                MigrationOpening::verification_key(&OPENING_SEED)
+                    .unwrap()
+                    .into(),
+            ),
             migration_id: MIGRATION,
             generation: 1,
             target_cluster,
@@ -363,10 +371,12 @@ impl Transfer {
                 return self.receipts.insert(ordinal, digest).is_none();
             }
             Delivery::Seal => WireClusterAction::SealMigration {
+                deadline_us: None,
                 operation_id: self.export,
             },
             Delivery::Grant => self.grant_action(),
             Delivery::Abort => WireClusterAction::DecideMigration {
+                proof: None,
                 operation_id: self.export,
                 decision: WireMigrationDecision::Abort,
             },
@@ -430,6 +440,7 @@ impl Transfer {
                             );
                         }
                         other @ (MigrationImportReply::Installed { .. }
+                        | MigrationImportReply::Producers(_)
                         | MigrationImportReply::Offsets(_)
                         | MigrationImportReply::End { .. }
                         | MigrationImportReply::Rejected(_)) => {
@@ -533,6 +544,7 @@ impl Transfer {
             .await_caught_up(&[], SETTLE_STEPS)
             .expect("prepared target");
         let reply = self.target.submit_import(MigrationImportStep::Fence {
+            producers: bytes::Bytes::new(),
             operation_id: self.import,
             start_offset: start,
             next_offset: end,
@@ -620,15 +632,30 @@ impl Transfer {
     }
 
     fn grant_action(&self) -> WireClusterAction {
+        let operation = self.source.operation(self.export);
+        let final_manifest = operation.final_manifest().unwrap_or([17; 32]);
+        let target_root = self.target_progress.last_digest().0;
+        let statement = MigrationOpening {
+            migration_id: MIGRATION.try_into().expect("migration"),
+            generation: 1,
+            source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            target_cluster: operation.peer_cluster.into(),
+            manifest: final_manifest.into(),
+            operation_id: self.export,
+            target_root: target_root.into(),
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 0, 2)]),
+            evidence: MANIFEST.0.into(),
+        };
         WireClusterAction::DecideMigration {
+            proof: Some(
+                MigrationSignature::sign_preparation(&OPENING_SEED, &statement)
+                    .expect("preparation")
+                    .into(),
+            ),
             operation_id: self.export,
             decision: WireMigrationDecision::Grant {
-                final_manifest: self
-                    .source
-                    .operation(self.export)
-                    .final_manifest()
-                    .unwrap_or([17; 32]),
-                target_root: self.target_progress.last_digest().0,
+                final_manifest,
+                target_root,
                 evidence: MANIFEST.0,
             },
         }
@@ -892,6 +919,7 @@ impl Transfer {
         }
         let step = |step, effect, outcome| MigrationStepState {
             intent: MigrationIntent {
+                deadline_us: None,
                 generation: PlanGeneration(1),
                 step: StepNumber(step),
                 request: if effect == MigrationEffect::Capture {

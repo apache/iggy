@@ -97,7 +97,7 @@ pub const KNOWN_BYTES_SLACK: u32 = POLL_RESPONSE_HEADER_SIZE as u32;
 /// The history, the visibility and the view of a partition that a readiness
 /// evaluation reads, and whether the partition serves the target now. Only a
 /// mirror that lags the install of a group owner does not.
-type Reading = (PollHistoryId, PollVisibility, u32, bool);
+type Reading = (PollHistoryId, PollVisibility, u64, u32, bool);
 
 /// Auxiliary connections are charged to their parent session. HTTP requests
 /// without a binary session are charged to their authenticated user.
@@ -338,6 +338,7 @@ pub struct WatchedState {
 pub struct ServedState {
     history: PollHistoryId,
     visibility: PollVisibility,
+    epoch: u64,
     view: u32,
     status: PartitionStatus,
     /// The installed owner of each group that a watching wait names.
@@ -371,13 +372,15 @@ impl ServedState {
 struct PartitionStatus {
     deleted: bool,
     backup: bool,
-    /// A fault, a read history that changes, a state transfer, or a status
-    /// other than normal.
+    /// A fault, a read history that changes, a state transfer, a non-serving
+    /// role (learner or sealed source), or a status other than normal.
     unstable: bool,
     /// The view start is applied and the view is persisted. The quorum check
     /// that bounds the reads of a cut-off primary waits for that write.
     view_started: bool,
     primary: bool,
+    /// The configuration epoch installed on the partition.
+    epoch: u64,
     /// The incarnation that the owner of the partition serves.
     incarnation: Option<u64>,
 }
@@ -395,9 +398,12 @@ impl PartitionStatus {
                 || partition.read_history_is_changing()
                 || partition.requires_state_transfer()
                 || !consensus.is_normal()
-                || consensus.is_transferring(),
+                || consensus.is_transferring()
+                || consensus.is_learner()
+                || partition.sealed_source(),
             view_started: consensus.applied_view_start() && !consensus.needs_superblock_persist(),
             primary: consensus.is_primary(),
+            epoch: consensus.configuration_epoch(),
             incarnation,
         }
     }
@@ -449,6 +455,7 @@ impl PartitionStatus {
 #[derive(Debug, Clone, Copy)]
 struct Readiness {
     history: PollHistoryId,
+    epoch: u64,
     view: u32,
     /// The offsets from the start through the committed offset.
     available: u64,
@@ -524,6 +531,7 @@ struct Waiter {
     fenced_from: u64,
     reply: Sender<PartitionReadReply>,
     history: PollHistoryId,
+    epoch: u64,
     view: u32,
     /// The visibility at the last read, `None` before the first read.
     last_visibility: Option<PollVisibility>,
@@ -1264,7 +1272,7 @@ where
         &self,
         namespace: IggyNamespace,
         request: &DeferredPollRequest,
-    ) -> Result<(PollHistoryId, PollVisibility, u32), IggyError> {
+    ) -> Result<(PollHistoryId, PollVisibility, u64, u32), IggyError> {
         self.validate_caller(namespace, &request.context)?;
         self.validate_partition(
             namespace,
@@ -1322,7 +1330,7 @@ where
         primary: bool,
         metadata: &PollMetadata,
         consumer: PollingConsumer,
-    ) -> Result<(PollHistoryId, PollVisibility, u32), IggyError> {
+    ) -> Result<(PollHistoryId, PollVisibility, u64, u32), IggyError> {
         if !metadata.is_valid(self.plane.metadata().mux_stm.streams(), namespace) {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -1341,21 +1349,28 @@ where
                     return Err(IggyError::TransientNotAccepted);
                 }
                 let (history, visibility) = partition.poll_visibility();
-                Ok((history, visibility, partition.consensus().view()))
+                let consensus = partition.consensus();
+                Ok((
+                    history,
+                    visibility,
+                    consensus.configuration_epoch(),
+                    consensus.view(),
+                ))
             })
             .ok_or(IggyError::TransientNotAccepted)?
     }
 
-    /// The visibility of the partition, while its history and view are those
-    /// of the admission. A `Next` poll also needs the stored offset of its
-    /// admission: another session can store an offset while it waits, and a
+    /// The visibility of the partition, while its history, epoch and view are
+    /// those of the admission. A `Next` poll also needs the stored offset of
+    /// its admission: another session can store an offset while it waits, and a
     /// commit of this poll would then pass over a rewind. A committing one
     /// also needs no client store since then, as a rewind can store the
     /// value it started from.
     fn validate_waiter(&self, waiter: &Waiter) -> Result<PollVisibility, IggyError> {
-        let (history, visibility, view) =
+        let (history, visibility, epoch, view) =
             self.validate_deferred_context(waiter.namespace, &waiter.request)?;
         if history != waiter.history
+            || epoch != waiter.epoch
             || view != waiter.view
             || (waiter.next
                 && self.next_offset(waiter.namespace, waiter.request.consumer)?
@@ -1429,7 +1444,7 @@ where
         }
         let admission = (|| {
             request.options.validate(request.args.count)?;
-            let (history, _, view) = self.validate_deferred_context(namespace, &request)?;
+            let (history, _, epoch, view) = self.validate_deferred_context(namespace, &request)?;
             if let Some(error) = self.geo_position_refusal(namespace, request.consumer) {
                 return Err(error);
             }
@@ -1459,6 +1474,7 @@ where
                     fenced_from,
                     reply: reply.clone(),
                     history,
+                    epoch,
                     view,
                     last_visibility: None,
                     running: false,
@@ -1568,7 +1584,14 @@ where
                                 .partitions()
                                 .with_partition(&namespace, |partition| {
                                     let (history, visibility) = partition.poll_visibility();
-                                    (history, visibility, partition.consensus().view())
+                                    let consensus = partition.consensus();
+                                    (
+                                        history,
+                                        visibility,
+                                        consensus.configuration_epoch(),
+                                        consensus.view(),
+                                        consensus.is_learner() || partition.sealed_source(),
+                                    )
                                 });
                         let max_read_bytes = self.deferred_polls.config.borrow().max_read_bytes;
                         let ids: Vec<_> = state
@@ -1579,9 +1602,12 @@ where
                             .collect();
                         for id in ids {
                             if !changed
-                                && let Some((history, visibility, view)) = current
+                                && let Some((history, visibility, epoch, view, non_serving)) =
+                                    current
+                                && !non_serving
                                 && let Some(waiter) = state.waiters.get_mut(&id)
                                 && waiter.history == history
+                                && waiter.epoch == epoch
                                 && waiter.view == view
                                 && waiter.parks_at(visibility, max_read_bytes)
                             {
@@ -2171,7 +2197,7 @@ where
         primary: bool,
         target: &ReadinessTarget,
     ) -> Result<Readiness, IggyError> {
-        let (history, visibility, view, serves) =
+        let (history, visibility, epoch, view, serves) =
             self.evaluate_mirror(primary, target).unwrap_or_else(|| {
                 self.validate_partition(
                     target.namespace,
@@ -2179,7 +2205,7 @@ where
                     &target.metadata,
                     target.consumer,
                 )
-                .map(|(history, visibility, view)| (history, visibility, view, true))
+                .map(|(history, visibility, epoch, view)| (history, visibility, epoch, view, true))
             })?;
         let start = match target.strategy.kind {
             PollingKind::Offset => target.strategy.value,
@@ -2196,6 +2222,7 @@ where
         };
         Ok(Readiness {
             history,
+            epoch,
             view,
             available,
             committed_bytes: visibility.committed_bytes,
@@ -2224,11 +2251,15 @@ where
         let Some(state) = &mirror.state else {
             return Some(Err(IggyError::TransientNotAccepted));
         };
-        Some(
-            state
-                .check(primary, target)
-                .map(|serves| (state.history, state.visibility, state.view, serves)),
-        )
+        Some(state.check(primary, target).map(|serves| {
+            (
+                state.history,
+                state.visibility,
+                state.epoch,
+                state.view,
+                serves,
+            )
+        }))
     }
 
     fn probe_readiness(&self, id: u64, mut waiter: ReadinessWaiter) {
@@ -2346,7 +2377,13 @@ where
                 continue;
             };
             let last = self.evaluate_readiness(context.primary, target)?;
-            if (last.history, last.view) != (readiness.admitted.history, readiness.admitted.view) {
+            if (last.history, last.epoch, last.view)
+                != (
+                    readiness.admitted.history,
+                    readiness.admitted.epoch,
+                    readiness.admitted.view,
+                )
+            {
                 return Err(IggyError::TransientNotAccepted);
             }
             waiter.available = waiter
@@ -2454,6 +2491,7 @@ where
                 ServedState {
                     history,
                     visibility,
+                    epoch: partition.consensus().configuration_epoch(),
                     view: partition.consensus().view(),
                     status: PartitionStatus::of(partition, incarnation),
                     owners: groups

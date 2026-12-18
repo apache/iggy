@@ -31,7 +31,7 @@ use crate::store_identity::{own_cluster_uid, recovered_predecessors};
 use crate::sysinfo_probe::probe_system_stats;
 use crate::wire::{transport_kind_to_wire, usize_to_u32};
 use bytes::Bytes;
-use consensus::MetadataHandle;
+use consensus::{Consensus, MetadataHandle};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
@@ -541,15 +541,24 @@ where
     SB: SuperblockStore + 'static,
 {
     let metadata = shard.plane.metadata();
-    let primary = metadata.consensus.as_ref().map_or_else(
+    let consensus = metadata.consensus.as_ref();
+    let primary = consensus.map_or_else(
         || roster.current_primary_replica_id(),
         consensus::VsrConsensus::advertised_primary_node,
     );
+    let local_normal = consensus.is_none_or(Consensus::is_normal);
+    let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
+        shard.peer_observations()
+    } else {
+        Vec::new()
+    };
     let metadata = metadata.mux_stm.streams().read(|streams| {
         roster.voter_metadata(
             &streams.cluster,
             shard.replica_topology().self_replica_id,
             primary,
+            local_normal,
+            &observations,
             client_ip,
         )
     });

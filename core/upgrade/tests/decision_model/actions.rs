@@ -30,6 +30,7 @@ use strum::IntoEnumIterator;
 /// One step of the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Action {
+    ExpirePause,
     StartSealing,
     Seal {
         generation: u8,
@@ -199,6 +200,14 @@ impl Model<'_> {
             Action::CrashTarget => self.crash_target(&mut next)?,
             Action::StartTarget => self.start_target(&mut next, bounded)?,
             Action::Prepare => self.prepare(&mut next)?,
+            Action::ExpirePause => {
+                require(
+                    next.metadata.manifest
+                        && !next.decided()
+                        && !next.requested(next.generation, Decision::Abort),
+                )?;
+                next.network.requests |= decision_bit(next.generation, Decision::Abort);
+            }
             Action::RequestDecision { decision } => {
                 require(next.coordinator.intent.is_none())?;
                 request_decision(&mut next, decision)?;
@@ -984,6 +993,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::DeliverStop { .. }
         | Action::StartTarget
         | Action::Prepare
+        | Action::ExpirePause
         | Action::RequestDecision { .. }
         | Action::DeliverCompetingDecision { .. }
         | Action::Propose { .. }
@@ -1114,6 +1124,9 @@ fn candidates(world: &World) -> Vec<Action> {
     }
     for deployment in [ORIGINAL, FIRST_DESTINATION, SECOND_DESTINATION] {
         actions.push(Action::Write { deployment });
+    }
+    if world.coordinator.intent == Some(Decision::Grant) && !world.coordinator.up {
+        actions.push(Action::ExpirePause);
     }
     for decision in Decision::iter() {
         actions.push(if other_requested(world, decision) {
@@ -1251,7 +1264,9 @@ fn request_decision(next: &mut World, decision: Decision) -> Option<()> {
     let ready = match decision {
         Decision::Abort => next.coordinator.archive.is_none(),
         Decision::Grant => {
-            next.metadata.manifest && next.target(destination).stage == Stage::Prepared
+            next.process.up
+                && next.metadata.manifest
+                && next.target(destination).stage == Stage::Prepared
         }
     };
     require(

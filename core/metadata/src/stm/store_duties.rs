@@ -167,11 +167,55 @@ impl ClusterState {
                     .releases
                     .get(&replica)
                     .is_some_and(|release| release.successor.is_none()) => {}
+            (WireStoreDuty::FencedOwnerReleased { successor }, _) => {
+                self.release_fenced_owner(node, incarnation, successor, metadata_op)?;
+            }
             (WireStoreDuty::TransferClaim | WireStoreDuty::ClaimReleased, None) => {
                 return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
             }
             _ => return Err(ReportClusterTransitionResult::TransitionMismatch),
         }
+        Ok(())
+    }
+
+    fn release_fenced_owner(
+        &mut self,
+        node: u8,
+        incarnation: StorageIncarnation,
+        successor: Option<u8>,
+        metadata_op: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let refused = ReportClusterTransitionResult::TransitionMismatch;
+        let next = successor.filter(|&next| next != node).ok_or(refused)?;
+        if self.leaving_nodes() & node_mask(&[node]) == 0
+            || !self.is_metadata_voter(next)
+            || self.leaving_nodes() & node_mask(&[next]) != 0
+        {
+            return Err(refused);
+        }
+        let next_disk = self.node_disk(next).ok_or(refused)?;
+        match self.store.claim {
+            Some(claim) if claim.successor == Some(node) => return Err(refused),
+            Some(claim) if claim.node != node => {}
+            Some(claim) if claim.successor != Some(next) || claim.incarnation != incarnation => {
+                return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+            }
+            _ => {
+                self.store.claim = Some(StoreClaim {
+                    node: next,
+                    incarnation: next_disk,
+                    successor: None,
+                    revision: metadata_op,
+                });
+            }
+        }
+        let _previous = self.store.releases.insert(
+            node,
+            StoreRelease {
+                incarnation,
+                successor,
+            },
+        );
         Ok(())
     }
 
@@ -233,6 +277,65 @@ impl ClusterState {
             }
             _ => None,
         }
+    }
+
+    /// When a leaving node holds a store duty (`Claim` or `Objects`), stores no
+    /// partition copy, and is proven sustained unreachable, the caught-up
+    /// verified metadata primary may release that fenced owner's duty and take
+    /// over as the authoritative successor.
+    #[must_use]
+    pub fn fenced_store_owner_report(
+        &self,
+        reporter: u8,
+        static_roster: u32,
+        streams: &StreamsInner,
+        verified: bool,
+        primary: bool,
+        sustained_unreachable: u32,
+    ) -> Option<(u8, WireStoreDuty)> {
+        if !verified || !primary || self.leaving_nodes() & node_mask(&[reporter]) != 0 {
+            return None;
+        }
+        let fenced_leaving = self.leaving_nodes() & sustained_unreachable & !node_mask(&[reporter]);
+        for node in 0..iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS {
+            if fenced_leaving & node_mask(&[node]) == 0 {
+                continue;
+            }
+            if self.stores_copies(node, static_roster, streams) {
+                continue;
+            }
+            match self.store_duty(node, static_roster, streams) {
+                Some(StoreDuty::Claim) => {
+                    if let Some(claim) = self.store.claim {
+                        if claim.node == node && claim.successor == Some(reporter) {
+                            return Some((
+                                node,
+                                WireStoreDuty::FencedOwnerReleased {
+                                    successor: Some(reporter),
+                                },
+                            ));
+                        }
+                    } else if self.store_claimer(static_roster) == Some(node) {
+                        return Some((
+                            node,
+                            WireStoreDuty::FencedOwnerReleased {
+                                successor: Some(reporter),
+                            },
+                        ));
+                    }
+                }
+                Some(StoreDuty::Objects) => {
+                    return Some((
+                        node,
+                        WireStoreDuty::FencedOwnerReleased {
+                            successor: Some(reporter),
+                        },
+                    ));
+                }
+                None => {}
+            }
+        }
+        None
     }
 
     /// The nodes whose fresh objects `node` sweeps: its own, and each retired
@@ -592,6 +695,78 @@ mod tests {
                 "claim {claim:?}, leaving {leaving:?}, node {node}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_fenced_absent_store_owner_when_verified_successor_reports_should_transfer_claim_and_sweep()
+     {
+        let mut inner = with_store_duty(
+            Some(StoreClaim {
+                node: 0,
+                incarnation: StorageIncarnation::from(0x10),
+                successor: Some(1),
+                revision: 1,
+            }),
+            Some(0),
+            true,
+        );
+        // Move partition copies off node 0 so node 0 holds no copies.
+        let target = crate::stm::cluster::StoredConfiguration {
+            epoch: 1,
+            members: vec![1, 2, 3],
+            incarnations: [0x11_u128, 0x12, 0x13]
+                .into_iter()
+                .map(StorageIncarnation::from)
+                .collect(),
+        };
+        for partition_id in 0..2 {
+            let incarnation = partition(&inner, partition_id).created_revision;
+            inner.reconfigure_partition(
+                IggyNamespace::new(0, 0, partition_id),
+                incarnation,
+                &target,
+                1,
+                None,
+            );
+        }
+
+        assert_eq!(
+            inner
+                .cluster
+                .fenced_store_owner_report(1, MOVABLE_ROSTER, &inner, true, true, 0),
+            None
+        );
+
+        let report = inner.cluster.fenced_store_owner_report(
+            1,
+            MOVABLE_ROSTER,
+            &inner,
+            true,
+            true,
+            node_mask(&[0]),
+        );
+        assert_eq!(
+            report,
+            Some((0, WireStoreDuty::FencedOwnerReleased { successor: Some(1) }))
+        );
+
+        // Applying transfers claim to successor 1 and hands node 0's objects to successor 1.
+        inner
+            .cluster
+            .record_store_duty(
+                0,
+                WireStoreDuty::FencedOwnerReleased { successor: Some(1) },
+                40,
+            )
+            .expect("fenced owner release commits");
+        assert_eq!(inner.cluster.store_duty(0, MOVABLE_ROSTER, &inner), None);
+        assert_eq!(
+            inner.cluster.store.claim.map(|c| (c.node, c.successor)),
+            Some((1, None))
+        );
+        // Once node 0 leaves the metadata voters, successor 1 sweeps node 0's objects.
+        inner.cluster.metadata_configuration = Some(target);
+        assert_eq!(inner.cluster.swept_replicas(1, MOVABLE_ROSTER), vec![1, 0]);
     }
 
     fn with_store_duty(

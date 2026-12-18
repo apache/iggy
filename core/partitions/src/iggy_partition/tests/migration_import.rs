@@ -21,7 +21,9 @@ use super::*;
 use crate::inspection::{builtin_state_machines, recovered_import_end};
 use crate::migration_import::{ImportFenceTarget, StoredOffsets};
 use crate::partition_storage::clamp_consumer_offsets;
+use crate::producer_state::{PRODUCERS_MAX, ProducerAdmission, ProducerBatch, ProducerEntry};
 use crate::{LinkedAppendError, LinkedGap};
+use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
 use iggy_common::PollingStrategy;
 
@@ -600,4 +602,80 @@ async fn given_a_missing_import_prefix_when_fencing_should_refuse_even_if_the_en
         );
         assert_eq!(partition.import_fence(), None);
     }
+}
+
+#[compio::test]
+async fn given_a_retained_producer_when_importing_should_keep_wrapped_sequences_and_original_offsets()
+ {
+    let mut source = test_partition();
+    let batches = [
+        ProducerBatch {
+            first_sequence: BatchProducer::SEQUENCE_MAX,
+            last_sequence: 0,
+            base_offset: 4,
+        },
+        ProducerBatch {
+            first_sequence: 1,
+            last_sequence: 1,
+            base_offset: 6,
+        },
+    ];
+    let entry = ProducerEntry::restored(2, 4500, &batches).unwrap();
+    source.restore_producers(vec![(44, entry)]);
+    let encoded = source.migration_producers().expect("bounded table");
+    let mut target = import_partition(test_partition());
+    target.register_builtin_state_machines().unwrap();
+    let fence = ImportFenceTarget {
+        operation_id: 17,
+        namespace: target.namespace().inner(),
+        incarnation: target.created_revision(),
+        configuration_epoch: target.consensus.configuration_epoch(),
+        start_offset: 7,
+        next_offset: 7,
+    };
+    for malformed in [&encoded[..encoded.len() - 1], &[0; 4][..]] {
+        assert!(
+            target
+                .import_fence_with_producers(fence, 17, malformed)
+                .is_none()
+        );
+    }
+    let request = target
+        .import_fence_with_producers(fence, 17, &encoded)
+        .unwrap();
+    target.on_request(request, None).await;
+    assert!(!target.holds_producers());
+    commit_all(&mut target).await;
+    assert_eq!(target.producer_entries(), source.producer_entries());
+    assert_eq!(target.migration_producers(), Some(encoded));
+    let restored = target.producer_entries()[0].1;
+    assert_eq!(
+        restored.check(
+            BatchProducer::new(44, 2, BatchProducer::SEQUENCE_MAX).unwrap(),
+            2
+        ),
+        ProducerAdmission::Duplicate { base_offset: 4 }
+    );
+    assert_eq!(
+        restored.check(BatchProducer::new(44, 1, 0).unwrap(), 1),
+        ProducerAdmission::StaleEpoch
+    );
+    assert_eq!(
+        restored.check(BatchProducer::new(44, 2, 2).unwrap(), 1),
+        ProducerAdmission::Append
+    );
+    assert!(target.import_fence_request(fence, 18).is_none());
+}
+
+#[compio::test]
+async fn given_a_full_producer_table_when_exporting_should_refuse_an_oversized_section_without_mutation()
+ {
+    let mut partition = test_partition();
+    let entry = ProducerEntry::restored(3, 7000, &[ProducerBatch::default()]).unwrap();
+    let table = (0..PRODUCERS_MAX)
+        .map(|id| (u64::try_from(id).unwrap(), entry))
+        .collect::<Vec<_>>();
+    partition.restore_producers(table.clone());
+    assert!(partition.migration_producers().is_none());
+    assert_eq!(partition.producer_entries(), table);
 }

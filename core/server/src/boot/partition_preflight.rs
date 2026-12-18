@@ -65,6 +65,7 @@ use std::sync::Arc;
 /// local replica.
 #[derive(Default)]
 pub(super) struct PartitionsReport {
+    pub(super) copies: Vec<serde_json::Value>,
     intact: usize,
     refused: usize,
     repairable: Vec<(IggyNamespace, Vec<String>)>,
@@ -79,6 +80,8 @@ pub(super) struct PartitionsReport {
 /// What one copy adds to the totals.
 #[derive(Default, Clone, Copy)]
 struct CopyFigures {
+    committed: u64,
+    head: u64,
     local_segments: u64,
     batches: u64,
     messages: u64,
@@ -192,7 +195,23 @@ pub(super) async fn inspect_partition_copies(
     for copy in owned_copies(streams, topology) {
         eprintln!("Inspecting {}", PartitionCopy(copy.namespace));
         let mut machines = builtin_state_machines().map_err(ServerError::PartitionStateMachines)?;
-        match preflight.inspect_copy(&copy, &mut machines).await {
+        let verdict = preflight.inspect_copy(&copy, &mut machines).await;
+        let (state, history) = match &verdict {
+            Ok(Verdict::Intact(history)) => ("intact", Some(history)),
+            Ok(Verdict::Repairable(_, history)) => ("repairable", Some(history)),
+            Ok(Verdict::AwaitingHistory(_)) => ("awaiting", None),
+            Ok(Verdict::ChainUnverified(_)) => ("unverified", None),
+            Ok(Verdict::Deferred(_)) => ("deferred", None),
+            Ok(Verdict::Fenced) => ("fenced", None),
+            Ok(Verdict::Unmaterialized) => ("unmaterialized", None),
+            Err(_) => ("refused", None),
+        };
+        report.copies.push(serde_json::json!({
+            "namespace":copy.namespace.inner(),"creation":copy.metadata.created_revision,
+            "epoch":copy.metadata.configuration_epoch,"state":state,
+            "head":history.map(|entry|entry.head),"committed":history.map(|entry|entry.committed)
+        }));
+        match verdict {
             Ok(Verdict::Intact(figures)) => {
                 report.intact += 1;
                 report.add(figures);
@@ -624,6 +643,8 @@ impl Preflight<'_> {
             None
         };
         let figures = CopyFigures {
+            committed: wal.proven_commit,
+            head: wal.head,
             local_segments: segments.local_segments,
             batches: segments.batches,
             messages: segments.messages,

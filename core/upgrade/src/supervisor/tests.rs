@@ -732,3 +732,44 @@ fn given_proc_comm_when_checking_inaccessible_holders_should_match_exact_kernel_
     assert!(server_name(&bytes[..15], long));
     assert!(!server_name(&bytes[..14], long));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_sealed_executable_when_the_source_is_replaced_should_run_only_the_pinned_bytes() {
+    let root = TempDir::new().unwrap();
+    let path = script(root.path(), "selected", "original", "");
+    let digest = digest_file(&path).unwrap();
+    let image = ExecutableImage::load(&path, Some(digest)).unwrap();
+    fs::write(&path, b"#!/bin/sh\necho changed\n").unwrap();
+    let replacement = script(root.path(), "other", "other", "");
+    fs::rename(replacement, &path).unwrap();
+    assert!(fs::write(&image.path, b"invalid").is_err());
+    let output = Command::new(&image.path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"original\n");
+    assert!(matches!(
+        ExecutableImage::load(&path, Some(digest)),
+        Err(SupervisorError::ExecutableMismatch { .. })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_reported_identity_when_declaring_another_release_should_refuse_it() {
+    let root = TempDir::new().unwrap();
+    let reported = serde_json::to_string(&reported_candidate()).unwrap();
+    let path = script(root.path(), "candidate", &reported, "");
+    let digest = digest_file(&path).unwrap();
+    let expected = candidate_identity().unwrap();
+    Supervisor::check_declared(&path, digest, &expected).unwrap();
+    let other = crate::catalog::historical_identities().unwrap().remove(0);
+    assert!(matches!(
+        Supervisor::check_declared(&path, digest, &other),
+        Err(SupervisorError::BuildIdentity {
+            detail: BuildIdentityError::Changed,
+            ..
+        })
+    ));
+    let invalid = script(root.path(), "invalid", "bad json", "");
+    assert!(Supervisor::check_declared(&invalid, digest_file(&invalid).unwrap(), &other).is_err());
+}

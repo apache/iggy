@@ -21,6 +21,7 @@ use crate::matrix::{ClientProtocol, DeploymentProfile, StepMode};
 use crate::release::ActivationLevel;
 use crate::rolling::RollingPolicy;
 use crate::supervisor::SlotLaunch;
+use iggy::prelude::{IggyClient, IggyClientBuilder, IggyError};
 #[cfg(target_os = "linux")]
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use serde::Deserialize;
@@ -106,6 +107,17 @@ pub struct PolicySettings {
     pub stop_grace_ms: u64,
 }
 
+/// A verified server identity, independent of the address used to connect.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsSettings {
+    /// The expected certificate identity.
+    pub server_name: String,
+    /// Optional PEM trust roots in place of the system defaults.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+}
+
 /// One slot: its process, files and addresses.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +146,12 @@ pub struct SlotSettings {
     pub tcp: String,
     /// The HTTP base URL, `http://host:port`.
     pub http: String,
+    /// Require TLS for all TCP connections to this slot.
+    #[serde(default)]
+    pub tcp_tls: Option<TlsSettings>,
+    /// Trusted identity and roots for the HTTPS listener.
+    #[serde(default)]
+    pub http_tls: Option<TlsSettings>,
 }
 
 /// A setting that prevents the deployment from being supervised.
@@ -160,6 +178,9 @@ pub enum InvalidSetting {
         /// Longest permitted wait in milliseconds.
         maximum: u64,
     },
+    /// The certificate identity must be a hostname or IP address.
+    #[error("invalid TLS identity for slot {0}")]
+    Tls(u8),
     /// A slot needs a bare TCP address.
     #[error("tcp on slot {0} must be a host and nonzero port, such as localhost:8090")]
     Tcp(u8),
@@ -333,6 +354,8 @@ impl Deployment {
             .map(|slot| ClusterEndpoint {
                 slot: NodeSlot(slot.slot),
                 tcp: slot.tcp.clone(),
+                tcp_tls: slot.tcp_tls.clone(),
+                http_tls: slot.http_tls.clone(),
                 http: Some(slot.http.clone()),
                 metrics_path: self.cluster.metrics_path.clone(),
             })
@@ -428,10 +451,46 @@ impl PolicySettings {
 }
 
 impl SlotSettings {
+    pub(crate) fn client(&self) -> Result<IggyClient, IggyError> {
+        let mut builder = IggyClientBuilder::new()
+            .with_tcp()
+            .with_server_address(self.tcp.clone())
+            .with_reconnection_max_retries(Some(0));
+        if let Some(tls) = &self.tcp_tls {
+            builder = builder
+                .with_tls_enabled(true)
+                .with_tls_validate_certificate(true)
+                .with_tls_domain(tls.server_name.clone());
+            if let Some(ca_file) = &tls.ca_file {
+                builder = builder.with_tls_ca_file(ca_file.clone());
+            }
+        }
+        builder.build()
+    }
+
     fn validate_endpoints(
         &self,
         endpoints: &mut BTreeSet<(String, u16)>,
     ) -> Result<(), InvalidSetting> {
+        if self.http_tls.is_some() && !self.http.starts_with("https://") {
+            return Err(InvalidSetting::Http(self.slot));
+        }
+        for tls in self.tcp_tls.iter().chain(&self.http_tls) {
+            if tls.server_name.is_empty()
+                || reqwest::Url::parse(&format!("https://{}", tls.server_name)).is_err()
+                || tls.server_name.contains(['@', '/', '?', '#', '\\'])
+                || tls.server_name.chars().any(char::is_whitespace)
+            {
+                return Err(InvalidSetting::Tls(self.slot));
+            }
+            if tls
+                .ca_file
+                .as_ref()
+                .is_some_and(|path| !Path::new(path).is_absolute())
+            {
+                return Err(InvalidSetting::RelativePath("TLS ca_file"));
+            }
+        }
         let tcp = format!("tcp://{}", self.tcp);
         for (field, url, malformed) in [
             ("tcp", tcp.as_str(), InvalidSetting::Tcp(self.slot)),
@@ -523,6 +582,8 @@ impl fmt::Debug for SlotSettings {
             .field("log_file", &self.log_file)
             .field("tcp", &self.tcp)
             .field("http", &self.http)
+            .field("tcp_tls", &self.tcp_tls)
+            .field("http_tls", &self.http_tls)
             .finish()
     }
 }

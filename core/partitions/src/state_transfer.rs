@@ -109,8 +109,10 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Unactivated partition checkpoint carrying extended handover decisions.
+pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
-pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;

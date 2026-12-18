@@ -1,0 +1,250 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::{
+    FRESH_TARGET_PROBE_POLL, FRESH_TARGET_PROBE_WAIT, Peer, PrimaryRebalance, consensus_ready,
+    probe_header,
+};
+use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
+use consensus::{
+    Consensus, MetadataHandle, ReplicaSet, VsrConsensus, quorum_replication, quorum_view_change,
+};
+use iggy_binary_protocol::{PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
+use metadata::stm::cluster::node_mask;
+use server_common::Message;
+use std::time::Instant;
+
+const TARGET_PROBE: u128 = 1 << 127;
+const MASK_SHIFT: u32 = 72;
+
+#[derive(Clone, Copy)]
+pub(super) struct Challenge {
+    nonce: u128,
+    sent_at: Instant,
+    ready: Option<bool>,
+}
+
+pub(super) const fn is_challenge(nonce: u128) -> bool {
+    nonce & TARGET_PROBE != 0
+}
+
+impl PrimaryRebalance {
+    fn target_peer(&mut self, members: &ReplicaSet, node: u8) -> Option<&mut Peer> {
+        if let Some(member) = members.member(node) {
+            self.peers.get_mut(usize::from(member))
+        } else {
+            self.learners
+                .iter_mut()
+                .find(|peer| peer.node == node)
+                .map(|peer| &mut peer.peer)
+        }
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    SB: SuperblockStore,
+    MJ: JournalHandle,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+{
+    pub(super) async fn reply_target_challenge(
+        &self,
+        consensus: &VsrConsensus<B>,
+        mut header: PrimaryRebalanceHeader,
+    ) {
+        if header.configuration_epoch != consensus.configuration_epoch() {
+            return;
+        }
+        let primary = header.replica;
+        let target =
+            u32::try_from((header.nonce >> MASK_SHIFT) & u128::from(u32::MAX)).unwrap_or_default();
+        let count = u8::try_from(target.count_ones()).unwrap_or_default();
+        let connected = (0..32u8)
+            .filter(|node| {
+                target & node_mask(&[*node]) != 0
+                    && (*node == consensus.node_id() || self.bus.replica_is_up(*node))
+            })
+            .count();
+        let frontier = self.plane.metadata().applied_frontier();
+        header.ready = u8::from(
+            frontier.storage_verified()
+                && frontier.get() >= header.commit
+                && (consensus_ready(consensus) || consensus.is_learner())
+                && !consensus.has_untrusted_log()
+                && !consensus.is_transferring()
+                && connected >= quorum_replication(count).max(quorum_view_change(count)),
+        );
+        header.replica = consensus.node_id();
+        header.kind = PrimaryRebalanceKind::MetadataReply;
+        header.quorum_age_ns = PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE;
+        header.commit = 0;
+        let _sent = self.send_rebalance(primary, header, &[]).await;
+    }
+
+    pub(super) fn record_target_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: &PrimaryRebalanceHeader,
+        now: Instant,
+    ) {
+        let mut state = self.primary_rebalance.borrow_mut();
+        if header.configuration_epoch != consensus.configuration_epoch()
+            || state.installed_at != consensus.installed_at()
+            || state.view != Some(header.view)
+        {
+            return;
+        }
+        if let Some(peer) = state.target_peer(&consensus.members(), header.replica)
+            && let Some(challenge) = peer.target_challenge.as_mut()
+            && challenge.nonce == header.nonce
+            && challenge.ready.is_none()
+            && now.saturating_duration_since(challenge.sent_at) <= FRESH_TARGET_PROBE_WAIT
+        {
+            challenge.ready = Some(header.ready == 1);
+            peer.answered(now);
+        }
+    }
+
+    /// Probe the proposed metadata voters with a fresh challenge scoped to this view and membership revision.
+    pub async fn probe_metadata_target_voters(&self, target_members: &[u8]) -> u32 {
+        let metadata = self.plane.metadata();
+        let Some(consensus) = metadata.consensus.as_ref() else {
+            return 0;
+        };
+        let revision = || {
+            metadata
+                .mux_stm
+                .streams()
+                .read(|state| state.cluster.revision)
+        };
+        let source = (consensus.view(), consensus.installed_at(), revision());
+        let current = || {
+            self.id == 0
+                && consensus.is_primary()
+                && consensus_ready(consensus)
+                && metadata.applied_frontier().storage_verified()
+                && (consensus.view(), consensus.installed_at(), revision()) == source
+        };
+        if !current() {
+            return 0;
+        }
+        let target = node_mask(target_members);
+        let now = self.bus.monotonic_now();
+        let members = consensus.members();
+        let nonce = self.next_forward_nonce(consensus.replica())
+            | TARGET_PROBE
+            | (u128::from(target) << MASK_SHIFT);
+        let mut pending = self.begin_target_probe(consensus, &members, target_members, nonce, now);
+        let deadline = now + FRESH_TARGET_PROBE_WAIT;
+        for &node in target_members {
+            let bit = node_mask(&[node]);
+            if pending & bit != 0
+                && !self
+                    .send_rebalance(node, probe_header(consensus, nonce), &[])
+                    .await
+            {
+                pending &= !bit;
+            }
+            if !current() {
+                return 0;
+            }
+        }
+        let mut confirmed = target & node_mask(&[consensus.node_id()]);
+        for _ in 0..=FRESH_TARGET_PROBE_WAIT.as_millis() / FRESH_TARGET_PROBE_POLL.as_millis() {
+            if !current() {
+                return 0;
+            }
+            {
+                let mut state = self.primary_rebalance.borrow_mut();
+                for &node in target_members {
+                    let bit = node_mask(&[node]);
+                    if pending & bit == 0 {
+                        continue;
+                    }
+                    let Some(challenge) = state
+                        .target_peer(&members, node)
+                        .and_then(|peer| peer.target_challenge)
+                        .filter(|probe| probe.nonce == nonce)
+                    else {
+                        return 0;
+                    };
+                    if let Some(ready) = challenge.ready {
+                        if ready && self.bus.replica_is_up(node) {
+                            confirmed |= bit;
+                        }
+                        pending &= !bit;
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(self.bus.monotonic_now());
+            if pending == 0 || remaining.is_zero() {
+                break;
+            }
+            self.bus.sleep(remaining.min(FRESH_TARGET_PROBE_POLL)).await;
+        }
+        confirmed
+    }
+    fn begin_target_probe(
+        &self,
+        consensus: &VsrConsensus<B>,
+        members: &ReplicaSet,
+        target_members: &[u8],
+        nonce: u128,
+        now: Instant,
+    ) -> u32 {
+        let mut pending = 0u32;
+        {
+            let mut state = self.primary_rebalance.borrow_mut();
+            if state.installed_at != consensus.installed_at()
+                || state.view != Some(consensus.view())
+            {
+                let slots = members
+                    .nodes()
+                    .iter()
+                    .max()
+                    .map_or(0, |node| usize::from(*node) + 1);
+                self.restart_rebalance_view(
+                    &mut state,
+                    consensus,
+                    usize::from(consensus.replica_count()),
+                    slots,
+                    now,
+                );
+            }
+            state.sync_learners(consensus.learners().learners());
+            for &node in target_members {
+                if node != consensus.node_id()
+                    && let Some(peer) = state.target_peer(members, node)
+                {
+                    peer.target_challenge = Some(Challenge {
+                        nonce,
+                        sent_at: now,
+                        ready: None,
+                    });
+                    pending |= node_mask(&[node]);
+                }
+            }
+        }
+        pending
+    }
+}

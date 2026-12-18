@@ -362,15 +362,55 @@ fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_lear
 }
 
 #[test]
-fn given_a_source_past_the_target_view_when_entering_should_probe_with_only_the_cut_view() {
+fn given_a_source_past_the_target_view_when_entering_should_enter_target_view_and_require_superblock_persist()
+ {
     let mut group = voter(0, &[0, 1, 2]);
     group.set_view(8);
+    group.log_view.set(8);
+    group.mark_superblock_durable(8, 8);
+    assert!(!group.needs_superblock_persist());
+
     group
         .enter_configuration(target_configuration(&[0, 1, 3]), 5)
         .expect("enter");
-    assert_eq!(group.view(), 8);
+
+    assert_eq!(group.configuration_epoch(), 1);
+    assert_eq!(group.view(), 5);
+    assert_eq!(group.log_view(), 5);
+    assert_eq!(group.status(), Status::Normal);
+    assert!(!group.awaits_recovery_view());
+    assert!(
+        group.needs_superblock_persist(),
+        "new epoch must persist before voting or acknowledging"
+    );
+
+    let state = group.vsr_state(0, 0);
+    group.mark_superblock_durable(state.view, state.log_view);
+    assert!(!group.needs_superblock_persist());
+    assert_eq!(
+        group.enter_configuration(target_configuration(&[0, 1, 3]), 5),
+        Err(EntryError::Epoch {
+            installed: 1,
+            target: 1
+        })
+    );
+}
+
+#[test]
+fn given_a_recovering_source_past_the_target_view_when_entering_should_keep_recovery_fence() {
+    let mut group = voter(0, &[0, 1, 2]);
+    group.set_view(8);
+    group.require_recovery_view();
+
+    group
+        .enter_configuration(target_configuration(&[0, 1, 3]), 5)
+        .expect("enter");
+
+    assert_eq!(group.configuration_epoch(), 1);
+    assert_eq!(group.view(), 5);
     assert_eq!(group.log_view(), 5);
     assert!(group.awaits_recovery_view());
+    assert!(group.is_storage_recovering());
 }
 
 /// A voter keeps its role, so the learners it registers need not name it.

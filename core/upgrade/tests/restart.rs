@@ -25,11 +25,16 @@
 )]
 
 use iggy::binary::BinaryTransport;
+use iggy::prelude::{ClusterNodeId, RemoveMetadataVoter};
+use upgrade::rolling::{deployment_observation, survey};
+use upgrade::supervisor::LocalExecutor;
+
 use iggy::prelude::{
-    ActivateRelease, Client, ClusterClient, ClusterOperationSelector, ClusterOperationState,
-    ClusterRequestId, Identifier, IdentityInfo, IggyError, IggyExpiry, IggyMessage, MessageClient,
-    PageQuery, Partitioning, StreamClient, StreamCreateOptions, StreamDetails, TcpClient,
-    TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails, UserClient,
+    ActivateRelease, BatchProducer, Client, ClusterClient, ClusterOperationSelector,
+    ClusterOperationState, ClusterRequestId, Identifier, IdentityInfo, IggyError, IggyExpiry,
+    IggyMessage, MessageClient, PageQuery, Partitioning, StreamClient, StreamCreateOptions,
+    StreamDetails, TcpClient, TcpClientConfig, TopicClient, TopicCreateOptions, TopicDetails,
+    UserClient,
 };
 use iggy_binary_protocol::codes::GET_PARTITION_EPOCH_ROUTE_CODE;
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
@@ -140,8 +145,12 @@ async fn restart_same_build(level: ActivationLevel) {
     let server = server_executable();
     let build = reported(&server);
     let cluster = Cluster::start_with_auth(&build, None, level == ActivationLevel(2));
-    write_round(&cluster, 0, "before").await;
+    write_round_with_lost_reply(&cluster, 0, "before").await;
     let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
+    assert_eq!(
+        cluster.ledger(&mut controller).await,
+        expected(&[(0, "before")])
+    );
 
     if level == ActivationLevel(2) {
         cluster.activate().await;
@@ -201,7 +210,7 @@ async fn restart_same_build(level: ActivationLevel) {
             .is_none(),
         "the rehearsal clones were removed"
     );
-    write_round(&cluster, 1, "after").await;
+    write_round_with_lost_reply(&cluster, 1, "after").await;
     assert_eq!(
         cluster.ledger(&mut controller).await,
         expected(&[(0, "before"), (1, "after")])
@@ -441,6 +450,8 @@ impl Cluster {
             .iter()
             .zip(0..)
             .map(|(node, slot)| ClusterEndpoint {
+                tcp_tls: None,
+                http_tls: None,
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
                 http: Some(format!("http://{}", node.http)),
@@ -619,7 +630,7 @@ impl Cluster {
             "the running cluster has a partition"
         );
         let mut omitted = slots.clone();
-        let _dropped = omitted.remove(&NodeSlot(0));
+        let _dropped = omitted.pop_first();
         assert!(
             controller
                 .executor_mut()
@@ -630,8 +641,9 @@ impl Cluster {
         );
         let mut wrong_disk = slots.clone();
         wrong_disk
-            .get_mut(&NodeSlot(1))
-            .expect("second slot")
+            .values_mut()
+            .next()
+            .expect("assigned disk")
             .root
             .disk
             .0 ^= 1;
@@ -849,11 +861,20 @@ impl Drop for Reaper {
 
 /// Write round `round` of acknowledged messages tagged `tag`, creating the topic first.
 async fn write_round(cluster: &Cluster, round: u32, tag: &str) {
+    write_batch(cluster, round, tag, false).await;
+}
+
+async fn write_round_with_lost_reply(cluster: &Cluster, round: u32, tag: &str) {
+    write_batch(cluster, round, tag, true).await;
+}
+
+async fn write_batch(cluster: &Cluster, round: u32, tag: &str, mut lose_reply: bool) {
     let deadline = Instant::now() + BOOT_BUDGET;
     let mut last = String::new();
     while Instant::now() < deadline {
         for endpoint in &cluster.endpoints {
             match try_write(endpoint, round, tag).await {
+                Ok(()) if lose_reply => lose_reply = false,
                 Ok(()) => return,
                 Err(error) => last = format!("{}: {error}", endpoint.slot),
             }
@@ -890,15 +911,19 @@ async fn try_write(endpoint: &ClusterEndpoint, round: u32, tag: &str) -> Result<
     let mut messages: Vec<IggyMessage> = (first..first + MESSAGES_PER_ROUND)
         .map(|index| IggyMessage::from_str(&format!("{tag}-{index}")).expect("message"))
         .collect();
-    client
-        .send_messages(
-            &stream,
-            &topic,
-            &Partitioning::partition_id(canary().partition),
-            &mut messages,
-        )
-        .await
-        .map(drop)
+    let producer = BatchProducer::new(1, 0, first).expect("one producer per canary");
+    let reply = client
+        .send_producer_messages(&stream, &topic, canary().partition, producer, &mut messages)
+        .await?;
+    let [confirmation] = reply.confirmations.as_slice() else {
+        panic!("expected one canary confirmation for round {round}")
+    };
+    assert_eq!(
+        confirmation.base_offset,
+        u64::from(first),
+        "round {round} changed its original offset on retry"
+    );
+    Ok(())
 }
 
 fn completed(outcome: RunOutcome) -> RestartReport {
@@ -1227,4 +1252,199 @@ async fn given_split_primaries_when_sampling_multiple_pages_should_keep_both_his
         }
         sleep(POLL).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_one_copy_and_missing_metrics_when_checking_plans_should_block_both() {
+    let build = reported(&server_executable());
+    let cluster = Cluster::start(&build, None);
+    write_round(&cluster, 0, "before").await;
+    let client = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: cluster.endpoints[0].tcp.clone(),
+        ..TcpClientConfig::default()
+    }))
+    .unwrap();
+    client.connect().await.unwrap();
+    let _identity = client.login_user(ROOT, ROOT).await.unwrap();
+    let _created = client
+        .create_topic(
+            &Identifier::named(STREAM).unwrap(),
+            "one-copy",
+            &TopicCreateOptions {
+                partitions_count: Some(1),
+                replication_factor: Some(1),
+                message_expiry: Some(IggyExpiry::NeverExpire),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let matrix = compiled_matrix().unwrap();
+    let mut controller = cluster.controller(compiled_matrix().unwrap());
+    let (slots, inputs) = cluster
+        .inputs(&mut controller, &build, &build, StepMode::Rolling)
+        .await;
+    let full = assess(
+        &matrix,
+        &inputs.request,
+        &inputs.observation,
+        &inputs.control,
+    )
+    .unwrap();
+    assert!(
+        full.blockers
+            .iter()
+            .any(|block| block.kind == BlockerKind::GroupTooSmall),
+        "{full:?}"
+    );
+    let settings = cluster.settings();
+    let cluster_control = SdkClusterControl::new(
+        settings.endpoints.clone(),
+        settings.credentials.clone(),
+        settings.call_timeout,
+    )
+    .unwrap();
+    let mut executor = LocalExecutor::new(
+        Supervisor::new(settings.launches.clone()).unwrap(),
+        STOP_GRACE,
+        POLL,
+    );
+    let observed = survey(&cluster_control, &mut executor).await.unwrap();
+    let rolling = deployment_observation(&observed);
+    let assessed = assess(&matrix, &inputs.request, &rolling, &inputs.control).unwrap();
+    assert_eq!(
+        rolling.committed_groups,
+        inputs.observation.committed_groups
+    );
+    let processes: BTreeMap<_, _> = slots
+        .iter()
+        .map(|(slot, entry)| (*slot, entry.process.unwrap()))
+        .collect();
+    let plan = CoordinatedPlan {
+        kind: CoordinatedKind::Restart,
+        source: build.clone(),
+        target: build.clone(),
+        slots,
+        backup: cluster.backup(),
+        canaries: Vec::new(),
+        assessment: Some(inputs.into()),
+        recovery: None,
+    };
+    let mut unavailable = settings;
+    unavailable.boot_budget = Duration::from_secs(3);
+    for endpoint in &mut unavailable.endpoints {
+        endpoint.metrics_path = "/missing-metrics".to_owned();
+    }
+    let missing = SdkClusterControl::new(
+        unavailable.endpoints.clone(),
+        unavailable.credentials.clone(),
+        unavailable.call_timeout,
+    )
+    .unwrap();
+    assert!(missing.node_evidence(NodeSlot(0)).await.is_err());
+    let mut verifier = LocalRestartExecutor::new(unavailable).unwrap();
+    let result = verifier
+        .verify(&plan, &build, &processes, &Ledger::default())
+        .await;
+    cluster.stop_all();
+    assert!(
+        !assessed.is_executable() && result.is_err(),
+        "roll executable={} and coordinated verify_ok={} despite missing evidence",
+        assessed.is_executable(),
+        result.is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn given_completed_voter_removal_when_planning_restart_should_support_surviving_disks() {
+    let build = reported(&server_executable());
+    let mut cluster = Cluster::start_with_auth(&build, None, true);
+    let mut settings = cluster.settings();
+    let control = SdkClusterControl::new(
+        settings.endpoints.clone(),
+        settings.credentials.clone(),
+        settings.call_timeout,
+    )
+    .unwrap();
+    let deadline = Instant::now() + BOOT_BUDGET;
+    let before = loop {
+        if let Ok(members) = control.members().await
+            && members.members.len() == usize::from(VOTERS)
+            && members.members.iter().all(|member| {
+                member.disk.0 != 0 && member.health == upgrade::cluster_control::NodeHealth::Ready
+            })
+        {
+            break members;
+        }
+        assert!(Instant::now() < deadline, "members did not bind");
+        sleep(POLL).await;
+    };
+    let mut prior = LocalRestartExecutor::new(settings.clone()).unwrap();
+    assert_eq!(prior.planned_slots(&build, &build).unwrap().len(), 3);
+    let primary = before.observer.0;
+    let removed = (primary + 1) % VOTERS;
+    let client = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: settings.endpoints[usize::from(primary)].tcp.clone(),
+        ..TcpClientConfig::default()
+    }))
+    .unwrap();
+    client.connect().await.unwrap();
+    let _identity = client.login_user(ROOT, ROOT).await.unwrap();
+    let removal = RemoveMetadataVoter {
+        request_id: ClusterRequestId::generate().unwrap(),
+        expected_revision: before.revision.0,
+        node: ClusterNodeId::try_from(removed).unwrap(),
+        primary_node: ClusterNodeId::try_from(primary).unwrap(),
+    };
+    let request = loop {
+        match client.remove_metadata_voter(&removal).await {
+            Ok(request) => break request,
+            Err(IggyError::ClusterAdmissionRefused) if Instant::now() < deadline => {
+                let unchanged = control.members().await.unwrap();
+                assert_eq!(unchanged.revision, before.revision);
+                assert_eq!(unchanged.active_operation, None);
+                assert_eq!(unchanged.members.len(), before.members.len());
+                sleep(POLL).await;
+            }
+            Err(error) => panic!("voter removal failed: {error}"),
+        }
+    };
+    loop {
+        if let Ok(operation) = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(request.operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            && operation.state == ClusterOperationState::Completed
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "removal did not complete");
+        sleep(POLL).await;
+    }
+    settings
+        .endpoints
+        .retain(|endpoint| endpoint.slot.0 != removed);
+    settings.launches.retain(|launch| launch.slot.0 != removed);
+    drop(client);
+    drop(control);
+    cluster.endpoints = settings.endpoints;
+    cluster.launches = settings.launches;
+    let mut controller = cluster.controller(compiled_matrix().unwrap());
+    let planned = controller
+        .executor_mut()
+        .planned_slots(&build, &build)
+        .expect("surviving disks after removal");
+    assert_eq!(planned.len(), 2);
+    assert!(!planned.contains_key(&NodeSlot(removed)));
+    write_round(&cluster, 0, "before").await;
+    let (_, report) = cluster.restart(&mut controller, &build, &build).await;
+    assert_eq!(report.verified.ledger, expected(&[(0, "before")]));
+    write_round(&cluster, 1, "after").await;
+    assert_eq!(
+        cluster.ledger(&mut controller).await,
+        expected(&[(0, "before"), (1, "after")])
+    );
+    cluster.stop_all();
 }

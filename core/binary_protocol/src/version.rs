@@ -133,7 +133,10 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = MIGRATION_PROTOCOL;
+/// Version 0.12.7 carries signed preparation, expiry and producer history.
+pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// First client protocol with signed preparation and per-replica range checks.
+pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -258,7 +261,11 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// client batches afterwards. Partition checkpoints preserve both machines.
 /// Migration records require metadata snapshot format 27. Revisions 18 and
 /// 19 refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 19;
+///
+/// Revision 20 adds move abandonment, deadline aborts, producer state in import fences
+/// and signed preparation. Metadata formats 28 through 30 and partition formats
+/// 11 and 12 carry the corresponding recovery state.
+pub const REPLICA_WIRE_REVISION: u32 = 20;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -452,7 +459,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 7)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
     }
 
     #[test]

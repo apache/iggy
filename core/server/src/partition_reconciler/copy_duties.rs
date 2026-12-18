@@ -42,7 +42,7 @@ pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
     {
         return SourceCopyDuty::None;
     }
-    if record.acked_nodes != node_mask(&record.target.members) {
+    if !record.targets_settled() {
         return SourceCopyDuty::Hold;
     }
     SourceCopyDuty::Release(Box::new(record))
@@ -54,7 +54,7 @@ pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
 pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
     matches!(
         record.phase,
-        MovePhase::Staging | MovePhase::CutCommitted { .. }
+        MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
     ) && record.target.members.contains(&node)
 }
 
@@ -73,6 +73,7 @@ pub fn left_behind_copy(
     if learner {
         return record.is_none_or(|record| {
             record.phase != MovePhase::Staging
+                && record.phase != MovePhase::Cancelling
                 && !(matches!(record.phase, MovePhase::CutCommitted { .. })
                     && record.target.members.len() == 1
                     && epoch == record.source.epoch)

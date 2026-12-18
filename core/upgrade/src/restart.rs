@@ -44,6 +44,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 mod local;
+mod preflight;
+pub(crate) use local::rolling_inventory;
 
 pub use local::{LocalRestartExecutor, RestartSettings};
 
@@ -650,6 +652,18 @@ pub trait RestartExecutor: Send {
     ) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// Recheck a disk before any later disruption if the original stop was forced or uncertain.
+    async fn recover_stop(
+        &mut self,
+        plan: &CoordinatedPlan,
+        slot: NodeSlot,
+    ) -> Result<(), ExecutorError>;
+    /// Match the stopped originals against the rehearsed backup immediately before selection.
+    async fn verify_stopped(
+        &mut self,
+        plan: &CoordinatedPlan,
+        backup: &BackupRecord,
+    ) -> Result<(), ExecutorError>;
     /// Run the storage preflight of `build` on the stopped disk of `slot`.
     async fn preflight(
         &mut self,
@@ -979,37 +993,31 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             if let Some(recovery) = &plan.recovery {
                 return Ok(RunOutcome::Halted(recovery.clone()));
             }
-            if plan.cancel_requested && !cleared {
-                if plan.steps.iter().any(|step| {
-                    matches!(
-                        step.intent.effect,
-                        IntendedEffect::Coordinated(CoordinatedEffect::RehearseSet)
-                    )
-                }) && let Err(error) = self
-                    .executor
-                    .clear_clones(&plan.plan, plan.generation)
-                    .await
-                {
-                    self.halt(
-                        plan.generation,
-                        set_halt(
-                            RecoveryCause::RehearsalFailed,
-                            RecoveryChoice::FixThenResume,
-                            error.to_string(),
-                        ),
-                    )?;
-                    continue;
-                }
-                cleared = true;
+            if !self.recover_interrupted(&plan, &mut cleared).await? {
+                continue;
             }
             if let Some(intent) = plan.outstanding().cloned() {
                 verified_this_run = self.continue_step(&plan, &intent, &mut run).await?;
                 continue;
             }
-            let selection = state.selection.clone();
-            let assessed = state.assessment;
+            let selection = self.journal.state().selection.clone();
+            let assessed = self.journal.state().assessment;
             match self.next_action(&plan, selection.as_ref(), assessed, verified_this_run)? {
                 Action::Select(selection) => {
+                    if !plan.cancel_requested
+                        && let Some(backup) = Progress::of(&plan).backup
+                        && let Err(error) = self.executor.verify_stopped(&plan.plan, backup).await
+                    {
+                        self.halt(
+                            plan.generation,
+                            set_halt(
+                                RecoveryCause::PreflightRefused,
+                                RecoveryChoice::FixThenResumeOrCancel,
+                                error.to_string(),
+                            ),
+                        )?;
+                        continue;
+                    }
                     self.select(plan.generation, selection.clone())?;
                     run.reconciled = self.reconcile(&plan, Some(&selection)).await?;
                 }
@@ -1065,6 +1073,52 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 }
             }
         }
+    }
+
+    async fn recover_interrupted(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        cleared: &mut bool,
+    ) -> Result<bool, RestartError> {
+        if !plan.cancel_requested
+            && let Some(step) = plan.steps.last()
+            && let Some(StepOutcome::Stopped { forced, reconciled }) = &step.outcome
+            && (*forced != Some(false) || *reconciled)
+            && let Err(error) = self
+                .executor
+                .recover_stop(&plan.plan, step.intent.target.slot)
+                .await
+        {
+            self.halt(
+                plan.generation,
+                stop_failed(step.intent.target.slot, &error),
+            )?;
+            return Ok(false);
+        }
+        if plan.cancel_requested && !*cleared {
+            if plan.steps.iter().any(|step| {
+                matches!(
+                    step.intent.effect,
+                    IntendedEffect::Coordinated(CoordinatedEffect::RehearseSet)
+                )
+            }) && let Err(error) = self
+                .executor
+                .clear_clones(&plan.plan, plan.generation)
+                .await
+            {
+                self.halt(
+                    plan.generation,
+                    set_halt(
+                        RecoveryCause::RehearsalFailed,
+                        RecoveryChoice::FixThenResume,
+                        error.to_string(),
+                    ),
+                )?;
+                return Ok(false);
+            }
+            *cleared = true;
+        }
+        Ok(true)
     }
 
     async fn continue_step(
@@ -1187,6 +1241,9 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .find(|slot| !progress.preflighted.contains(slot))
                 {
                     return Ok(Action::preflight(*slot, coordinated.target.digest));
+                }
+                if let Some(action) = preflight::refusal(plan) {
+                    return Ok(action);
                 }
                 planned_selection(plan, selection, BuildChoice::Target)
             }
@@ -1451,7 +1508,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 return Err(conflict(&remaining));
             }
             return Ok(Some(StepOutcome::Stopped {
-                forced: false,
+                forced: None,
                 reconciled: true,
             }));
         }
@@ -1491,7 +1548,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             );
         }
         Ok(StepOutcome::Stopped {
-            forced: report.forced,
+            forced: Some(report.forced),
             reconciled: false,
         })
     }

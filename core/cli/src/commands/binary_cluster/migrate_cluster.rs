@@ -22,7 +22,8 @@ use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
     AttestMigration, BeginMigration, Client, ClusterMutation, ClusterNodeId, ClusterRequestId,
-    ClusterUid, DecideMigration, IggyError, MigrationDecision, MigrationId, SealMigration,
+    ClusterUid, DecideMigration, IggyError, MigrationDecision, MigrationDigest, MigrationId,
+    MigrationSignature, SealMigration,
 };
 
 /// One step of a migration export requested by the operator.
@@ -30,6 +31,8 @@ use iggy_common::{
 pub enum ClusterMigrationStep {
     /// Freeze the catalog and start exporting to the target cluster.
     Begin {
+        /// Public verification key pinned at capture.
+        verifier: Option<MigrationDigest>,
         /// The destination cluster.
         target_cluster: ClusterUid,
         /// Attempt number, above every finished attempt.
@@ -41,6 +44,8 @@ pub enum ClusterMigrationStep {
     Seal(u64),
     /// Grant or abort an export.
     Decide {
+        /// Proof of preparation for this grant.
+        proof: Option<MigrationSignature>,
         /// Id of the export operation.
         operation_id: u64,
         /// Grant or abort.
@@ -83,11 +88,13 @@ impl MigrateClusterCmd {
         match self.step {
             ClusterMigrationStep::Begin {
                 target_cluster,
+                verifier,
                 generation,
                 ..
             } => {
                 client
                     .begin_migration(&BeginMigration {
+                        verifier,
                         request_id,
                         expected_revision,
                         migration_id: migration_id.ok_or(IggyError::InvalidCommand)?,
@@ -99,6 +106,7 @@ impl MigrateClusterCmd {
             ClusterMigrationStep::Seal(operation_id) => {
                 client
                     .seal_migration(&SealMigration {
+                        deadline_us: None,
                         request_id,
                         expected_revision,
                         operation_id,
@@ -108,9 +116,11 @@ impl MigrateClusterCmd {
             ClusterMigrationStep::Decide {
                 operation_id,
                 decision,
+                proof,
             } => {
                 client
                     .decide_migration(&DecideMigration {
+                        proof,
                         request_id,
                         expected_revision,
                         operation_id,
@@ -133,10 +143,12 @@ impl CliCommand for MigrateClusterCmd {
             ClusterMigrationStep::Decide {
                 operation_id,
                 decision: MigrationDecision::Grant { .. },
+                ..
             } => format!("grant migration {operation_id}"),
             ClusterMigrationStep::Decide {
                 operation_id,
                 decision: MigrationDecision::Abort,
+                ..
             } => format!("abort migration {operation_id}"),
         }
     }

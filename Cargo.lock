@@ -10574,6 +10574,7 @@ dependencies = [
  "shard",
  "strum 0.28.0",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "twox-hash",

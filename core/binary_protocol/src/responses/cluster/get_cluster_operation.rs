@@ -27,6 +27,7 @@ use crate::primitives::metadata_changes::{put_flag, read_flag};
 use crate::responses::page::PageResponse;
 use crate::version::{
     MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
+    SUPERVISED_MIGRATION_PROTOCOL,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use std::borrow::Cow;
@@ -198,6 +199,8 @@ pub enum WireMigrationBlockerReason {
     Unseal,
     /// Producer history on this copy cannot cross the migration.
     ProducerState,
+    /// Participants reported conflicting retained offset ranges for the same seal.
+    RangeConflict,
 }
 
 const MIGRATION_HEAD_SIZE: usize = 16 + 8 + 16 + 1 + 8 + 8 * 5 + 3 * MIGRATION_DIGEST_SIZE;
@@ -823,6 +826,7 @@ impl WireEncode for WireMigrationStatus {
                 WireMigrationBlockerReason::Seal => 1,
                 WireMigrationBlockerReason::Unseal => 2,
                 WireMigrationBlockerReason::ProducerState => 3,
+                WireMigrationBlockerReason::RangeConflict => 4,
             });
             buf.put_u64_le(blocker.namespace);
             buf.put_u64_le(blocker.incarnation);
@@ -846,7 +850,10 @@ impl WireMigrationStatus {
             migration.phase,
             WireMigrationPhase::Closed | WireMigrationPhase::Prepared | WireMigrationPhase::Opened
         );
-        if import != (kind == WireClusterOperationKind::MigrationImport) {
+        let revoked = kind == WireClusterOperationKind::MigrationImport
+            && migration.phase == WireMigrationPhase::Aborted
+            && migration.decision.is_none();
+        if !revoked && import != (kind == WireClusterOperationKind::MigrationImport) {
             return Err(WireError::Validation(Cow::Borrowed(
                 "migration phase belongs to another operation kind",
             )));
@@ -888,6 +895,7 @@ impl WireDecode for WireMigrationStatus {
                 1 => WireMigrationBlockerReason::Seal,
                 2 => WireMigrationBlockerReason::Unseal,
                 3 => WireMigrationBlockerReason::ProducerState,
+                4 => WireMigrationBlockerReason::RangeConflict,
                 value => {
                     return Err(WireError::UnknownDiscriminant {
                         type_name: "WireMigrationBlockerReason",
@@ -967,6 +975,17 @@ impl WireDecode for ClusterOperationResponse {
 }
 
 impl ClusterOperationResponse {
+    fn needs_supervised_migration(&self) -> bool {
+        (self.kind == WireClusterOperationKind::MigrationImport
+            && self
+                .migration
+                .is_some_and(|status| status.phase == WireMigrationPhase::Aborted))
+            || self
+                .migration
+                .and_then(|status| status.blocker)
+                .is_some_and(|blocker| blocker.reason == WireMigrationBlockerReason::RangeConflict)
+    }
+
     /// Encode the negotiated layout, returning `None` if it cannot represent this operation.
     #[must_use]
     pub fn to_bytes_for_protocol(&self, version: u32) -> Option<Bytes> {
@@ -975,6 +994,8 @@ impl ClusterOperationResponse {
             || (self.kind == WireClusterOperationKind::ReleaseActivation
                 && version & !ROUTES_BY_EPOCH < RELEASE_ACTIVATION_PROTOCOL)
             || (self.kind.is_migration() && version & !ROUTES_BY_EPOCH < MIGRATION_PROTOCOL)
+            || (self.needs_supervised_migration()
+                && version & !ROUTES_BY_EPOCH < SUPERVISED_MIGRATION_PROTOCOL)
         {
             return None;
         }
@@ -1000,7 +1021,10 @@ impl ClusterOperationResponse {
                 "release activation status requires a newer protocol",
             )));
         }
-        if status.kind.is_migration() && version & !ROUTES_BY_EPOCH < MIGRATION_PROTOCOL {
+        if (status.kind.is_migration() && version & !ROUTES_BY_EPOCH < MIGRATION_PROTOCOL)
+            || (status.needs_supervised_migration()
+                && version & !ROUTES_BY_EPOCH < SUPERVISED_MIGRATION_PROTOCOL)
+        {
             return Err(WireError::Validation(Cow::Borrowed(
                 "migration status requires a newer protocol",
             )));
@@ -1442,6 +1466,31 @@ mod tests {
         for length in 0..encoded.len() {
             assert!(ClusterOperationResponse::decode(&encoded[..length]).is_err());
         }
+    }
+
+    #[test]
+    fn given_a_revoked_import_when_reading_status_should_require_the_new_layout() {
+        let mut operation = export();
+        operation.kind = WireClusterOperationKind::MigrationImport;
+        operation.state = WireClusterOperationState::Cancelled;
+        let status = operation.migration.as_mut().unwrap();
+        status.phase = WireMigrationPhase::Aborted;
+        status.decision = None;
+        status.blocker = None;
+        assert!(
+            operation
+                .to_bytes_for_protocol(MIGRATION_PROTOCOL)
+                .is_none()
+        );
+        let bytes = operation
+            .to_bytes_for_protocol(SUPERVISED_MIGRATION_PROTOCOL)
+            .unwrap();
+        assert_eq!(
+            ClusterOperationResponse::decode_for_protocol(&bytes, SUPERVISED_MIGRATION_PROTOCOL)
+                .unwrap(),
+            operation
+        );
+        assert!(ClusterOperationResponse::decode_for_protocol(&bytes, MIGRATION_PROTOCOL).is_err());
     }
 
     #[test]

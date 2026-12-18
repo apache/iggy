@@ -227,6 +227,8 @@ impl ClusterState {
                 seal: None,
                 sealed_slots: 0,
                 producer_slots: 0,
+                range_conflict_slots: 0,
+                range_conflicts: BTreeMap::new(),
                 unsealed_op: None,
             };
             if groups.insert(key, group).is_some() {

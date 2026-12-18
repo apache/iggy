@@ -21,13 +21,19 @@ use crate::selection::{self, SelectionError};
 use async_trait::async_trait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(target_os = "linux")]
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+#[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
-use rustix::process::{Signal, getegid, geteuid};
+use rustix::process::{Signal, getegid, geteuid, getgroups};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -403,10 +409,32 @@ pub enum ExecutorError {
 /// The process control the rolling controller needs, one slot at a time.
 #[async_trait]
 pub trait SlotExecutor: Send + Sync {
+    /// Hold the dispatch lock while rechecking a window and signalling its boot.
+    ///
+    /// # Errors
+    /// Returns an error if another local owner holds authority to signal the slot.
+    fn lock_dispatch(&self, _slot: NodeSlot) -> Result<Option<File>, ExecutorError> {
+        Ok(None)
+    }
+
     /// Prove `recorded` again. A lifetime that cannot be proven reads as exited.
     async fn probe(&mut self, recorded: &ProcessIdentity) -> Result<ProcessState, ExecutorError>;
     /// Stop exactly `recorded`, gracefully first, and wait until it exited.
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError>;
+    /// Return None only after sending the graceful signal and observing the full grace period.
+    async fn begin_stop(
+        &mut self,
+        process: &ProcessIdentity,
+    ) -> Result<Option<StopReport>, ExecutorError> {
+        self.stop(process).await.map(Some)
+    }
+
+    /// Force the previously signalled process to exit while the stop decision remains valid.
+    async fn escalate(&mut self, _process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
+        Err(ExecutorError::Uncertain(
+            "this executor cannot escalate a stop".into(),
+        ))
+    }
     /// Every process that uses the data directory of `slot`, identified.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
     /// Compare the local storage identity with the assigned slot and disk.
@@ -598,6 +626,7 @@ impl Supervisor {
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let inputs = LaunchDigestInputs {
+            credentials: ServiceCredentials::planned(launch)?,
             configuration: file,
             arguments: &launch.arguments,
             environment,
@@ -699,7 +728,8 @@ impl Supervisor {
         writeln!(log, "\n{BOOT_LOG_BOUNDARY}")
             .and_then(|()| log.sync_data())
             .map_err(io_at(&launch.log_file))?;
-        let mut command = Command::new(executable);
+        let image = ExecutableImage::load(executable, Some(expected))?;
+        let mut command = Command::new(&image.path);
         let _: &mut Command = command
             .args(&launch.arguments)
             .env_clear()
@@ -876,33 +906,65 @@ impl Supervisor {
         grace: Duration,
         poll_interval: Duration,
     ) -> Result<StopReport, ExecutorError> {
-        if self.signal_stop(recorded)? == ProcessState::Exited {
-            return Ok(StopReport { forced: false });
+        if let Some(report) = self.graceful_stop(recorded, grace, poll_interval).await? {
+            return Ok(report);
         }
-        let mut forced = false;
-        let mut deadline = Instant::now() + grace;
+        self.force_stop(recorded, grace, poll_interval).await
+    }
+
+    async fn graceful_stop(
+        &mut self,
+        recorded: &ProcessIdentity,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Result<Option<StopReport>, ExecutorError> {
+        if self.signal_stop(recorded)? == ProcessState::Exited {
+            return Err(ExecutorError::Uncertain(format!(
+                "{} exited before graceful shutdown was acknowledged",
+                recorded.slot
+            )));
+        }
+        Ok(self
+            .wait_stopped(recorded, grace, poll_interval)
+            .await?
+            .then_some(StopReport { forced: false }))
+    }
+
+    async fn force_stop(
+        &mut self,
+        recorded: &ProcessIdentity,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Result<StopReport, ExecutorError> {
+        if self.kill(recorded)? == ProcessState::Exited {
+            return Err(ExecutorError::Uncertain(format!(
+                "{} exited before escalation",
+                recorded.slot
+            )));
+        }
+        if self.wait_stopped(recorded, grace, poll_interval).await? {
+            return Ok(StopReport { forced: true });
+        }
+        Err(SupervisorError::StopFailed {
+            slot: recorded.slot,
+            pid: recorded.pid.0,
+        }
+        .into())
+    }
+
+    async fn wait_stopped(
+        &mut self,
+        recorded: &ProcessIdentity,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Result<bool, ExecutorError> {
+        let deadline = Instant::now() + grace;
         loop {
             if self.wait_exit(recorded, Duration::ZERO)? {
-                return Ok(StopReport { forced });
+                return Ok(true);
             }
             if Instant::now() >= deadline {
-                if forced {
-                    return Err(SupervisorError::StopFailed {
-                        slot: recorded.slot,
-                        pid: recorded.pid.0,
-                    }
-                    .into());
-                }
-                tracing::warn!(
-                    slot = recorded.slot.0,
-                    pid = recorded.pid.0,
-                    "Process {} of {} did not exit within its grace period and is killed.",
-                    recorded.pid.0,
-                    recorded.slot
-                );
-                let _: ProcessState = self.kill(recorded)?;
-                forced = true;
-                deadline = Instant::now() + grace;
+                return Ok(false);
             }
             if let Some(held) = self.held.get(&recorded.slot) {
                 let handle = held
@@ -1065,36 +1127,13 @@ impl Supervisor {
         if !executable.is_absolute() {
             return Err(SupervisorError::NotAbsolute(executable.to_path_buf()));
         }
-        let digest = match expected {
-            Some(expected) => {
-                check_digest(executable, expected)?;
-                expected
-            }
-            None => digest_file(executable)?,
-        };
+        let image = ExecutableImage::load(executable, expected)?;
+        let digest = image.digest;
         let refuse = |detail| SupervisorError::BuildIdentity {
             path: executable.to_path_buf(),
             detail,
         };
-        let mut child = Command::new(executable)
-            .arg(BUILD_IDENTITY_FLAG)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|source| SupervisorError::Spawn {
-                path: executable.to_owned(),
-                source,
-            })?;
-        let (status, bytes) = match identity_output(&mut child, executable, timeout) {
-            Ok(output) => output,
-            Err(error) => {
-                let _killed = child.kill();
-                let _waited = child.wait();
-                return Err(error);
-            }
-        };
+        let (status, bytes) = Self::probe_image(&image, executable, BUILD_IDENTITY_FLAG, timeout)?;
         if !status.success() {
             return Err(refuse(BuildIdentityError::Exit(status)));
         }
@@ -1113,6 +1152,77 @@ impl Supervisor {
             digest,
             release,
         })
+    }
+
+    fn probe_image(
+        image: &ExecutableImage,
+        executable: &Path,
+        argument: &str,
+        timeout: Duration,
+    ) -> Result<(ExitStatus, Vec<u8>), SupervisorError> {
+        let mut child = Command::new(&image.path)
+            .arg(argument)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|source| SupervisorError::Spawn {
+                path: executable.to_owned(),
+                source,
+            })?;
+        match identity_output(&mut child, executable, timeout) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                let _killed = child.kill();
+                let _waited = child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    /// Check a catalog declaration against a sealed image of the executable.
+    ///
+    /// # Errors
+    /// Refuses a conflicting report or a historical binary without a matching version and preflight interface.
+    pub fn check_declared(
+        executable: &Path,
+        expected: Digest,
+        identity: &ReleaseIdentity,
+    ) -> Result<(), SupervisorError> {
+        let mismatch = || SupervisorError::BuildIdentity {
+            path: executable.to_owned(),
+            detail: BuildIdentityError::Changed,
+        };
+        match Self::report_identity(executable, Some(expected), DEFAULT_IDENTITY_TIMEOUT) {
+            Ok(report) if report.release == *identity => return Ok(()),
+            Ok(_) => return Err(mismatch()),
+            Err(SupervisorError::BuildIdentity {
+                detail: BuildIdentityError::Exit(status),
+                ..
+            }) if identity.key.wire.0 < 18 && status.code() == Some(2) => {}
+            Err(error) => return Err(error),
+        }
+        let image = ExecutableImage::load(executable, Some(expected))?;
+        let (status, output) =
+            Self::probe_image(&image, executable, "--help", DEFAULT_IDENTITY_TIMEOUT)?;
+        let help = String::from_utf8_lossy(&output);
+        if !status.success()
+            || help.contains(BUILD_IDENTITY_FLAG)
+            || !help.contains("--storage-preflight")
+            || !help.contains("--replica-id")
+        {
+            return Err(mismatch());
+        }
+        let (version_status, version_output) =
+            Self::probe_image(&image, executable, "--version", DEFAULT_IDENTITY_TIMEOUT)?;
+        let version = String::from_utf8_lossy(&version_output);
+        if !version_status.success()
+            || version.split_whitespace().last() != Some(identity.key.server.to_string().as_str())
+        {
+            return Err(mismatch());
+        }
+        check_digest(executable, expected)
     }
 
     fn signal(
@@ -1162,6 +1272,7 @@ impl Supervisor {
             return Ok(None);
         };
         let executable = digest_file(&proc_path(pid, "exe"))?;
+        ServiceCredentials::planned(self.launch(slot)?)?.verify(pid, slot)?;
         if stat_of(pid)?.is_none_or(|again| again.start != stat.start || again.zombie) {
             return Ok(None);
         }
@@ -1219,6 +1330,17 @@ impl LocalExecutor {
 
 #[async_trait]
 impl SlotExecutor for LocalExecutor {
+    fn lock_dispatch(&self, slot: NodeSlot) -> Result<Option<File>, ExecutorError> {
+        let directory = &self.supervisor.launch(slot)?.data_directory;
+        let file = File::open(directory).map_err(io_at(directory))?;
+        file.try_lock().map_err(|error| {
+            ExecutorError::Uncertain(format!(
+                "{slot} cannot establish exclusive stop authority ({error})"
+            ))
+        })?;
+        Ok(Some(file))
+    }
+
     async fn probe(&mut self, recorded: &ProcessIdentity) -> Result<ProcessState, ExecutorError> {
         Ok(self.supervisor.probe(recorded)?)
     }
@@ -1226,6 +1348,21 @@ impl SlotExecutor for LocalExecutor {
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
         self.supervisor
             .stop_async(recorded, self.grace, self.poll_interval)
+            .await
+    }
+
+    async fn begin_stop(
+        &mut self,
+        process: &ProcessIdentity,
+    ) -> Result<Option<StopReport>, ExecutorError> {
+        self.supervisor
+            .graceful_stop(process, self.grace, self.poll_interval)
+            .await
+    }
+
+    async fn escalate(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
+        self.supervisor
+            .force_stop(process, self.grace, self.poll_interval)
             .await
     }
 
@@ -1359,6 +1496,119 @@ async fn checked_executable(
     tokio::task::spawn_blocking(move || Supervisor::report_identity(&executable, expected, timeout))
         .await
         .map_err(|error| io_at(path)(io::Error::other(error)))?
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ServiceCredentials {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    groups: BTreeSet<u32>,
+}
+
+impl ServiceCredentials {
+    pub(crate) fn planned(launch: &SlotLaunch) -> Result<Self, SupervisorError> {
+        let directory = &launch.data_directory;
+        let owner = fs::metadata(directory).map_err(io_at(directory))?;
+        let (uid, gid) = (owner.uid(), owner.gid());
+        let groups = if uid == geteuid().as_raw() && gid == getegid().as_raw() {
+            getgroups()
+                .map_err(|error| io_at(directory)(error.into()))?
+                .into_iter()
+                .map(rustix::process::Gid::as_raw)
+                .collect()
+        } else if geteuid().as_raw() == 0 {
+            BTreeSet::new()
+        } else {
+            return Err(SupervisorError::ConfigurationChanged(launch.slot));
+        };
+        Ok(Self { uid, gid, groups })
+    }
+
+    fn verify(&self, pid: ProcessId, slot: NodeSlot) -> Result<(), SupervisorError> {
+        let path = proc_path(pid, "status");
+        let text = fs::read_to_string(&path).map_err(io_at(&path))?;
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|values| {
+                    values
+                        .split_whitespace()
+                        .map(|value| value.parse::<u32>().ok())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| SupervisorError::Parse(path.clone()))
+        };
+        let groups = field("Groups:")?.into_iter().collect::<BTreeSet<_>>();
+        if field("Uid:")? != [self.uid; 4]
+            || field("Gid:")? != [self.gid; 4]
+            || groups != self.groups
+        {
+            return Err(SupervisorError::IdentityMismatch { slot, pid: pid.0 });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ExecutableImage {
+    _file: File,
+    pub(crate) path: PathBuf,
+    digest: Digest,
+}
+
+impl ExecutableImage {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn load(path: &Path, expected: Option<Digest>) -> Result<Self, SupervisorError> {
+        let mut source = File::open(path).map_err(io_at(path))?;
+        let metadata = source.metadata().map_err(io_at(path))?;
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return Err(io_at(path)(io::ErrorKind::PermissionDenied.into()));
+        }
+        let fd = memfd_create(
+            "iggy-server",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|error| io_at(path)(error.into()))?;
+        let mut file = File::from(fd);
+        let copied = io::copy(&mut source, &mut file).map_err(io_at(path))?;
+        if copied != metadata.len() {
+            return Err(io_at(path)(io::ErrorKind::InvalidData.into()));
+        }
+        fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+        )
+        .map_err(|error| io_at(path)(error.into()))?;
+        let mut prefix = [0; 2];
+        let image = if file.read_at(&mut prefix, 0).map_err(io_at(path))? == 2 && prefix == *b"#!" {
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                file.as_raw_fd()
+            ))
+        } else {
+            PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        };
+        let digest = digest_file(&image)?;
+        if let Some(expected) = expected
+            && digest != expected
+        {
+            return Err(SupervisorError::ExecutableMismatch {
+                path: path.to_owned(),
+                expected,
+                found: digest,
+            });
+        }
+        Ok(Self {
+            _file: file,
+            path: image,
+            digest,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn load(path: &Path, _expected: Option<Digest>) -> Result<Self, SupervisorError> {
+        Err(io_at(path)(io::ErrorKind::Unsupported.into()))
+    }
 }
 
 fn check_digest(executable: &Path, expected: Digest) -> Result<(), SupervisorError> {
@@ -1691,6 +1941,7 @@ impl From<SupervisorError> for ExecutorError {
 
 #[derive(Serialize)]
 struct LaunchDigestInputs<'launch> {
+    credentials: ServiceCredentials,
     configuration: Option<Digest>,
     arguments: &'launch [String],
     environment: BTreeMap<&'launch str, &'launch str>,

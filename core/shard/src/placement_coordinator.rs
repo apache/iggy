@@ -27,10 +27,11 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::placement_plan::{PlacementPlan, PlacementWalk, plan_slice};
+use metadata::stm::cluster::metadata_target_quorum_check;
 use server_common::Message;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 
 /// How often the metadata primary plans the next step of each placement
 /// operation.
@@ -105,14 +106,33 @@ where
             }
             coordinator.next_plan = Some(now + PLACEMENT_PLAN_INTERVAL);
         }
+        if let Some(report) = metadata.mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .expired_export(self.bus.realtime_micros())
+        }) {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
+            return;
+        }
+        self.propose_placement_steps(now);
+    }
+
+    fn propose_placement_steps(&self, now: Instant) {
+        let metadata = self.plane.metadata();
         let available = self
             .peer_observations()
             .iter()
             .filter(|peer| peer.ready && peer.reachability == PeerReachability::Reachable)
             .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
             .fold(0, |mask, bit| mask | bit);
-        let Some(context) = metadata.placement_context(available, self.partition_report_cutoff())
-        else {
+        let live_metadata = self.live_metadata_nodes_mask();
+        let sustained_unreachable = self.sustained_unreachable_nodes_mask();
+        let Some(context) = metadata.placement_context(
+            available,
+            sustained_unreachable,
+            self.partition_report_cutoff(),
+        ) else {
             return;
         };
         let mut coordinator = self.placement_coordinator.borrow_mut();
@@ -145,6 +165,23 @@ where
                     let previous_walk = *walk;
                     match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
                         PlacementPlan::Step(step) => {
+                            if let WirePlacementStep::MetadataVoters { primary } = step
+                                && let Some((target_members, target_primary)) = inner
+                                    .cluster
+                                    .next_metadata_target_for_placement(record, primary)
+                                && let Err(error) = metadata_target_quorum_check(
+                                    &target_members,
+                                    target_primary,
+                                    live_metadata,
+                                )
+                            {
+                                warn!(
+                                    operation_id,
+                                    %error,
+                                    "holding placement metadata voter step: target quorum unavailable"
+                                );
+                                return None;
+                            }
                             let _: Option<ProposedStep> = proposed.insert(
                                 operation_id,
                                 ProposedStep {
@@ -177,15 +214,39 @@ where
 
     /// Whether a proposed move still matches the cluster and namespace revisions it was planned against.
     #[must_use]
-    pub fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
+    pub async fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
         let ReportClusterTransitionRequest::AdvancePlacement {
             operation_id,
             expected_revision,
-            step: step @ WirePlacementStep::Move { .. },
+            step,
         } = report
         else {
             return true;
         };
+        if let WirePlacementStep::MetadataVoters { primary } = *step {
+            let Some((members, next)) = self.plane.metadata().mux_stm.streams().read(|inner| {
+                inner.cluster.placement(*operation_id).and_then(|record| {
+                    inner
+                        .cluster
+                        .next_metadata_target_for_placement(record, primary)
+                })
+            }) else {
+                return false;
+            };
+            let live = self.probe_metadata_target_voters(&members).await;
+            if metadata_target_quorum_check(&members, next, live).is_err() {
+                self.discard_placement_step(report);
+                return false;
+            }
+        }
+        if let WirePlacementStep::WaiveLeavingNode { node, .. } = *step
+            && self.sustained_unreachable_nodes_mask()
+                & 1u32.checked_shl(u32::from(node)).unwrap_or_default()
+                == 0
+        {
+            self.discard_placement_step(report);
+            return false;
+        }
         let mut coordinator = self.placement_coordinator.borrow_mut();
         let Some(proposal) = coordinator.proposed.get(operation_id) else {
             return false;

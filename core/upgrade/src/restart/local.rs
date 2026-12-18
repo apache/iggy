@@ -17,6 +17,8 @@
 
 mod canaries;
 mod observation;
+mod roster;
+pub use observation::rolling_inventory;
 mod store;
 mod swap;
 
@@ -24,13 +26,15 @@ pub(super) use self::swap::stage_swap;
 use self::swap::{Capacity, check_quiescent, swap_paths, validate_swaps};
 
 use self::canaries::Observations;
+use self::roster::{has_stored_roster, stored_roster};
 use super::{
     BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger, CoordinatedPlan, IdentityProof,
     Ledger, LedgerEntry, PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartError,
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{DeploymentObservation, VolumeCapacity};
-use crate::cluster_control::{ClusterEndpoint, Credentials};
+use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use crate::deployment::TlsSettings;
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{IntendedEffect, PlanState};
 use crate::selection::{
@@ -39,11 +43,11 @@ use crate::selection::{
 };
 use crate::staging::{self, StagingError, StagingRequest};
 use crate::supervisor::{
-    BOOT_LOG_BOUNDARY, ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SlotLaunch,
-    StopReport, Supervisor, SupervisorError, digest_file,
+    BOOT_LOG_BOUNDARY, ExecutableImage, ExecutorError, ExecutorRefusal, ProcessIdentity,
+    ProcessState, ServiceCredentials, SlotLaunch, StopReport, Supervisor, SupervisorError,
+    digest_file,
 };
 use async_trait::async_trait;
-use iggy::prelude::IdentityInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,8 +72,6 @@ const PREFLIGHT_FLAG: &str = "--storage-preflight";
 const WIRE_LOG_FIELD: &str = "replica_wire_revision=";
 const APPLIED_OP: &str = "applied op ";
 const CHECKPOINT_OP: &str = "checkpoint op ";
-const LOGIN_PATH: &str = "/users/login";
-const STATS_PATH: &str = "/stats";
 const COPY_WORKERS: usize = 4;
 const REHEARSAL_ATTEMPTS: usize = 3;
 const CLONE_PORTS: &str = "ports.json";
@@ -104,18 +106,6 @@ pub struct LocalRestartExecutor {
     settings: RestartSettings,
     control: Supervisor,
     builds: BTreeMap<(Digest, Option<PathBuf>), Supervisor>,
-    http: reqwest::Client,
-}
-
-#[derive(Serialize)]
-struct Login<'credentials> {
-    username: &'credentials str,
-    password: &'credentials str,
-}
-
-#[derive(Deserialize)]
-struct ProcessStats {
-    process_id: u32,
 }
 
 #[derive(Deserialize)]
@@ -200,12 +190,11 @@ impl LocalRestartExecutor {
         Ok(Self::with_control(settings, control))
     }
 
-    fn with_control(settings: RestartSettings, control: Supervisor) -> Self {
+    const fn with_control(settings: RestartSettings, control: Supervisor) -> Self {
         Self {
             settings,
             control,
             builds: BTreeMap::new(),
-            http: reqwest::Client::new(),
         }
     }
 
@@ -240,7 +229,20 @@ impl LocalRestartExecutor {
         for build in [source, target] {
             for mut launch in launches_for(&self.settings.launches, build) {
                 resolve_environment(&mut launch)?;
-                let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
+                let _roster = rehearsal_roster(
+                    &launch,
+                    self.control.slots().collect(),
+                    self.settings
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.slot == launch.slot),
+                )?;
+                if has_stored_roster(&launch.data_directory) && build.identity.key.wire.0 < 20 {
+                    return Err(unavailable(
+                        "the selected server cannot isolate stored voter endpoints".to_owned(),
+                    )
+                    .into());
+                }
             }
         }
         let mut slots = BTreeMap::new();
@@ -497,10 +499,25 @@ impl LocalRestartExecutor {
         target: &PinnedBuild,
         backup: &BackupSettings,
     ) -> Result<(), ExecutorError> {
+        if target.identity.key.wire.0 < 20 {
+            let _auditor = historical_auditor()?;
+        }
         for build in [source, target] {
             for mut launch in launches_for(&self.settings.launches, build) {
                 resolve_environment(&mut launch)?;
-                let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
+                let _roster = rehearsal_roster(
+                    &launch,
+                    self.control.slots().collect(),
+                    self.settings
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.slot == launch.slot),
+                )?;
+                if has_stored_roster(&launch.data_directory) && build.identity.key.wire.0 < 20 {
+                    return Err(unavailable(
+                        "the selected server cannot isolate stored voter endpoints".to_owned(),
+                    ));
+                }
             }
         }
         self.check_stores(source, target, &backup.object_stores)
@@ -533,11 +550,41 @@ impl LocalRestartExecutor {
                 .get(&endpoint.slot)
                 .ok_or_else(|| unavailable(format!("no clone ports for {}", endpoint.slot)))?;
             endpoint.tcp = format!("127.0.0.1:{}", own.tcp);
-            endpoint.http = Some(format!("http://127.0.0.1:{}", own.http));
+            let https = endpoint
+                .http
+                .as_ref()
+                .is_some_and(|url| url.starts_with("https://"));
+            if https && endpoint.http_tls.is_none() {
+                let name = endpoint
+                    .http
+                    .as_ref()
+                    .and_then(|base| reqwest::Url::parse(base).ok())
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .ok_or_else(|| unavailable("invalid rehearsal HTTPS identity".into()))?;
+                endpoint.http_tls = Some(TlsSettings {
+                    server_name: name,
+                    ca_file: None,
+                });
+            }
+            let scheme = if https { "https" } else { "http" };
+            endpoint.http = Some(format!("{scheme}://127.0.0.1:{}", own.http));
         }
         for launch in &mut settings.launches {
             store::isolate(launch, root, stores)?;
-            isolate_nodes(launch, ports)?;
+            if ports.len() == 32 {
+                let _previous = launch.environment.insert(
+                    "__IGGY_REHEARSAL_PORTS".into(),
+                    root.join(CLONE_PORTS).display().to_string(),
+                );
+            }
+            isolate_nodes(
+                launch,
+                ports,
+                settings
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.slot == launch.slot),
+            )?;
         }
         Ok(settings)
     }
@@ -595,14 +642,24 @@ impl LocalRestartExecutor {
             .checked_add(swap::growth(plan)?)
             .ok_or_else(swap::overflow)?;
         prepare_clones(&templates, backup, root, reserve).await?;
-        let (ports, mut listeners) = reserve_ports(self.control.slots())?;
+        let dynamic = self
+            .settings
+            .launches
+            .iter()
+            .any(|entry| has_stored_roster(&entry.data_directory));
+        let (ports, mut listeners) = if dynamic {
+            reserve_ports((0..32).map(NodeSlot))?
+        } else {
+            reserve_ports(self.control.slots())?
+        };
+        store_ports(root, &ports)?;
         let settings = self.isolated(build, root, &plan.backup.object_stores, &ports)?;
         let launches = settings.launches.clone();
         let isolated = Self::new(settings)?;
-        let metadata = clone_preflight(&launches, check, self.settings.boot_budget).await?;
+        let metadata =
+            clone_preflight(&launches, check, self.settings.boot_budget, build.digest).await?;
         let mut supervisor = Supervisor::new(launches.clone())?;
         let mut processes = BTreeMap::new();
-        store_ports(root, &ports)?;
         for launch in &launches {
             drop(listeners.remove(&launch.slot));
             let process = match supervisor.start(launch.slot, &build.executable, build.digest) {
@@ -669,7 +726,7 @@ impl LocalRestartExecutor {
                     break Err(refused(ExecutorRefusal::StartFailed, last_failure.clone()));
                 }
                 let result = match self
-                    .observe_set(supervisor, launches, wire, processes, &mut observed)
+                    .observe_set(supervisor, launches, wire, processes, &observed)
                     .await
                 {
                     Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
@@ -710,8 +767,21 @@ impl LocalRestartExecutor {
         launches: &[SlotLaunch],
         wire: u32,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
-        observed: &mut Observations,
+        observed: &Observations,
     ) -> Result<(), Observation> {
+        let pending =
+            |error: crate::cluster_control::ControlError| Observation::Pending(error.to_string());
+        let control = SdkClusterControl::new(
+            self.settings.endpoints.clone(),
+            self.settings.credentials.clone(),
+            self.settings.call_timeout,
+        )
+        .map_err(pending)?;
+        let members = control.members().await.map_err(pending)?;
+        let floor = control
+            .applied_position(members.observer)
+            .await
+            .map_err(pending)?;
         for (slot, process) in processes {
             if supervisor
                 .probe(process)
@@ -722,9 +792,6 @@ impl LocalRestartExecutor {
                     "process {} of {slot} exited after its start",
                     process.pid.0
                 )));
-            }
-            if observed.ready.contains(slot) {
-                continue;
             }
             let launch = launches
                 .iter()
@@ -745,66 +812,22 @@ impl LocalRestartExecutor {
                     }
                 }
             }
-            let endpoint = self
-                .settings
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.slot == *slot)
-                .and_then(|endpoint| endpoint.http.clone())
-                .ok_or_else(|| Observation::Fatal(format!("{slot} has no HTTP address")))?;
-            match self.process_id(&endpoint).await {
-                Ok(pid) if pid == process.pid.0 => {
-                    let _first = observed.ready.insert(*slot);
-                }
-                Ok(pid) => {
-                    return Err(Observation::Fatal(format!(
-                        "{slot} answered from process {pid}, not the started {}",
-                        process.pid.0
-                    )));
-                }
-                Err(detail) => {
-                    return Err(Observation::Pending(format!(
-                        "{slot} served no stats: {detail}"
-                    )));
-                }
+            let proof = control
+                .rejoin_evidence(*slot, floor, process.pid.0)
+                .await
+                .map_err(pending)?;
+            if !proof.partitions_settled() {
+                return Err(Observation::Pending(format!(
+                    "{slot} has unsettled partition copies: {proof:?}"
+                )));
             }
         }
+        if !members.primary || control.members().await.map_err(pending)? != members {
+            return Err(Observation::Pending(
+                "metadata leadership or membership changed during verification".into(),
+            ));
+        }
         Ok(())
-    }
-
-    async fn process_id(&self, base: &str) -> Result<u32, String> {
-        let identity: IdentityInfo = self
-            .http
-            .post(format!("{base}{LOGIN_PATH}"))
-            .timeout(self.settings.call_timeout)
-            .json(&Login {
-                username: &self.settings.credentials.username,
-                password: self.settings.credentials.password(),
-            })
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?
-            .json()
-            .await
-            .map_err(|error| error.to_string())?;
-        let token = identity
-            .access_token
-            .map(|token| token.token)
-            .ok_or_else(|| "the login returned no token".to_owned())?;
-        let stats: ProcessStats = self
-            .http
-            .get(format!("{base}{STATS_PATH}"))
-            .timeout(self.settings.call_timeout)
-            .bearer_auth(token)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?
-            .json()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(stats.process_id)
     }
 
     async fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
@@ -892,6 +915,24 @@ impl LocalRestartExecutor {
 
 #[async_trait]
 impl RestartExecutor for LocalRestartExecutor {
+    async fn recover_stop(
+        &mut self,
+        plan: &CoordinatedPlan,
+        slot: NodeSlot,
+    ) -> Result<(), ExecutorError> {
+        let report = self.preflight(slot, &plan.source).await?;
+        super::preflight::verify_recovery(&report, slot, plan).map_err(unavailable)
+    }
+
+    async fn verify_stopped(
+        &mut self,
+        plan: &CoordinatedPlan,
+        backup: &BackupRecord,
+    ) -> Result<(), ExecutorError> {
+        check_quiescent(plan, None)?;
+        verify_originals(plan, backup).await
+    }
+
     async fn prepare_rehearsal(
         &mut self,
         plan: &CoordinatedPlan,
@@ -1199,7 +1240,18 @@ impl RestartExecutor for LocalRestartExecutor {
         build: &PinnedBuild,
     ) -> Result<String, ExecutorError> {
         let launch = self.supervisor_for(build)?.launch(slot)?.clone();
-        run_preflight(&launch, self.settings.boot_budget).await
+        let report = run_preflight(&launch, self.settings.boot_budget, build.digest).await?;
+        if build.identity.key.wire.0 >= 20 || !report.contains("Replica ") {
+            return Ok(report);
+        }
+        let auditor = historical_auditor()?;
+        let mut audit = launch;
+        audit.executable = auditor.path;
+        let evidence = run_preflight(&audit, self.settings.boot_budget, auditor.digest).await?;
+        Ok(format!(
+            "{report}\nIGGY_PREFLIGHT_AUDIT {}\n{evidence}",
+            auditor.digest
+        ))
     }
 
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
@@ -1692,7 +1744,11 @@ fn launch_config(launch: &SlotLaunch) -> Result<toml::Table, ExecutorError> {
         .map_err(|_| unavailable(format!("invalid server configuration for {}", launch.slot)))
 }
 
-fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), ExecutorError> {
+fn check_transports(
+    launch: &SlotLaunch,
+    config: &toml::Table,
+    endpoint: Option<&ClusterEndpoint>,
+) -> Result<(), ExecutorError> {
     for (transport, variable) in [
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
@@ -1707,7 +1763,17 @@ fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), Exe
             },
             |value| !value.eq_ignore_ascii_case("false"),
         );
-        if tls {
+        let required = endpoint.is_some_and(|endpoint| {
+            if transport == "http" {
+                endpoint
+                    .http
+                    .as_ref()
+                    .is_some_and(|base| base.starts_with("https://"))
+            } else {
+                endpoint.tcp_tls.is_some()
+            }
+        });
+        if tls != required {
             return Err(unavailable(format!(
                 "cannot verify {} over {} during rehearsal",
                 launch.slot,
@@ -1725,21 +1791,12 @@ fn check_transports(launch: &SlotLaunch, config: &toml::Table) -> Result<(), Exe
 fn rehearsal_roster(
     launch: &SlotLaunch,
     mut slots: BTreeSet<NodeSlot>,
+    endpoint: Option<&ClusterEndpoint>,
 ) -> Result<Vec<RosterNode>, ExecutorError> {
     let config = launch_config(launch)?;
-    for name in ["metadata.formation", "metadata.bootstrap", "join.record"] {
-        let record = launch.data_directory.join(name);
-        if record
-            .try_exists()
-            .map_err(|error| unavailable(error.to_string()))?
-        {
-            return Err(unavailable(format!(
-                "cannot isolate the stored cluster roster in {}",
-                record.display()
-            )));
-        }
-    }
-    check_transports(launch, &config)?;
+    let stored = stored_roster(launch)?;
+    let dynamic = has_stored_roster(&launch.data_directory);
+    check_transports(launch, &config, endpoint)?;
     if config
         .get("geo")
         .and_then(|geo| geo.get("peers"))
@@ -1761,7 +1818,9 @@ fn rehearsal_roster(
         ))
     };
     let env = &launch.environment;
-    let roster: Vec<RosterNode> = if env.keys().any(|key| key.starts_with(NODE_PREFIX)) {
+    let roster: Vec<RosterNode> = if let Some(nodes) = stored {
+        nodes
+    } else if env.keys().any(|key| key.starts_with(NODE_PREFIX)) {
         let mut entries = Vec::new();
         let indices: BTreeSet<_> = env
             .keys()
@@ -1796,6 +1855,15 @@ fn rehearsal_roster(
             .map_err(|_| invalid())?
     };
     let mut names = BTreeSet::new();
+    if dynamic || slots.len() == 32 {
+        slots = roster
+            .iter()
+            .map(|member| NodeSlot(member.replica_id))
+            .collect();
+        if slots.iter().any(|slot| slot.0 >= 32) || slots.is_empty() {
+            return Err(invalid());
+        }
+    }
     if roster.iter().any(|entry| {
         entry.name.trim().is_empty()
             || !names.insert(&entry.name)
@@ -1807,8 +1875,12 @@ fn rehearsal_roster(
     Ok(roster)
 }
 
-fn isolate_nodes(launch: &mut SlotLaunch, ports: &Ports) -> Result<(), ExecutorError> {
-    let roster = rehearsal_roster(launch, ports.keys().copied().collect())?;
+fn isolate_nodes(
+    launch: &mut SlotLaunch,
+    ports: &Ports,
+    endpoint: Option<&ClusterEndpoint>,
+) -> Result<(), ExecutorError> {
+    let roster = rehearsal_roster(launch, ports.keys().copied().collect(), endpoint)?;
     let own = ports
         .get(&launch.slot)
         .ok_or_else(|| unavailable(format!("missing ports for {}", launch.slot)))?;
@@ -1928,13 +2000,14 @@ async fn clone_preflight(
     launches: &[SlotLaunch],
     check: LedgerCheck<'_>,
     budget: Duration,
+    expected: Digest,
 ) -> Result<MetadataPosition, ExecutorError> {
     // Only the source reports supply the recovery point. Each real disk still runs the target preflight.
     if !matches!(check, LedgerCheck::Stable) {
         return Ok(MetadataPosition(0));
     }
     let positions = run_jobs(launches.to_vec(), move |launch| async move {
-        Ok(metadata_position(&run_preflight(&launch, budget).await?))
+        metadata_position(&run_preflight(&launch, budget, expected).await?)
     })
     .await?;
     Ok(positions.into_iter().max().unwrap_or(MetadataPosition(0)))
@@ -2064,9 +2137,41 @@ fn back_up_tree(
     })
 }
 
-async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, ExecutorError> {
+fn historical_auditor() -> Result<crate::supervisor::ExecutableIdentity, ExecutorError> {
+    let path = std::env::var_os("CARGO_BIN_EXE_iggy-server").map_or_else(
+        || {
+            std::env::current_exe()
+                .map(|binary| binary.with_file_name("iggy-server"))
+                .map_err(|error| unavailable(error.to_string()))
+        },
+        |path| Ok(PathBuf::from(path)),
+    )?;
+    let auditor = Supervisor::executable_identity(&path)?;
+    if auditor.release
+        != crate::catalog::candidate_identity().map_err(|error| unavailable(error.to_string()))?
+    {
+        return Err(unavailable(
+            "the current server must verify historical preflight reports".to_owned(),
+        ));
+    }
+    Ok(auditor)
+}
+
+async fn run_preflight(
+    launch: &SlotLaunch,
+    budget: Duration,
+    expected: Digest,
+) -> Result<String, ExecutorError> {
     let failed = |error: io::Error| refused(ExecutorRefusal::StartFailed, error.to_string());
-    let mut child = Command::new(&launch.executable)
+    let image = ExecutableImage::load(&launch.executable, Some(expected))?;
+    let credentials = ServiceCredentials::planned(launch)?;
+    let mut command = Command::new(&image.path);
+    if credentials.uid != rustix::process::geteuid().as_raw()
+        || credentials.gid != rustix::process::getegid().as_raw()
+    {
+        let _credentials = command.uid(credentials.uid).gid(credentials.gid);
+    }
+    let mut child = command
         .args(&launch.arguments)
         .arg(PREFLIGHT_FLAG)
         .env_clear()
@@ -2089,6 +2194,8 @@ async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, 
         .ok_or_else(|| unavailable("no preflight stderr".into()))?;
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let mut stdout = tokio::io::AsyncReadExt::take(&mut stdout, 1_048_577);
+    let mut stderr = tokio::io::AsyncReadExt::take(&mut stderr, 1_048_577);
     let read = async {
         tokio::try_join!(
             child.wait(),
@@ -2134,16 +2241,16 @@ async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, 
             ),
         ));
     }
-    Ok(text
-        .lines()
-        .find(|line| line.contains("preflight passed"))
-        .unwrap_or_else(|| text.trim())
-        .trim()
-        .to_owned())
+    if text.len() > 1024 * 1024 || !text.contains("preflight passed") {
+        return Err(unavailable(
+            "missing or oversized storage preflight report".into(),
+        ));
+    }
+    Ok(text.trim().to_owned())
 }
 
 /// The applied operation a preflight report names, or its checkpoint on builds that report none.
-fn metadata_position(report: &str) -> MetadataPosition {
+fn metadata_position(report: &str) -> Result<MetadataPosition, ExecutorError> {
     let number_after = |marker: &str| {
         report.find(marker).and_then(|start| {
             report[start + marker.len()..]
@@ -2152,11 +2259,12 @@ fn metadata_position(report: &str) -> MetadataPosition {
                 .and_then(|digits| digits.parse().ok())
         })
     };
-    MetadataPosition(
-        number_after(APPLIED_OP)
-            .or_else(|| number_after(CHECKPOINT_OP))
-            .unwrap_or(0),
-    )
+    number_after(APPLIED_OP)
+        .or_else(|| number_after(CHECKPOINT_OP))
+        .map(MetadataPosition)
+        .ok_or_else(|| {
+            unavailable("preflight omitted the applied metadata position and checkpoint".into())
+        })
 }
 
 /// The replica wire revision the newest boot in `log` reported.
@@ -2296,15 +2404,18 @@ mod tests {
         };
         let mut launches = [launch(0, 9), launch(1, 21), launch(2, 4)];
         let budget = Duration::from_secs(5);
-        let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget)
+        let expected = digest_file(&launches[0].executable).unwrap();
+        let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget, expected)
             .await
             .unwrap();
         assert_eq!(metadata, MetadataPosition(21));
         launches[0].executable = root.path().join("absent");
         let target = LedgerCheck::Exact(&Ledger::default());
-        let _position = clone_preflight(&launches, target, budget).await.unwrap();
+        let _position = clone_preflight(&launches, target, budget, expected)
+            .await
+            .unwrap();
         assert!(
-            clone_preflight(&launches, LedgerCheck::Stable, budget)
+            clone_preflight(&launches, LedgerCheck::Stable, budget, expected)
                 .await
                 .is_err()
         );
@@ -2390,7 +2501,7 @@ mod backup_tests {
             arguments: Vec::new(),
         };
         let (ports, _listeners) = reserve_ports([NodeSlot(0)].into_iter()).unwrap();
-        isolate_nodes(&mut launch, &ports).unwrap();
+        isolate_nodes(&mut launch, &ports, None).unwrap();
         assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_NAME"], "file");
         assert_eq!(launch.environment["IGGY_CLUSTER_NODES_0_RACK"], "rack-a");
         let _removed = launch.environment.remove("IGGY_CLUSTER_NODES_0_IP");
@@ -2398,7 +2509,7 @@ mod backup_tests {
             "IGGY_CLUSTER_NODES_0_HOSTNAME".to_owned(),
             "node.local".to_owned(),
         );
-        isolate_nodes(&mut launch, &ports).unwrap();
+        isolate_nodes(&mut launch, &ports, None).unwrap();
         assert!(
             !launch
                 .environment
@@ -2409,10 +2520,10 @@ mod backup_tests {
             "IGGY_GEO_PEERS_0_LINK_ADDRESS".to_owned(),
             "remote".to_owned(),
         );
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
+        assert!(isolate_nodes(&mut launch, &ports, None).is_err());
         let _removed_peer = launch.environment.remove("IGGY_GEO_PEERS_0_LINK_ADDRESS");
         fs::write(&config, "[[geo.peers]]\nname='remote'").unwrap();
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
+        assert!(isolate_nodes(&mut launch, &ports, None).is_err());
     }
 
     #[tokio::test]
@@ -2532,15 +2643,15 @@ mod backup_tests {
         resolve_environment(&mut clone).unwrap();
         assert_eq!(clone.environment["IGGY_TCP_TLS_ENABLED"], "false");
         assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "true");
-        isolate_nodes(&mut clone, &ports).unwrap();
+        isolate_nodes(&mut clone, &ports, None).unwrap();
         assert_eq!(clone.environment["IGGY_TELEMETRY_ENABLED"], "false");
         assert!(launch.environment.is_empty());
         let _explicit = launch
             .environment
             .insert("IGGY_TCP_TLS_ENABLED".to_owned(), "true".to_owned());
         resolve_environment(&mut launch).unwrap();
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
+        assert!(isolate_nodes(&mut launch, &ports, None).is_err());
         let _default = launch.environment.remove("IGGY_TCP_TLS_ENABLED");
-        assert!(isolate_nodes(&mut launch, &ports).is_err());
+        assert!(isolate_nodes(&mut launch, &ports, None).is_err());
     }
 }

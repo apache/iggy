@@ -106,24 +106,7 @@ async fn inspect_stopped_replica(
             path: path.clone(),
             source,
         })?;
-    let external = match config.tiered_storage.backend {
-        TieredStorageBackend::Fs => {
-            let cluster = inspection
-                .log_id
-                .ok_or(ServerError::StoragePreflightStoreCheckpoint)?;
-            inspect_fs_claim(&config.tiered_storage, cluster).await?;
-            "filesystem claim verified"
-        }
-        TieredStorageBackend::None
-            if config.geo.peers.is_empty() && config.geo.origin.is_empty() =>
-        {
-            "not configured"
-        }
-        TieredStorageBackend::None
-        | TieredStorageBackend::S3
-        | TieredStorageBackend::Gcs
-        | TieredStorageBackend::MockS3 => "unverified",
-    };
+    let external = inspect_external_store(&config, inspection.log_id).await?;
     let streams = inspection.mux_stm.streams();
     let hints = metadata_report(
         streams.read(|inner| unproven_report(inspection.unproven, inner)),
@@ -148,11 +131,38 @@ async fn inspect_stopped_replica(
         .map_or(0, Snapshot::sequence_number);
     let applied = inspection.applied_op;
     let unproven = unproven_range(inspection.last_journaled_op, applied);
+    let evidence = serde_json::json!({
+        "schema":1,"slot":topology.self_replica_id,"disk":u128::from(disk).to_string(),
+        "wire":iggy_binary_protocol::REPLICA_WIRE_REVISION,"build":env!("CARGO_PKG_VERSION"),
+        "checkpoint":checkpoint,"applied":applied,"copies":partitions.copies
+    });
     Ok(format!(
-        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.{hints}\n{partitions}",
+        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.{hints}\n{partitions}\nIGGY_PREFLIGHT {evidence}",
         topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
+}
+
+async fn inspect_external_store(
+    config: &ServerConfig,
+    log_id: Option<u128>,
+) -> Result<&'static str, ServerError> {
+    Ok(match config.tiered_storage.backend {
+        TieredStorageBackend::Fs => {
+            let cluster = log_id.ok_or(ServerError::StoragePreflightStoreCheckpoint)?;
+            inspect_fs_claim(&config.tiered_storage, cluster).await?;
+            "filesystem claim verified"
+        }
+        TieredStorageBackend::None
+            if config.geo.peers.is_empty() && config.geo.origin.is_empty() =>
+        {
+            "not configured"
+        }
+        TieredStorageBackend::None
+        | TieredStorageBackend::S3
+        | TieredStorageBackend::Gcs
+        | TieredStorageBackend::MockS3 => "unverified",
+    })
 }
 
 fn inspection_revision(recorded: Option<u64>, voters: Option<u8>, applied: u64) -> Option<u64> {

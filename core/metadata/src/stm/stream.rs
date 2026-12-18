@@ -3318,6 +3318,8 @@ impl FillSnapshot<MetadataCapture> for Streams {
             capture.version = super::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION;
         } else if root.cluster.activation.requires_activated_snapshot() {
             capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        } else if !root.cluster.moves.is_empty() || !root.cluster.metadata_transitions.is_empty() {
+            capture.version = super::snapshot::MOVEMENT_SNAPSHOT_FORMAT_VERSION;
         }
         capture.streams = Some(root);
         capture.changes = changes;

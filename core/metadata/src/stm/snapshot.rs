@@ -118,12 +118,14 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// topics a recovery restored, as a trailing, defaulted field, so versions 21
 /// through 24 stay readable.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
+/// Snapshot with movement and cancellation records.
+pub const MOVEMENT_SNAPSHOT_FORMAT_VERSION: u32 = 28;
 /// Metadata format after the ordered activation barrier.
-pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 26;
+pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 29;
 /// Metadata format once the cluster holds migration state: `ClusterState`
 /// gained `migration` as a trailing field after `activation`, which a
 /// migration requires to be present.
-pub const MIGRATION_SNAPSHOT_FORMAT_VERSION: u32 = 27;
+pub const MIGRATION_SNAPSHOT_FORMAT_VERSION: u32 = 30;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -546,12 +548,17 @@ impl MetadataSnapshot {
             .streams
             .as_ref()
             .is_some_and(|streams| !streams.cluster.migration.is_empty());
-        if activated != (self.version >= ACTIVATED_SNAPSHOT_FORMAT_VERSION) {
+        if activated
+            != (matches!(
+                self.version,
+                26 | 27 | ACTIVATED_SNAPSHOT_FORMAT_VERSION | MIGRATION_SNAPSHOT_FORMAT_VERSION
+            ))
+        {
             return Err(SnapshotError::InvalidState(
                 "snapshot reader version disagrees with the metadata activation barrier",
             ));
         }
-        if migrated != (self.version == MIGRATION_SNAPSHOT_FORMAT_VERSION) {
+        if migrated != (matches!(self.version, 27 | MIGRATION_SNAPSHOT_FORMAT_VERSION)) {
             return Err(SnapshotError::InvalidState(
                 "snapshot reader version disagrees with the migration state",
             ));
@@ -609,6 +616,10 @@ impl MetadataSnapshot {
                 self.version = MIGRATION_SNAPSHOT_FORMAT_VERSION;
             } else if streams.cluster.activation.requires_activated_snapshot() {
                 self.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+            } else if !streams.cluster.moves.is_empty()
+                || !streams.cluster.metadata_transitions.is_empty()
+            {
+                self.version = MOVEMENT_SNAPSHOT_FORMAT_VERSION;
             }
         }
     }
@@ -1687,7 +1698,7 @@ pub(crate) mod tests {
 
     fn assert_move_and_transition_shapes() {
         const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
-        const MOVE_FIELD_COUNT: u32 = 14;
+        const MOVE_FIELD_COUNT: u32 = 16;
         const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
 
         let mut moving = movable();
@@ -1707,6 +1718,7 @@ pub(crate) mod tests {
         );
         let phases: Vec<Vec<u8>> = [
             MovePhase::Staging,
+            MovePhase::Cancelling,
             MovePhase::CutCommitted {
                 cut_op: 1,
                 cut_checksum: 2,
@@ -1729,6 +1741,7 @@ pub(crate) mod tests {
             phases,
             [
                 &b"\xa7Staging"[..],
+                b"\xaaCancelling",
                 b"\x81\xacCutCommitted\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x03\x04",
                 b"\x81\xa9Confirmed\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04\x02",
                 b"\xa9Completed",
@@ -1756,6 +1769,7 @@ pub(crate) mod tests {
                 target_view: 4,
                 confirm_op: 2,
             },
+            BootstrapPhase::Cancelled,
         ]
         .iter()
         .map(|phase| rmp_serde::to_vec(phase).unwrap())
@@ -1766,6 +1780,7 @@ pub(crate) mod tests {
                 &b"\xa7Staging"[..],
                 b"\x81\xacCutCommitted\x93\x01\x03\x04",
                 b"\x81\xa9Confirmed\x93\x01\x04\x02",
+                b"\xa9Cancelled",
             ],
             "BootstrapPhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
@@ -2666,9 +2681,9 @@ pub(crate) mod tests {
     fn decode_refuses_any_format_version_outside_the_readable_window() {
         // The stamps that this build reads, as literals: a change of either
         // bound must be a decision, not a side effect.
-        const READABLE: std::ops::RangeInclusive<u32> = 21..=27;
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=30;
         // Version 0 is what a zeroed or absent stamp reads as.
-        for stamp in [0, 20, 21, 22, 23, 24, 25, 28] {
+        for stamp in [0, 20, 21, 22, 23, 24, 25, 28, 31] {
             let mut snapshot = MetadataSnapshot::new(9);
             snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();

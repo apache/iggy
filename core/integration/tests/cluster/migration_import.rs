@@ -171,6 +171,7 @@ async fn append_suffix_and_seal(source: &ClusterLink<'_>) {
     submit(source_client, async |request_id, expected_revision| {
         source_client
             .seal_migration(&SealMigration {
+                deadline_us: None,
                 request_id,
                 expected_revision,
                 operation_id: export_operation,
@@ -299,6 +300,7 @@ async fn export_source<'c>(
     let export_operation = submit(source_client, async |request_id, expected_revision| {
         source_client
             .begin_migration(&BeginMigration {
+                verifier: None,
                 request_id,
                 expected_revision,
                 migration_id,

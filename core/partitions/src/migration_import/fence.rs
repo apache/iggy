@@ -16,13 +16,16 @@
 // under the License.
 
 use crate::IggyPartition;
+use crate::producer_state::ProducerEntry;
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
     SNAPSHOT_BYTES_MAX, StateMachineSnapshot, StateMachines,
 };
+use crate::state_transfer::ConsumerOffsetsWire;
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::linked::{self, LinkedStart};
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_MIGRATION_PRODUCER_BYTES;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
@@ -59,9 +62,46 @@ impl ImportFenceTarget {
     /// Decode a fence command.
     #[must_use]
     pub fn from_command(command: MachineCommand<'_>) -> Option<Self> {
-        (command.kind == MIGRATION_IMPORT_FENCE)
-            .then(|| Self::decode(command.payload))
-            .flatten()
+        if command.kind != MIGRATION_IMPORT_FENCE {
+            return None;
+        }
+        let (target, producers) = command.payload.split_at_checked(TARGET_BYTES)?;
+        let decoded = Self::decode(target)?;
+        if !producers.is_empty() {
+            let _entries = Self::producers(command)?;
+        }
+        Some(decoded)
+    }
+
+    pub(crate) fn producers(command: MachineCommand<'_>) -> Option<Vec<(u64, ProducerEntry)>> {
+        let (target, payload) = command.payload.split_at_checked(TARGET_BYTES)?;
+        let target = Self::decode(target)?;
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        if payload.len() > MAX_MIGRATION_PRODUCER_BYTES {
+            return None;
+        }
+        let mut reader = LeCursor::new(payload);
+        let entries = ConsumerOffsetsWire::decode_producer_section(&mut reader).ok()?;
+        if entries.is_empty()
+            || !reader.remaining().is_empty()
+            || entries.iter().any(|(_, entry)| {
+                entry
+                    .batches()
+                    .iter()
+                    .any(|batch| batch.base_offset >= target.next_offset)
+                    || entry
+                        .batches()
+                        .windows(2)
+                        .any(|pair| pair[0].base_offset >= pair[1].base_offset)
+            })
+        {
+            return None;
+        }
+        let mut canonical = Vec::with_capacity(payload.len());
+        ConsumerOffsetsWire::encode_producer_section(&entries, &mut canonical);
+        (payload == canonical).then_some(entries)
     }
 
     fn decode(payload: &[u8]) -> Option<Self> {
@@ -226,6 +266,17 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         target: ImportFenceTarget,
         request: u64,
     ) -> Option<Message<RoutedRequestHeader>> {
+        self.import_fence_with_producers(target, request, &[])
+    }
+
+    /// Build a fence that installs the retry table at the same commit point.
+    #[must_use]
+    pub fn import_fence_with_producers(
+        &self,
+        target: ImportFenceTarget,
+        request: u64,
+        producers: &[u8],
+    ) -> Option<Message<RoutedRequestHeader>> {
         if !self.state_machines_current()
             || !self.takes_imports()
             || self.import_fence_machine().is_none()
@@ -235,7 +286,13 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         {
             return None;
         }
-        self.command_request(MIGRATION_IMPORT_FENCE, &target.encode(), request)
+        let mut payload = target.encode().to_vec();
+        payload.extend_from_slice(producers);
+        let _verified = ImportFenceTarget::from_command(MachineCommand {
+            kind: MIGRATION_IMPORT_FENCE,
+            payload: &payload,
+        })?;
+        self.command_request(MIGRATION_IMPORT_FENCE, &payload, request)
             .ok()
     }
 

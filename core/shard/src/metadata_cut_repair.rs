@@ -127,10 +127,16 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     .metadata_transitions
                     .values()
                     .rev()
-                    .find(|r| r.source.epoch == request.configuration_epoch)
+                    .find(|r| {
+                        r.source.epoch == request.configuration_epoch
+                            && matches!(
+                                r.phase,
+                                BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                            )
+                    })
                     .is_some_and(|record| {
                         let cut = match record.phase {
-                            BootstrapPhase::Authorized => return false,
+                            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => return false,
                             BootstrapPhase::Cut { cut_op, .. }
                             | BootstrapPhase::Confirmed { cut_op, .. } => cut_op,
                         };

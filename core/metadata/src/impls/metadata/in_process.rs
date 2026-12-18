@@ -992,7 +992,7 @@ where
                     }
                 })
             }
-            BootstrapPhase::Confirmed { .. } => None,
+            BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
         }
     }
 

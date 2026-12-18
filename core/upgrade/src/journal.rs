@@ -31,7 +31,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The version of the journal's file layout.
-pub const JOURNAL_FORMAT: u32 = 1;
+pub const JOURNAL_FORMAT: u32 = 2;
 /// The largest record or checkpoint the journal writes or reads.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// The file whose exclusive lock makes its holder the only writer.
@@ -322,8 +322,8 @@ pub enum StepOutcome<E: PlanEffect = Absent> {
     },
     /// The named boot ended.
     Stopped {
-        /// Whether the grace period ran out and the process was killed.
-        forced: bool,
+        /// None when the exit was observed after losing the stop reply.
+        forced: Option<bool>,
         /// Whether a later observation, not the stop reply, proved the end.
         reconciled: bool,
     },
@@ -883,6 +883,14 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// # Errors
     /// Returns the damage or conflict found.
     pub fn inspect(directory: &Path) -> Result<JournalState<P>, JournalError> {
+        Self::inspect_prefix(directory)?.into_state()
+    }
+
+    /// Read the verified prefix for diagnostics without taking ownership or modifying files.
+    ///
+    /// # Errors
+    /// Returns a checkpoint, record validation or I/O error.
+    pub fn inspect_prefix(directory: &Path) -> Result<JournalPrefix<P>, JournalError> {
         // Compaction can atomically replace the checkpoint and remove its old records between reads.
         let checkpoint = directory.join(CHECKPOINT_FILE);
         let identity = || {
@@ -891,7 +899,7 @@ impl<P: PlanPayload> ControlJournal<P> {
                 .map(|file| (file.dev(), file.ino()))
         };
         let mut before = identity();
-        let mut result = load(directory);
+        let mut result = load_prefix(directory);
         for _ in 0..2 {
             if !matches!(
                 result,
@@ -906,9 +914,9 @@ impl<P: PlanPayload> ControlJournal<P> {
                 break;
             }
             before = after;
-            result = load(directory);
+            result = load_prefix(directory);
         }
-        result.map(|loaded| loaded.state)
+        result
     }
 
     /// The folded state.
@@ -1145,13 +1153,13 @@ impl<P: PlanPayload> JournalState<P> {
                     current: self.term.0,
                 });
             }
-            self.apply_entry(&record.entry)?;
+            self.apply_entry(&record.entry, record.format)?;
         }
         self.next_sequence = RecordSequence(self.next_sequence.0.saturating_add(1));
         Ok(())
     }
 
-    fn apply_entry(&mut self, entry: &JournalEntry<P>) -> Result<(), Conflict> {
+    fn apply_entry(&mut self, entry: &JournalEntry<P>, format: u32) -> Result<(), Conflict> {
         match entry {
             JournalEntry::OwnerClaimed { .. } => Ok(()),
             JournalEntry::PlanAccepted {
@@ -1172,6 +1180,9 @@ impl<P: PlanPayload> JournalState<P> {
                 let plan = self.open_plan_mut(*generation)?;
                 let target = plan.finish(*step, outcome)?;
                 if let Some((slot, boot)) = target {
+                    if format == JOURNAL_FORMAT {
+                        plan.observe_stop(slot, outcome);
+                    }
                     let _: bool = self.ended_boots.insert((slot, boot));
                 }
                 Ok(())
@@ -1505,6 +1516,27 @@ impl<P: PlanPayload> PlanState<P> {
         })
     }
 
+    fn observe_stop(&mut self, slot: NodeSlot, outcome: &StepOutcome<P::Effect>) {
+        if let StepOutcome::Stopped { forced, reconciled } = outcome
+            && (*reconciled || *forced != Some(false))
+            && !self.cancel_requested
+        {
+            let disposition = if *forced == Some(true) {
+                "forced"
+            } else {
+                "uncertain"
+            };
+            self.recovery = Some(RecoveryRequired {
+                slot: Some(slot),
+                cause: RecoveryCause::StopOutcomeUnknown,
+                choice: RecoveryChoice::ReconcileStopThenResume,
+                detail: format!(
+                    "{slot} reported a stop with {disposition} outcome. Keep the remaining replicas online and recover the stopped copy before another disruption."
+                ),
+            });
+        }
+    }
+
     fn ensure_settled(&self) -> Result<(), Conflict> {
         if self.recovery.is_some() {
             return Err(Conflict::RecoveryPending(self.generation.0));
@@ -1615,12 +1647,28 @@ impl<P: PlanPayload> PlanState<P> {
                 outcome: outcome.into(),
             });
         }
+        if matches!(outcome, MigrationOutcome::Granted(_)) {
+            self.cancel_requested = false;
+        }
         last.outcome = Some(outcome.clone());
         Ok(())
     }
 }
 
 impl<E: PlanEffect> StepOutcome<E> {
+    /// The observed disposition of a stop, or the name of the recorded outcome.
+    #[must_use]
+    pub fn description(&self) -> &'static str {
+        if let Self::Stopped { forced, reconciled } = self {
+            return match (forced, reconciled) {
+                (Some(true), _) => "forced stop",
+                (Some(false), false) => "graceful stop",
+                (Some(false), true) | (None, _) => "exit observed, stop disposition unknown",
+            };
+        }
+        self.into()
+    }
+
     /// Whether this outcome can be the result of `effect`.
     #[must_use]
     pub fn answers(&self, effect: IntendedEffect<E>) -> bool {
@@ -1674,12 +1722,70 @@ struct Checkpoint<P: PlanPayload> {
     state: JournalState<P>,
 }
 
-struct Loaded<P: PlanPayload> {
+/// A read-only view of the last verified journal record.
+pub struct JournalPrefix<P: PlanPayload> {
+    damage: Option<JournalError>,
     payloads: BTreeSet<Digest>,
     state: JournalState<P>,
     records_index: u64,
     valid_bytes: u64,
     torn_bytes: u64,
+}
+
+impl<P: PlanPayload> JournalPrefix<P> {
+    /// Last trusted generation and its effects. Later effects are unknown on corruption.
+    #[must_use]
+    pub const fn state(&self) -> &JournalState<P> {
+        &self.state
+    }
+
+    /// First invalid frame, with its path and byte position.
+    #[must_use]
+    pub const fn damage(&self) -> Option<&JournalError> {
+        self.damage.as_ref()
+    }
+
+    /// Explain a damaged suffix without using it to authorize any effect.
+    #[must_use]
+    pub fn diagnostic(&self) -> Option<String> {
+        let damage = self.damage()?;
+        let last = self.state.latest_plan().map_or_else(
+            || "no trusted plan".to_owned(),
+            |plan| {
+                let effect = plan.steps.last().map_or_else(
+                    || {
+                        plan.migration.last().map_or_else(
+                            || "no recorded effect".to_owned(),
+                            |step| format!("{:?}", step.intent.effect),
+                        )
+                    },
+                    |step| {
+                        format!(
+                            "{} on {}, operation {:?}",
+                            step.intent.effect,
+                            step.intent.target.slot,
+                            step.intent.expected.operation
+                        )
+                    },
+                );
+                format!(
+                    "generation {}, last trusted effect {effect}",
+                    plan.generation
+                )
+            },
+        );
+        Some(format!(
+            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery."
+        ))
+    }
+
+    fn into_state(self) -> Result<JournalState<P>, JournalError> {
+        if let Some(error) = self.damage {
+            Err(error)
+        } else {
+            Ok(self.state)
+        }
+    }
 }
 
 fn lock_writer(file: &File, directory: &Path, path: &Path) -> Result<(), JournalError> {
@@ -1723,9 +1829,18 @@ fn lock_process(file: &File) -> Option<u32> {
 }
 
 /// The checkpoint, then every record of its records file applied in order.
-fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
+fn load<P: PlanPayload>(directory: &Path) -> Result<JournalPrefix<P>, JournalError> {
+    let loaded = load_prefix(directory)?;
+    if let Some(error) = loaded.damage {
+        return Err(error);
+    }
+    Ok(loaded)
+}
+
+fn load_prefix<P: PlanPayload>(directory: &Path) -> Result<JournalPrefix<P>, JournalError> {
     let mut payloads = BTreeSet::new();
     let checkpoint_path = directory.join(CHECKPOINT_FILE);
+    let mut format = None;
     let (mut state, records_index) = if checkpoint_path
         .try_exists()
         .map_err(io_at(&checkpoint_path))?
@@ -1734,7 +1849,8 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         let payload = single_frame(&bytes)
             .ok_or_else(|| JournalError::CorruptCheckpoint(checkpoint_path.clone()))?;
         let checkpoint: Checkpoint<P> = decode_journal_payload(directory, payload, &mut payloads)?;
-        if checkpoint.format != JOURNAL_FORMAT {
+        format = Some(checkpoint.format);
+        if !matches!(checkpoint.format, 1 | JOURNAL_FORMAT) {
             return Err(JournalError::Format {
                 found: checkpoint.format,
                 expected: JOURNAL_FORMAT,
@@ -1779,15 +1895,17 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         Err(source) => return Err(JournalError::Io { path, source }),
     };
     let frames = scan_frames(&bytes);
-    if let Some(offset) = frames.damaged {
-        return Err(JournalError::CorruptRecord {
-            path,
-            offset: u64::try_from(offset).unwrap_or(u64::MAX),
-        });
-    }
+    let mut damage = frames.damaged.map(|offset| JournalError::CorruptRecord {
+        path,
+        offset: u64::try_from(offset).unwrap_or(u64::MAX),
+    });
     for payload in &frames.payloads {
         let record: JournalRecord<P> = decode_journal_payload(directory, payload, &mut payloads)?;
-        if record.format != JOURNAL_FORMAT {
+        if !matches!(record.format, 1 | JOURNAL_FORMAT)
+            || format
+                .replace(record.format)
+                .is_some_and(|earlier| earlier != record.format)
+        {
             return Err(JournalError::Format {
                 found: record.format,
                 expected: JOURNAL_FORMAT,
@@ -1795,9 +1913,16 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         }
         state.apply(&record)?;
     }
+    if format == Some(1) && damage.is_none() {
+        damage = Some(JournalError::Format {
+            found: 1,
+            expected: JOURNAL_FORMAT,
+        });
+    }
     let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);
     let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    Ok(Loaded {
+    Ok(JournalPrefix {
+        damage,
         payloads,
         state,
         records_index,

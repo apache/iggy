@@ -493,6 +493,7 @@ fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn Cli
     let (step, retry) = match action {
         ClusterMigrationAction::Begin(args) => (
             ClusterMigrationStep::Begin {
+                verifier: args.verifier,
                 target_cluster: args.target_cluster,
                 generation: args.generation,
                 migration_id: args.migration_id,
@@ -504,6 +505,7 @@ fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn Cli
         }
         ClusterMigrationAction::Grant(args) => (
             ClusterMigrationStep::Decide {
+                proof: args.proof,
                 operation_id: args.operation_id,
                 decision: MigrationDecision::Grant {
                     evidence: args.evidence,
@@ -515,6 +517,7 @@ fn migration_command(action: ClusterMigrationAction, quiet: bool) -> Box<dyn Cli
         ),
         ClusterMigrationAction::Abort(args) => (
             ClusterMigrationStep::Decide {
+                proof: None,
                 operation_id: args.operation_id,
                 decision: MigrationDecision::Abort,
             },

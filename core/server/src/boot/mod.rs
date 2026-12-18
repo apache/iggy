@@ -34,6 +34,7 @@ mod memory;
 pub mod metadata_transition;
 mod partition_preflight;
 mod recovery;
+pub(crate) mod rehearsal;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
@@ -189,6 +190,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
         && config.cluster.enabled
         && let Some(node) = node
     {
+        rehearsal::configure(&mut config, node).map_err(ServerError::Config)?;
         let directory = Path::new(&config.path);
         let cluster = cluster_domain_id(&config.cluster.name);
         if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
@@ -222,6 +224,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 }
             }
             config.cluster.nodes = formation;
+            rehearsal::remap_nodes(&mut config.cluster.nodes).map_err(ServerError::Config)?;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?

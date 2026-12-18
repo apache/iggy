@@ -21,7 +21,9 @@ A client using the static route (command 105) can still read an untouched partit
 | Replacement | `replace_cluster_node` | `POST /cluster/replacements` | Moves every copy of one node to a spare node that stores nothing yet. |
 | Maintenance | `maintain_cluster_node` | `POST /cluster/maintenance` | Drains the primary duties of one node and assesses whether it may stop. |
 
-`cancel_cluster_operation` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+Use `cancel_cluster_operation` or `POST /cluster/operations/{operation_id}/cancel` with the ID of the work you want to stop. Cancelling an evacuation, redistribution or replacement stops the coordinator from starting more moves. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+
+Each move has a separate operation ID. Cancelling the placement leaves its current moves to finish. To stop a move before the cut, cancel the move by ID and follow that ID until the source group decides. If the placement stays active, it can plan another move after the first ends.
 
 A node is the subject of at most one placement operation at a time. A second request naming it fails with `ClusterOperationActive`. A node that is not in the cluster fails with `ClusterNodeUnknown`, a node without a recorded disk with `ClusterNodeStorageUnknown`, and a spare that already stores a copy with `ClusterSpareInUse`.
 
@@ -77,7 +79,17 @@ For a group of n voters, let W be the write quorum, E the election quorum and N 
 
 Redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
 
-An evacuation or replacement can finish even if the departing node stops answering. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also stop waiting for the departing node to release its copy.
+### Wait for a move to settle
+
+During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. The target starts from that history and commits a confirmation.
+
+A cancellation request can race the cut. Only one decision can commit in the source log. If cancellation wins, the move becomes `abandoned` and the source keeps serving. If the cut wins, the target must finish the handover. If the source loses quorum before either decision, restore its voters and query the same operation again. A timeout does not tell you which request won.
+
+### Check witnesses and cleanup
+
+A witness is a target disk that confirmed its copy. A release records that an old source copy was dropped. These facts can arrive after the new primary starts serving. A node can answer a health probe while it drains and still be ineligible to lead a partition.
+
+An evacuation or replacement can finish after sustained loss of contact with the departing node. The coordinator can waive a remaining obligation of that node only after the target confirms. A waiver does not add a witness or prove that a disk deleted its copy. A source disk keeps its repair copy until every target disk reports a real witness. Check the removal receipt before reusing storage.
 
 The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 

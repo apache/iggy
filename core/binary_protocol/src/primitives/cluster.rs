@@ -301,6 +301,10 @@ wire_code_enum! {
         MigrationUnsealed = 31,
         /// A frozen participant cannot seal while it holds producer history.
         MigrationProducerState = 32,
+        /// The source configuration of a partition move committed an explicit abandonment.
+        MoveAbandoned = 33,
+        /// Abort an undecided export at its original deadline.
+        MigrationExpired = 34,
     }
 }
 
@@ -648,7 +652,15 @@ mod tests {
             WireClusterTransitionKind::from_code(32).expect("a migration producer blocker"),
             WireClusterTransitionKind::MigrationProducerState
         );
-        assert!(WireClusterTransitionKind::from_code(33).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(33).expect("a move abandonment"),
+            WireClusterTransitionKind::MoveAbandoned
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(34).unwrap(),
+            WireClusterTransitionKind::MigrationExpired
+        );
+        assert!(WireClusterTransitionKind::from_code(35).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

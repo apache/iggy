@@ -375,6 +375,7 @@ where
     pub fn placement_context(
         &self,
         available: u32,
+        sustained_unreachable: u32,
         report_cutoff: Option<std::time::Instant>,
     ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
@@ -388,6 +389,7 @@ where
             }
             Some(PlacementContext {
                 available,
+                sustained_unreachable,
                 racks: placement.placement_racks(inner),
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),

@@ -22,6 +22,7 @@ use iggy_common::{
     ClusterNodeStatus, ClusterUid, TransportEndpoints,
 };
 use metadata::stm::cluster::ClusterState;
+use shard::{PeerObservation, PeerReachability};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -223,40 +224,53 @@ impl ClusterRoster {
         cluster: &ClusterState,
         local_node: u8,
         primary: Option<u8>,
+        local_normal: bool,
+        observations: &[PeerObservation],
         client_ip: Option<IpAddr>,
     ) -> ClusterMetadata {
         let retired = cluster.removed_metadata_voter(local_node);
         let primary = retired.map(|record| record.primary_node).or(primary);
         let mut metadata = self.cluster_metadata(primary, client_ip);
-        let Some(voters) = retired
+        if let Some(voters) = retired
             .map(|record| &record.target)
             .or_else(|| cluster.metadata_configuration())
-        else {
-            return metadata;
-        };
-        let released = cluster.released_slots();
-        metadata.nodes.retain(|node| {
-            voters.members.contains(&node.replica_id) && released & (1 << node.replica_id) == 0
-        });
-        for admission in cluster.bound_nodes() {
-            let slot = admission.slot.get();
-            if voters.members.contains(&slot)
-                && !metadata.nodes.iter().any(|node| node.replica_id == slot)
-            {
-                let endpoint = &admission.endpoint;
-                metadata.nodes.push(ClusterNode {
-                    replica_id: slot,
-                    name: endpoint.name.clone(),
-                    ip: endpoint.ip.clone(),
-                    endpoints: TransportEndpoints::new(
-                        endpoint.tcp,
-                        endpoint.quic,
-                        endpoint.http,
-                        endpoint.websocket,
-                    ),
-                    role: role_for(primary, slot),
-                    status: ClusterNodeStatus::Healthy,
-                });
+        {
+            let released = cluster.released_slots();
+            metadata.nodes.retain(|node| {
+                voters.members.contains(&node.replica_id) && released & (1 << node.replica_id) == 0
+            });
+            for admission in cluster.bound_nodes() {
+                let slot = admission.slot.get();
+                if voters.members.contains(&slot)
+                    && !metadata.nodes.iter().any(|node| node.replica_id == slot)
+                {
+                    let endpoint = crate::boot::rehearsal::advertised(slot, &admission.endpoint);
+                    metadata.nodes.push(ClusterNode {
+                        replica_id: slot,
+                        name: endpoint.name.clone(),
+                        ip: endpoint.ip.clone(),
+                        endpoints: TransportEndpoints::new(
+                            endpoint.tcp,
+                            endpoint.quic,
+                            endpoint.http,
+                            endpoint.websocket,
+                        ),
+                        role: role_for(primary, slot),
+                        status: ClusterNodeStatus::Unknown,
+                    });
+                }
+            }
+        }
+        if self.enabled && !self.nodes.is_empty() {
+            let maintained = cluster.maintained_nodes();
+            for node in &mut metadata.nodes {
+                node.status = node_status_for_discovery(
+                    node.replica_id,
+                    local_node,
+                    local_normal,
+                    maintained,
+                    observations,
+                );
             }
         }
         metadata
@@ -323,6 +337,41 @@ const fn role_for(primary_index: Option<u8>, replica_id: u8) -> ClusterNodeRole 
         Some(primary) if primary == replica_id => ClusterNodeRole::Leader,
         _ => ClusterNodeRole::Follower,
     }
+}
+
+fn node_status_for_discovery(
+    node_id: u8,
+    local_node: u8,
+    local_normal: bool,
+    maintained_mask: u32,
+    observations: &[PeerObservation],
+) -> ClusterNodeStatus {
+    let is_maintained = 1u32
+        .checked_shl(u32::from(node_id))
+        .is_some_and(|bit| maintained_mask & bit != 0);
+    if node_id == local_node {
+        return if is_maintained {
+            ClusterNodeStatus::Maintenance
+        } else if local_normal {
+            ClusterNodeStatus::Healthy
+        } else {
+            ClusterNodeStatus::Starting
+        };
+    }
+    if let Some(observation) = observations.iter().find(|obs| obs.node == node_id) {
+        return match observation.reachability {
+            PeerReachability::Reachable => {
+                if is_maintained {
+                    ClusterNodeStatus::Maintenance
+                } else {
+                    ClusterNodeStatus::Healthy
+                }
+            }
+            PeerReachability::Unreachable => ClusterNodeStatus::Unreachable,
+            PeerReachability::Unknown => ClusterNodeStatus::Unknown,
+        };
+    }
+    ClusterNodeStatus::Unknown
 }
 
 fn endpoint(name: &str, ip: &str, ports: &TransportPorts) -> ClusterNodeEndpoint {
@@ -596,6 +645,26 @@ mod tests {
         assert_eq!(
             single.identity(None).name,
             single.cluster_metadata(None, None).name
+        );
+    }
+
+    #[test]
+    fn given_no_current_probe_when_discovering_peers_should_only_report_local_health() {
+        assert_eq!(
+            node_status_for_discovery(1, 0, true, 0, &[]),
+            ClusterNodeStatus::Unknown
+        );
+        assert_eq!(
+            node_status_for_discovery(0, 0, false, 0, &[]),
+            ClusterNodeStatus::Starting
+        );
+        assert_eq!(
+            node_status_for_discovery(0, 0, true, 1, &[]),
+            ClusterNodeStatus::Maintenance
+        );
+        assert_eq!(
+            node_status_for_discovery(0, 0, true, 0, &[]),
+            ClusterNodeStatus::Healthy
         );
     }
 

@@ -89,13 +89,27 @@ export IGGY_TEST_LOGS_DIR="$scratch/test_logs"
 export IGGY_LOGGING_LEVEL=info
 unset RUST_LOG
 
+catalog_test() {
+  awk -v name="$1" '
+    $0 ~ ("const " name ": &str =") {
+      if (!index($0, "\"")) getline
+      split($0, parts, "\"")
+      if (parts[2] ~ /^[a-zA-Z0-9_:]+$/) {
+        print parts[2]
+        found++
+      }
+    }
+    END { exit found != 1 }
+  ' "$repo/core/upgrade/src/catalog.rs"
+}
+
 storage=data_integrity::storage_compat
 seed="$storage::given_baseline_server_when_seeding_data_directory_should_record_what_it_serves"
 readback="$storage::given_baseline_data_directory_when_booted_by_build_under_test_should_read_back_the_record"
 marker="$storage::given_a_tiered_data_directory_when_a_baseline_with_another_storage_format_boots_on_it_should_refuse_it_unchanged"
 preflight="$storage::given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation"
 links=cluster::release_compatibility::given_authenticated_replica_links_when_revisions_differ_should_reject_both_slot_assignments
-voters=$(<"$repo/core/upgrade/src/stopped_revision_10.txt")
+voters=$(catalog_test STOPPED_REVISION_10_EVIDENCE)
 learner=cluster::membership_admin::audit_bound_learner_across_release_restart
 checkpointed_learner=cluster::membership_admin::given_a_checkpointed_learner_binding_when_restarting_on_another_build_should_keep_the_same_disk
 refused_grants=cluster::membership_admin::given_cancelled_and_expired_grants_when_restarting_on_another_build_should_refuse_both_joiners
@@ -106,11 +120,11 @@ first_geo=server::geo_grow_partitions_fs::audit_old_shadow_first_adopts_after_gr
 existing_geo=server::geo_grow_partitions_fs::given_an_existing_revision_eight_shadow_when_its_origin_grows_should_keep_its_original_partitions
 growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition
 activation=cluster::release_activation
-stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
-chain=$(<"$repo/core/upgrade/src/stopped_chain.txt")
-coordinated_restore=$(<"$repo/core/upgrade/src/coordinated_restore.txt")
+stopped_voters=$(catalog_test STOPPED_VOTERS_EVIDENCE)
+chain=$(catalog_test STOPPED_CHAIN_EVIDENCE)
+coordinated_restore=$(catalog_test COORDINATED_RESTORE_EVIDENCE)
 coordinated_restore=${coordinated_restore##*::}
-protocol_restart=$(<"$repo/core/upgrade/src/protocol_restart.txt")
+protocol_restart=$(catalog_test PROTOCOL_RESTART_EVIDENCE)
 
 build_server() (
   cd "$1"
@@ -156,6 +170,54 @@ build_historical() {
   grep -Fxq "pub const REPLICA_WIRE_REVISION: u32 = $revision;" "$tree/core/binary_protocol/src/version.rs"
   version="$("$output/iggy-server" --version)"
   report "Replica wire revision $revision: $version"
+}
+
+build_rolling_pair() {
+  local tree="$scratch/rolling" target="$scratch/history-target" version
+  mkdir "$tree"
+  python3 - "$repo" "$tree" <<'COPY'
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+repo, tree = map(Path, sys.argv[1:])
+files = subprocess.check_output(["git", "-C", str(repo), "ls-files", "-co", "--exclude-standard", "-z"])
+for raw in files.split(b"\0"):
+    if not raw:
+        continue
+    path = Path(raw.decode())
+    source = repo / path
+    if source.is_file() or source.is_symlink():
+        (tree / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, tree / path, follow_symlinks=False)
+COPY
+  for version in 1.2.0 1.2.1; do
+    python3 - "$repo" "$tree" "$version" <<'PAIR'
+from pathlib import Path
+import re
+import sys
+repo, tree = map(Path, sys.argv[1:3])
+version = sys.argv[3]
+for name in ["core/server/Cargo.toml", "Cargo.lock"]:
+    original = (repo / name).read_text()
+    edited, count = re.subn(r'(?m)^name = "server"\nversion = "[^"]+"$', f'name = "server"\nversion = "{version}"', original)
+    if count != 1:
+        raise SystemExit(f"cannot identify server version in {name}")
+    (tree / name).write_text(edited)
+name = "core/server/src/release_compatibility.rs"
+original = (repo / name).read_text()
+anchor = "pub const RELEASE_COMPATIBILITY: ReleaseCompatibilityTable = ReleaseCompatibilityTable(&[]);"
+if original.count(anchor) != 1:
+    raise SystemExit("cannot identify the isolated compatibility fixture")
+row = 'ReleaseCompatibility { release: "1.2.1", compatible_with: &["1.2.0"] }'
+(tree / name).write_text(original.replace(anchor, anchor.replace("&[]", f"&[{row}]")))
+PAIR
+    build_server "$tree" "$target"
+    cp "$target/debug/iggy-server" "$candidate_target/rolling-$version"
+    "$candidate_target/rolling-$version" --build-identity | jq -e --arg version "$version" '.server == $version' >/dev/null
+  done
+  export AUDIT_OLD_SERVER="$candidate_target/rolling-1.2.0"
+  export AUDIT_NEW_SERVER="$candidate_target/rolling-1.2.1"
 }
 
 report() {
@@ -263,7 +325,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -557,8 +619,8 @@ for edge in 4 11 12; do
     12) select_build OLD edge12 18 ;;
   esac
   select_build NEW candidate
-  restart=$(<"$repo/core/upgrade/src/edge_${edge}_restart.txt")
-  candidate_case "Edge.$edge to wire 19 edge.13 stopped restart" "$restart" ignored evidence
+  restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
+  candidate_case "Edge.$edge to wire 20 edge.13 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -571,8 +633,12 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 12 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 12 cases passed" >&2
+build_rolling_pair
+candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
+wait_for_cases
+
+if [[ $evidence_cases != 13 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 13 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (12 exact test executions including the wire 18 protocol change and five stopped builds restarting on wire 19).'
+report 'Upgrade evidence passed (13 exact test executions including the wire 18 protocol change and five stopped builds restarting on wire 20).'

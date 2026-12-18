@@ -29,6 +29,8 @@ use crate::state_machine::{
     Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
     SNAPSHOT_BYTES_MAX,
 };
+use crate::state_transfer::ConsumerOffsetsWire;
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_MIGRATION_PRODUCER_BYTES;
 
 /// Command kind that seals a partition for a migration export.
 pub const MIGRATION_SEAL: CommandKind = CommandKind(13);
@@ -334,6 +336,16 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         self.migration_seal_machine()?.unsealed
     }
 
+    /// Canonical retry windows for the sealed source, or no payload for an empty table.
+    #[must_use]
+    pub fn migration_producers(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if self.holds_producers() {
+            ConsumerOffsetsWire::encode_producer_section(&self.producer_entries(), &mut bytes);
+        }
+        (bytes.len() <= MAX_MIGRATION_PRODUCER_BYTES).then_some(bytes)
+    }
+
     /// Whether this copy of the frozen group still holds producer history.
     #[must_use]
     pub fn migration_has_producers(&self, target: MigrationSealTarget) -> bool {
@@ -347,7 +359,10 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// producer state remains to transfer.
     #[must_use]
     pub fn durable_migration_seal(&self) -> Option<MigrationSealReceipt> {
-        if self.fatal.is_some() || self.requires_state_transfer() || self.holds_producers() {
+        if self.fatal.is_some()
+            || self.requires_state_transfer()
+            || self.migration_producers().is_none()
+        {
             return None;
         }
         let record = self.migration_seal()?;
@@ -410,6 +425,17 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             .import_fence()
             .map_or(0, |fence| fence.target.start_offset);
         physical.max(inherited).min(end)
+    }
+
+    /// The logical start this replica can serve, including inherited gaps.
+    #[must_use]
+    pub fn migration_coverage(&self, deleted_floor: u64) -> Option<u64> {
+        let inherited = self
+            .import_fence()
+            .map_or(0, |fence| fence.target.start_offset);
+        let promised = deleted_floor.max(inherited);
+        (self.migration_start_offset() <= promised && promised <= self.migration_end_offset())
+            .then_some(promised)
     }
 
     /// The next client offset, including a gap inherited from an earlier import.

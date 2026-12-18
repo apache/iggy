@@ -353,16 +353,9 @@ const CLIENT_HEARTBEAT_INTERVAL: &str = "7s";
 /// With the default one-minute interval, a node killed within a minute of its
 /// boot never cleans, so expiry would barely run during the chaos phase.
 const CLEANER_INTERVAL: &str = "1s";
-/// The server's own shutdown budget has to end inside the harness's SIGTERM
-/// grace, or a wedged shard reads as a SIGKILL instead of the server's
-/// `abandoning it` line and its failure exit. Shard 0 may wait the join
-/// budget plus one drain and one poll interval, 3.05 s here, after a primary
-/// handoff of at most 1 s, against the 5 s grace; the defaults (15 s handoff,
-/// 10 s drain, 30 s join) outlast it.
-const SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT: &str = "1s";
-const SHUTDOWN_DRAIN_TIMEOUT: &str = "1s";
+/// A simultaneous stop has no running handoff destination. Leave enough of
+/// the five-second grace for the final journal drain on every shard.
 const SHUTDOWN_POLL_INTERVAL: &str = "50ms";
-const SHUTDOWN_JOIN_TIMEOUT: &str = "2s";
 
 /// Between batches when no rate is set.
 const PRODUCER_PAUSE: Duration = Duration::from_millis(50);
@@ -846,6 +839,11 @@ fn stop_fields(outcome: Option<StopOutcome>) -> serde_json::Value {
 }
 
 fn build_cluster(config: &ChaosConfig) -> TestHarness {
+    let (handoff, drain, join) = if config.scenario == Scenario::RollingRestart {
+        ("1s", "1800ms", "1900ms")
+    } else {
+        ("0s", "2200ms", "2400ms")
+    };
     let overrides = HashMap::from([
         (
             "consumer_group.heartbeat_interval".to_owned(),
@@ -861,20 +859,17 @@ fn build_cluster(config: &ChaosConfig) -> TestHarness {
         ),
         (
             "sharding.shutdown_primary_handoff_timeout".to_owned(),
-            SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT.to_owned(),
+            handoff.to_owned(),
         ),
         (
             "sharding.shutdown_drain_timeout".to_owned(),
-            SHUTDOWN_DRAIN_TIMEOUT.to_owned(),
+            drain.to_owned(),
         ),
         (
             "sharding.shutdown_poll_interval".to_owned(),
             SHUTDOWN_POLL_INTERVAL.to_owned(),
         ),
-        (
-            "sharding.shutdown_join_timeout".to_owned(),
-            SHUTDOWN_JOIN_TIMEOUT.to_owned(),
-        ),
+        ("sharding.shutdown_join_timeout".to_owned(), join.to_owned()),
     ]);
     let extra_envs = resolve_config_paths(&overrides).expect("valid server config paths");
     let mut builder = TestHarness::builder()

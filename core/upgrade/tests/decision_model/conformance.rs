@@ -129,6 +129,7 @@ fn record(history: &mut Vec<MigrationStepState>, effect: Effect, outcome: Outcom
     let step = u64::try_from(history.len() + 1).expect("short trace");
     history.push(MigrationStepState {
         intent: MigrationIntent {
+            deadline_us: None,
             generation: PlanGeneration(1),
             step: StepNumber(step),
             request: RequestKey(u128::from(step)),
@@ -226,7 +227,7 @@ fn given_a_capture_already_aborting_when_attesting_should_bind_the_source_operat
 }
 
 #[test]
-fn given_a_grant_intent_when_resuming_should_never_dispatch_an_operator_abort() {
+fn given_a_grant_intent_when_expiring_should_reconcile_the_committed_winner_before_selection() {
     let spec = Spec::reference("durable grant intent");
     let mut trace = PREPARED.to_vec();
     trace.push(Action::RequestDecision {
@@ -255,6 +256,29 @@ fn given_a_grant_intent_when_resuming_should_never_dispatch_an_operator_abort() 
         outcome: None,
     });
     assert!(Effect::Abort.admit(&history).is_err());
+    let expired = model
+        .apply(&pending, Action::ExpirePause, &mut false)
+        .expect("a source can request abort with a grant in flight");
+    assert!(expired.requested(expired.generation, Decision::Abort));
+    assert!(expired.requested(expired.generation, Decision::Grant));
+    let mut withheld = history.clone();
+    withheld.last_mut().unwrap().outcome = Some(Outcome::Withheld);
+    assert!(Effect::Abort.admit(&withheld).is_ok());
+    for winner in [Decision::Abort, Decision::Grant] {
+        let mut reconciled = history.clone();
+        reconciled.last_mut().unwrap().outcome = before_attestation(winner).pop().unwrap().outcome;
+        let certificate = proof(1);
+        certificate.validate_certificate(&reconciled).unwrap();
+        record(&mut reconciled, Effect::Attest, certificate);
+        assert_eq!(
+            Effect::SelectSource.admit(&reconciled).is_ok(),
+            winner == Decision::Abort
+        );
+        assert_eq!(
+            Effect::SelectTarget.admit(&reconciled).is_ok(),
+            winner == Decision::Grant
+        );
+    }
 }
 
 #[test]

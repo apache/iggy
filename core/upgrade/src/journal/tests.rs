@@ -791,7 +791,7 @@ const fn opened() -> StepOutcome {
 
 const fn stopped() -> StepOutcome {
     StepOutcome::Stopped {
-        forced: false,
+        forced: Some(false),
         reconciled: false,
     }
 }
@@ -917,4 +917,51 @@ fn given_a_failed_append_when_writing_again_should_require_reopening_the_journal
     drop(journal);
     let (mut reopened, _) = TestJournal::open(directory.path()).unwrap();
     assert_eq!(attempt(&mut reopened).unwrap(), PlanGeneration(1));
+}
+
+#[test]
+fn given_a_complete_corrupt_frame_when_inspecting_should_only_expose_the_verified_prefix() {
+    let directory = TempDir::new().unwrap();
+    let (ends, _) = write_one_full_plan(directory.path());
+    let path = records_path(directory.path(), 0);
+    let mut bytes = fs::read(&path).unwrap();
+    let offset = ends[ends.len() - 2];
+    bytes[offset + LENGTH_BYTES] ^= 0x80;
+    fs::write(&path, &bytes).unwrap();
+    let prefix = TestJournal::inspect_prefix(directory.path()).unwrap();
+    let detail = prefix.diagnostic().unwrap();
+    assert!(detail.contains(&format!("byte {offset}")));
+    assert!(prefix.state().open_plan().is_some());
+    assert!(TestJournal::inspect(directory.path()).is_err());
+    assert!(TestJournal::open(directory.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn given_format_one_records_when_reading_status_should_never_claim_or_rewrite_them() {
+    let directory = TempDir::new().unwrap();
+    let (_, states) = write_one_full_plan(directory.path());
+    let path = records_path(directory.path(), 0);
+    let bytes = fs::read(&path).unwrap();
+    let mut prior = Vec::new();
+    for payload in scan_frames(&bytes).payloads {
+        let mut record: JournalRecord<String> = serde_json::from_slice(payload).unwrap();
+        record.format = 1;
+        prior.extend_from_slice(&encode_frame(&serde_json::to_vec(&record).unwrap()).unwrap());
+    }
+    fs::write(&path, &prior).unwrap();
+    let prefix = TestJournal::inspect_prefix(directory.path()).unwrap();
+    assert_eq!(
+        prefix.state(),
+        states.last().expect("final controller state")
+    );
+    assert!(matches!(
+        prefix.damage(),
+        Some(JournalError::Format { found: 1, .. })
+    ));
+    assert!(matches!(
+        TestJournal::open(directory.path()),
+        Err(JournalError::Format { found: 1, .. })
+    ));
+    assert_eq!(fs::read(path).unwrap(), prior);
 }

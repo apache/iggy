@@ -272,8 +272,13 @@ where
                 .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
                 .fold(0, |mask, bit| mask | bit);
+            let sustained_unreachable = shard.sustained_unreachable_nodes_mask();
             evidence.placement = metadata
-                .placement_context(available, shard.partition_report_cutoff())
+                .placement_context(
+                    available,
+                    sustained_unreachable,
+                    shard.partition_report_cutoff(),
+                )
                 .map(Box::new);
         }
     }
@@ -405,7 +410,9 @@ fn members_response(
         };
         members.push(member_response(
             node,
-            WireNodeEndpoint::try_from(&admission.endpoint)?,
+            WireNodeEndpoint::try_from(
+                crate::boot::rehearsal::advertised(node, &admission.endpoint).as_ref(),
+            )?,
             admission.rack.as_deref(),
             intent,
             role,
@@ -522,6 +529,7 @@ fn operation_response(
                 MovePhase::Completed => WireClusterOperationState::Completed,
                 MovePhase::Abandoned => WireClusterOperationState::Abandoned,
                 MovePhase::Staging
+                | MovePhase::Cancelling
                 | MovePhase::CutCommitted { .. }
                 | MovePhase::Confirmed { .. } => WireClusterOperationState::InProgress,
             },
@@ -531,7 +539,7 @@ fn operation_response(
             expires_at_us: 0,
             updated_op: movement.updated_op,
             bound_incarnation: 0,
-            blocker: WireClusterBlocker::None,
+            blocker: move_blocker(movement, cluster),
             observation,
             placement: None,
             metadata: None,
@@ -547,7 +555,7 @@ fn operation_response(
             placement_operation(record, inner, context, observation, groups)
         }
         SelectedOperation::Metadata(record) => {
-            metadata_operation(record, cluster.revision, observation, groups)
+            metadata_operation(record, cluster.revision, observation, groups, evidence)
         }
         SelectedOperation::Activation(record) => activation_operation(
             record,
@@ -560,6 +568,30 @@ fn operation_response(
             migration_operation(record, cluster.revision, observation, groups)
         }
     })
+}
+
+fn move_blocker(movement: &MoveRecord, cluster: &ClusterState) -> WireClusterBlocker {
+    match movement.phase {
+        MovePhase::Cancelling => WireClusterBlocker::AwaitingMoves,
+        MovePhase::Staging
+            if movement
+                .target
+                .members
+                .iter()
+                .zip(&movement.target.incarnations)
+                .any(|(node, disk)| cluster.target_voter_eligible(*node, *disk).is_err()) =>
+        {
+            WireClusterBlocker::AwaitingMetadataMembership
+        }
+        MovePhase::Staging if movement.store_checks.values().any(Option::is_some) => {
+            WireClusterBlocker::StoreDuty
+        }
+        MovePhase::Staging
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Confirmed { .. }
+        | MovePhase::Completed
+        | MovePhase::Abandoned => WireClusterBlocker::None,
+    }
 }
 
 fn placement_operation(
@@ -705,6 +737,7 @@ fn metadata_operation(
     revision: u64,
     observation: WireClusterObservation,
     groups: PageResponse<WireOperationGroup>,
+    evidence: &ClusterEvidence,
 ) -> ClusterOperationResponse {
     let status = metadata_transition_status(record);
     let changed = status.source_voters ^ status.target_voters;
@@ -714,6 +747,8 @@ fn metadata_operation(
         kind: WireClusterOperationKind::MetadataMembership,
         state: if record.is_confirmed() {
             WireClusterOperationState::Completed
+        } else if record.is_cancelled() {
+            WireClusterOperationState::Cancelled
         } else {
             WireClusterOperationState::InProgress
         },
@@ -726,7 +761,23 @@ fn metadata_operation(
         expires_at_us: 0,
         updated_op: record.updated_op,
         bound_incarnation: 0,
-        blocker: WireClusterBlocker::None,
+        blocker: if record.phase == consensus::BootstrapPhase::Authorized
+            && evidence.observer_role == WireObserverRole::Primary
+            && metadata::stm::cluster::metadata_target_quorum_check(
+                &record.target.members,
+                record.primary_node,
+                evidence
+                    .nodes
+                    .iter()
+                    .filter(|node| node.reachability == WireReachability::Reachable)
+                    .fold(0, |mask, node| mask | node_mask(&[node.node])),
+            )
+            .is_err()
+        {
+            WireClusterBlocker::UnavailableVoter
+        } else {
+            WireClusterBlocker::None
+        },
         observation,
         placement: None,
         metadata: Some(status),
@@ -1267,6 +1318,7 @@ mod tests {
             metadata_view: VIEW,
             ready: true,
             role: GroupRole::Voter { member: node },
+            sustained_unreachable: reachability == PeerReachability::Unreachable,
         }
     }
 

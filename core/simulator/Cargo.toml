@@ -58,8 +58,9 @@ blake3 = { workspace = true }
 # hooks the partition-driver tests arm must not compile into anything that
 # ships. See `partitions/Cargo.toml`.
 partitions = { workspace = true, features = ["fault-injection"] }
+tokio = { workspace = true, features = ["test-util"] }
 twox-hash = { workspace = true }
-upgrade = { workspace = true }
+upgrade = { workspace = true, features = ["simulator"] }
 
 [lints]
 workspace = true

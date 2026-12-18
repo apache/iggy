@@ -1014,25 +1014,25 @@ async fn given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reope
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 17 edge.4 and wire 19 edge.13 server builds"]
-async fn given_edge_4_wire_17_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((4, 19))).await;
+#[ignore = "requires wire 17 edge.4 and wire 20 edge.13 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 20))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.11 and wire 19 edge.13 server builds"]
-async fn given_edge_11_wire_18_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((11, 19))).await;
+#[ignore = "requires wire 18 edge.11 and wire 20 edge.13 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 20))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.12 and wire 19 edge.13 server builds"]
-async fn given_edge_12_wire_18_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((12, 19))).await;
+#[ignore = "requires wire 18 edge.12 and wire 20 edge.13 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_13_wire_20_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 20))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1068,10 +1068,15 @@ impl RestartBuild {
             assert_eq!(identity["server"], release);
             assert_eq!(identity["replica_wire_revision"], wire);
             assert_eq!(identity["checkpoint_written"], 9);
-            assert_eq!(identity.get("snapshot_migration").is_some(), wire == 19);
+            assert_eq!(identity.get("snapshot_migration").is_some(), wire == 20);
             assert_eq!(
                 identity["protocol_maximum"],
-                if edge == 11 { 0x3005 } else { 0x3006 }
+                match edge {
+                    11 => 0x3005,
+                    12 => 0x3006,
+                    13 => 0x3007,
+                    _ => panic!("unexpected server release {release}"),
+                }
             );
             assert_eq!(identity["snapshot_written"], 25);
             assert_eq!(identity["activation_level"], 2);
@@ -1120,7 +1125,7 @@ async fn restart_three_voter_cluster(preflight: bool, pair: Option<(u32, u32)>) 
     let pinned = pair.map(|(edge, wire)| {
         (
             RestartBuild::pin("OLD", &old_build, edge, if edge == 4 { 17 } else { 18 }),
-            RestartBuild::pin("NEW", &new_build, if wire == 19 { 13 } else { 12 }, wire),
+            RestartBuild::pin("NEW", &new_build, if wire == 20 { 13 } else { 12 }, wire),
         )
     });
     let settings = HashMap::from([

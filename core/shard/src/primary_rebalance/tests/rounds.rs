@@ -585,8 +585,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             answered_at: None,
             heard: false,
             replied: false,
-            status_cursor: None,
-            changes_sent: 0,
+            ..Peer::default()
         };
         let mut invalid = reply;
         match changed {
@@ -624,4 +623,96 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
         assert_eq!(state.peers[usize::from(TARGET)].ready_at, accepted_at);
         reply.ready = 1;
     }
+}
+
+#[test]
+fn given_a_live_link_when_local_sends_fail_should_never_waive_the_peer() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| peer.observation(1, GroupRole::Voter { member: 1 }, 3, at);
+    for round in 1..=12_u32 {
+        let at = now + PROBE_INTERVAL * round;
+        peer.observe_transport(at, true);
+        peer.sent_at = Some(at);
+        peer.nonce = Some(u128::from(round));
+        peer.forget_unsent(u128::from(round));
+        assert!(!observed(&peer, at).sustained_unreachable);
+    }
+}
+
+#[test]
+fn given_absence_when_only_one_probe_expires_or_contact_returns_should_preserve_obligations() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| {
+        peer.observation(1, GroupRole::Voter { member: 1 }, 3, at)
+            .sustained_unreachable
+    };
+    assert!(!observed(&peer, now));
+    peer.timeout(now);
+    assert!(!observed(&peer, now));
+    let later = now + PROBE_TIMEOUT;
+    peer.timeout(later);
+    assert!(observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT + PROBE_INTERVAL * 2));
+    peer.answered(later);
+    assert!(!observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT * 2));
+    let mut disconnected = Peer::default();
+    disconnected.observe_transport(now, false);
+    disconnected.sent_at = Some(now);
+    assert!(!observed(&disconnected, now));
+    disconnected.sent_at = Some(now + PROBE_TIMEOUT * 2);
+    assert!(observed(&disconnected, now + PROBE_TIMEOUT * 2));
+    disconnected.observe_transport(now + PROBE_TIMEOUT * 2, true);
+    assert!(!observed(&disconnected, now + PROBE_TIMEOUT * 2));
+}
+
+#[compio::test]
+async fn given_a_target_probe_when_a_heartbeat_or_old_nonce_arrives_should_count_only_the_matching_reply()
+ {
+    let (shard, _inbox) = owner();
+    shard.tick_primary_rebalance().await;
+    let mut heartbeat = shard.bus.sent.borrow()[0].1;
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(answer.nonce, heartbeat.nonce);
+    heartbeat.replica = 1;
+    heartbeat.kind = PrimaryRebalanceKind::MetadataReply;
+    heartbeat.ready = 1;
+    shard.on_primary_rebalance(heartbeat, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    answer.replica = 1;
+    answer.kind = PrimaryRebalanceKind::MetadataReply;
+    answer.ready = 1;
+    let mut stale = answer;
+    stale.nonce += 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    assert_eq!(probe.await, 0b11);
+    let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut next), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    shard.bus.now.set(Some(
+        shard.bus.monotonic_now() + FRESH_TARGET_PROBE_WAIT + Duration::from_secs(1),
+    ));
+    assert_eq!(next.await, 0b01);
+}
+
+#[compio::test]
+async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should_refuse_readiness()
+{
+    let (primary, _inbox) = owner();
+    let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut round), Poll::Pending);
+    let probe = primary.bus.sent.borrow().last().unwrap().1;
+    let (backup, _backup_inbox) = owner_at::<PingPongSuperblock>(None, 1, REPLICAS, METADATA_VIEW);
+    backup.bus.links_down.set(1);
+    backup.on_primary_rebalance(probe, Vec::new()).await;
+    let reply = backup.bus.sent.borrow().last().unwrap().1;
+    assert_eq!(reply.ready, 0);
+    primary.on_primary_rebalance(reply, Vec::new()).await;
+    assert_eq!(round.await, 1);
 }

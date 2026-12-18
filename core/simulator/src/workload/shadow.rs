@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 use server_common::sharding::IggyNamespace;
 
 use crate::workload::effect::{ApplyResult, Effect};
+use crate::workload::ops::manage_cluster::Roster;
 
 /// Name of the consumer group a shell run keeps on every fixture topic. Outside
 /// the `wl-` prefix, so the entity oracle leaves it out.
@@ -233,6 +234,7 @@ impl FixtureTopic {
 /// commit leaves behind. Sampling draws request inputs from it, and the
 /// oracles compare the server with it.
 pub struct Shadow {
+    pub(crate) cluster: Roster,
     pub(crate) namespaces_live: IndexSet<IggyNamespace>,
 
     /// Live streams by name. `CreateStream` inserts; `DeleteStream` removes.
@@ -315,6 +317,7 @@ impl Shadow {
             });
         }
         Self {
+            cluster: Roster::default(),
             namespaces_live,
             stream_names: IndexSet::new(),
             topic_names: IndexSet::new(),

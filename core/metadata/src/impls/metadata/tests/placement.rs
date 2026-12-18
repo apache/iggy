@@ -181,7 +181,7 @@ fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_ra
         assert!(partition.members.contains(&1), "{:?}", partition.members);
     }
     let snapshot = metadata
-        .placement_context(15, Some(std::time::Instant::now()))
+        .placement_context(15, 0, Some(std::time::Instant::now()))
         .unwrap();
     assert!(snapshot.is_current(&inner));
     inner.cluster.revision += 1;

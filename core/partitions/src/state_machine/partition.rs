@@ -113,9 +113,14 @@ where
     /// before that view started, and has not stopped on a fatal failure.
     #[must_use]
     pub fn state_machines_current(&self) -> bool {
+        self.consensus().is_primary() && self.local_state_machines_current()
+    }
+
+    /// Whether this replica applied its view and can report local history.
+    #[must_use]
+    pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
         self.fatal.is_none()
-            && consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
@@ -350,6 +355,12 @@ where
                     self.request_migration_seal_checkpoint();
                 }
                 if command.kind == MIGRATION_IMPORT_FENCE {
+                    if let Some(entries) =
+                        crate::migration_import::ImportFenceTarget::producers(command)
+                        && !entries.is_empty()
+                    {
+                        self.restore_producers(entries);
+                    }
                     self.request_import_fence_checkpoint();
                 }
                 true

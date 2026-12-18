@@ -222,6 +222,7 @@ pub fn migration_operation(
                     WireClusterOperationState::InProgress
                 }
                 ImportPhase::Opened => WireClusterOperationState::Completed,
+                ImportPhase::Aborted => WireClusterOperationState::Cancelled,
             },
         ),
     };
@@ -258,7 +259,11 @@ pub(super) fn write_placement(
     if migration.refuses(operation) {
         return Err(migration.refusal());
     }
-    if operation == Operation::SendMessages && migration.exporting() && carries_producer(body) {
+    if operation == Operation::SendMessages
+        && migration.exporting()
+        && !migration.transfers_producers()
+        && carries_producer(body)
+    {
         return Err(IggyError::ClusterMigrationProducerState);
     }
     Ok(state

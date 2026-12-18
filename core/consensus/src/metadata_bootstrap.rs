@@ -45,6 +45,7 @@ const CHECKSUM_LEN: usize = 8;
 const PHASE_AUTHORIZED: u8 = 0;
 const PHASE_CUT: u8 = 1;
 const PHASE_CONFIRMED: u8 = 2;
+const PHASE_CANCELLED: u8 = 3;
 const FAMILY_IPV4: u8 = 4;
 const FAMILY_IPV6: u8 = 6;
 
@@ -99,6 +100,8 @@ pub enum BootstrapPhase {
         /// Op at which the target confirmed the transition.
         confirm_op: u64,
     },
+    /// The authorized transition was cancelled before committing a cut.
+    Cancelled,
 }
 
 /// The replica endpoint of one target voter.
@@ -221,7 +224,7 @@ impl MetadataBootstrap {
     #[must_use]
     pub const fn in_force(&self) -> GroupConfiguration {
         match self.phase {
-            BootstrapPhase::Authorized => self.source,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => self.source,
             BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. } => self.target,
         }
     }
@@ -230,7 +233,7 @@ impl MetadataBootstrap {
     #[must_use]
     pub const fn replay_limit(&self) -> Option<u64> {
         match self.phase {
-            BootstrapPhase::Authorized => None,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
             BootstrapPhase::Cut { cut_op, .. } | BootstrapPhase::Confirmed { cut_op, .. } => {
                 Some(cut_op)
             }
@@ -270,7 +273,7 @@ impl MetadataBootstrap {
                 cut_op: recorded_op,
                 ..
             } => (recorded_op, None),
-            BootstrapPhase::Authorized => {
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => {
                 return Err(MetadataBootstrapError::TerminalRecord { cut_op });
             }
         };
@@ -282,6 +285,49 @@ impl MetadataBootstrap {
             return Err(MetadataBootstrapError::TerminalRecord { cut_op });
         }
         Ok(())
+    }
+
+    fn restore_cancelled(
+        &self,
+        node: u8,
+        storage: StorageIncarnation,
+        recorded: Option<&RecordedConfiguration>,
+    ) -> Result<MetadataRestore, ConfigurationMismatch> {
+        if self.source.members().member(node).is_some() {
+            let authority = GroupAuthority {
+                group: METADATA_GROUP,
+                partition_incarnation: 0,
+                committed: self.source,
+                transition: None,
+            };
+            return Ok(match authority.restore(node, storage, recorded)? {
+                RestoredRole::Voter(configuration) => MetadataRestore::Voter {
+                    configuration,
+                    entry_view: None,
+                },
+                RestoredRole::Learner(source) => MetadataRestore::Learner {
+                    source,
+                    learner: Learner {
+                        node,
+                        incarnation: storage,
+                    },
+                    target_epoch: self.source.epoch(),
+                },
+                RestoredRole::Retiring => MetadataRestore::Retiring,
+            });
+        }
+        if self.target.members().member(node).is_some() {
+            self.target.binds(node, storage)?;
+            return Ok(MetadataRestore::Learner {
+                source: self.source,
+                learner: Learner {
+                    node,
+                    incarnation: storage,
+                },
+                target_epoch: self.source.epoch(),
+            });
+        }
+        Ok(MetadataRestore::Retiring)
     }
 
     /// The role this node takes in the metadata group, given the record of
@@ -324,8 +370,11 @@ impl MetadataBootstrap {
             });
         };
         let target = bootstrap.target;
+        if bootstrap.phase == BootstrapPhase::Cancelled {
+            return bootstrap.restore_cancelled(node, storage, recorded);
+        }
         let target_view = match bootstrap.phase {
-            BootstrapPhase::Authorized => None,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
             BootstrapPhase::Cut { target_view, .. }
             | BootstrapPhase::Confirmed { target_view, .. } => Some(target_view),
         };
@@ -416,6 +465,7 @@ impl MetadataBootstrap {
     pub fn to_bytes(&self) -> Vec<u8> {
         let (phase, cut_op, cut_view, target_view, confirm_op) = match self.phase {
             BootstrapPhase::Authorized => (PHASE_AUTHORIZED, 0, 0, 0, 0),
+            BootstrapPhase::Cancelled => (PHASE_CANCELLED, 0, 0, 0, 0),
             BootstrapPhase::Cut {
                 cut_op,
                 cut_view,
@@ -509,6 +559,7 @@ impl MetadataBootstrap {
         let directory_revision = reader.u64()?;
         let phase = match (phase, cut_op, cut_view, target_view, confirm_op) {
             (PHASE_AUTHORIZED, 0, 0, 0, 0) => BootstrapPhase::Authorized,
+            (PHASE_CANCELLED, 0, 0, 0, 0) => BootstrapPhase::Cancelled,
             (PHASE_CUT, _, _, _, 0) => BootstrapPhase::Cut {
                 cut_op,
                 cut_view,

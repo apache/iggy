@@ -313,7 +313,7 @@ where
         let directory = std::path::Path::new(partition_directory)
             .join(format!("prepares-{}", self.created_revision()));
         if recovered.is_none()
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             PartitionPersistence::fence_missing_history(&directory, self.created_revision())

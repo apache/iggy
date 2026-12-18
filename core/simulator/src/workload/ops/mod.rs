@@ -47,6 +47,7 @@ pub mod delete_topic;
 pub mod delete_user;
 pub mod join_fixture_group;
 pub mod leave_fixture_group;
+pub(crate) mod manage_cluster;
 pub mod poll_messages;
 pub mod replace_fixture_topic;
 pub mod send_messages;
@@ -217,4 +218,5 @@ op_dispatch! {
     StoreStaleOwnerOffset      => store_stale_owner_offset,
     PollMessages              => poll_messages,
     CreateKeyedStream          => create_keyed_stream,
+    ManageCluster               => manage_cluster,
 }

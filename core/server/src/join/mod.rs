@@ -470,6 +470,13 @@ async fn admit(
                         refusal,
                     });
                 }
+                Ok(JoinDecision::Removed(_)) => {
+                    return Err(JoinError::Refused {
+                        seed: seed.clone(),
+                        operation_id,
+                        refusal: JoinRefusal::Cancelled,
+                    });
+                }
                 Err(error) => warn!(
                     %seed,
                     operation_id,
