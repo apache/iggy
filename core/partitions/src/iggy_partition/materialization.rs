@@ -148,6 +148,7 @@ where
         force: bool,
         through_op: u64,
     ) -> Result<bool, IggyError> {
+        self.settle_retention_trim().await?;
         if self.materialization.is_none() {
             if self.log.journal().inner.is_empty()
                 || (!force && !self.should_persist_messages(config))
@@ -876,6 +877,12 @@ where
     ) {
         let mut just_selected = self.pending_commit.is_none();
         if just_selected && !self.select_commit(headers, config, send_client_replies) {
+            return;
+        }
+        if !self.has_io_dispatcher()
+            && let Err(error) = self.settle_retention_trim().await
+        {
+            self.fail_pending_commit(&error);
             return;
         }
         loop {

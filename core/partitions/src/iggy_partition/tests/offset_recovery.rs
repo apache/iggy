@@ -158,6 +158,7 @@ async fn given_committed_store_when_offset_persist_fails_should_set_fatal_commit
     partition.consumer_offset_dirs[ConsumerKind::Consumer.index()] =
         Some(parent.to_string_lossy().into_owned());
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum),
@@ -211,6 +212,7 @@ async fn given_queued_offset_when_wal_capacity_is_exhausted_should_deny_before_m
     partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
     partition.open_persistence().await.unwrap();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
     let retry = request.deep_copy();
     assert!(
@@ -251,6 +253,7 @@ async fn given_queued_group_store_when_its_owner_is_replaced_should_refuse_it_at
     const CLIENT_ID: u128 = (1 << 64) + 42;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID).await;
     let replaced = partition.consumer_group_owner(u64::from(GROUP_ID)).unwrap();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID + 1).await;
@@ -295,6 +298,7 @@ async fn given_queued_auto_commit_when_already_covered_should_reply_with_committ
     const CONSUMER_ID: u32 = 7;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let store = partition
         .build_poll_auto_commit_request(ConsumerKind::Consumer, CONSUMER_ID, 0)
         .unwrap();
@@ -323,6 +327,7 @@ async fn given_queued_auto_commit_when_its_owner_is_replaced_should_refuse_it_at
     const CLIENT_ID: u128 = 42;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID).await;
     let store = partition
         .build_poll_auto_commit_request(ConsumerKind::ConsumerGroup, GROUP_ID, 0)
@@ -369,6 +374,7 @@ async fn given_queued_capacity_denial_when_promoting_should_use_the_slot_for_nex
         ConsumerOffset::new(ConsumerKind::Consumer, 7, 0, String::new()),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (request_id, consumer_id) in [(1, 8), (2, 7)] {
         assert!(
             partition
@@ -514,6 +520,7 @@ async fn given_promotion_denial_budget_when_no_more_commits_arrive_should_resume
         ConsumerOffset::new(ConsumerKind::Consumer, 7, 0, String::new()),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (request, id) in [8, 9, 10, 11, 12, 7].into_iter().enumerate() {
         partition
             .consensus
@@ -625,6 +632,7 @@ async fn given_queued_auto_commit_when_view_changes_should_release_its_provision
         ..Default::default()
     });
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_consumer_offsets_max(2);
     partition
         .on_request(
@@ -659,6 +667,7 @@ async fn given_queued_auto_commit_when_view_changes_should_release_its_provision
 async fn given_auto_commit_guard_when_pump_admits_should_transfer_to_journal_without_reply() {
     let (mut partition, sent) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_consumer_offsets_max(1);
     let result = poll_read_result(&partition, PollingConsumer::Consumer(7, 0), true, Some(0));
     let completion = partition
@@ -850,6 +859,7 @@ async fn given_primary_view_change_when_map_pressure_arrives_should_reclaim_only
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.set_consumer_offsets_max(4);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.seed_recovered_consumer_offset(ConsumerKind::Consumer, 7, 0, 0);
     partition
         .on_request(

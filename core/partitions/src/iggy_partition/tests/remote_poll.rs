@@ -1339,12 +1339,39 @@ async fn given_a_fetched_index_when_its_segment_retires_should_remove_it() {
     partition.log.storages_mut()[0] = SegmentStorage::without_messages(None);
     let (last, _) = Box::pin(polled(&mut partition, PollingStrategy::offset(0))).await;
     assert_eq!(last, Some(RECEIVER_OPS - 1));
-    assert!(index_path(directory.path(), 0).exists());
+    let index = index_path(directory.path(), 0);
+    assert!(index.exists());
     let first_end = partition.sealed_segment_record(0).unwrap().end_offset;
+    let expected_messages = partition.stats.messages_count_inconsistent() - (first_end + 1);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+    }
 
     Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
 
     assert_eq!(partition.log.segments()[0].start_offset, first_end + 1);
-    assert!(!index_path(directory.path(), 0).exists());
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        expected_messages
+    );
+    #[cfg(unix)]
+    {
+        assert!(index.is_dir());
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+        assert_eq!(
+            partition.stats.messages_count_inconsistent(),
+            expected_messages
+        );
+    }
+    assert!(!index.exists());
 }

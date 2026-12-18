@@ -31,9 +31,8 @@
 //!   while that work is in flight.
 //!
 //! Every state that is not plainly idle counts as not quiet: a repair, a
-//! transfer, a view change, a held vote, pending I/O and every failure. The
-//! tick visits those partitions on every tick, so their retries and their
-//! counts of visits behave as they did when the tick visited everything.
+//! transfer, a view change, a held vote and pending I/O. A failed retention
+//! cleanup can sleep until its retry deadline if nothing else needs a tick.
 
 use super::IggyPartition;
 use crate::GaugeShare;
@@ -59,7 +58,12 @@ where
             && self.recovery_is_idle()
             && self.storage_is_idle()
             && self.gauges_are_level())
-        .then(|| self.consensus.next_timer_deadline())
+        .then(|| {
+            self.consensus.next_timer_deadline().map(|deadline| {
+                self.retention_retry_deadline()
+                    .map_or(deadline, |retry| deadline.min(retry))
+            })
+        })
         .flatten()
     }
 
@@ -131,7 +135,7 @@ where
     fn storage_is_idle(&self) -> bool {
         self.io_active.is_idle()
             && !self.has_lane_work()
-            && self.maintenance.is_idle()
+            && self.maintenance.is_idle_except_retention()
             && self.superblock_running.get().is_none()
             && self.superblock_write_failures.get() == 0
             && self.persistence.as_ref().is_none_or(|persistence| {

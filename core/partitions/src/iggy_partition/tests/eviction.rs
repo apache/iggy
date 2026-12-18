@@ -15,8 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(unix)]
+use super::linked_append::origin_batch;
+#[cfg(unix)]
+use super::linked_gap_files::{commit_linked, linked_primary_on_disk};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
+#[cfg(unix)]
+use crate::PartitionIoContinuation::{Eviction, RetentionCleanup, RetentionSidecars, Tiering};
+#[cfg(unix)]
+use crate::PartitionIoStep;
+#[cfg(unix)]
+use crate::io::RetentionIoResult;
 use crate::segment_chain::{
     ChainError, ChainRecord, ObjectPrefix, RECORD_SIZE, append_record, chain_path, read_chain,
 };
@@ -126,6 +136,272 @@ pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<IggyMessa
         crate::largest_legal_job_charge().unwrap(),
     );
     partition
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_full_queue_of_slow_sidecar_retries_when_eviction_is_ready_should_yield() {
+    Box::pin(slow_sidecar_retries_yield_to(Eviction)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_full_queue_of_slow_sidecar_retries_when_tiering_is_ready_should_yield() {
+    Box::pin(slow_sidecar_retries_yield_to(Tiering)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_slow_log_and_sidecar_retries_when_tiering_is_ready_should_yield() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [0, 40, 80].map(|start| origin_batch(start, 2));
+    Box::pin(commit_linked(&mut partition, &config, &batches)).await;
+    for path in [
+        config.get_index_path(1, 1, 0, 0),
+        config.get_messages_path(1, 1, 0, 40),
+    ] {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    Box::pin(partition.remove_sealed_segments_up_to(41)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    let clock = partition.consensus.tick_clock();
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let backoff = deadline - clock.now();
+    assert!(backoff > 0);
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    partition.enable_tiering(PREFIX);
+
+    let mut turns = Vec::new();
+    for _ in 0..6 {
+        let PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+            panic!("expected ready work after {turns:?}");
+        };
+        turns.push(plan.continuation);
+        if plan.continuation == Tiering {
+            Box::pin(execute_partition_io_plan(&mut partition, &config, plan)).await;
+            break;
+        }
+        Box::pin(execute_slow_retention_retry(
+            &mut partition,
+            &config,
+            plan,
+            backoff,
+        ))
+        .await;
+    }
+    assert!(
+        turns.starts_with(&[RetentionSidecars, RetentionCleanup]),
+        "{turns:?}"
+    );
+    assert!(
+        partition.is_tiered(),
+        "tiering never opened the chain: {turns:?}"
+    );
+}
+
+#[cfg(unix)]
+async fn slow_sidecar_retries_yield_to(work: crate::PartitionIoContinuation) {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition, retained_start, ticks_per_unlink) =
+        Box::pin(fill_sidecar_retry_queue(root.path(), work == Eviction)).await;
+    let retained_log = config.get_messages_path(1, 1, 0, retained_start);
+    assert!(Path::new(&retained_log).is_file());
+    if work == Eviction {
+        let end = partition
+            .sealed_segment_record(retained_start)
+            .unwrap()
+            .end_offset;
+        confirm(&mut partition, &[retained_start]);
+        assert_eq!(
+            Box::pin(partition.evict_segments(IggyTimestamp::now(), end, KEEP_NOTHING)).await,
+            SegmentEviction::default(),
+        );
+        assert_eq!(partition.maintenance.eviction, Some(end));
+    } else {
+        partition.enable_tiering(PREFIX);
+    }
+
+    let mut retries = 0;
+    let mut previous = None;
+    for _ in 0..2 * RETENTION_SIDECAR_RETRIES_MAX {
+        let PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+            panic!("the full queue and maintenance should keep the lane ready");
+        };
+        assert_ne!(
+            previous.replace(plan.continuation),
+            Some(plan.continuation),
+            "due sidecars and ready {work:?} must take turns"
+        );
+        if plan.continuation == RetentionSidecars {
+            let PartitionIoStep::Ready(replanned) = partition.resume_io(&config).await else {
+                panic!("sidecar work must stay ready until captured");
+            };
+            assert_eq!(replanned.continuation, RetentionSidecars);
+            Box::pin(execute_slow_retention_retry(
+                &mut partition,
+                &config,
+                replanned,
+                ticks_per_unlink,
+            ))
+            .await;
+            retries += 1;
+        } else {
+            assert_eq!(plan.continuation, work);
+            // The first plan may not be captured if the shard has no slot.
+            let PartitionIoStep::Ready(replanned) = partition.resume_io(&config).await else {
+                panic!("maintenance should stay ready until captured");
+            };
+            assert_eq!(replanned.continuation, work);
+            Box::pin(execute_partition_io_plan(
+                &mut partition,
+                &config,
+                replanned,
+            ))
+            .await;
+            if work == Eviction || partition.sealed_segment_record(retained_start).is_some() {
+                break;
+            }
+        }
+    }
+    if work == Eviction {
+        assert!(
+            !Path::new(&retained_log).exists(),
+            "eviction did not finish after {retries} failed sidecar retries"
+        );
+        assert_eq!(
+            partition.log.segments()[0].location,
+            SegmentLocation::Remote
+        );
+    } else {
+        assert!(
+            retries > 1,
+            "tiering must span multiple turns with due sidecars"
+        );
+        assert!(
+            partition.sealed_segment_record(retained_start).is_some(),
+            "tiering did not finish after {retries} failed sidecar retries"
+        );
+    }
+    assert_eq!(
+        partition.maintenance.removing_sidecars.len(),
+        RETENTION_SIDECAR_RETRIES_MAX
+    );
+    assert!(retries > 0, "maintenance must not bypass all sidecar work");
+    Box::pin(assert_sidecars_continue(
+        &mut partition,
+        &config,
+        ticks_per_unlink,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+async fn assert_sidecars_continue(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    ticks_per_unlink: u64,
+) {
+    // The remaining maintenance request has no job left. It must not
+    // consume the lane turn that the next due sidecar can use.
+    for _ in 0..2 {
+        let PartitionIoStep::Ready(plan) = partition.resume_io(config).await else {
+            panic!("due sidecars must still run without other ready work");
+        };
+        assert_eq!(plan.continuation, RetentionSidecars);
+        Box::pin(execute_slow_retention_retry(
+            partition,
+            config,
+            plan,
+            ticks_per_unlink,
+        ))
+        .await;
+    }
+}
+
+#[cfg(unix)]
+async fn fill_sidecar_retry_queue(
+    root: &Path,
+    tiered: bool,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>, u64, u64) {
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root)).await;
+    if tiered {
+        Box::pin(partition.open_segment_chain(PREFIX))
+            .await
+            .unwrap();
+    }
+    let retained_start = RETENTION_SIDECAR_RETRIES_MAX as u64 * 40;
+    let batches: Vec<_> = (0..=retained_start + 40)
+        .step_by(40)
+        .map(|start| origin_batch(start, 2))
+        .collect();
+    Box::pin(commit_linked(&mut partition, &config, &batches)).await;
+    for start in (0..retained_start).step_by(40) {
+        let path = config.get_index_path(1, 1, 0, start);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    Box::pin(partition.remove_sealed_segments_up_to(retained_start - 1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(
+        partition.maintenance.removing_sidecars.len(),
+        RETENTION_SIDECAR_RETRIES_MAX
+    );
+
+    let clock = partition.consensus.tick_clock();
+    let deadline = partition.retention_retry_deadline().unwrap();
+    // By the last retry, the first failure must already be due again.
+    let ticks_per_unlink =
+        (deadline - clock.now()).div_ceil((RETENTION_SIDECAR_RETRIES_MAX - 1) as u64);
+    assert!(ticks_per_unlink > 0);
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    (config, partition, retained_start, ticks_per_unlink)
+}
+
+#[cfg(unix)]
+async fn execute_slow_retention_retry(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    plan: crate::PartitionIoPlan,
+    ticks_per_unlink: u64,
+) {
+    let captured = partition.capture_io(plan, config).unwrap().unwrap();
+    let crate::PartitionIoJob::Retention(cleanup) = &captured.job else {
+        panic!("expected a retention job, got {:?}", plan.continuation);
+    };
+    let path = cleanup.paths.iter().flatten().next().unwrap();
+    let (started, release, finished) = crate::io::test_file_op::hold(path.clone(), 0);
+    let mut job = Box::pin(captured.job.execute());
+    assert!(matches!(
+        futures::future::select(started, job.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    let clock = partition.consensus.tick_clock();
+    for _ in 0..ticks_per_unlink {
+        clock.advance();
+    }
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    let result = job.await;
+    assert!(matches!(
+        (plan.continuation, &result),
+        (
+            RetentionSidecars,
+            crate::PartitionIoResult::Retention(RetentionIoResult::SidecarsPending)
+        ) | (
+            RetentionCleanup,
+            crate::PartitionIoResult::Retention(RetentionIoResult::LogPending)
+        )
+    ));
+    partition.accept_io(captured.identity, result).unwrap();
+    if let Some(gate) = captured.gate {
+        gate.release();
+    }
 }
 
 #[compio::test]
