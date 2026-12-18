@@ -119,6 +119,10 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         }
     }
 
+    void forget(long partition) {
+        storedOffsets.remove(partition);;
+    }
+
     @Override
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
         return transport.store(partition, offset, context).whenComplete((ignored, error) -> {
@@ -147,21 +151,6 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
             if (error != null && !unknownOutcome(error) && !(unwrap(error) instanceof CancellationException)) {
                 restore(partition, removed);
             }
-        });
-    }
-
-    /**
-     * Deletes the stored offset if the server holds one, as a move before offset 0 does. As the Rust SDK does, the
-     * offset is forgotten once the lookup answers, also when the server holds none, so a value of an earlier
-     * assignment that another member deleted goes too. A failed lookup leaves it as it was.
-     */
-    CompletableFuture<Void> deleteIfStored(long partition, PartitionContext context) {
-        return storedOffset(partition).thenCompose(stored -> {
-            if (stored.isPresent()) {
-                return delete(partition, context);
-            }
-            storedOffsets.remove(partition);
-            return CompletableFuture.completedFuture(null);
         });
     }
 

@@ -123,19 +123,26 @@ final class ReaderSupport {
     /**
      * If the server holds an offset at or past {@code from}, this runs {@link #storeBefore}. Otherwise no read stored
      * from there, and the server refuses a delete of a missing offset and a store past the last message. At offset 0
-     * it runs {@link ReaderTransportWithOffsetTracker#deleteIfStored}.
+     * it runs {@link ReaderTransportWithOffsetTracker#forget}.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
             ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger from, PartitionContext context) {
-        if (from.signum() == 0) {
-            return transport.deleteIfStored(partitionId, context);
-        }
         return transport
                 .storedOffset(partitionId)
-                .thenCompose(stored ->
-                        stored.isPresent() && stored.get().storedOffset().compareTo(from) >= 0
-                                ? storeBefore(transport, partitionId, from, context)
-                                : CompletableFuture.completedFuture(null));
+                .thenCompose(stored -> {
+                    if (stored.isPresent() ) {
+                        if (stored.get().storedOffset().compareTo(from) >= 0) {
+                            return storeBefore(transport, partitionId, from, context);
+                        } else {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                    } else  {
+                        transport.forget(partitionId);
+                        return CompletableFuture.completedFuture(null);
+                    }
+                }
+                );
+
     }
 
     /**

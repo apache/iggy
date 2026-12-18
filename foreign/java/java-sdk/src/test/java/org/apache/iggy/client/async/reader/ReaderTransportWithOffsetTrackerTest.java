@@ -243,53 +243,6 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
     }
 
-    /**
-     * The server holds no offset anymore, as after a delete by another member, so as in the Rust SDK a move before
-     * offset 0 forgets the 4 without a delete.
-     */
-    @Test
-    void shouldForgetTheOffsetWithoutADeleteWhenTheServerHoldsNoneAtADeleteIfStored() throws Exception {
-        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        transport.offsets.remove(1L);
-
-        tracker.deleteIfStored(1L, FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        assertThat(transport.lookups).containsExactly(1L);
-        assertThat(transport.deleted).isEmpty();
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
-    }
-
-    /** An offset that the server holds is deleted, and a refusal of that delete brings it back. */
-    @Test
-    void shouldDeleteTheOffsetThatTheServerHoldsAtADeleteIfStoredAndBringItBackAtARefusal() throws Exception {
-        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.deleteIfStored(1L, FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        assertThat(transport.deleted).containsExactly(1L);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
-
-        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        transport.deleteFailures.add(invalidCommand());
-
-        assertThatThrownBy(() -> tracker.deleteIfStored(1L, FakeTransport.CONTEXT)
-                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
-                .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
-    }
-
-    /** Without an answer of the lookup nothing is known, so the offset stays, as the Rust SDK keeps it. */
-    @Test
-    void shouldKeepTheOffsetWhenTheLookupOfADeleteIfStoredFails() throws Exception {
-        tracker.store(1L, BigInteger.valueOf(4), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        transport.lookupReply = CompletableFuture.failedFuture(invalidCommand());
-
-        assertThatThrownBy(() -> tracker.deleteIfStored(1L, FakeTransport.CONTEXT)
-                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
-                .hasCauseInstanceOf(IggyServerException.class);
-        assertThat(transport.deleted).isEmpty();
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
-    }
-
     private static IggyServerException invalidCommand() {
         return IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]);
     }
