@@ -1093,6 +1093,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
             cluster: crate::stm::cluster::ClusterState::default(),
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,

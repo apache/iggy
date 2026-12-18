@@ -111,6 +111,7 @@ async fn given_a_checkpoint_and_a_committed_tail_when_inspecting_should_apply_th
             cluster,
             segments: Vec::new(),
             predecessors: std::collections::BTreeSet::new(),
+            restored_revision: None,
             items: Vec::new(),
             revision: 0,
             namespace_revision: 0,

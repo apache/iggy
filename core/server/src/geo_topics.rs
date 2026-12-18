@@ -409,6 +409,12 @@ impl Committed {
                     topic_id: topic_id as u64,
                     created_revision: partition.created_revision,
                 }));
+                // A `geo_link` topic that does not tier keeps nothing in the
+                // store, so a reader of the store has nothing to adopt or to
+                // recover. Its peers learn of it over the link.
+                if topic.resolved.runtime.geo_link_origin && !topic.resolved.tiered_storage {
+                    continue;
+                }
                 if let Some(object) = topic_object(
                     (stream_id, stream),
                     (topic_id, topic),

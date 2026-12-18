@@ -701,7 +701,7 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 		tieredStorage     bool
 	}{
 		{
-			name:     "a geo_link topic with the tiered storage its mode fixes",
+			name:     "a geo_link topic with tiered storage",
 			explicit: []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_link")},
 			derived: []iggcon.HeaderEntry{
 				iggcon.TieredStorageOption(true),

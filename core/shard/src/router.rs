@@ -1457,16 +1457,11 @@ where
             LifecycleFrame::UploadSegments {
                 namespace,
                 created_revision,
-                resend_advance,
+                timed,
                 committed_up_to,
             } => {
-                self.on_upload_segments(
-                    namespace,
-                    created_revision,
-                    resend_advance,
-                    committed_up_to,
-                )
-                .await;
+                self.on_upload_segments(namespace, created_revision, timed, committed_up_to)
+                    .await;
             }
             LifecycleFrame::SegmentUploadFinished(finished) => {
                 self.on_segment_upload_finished(*finished).await;
@@ -1952,7 +1947,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) where
         M: RestorableMetadataStm,
     {

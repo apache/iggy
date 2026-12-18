@@ -514,8 +514,10 @@ where
         // the remote segments together, which the primary commits as a
         // truncation. A replica that expired segments by itself could drop
         // one that was never uploaded. The origin's manifests alone trim the
-        // log of a partition that follows another cluster's.
-        if self.is_tiered()
+        // log of a partition that follows another cluster's. The primary of
+        // a `geo_link` partition decides too, tiered or not, because the
+        // peers that pull it hold its retention.
+        if self.commits_retention()
             || self.peer_log.is_some()
             || self.migration_seal().is_some()
             || self.imports_open()
@@ -547,7 +549,8 @@ where
     /// Nothing is removed here. The caller commits the offset as a
     /// truncation, which is what removes the segments on every replica.
     ///
-    /// `None` on a partition without a chain, and on every replica but a
+    /// `None` on a partition that neither keeps a chain nor serves a
+    /// `geo_link` topic of this cluster, and on every replica but a
     /// primary that applied the view it started: a backup's segment list can
     /// trail the primary's, and one decision per partition is what keeps the
     /// replicas and the store on the same front.
@@ -579,7 +582,7 @@ where
         cap: LinkHoldCap,
     ) -> Option<HeldRetention> {
         let consensus = &self.consensus;
-        if !self.is_tiered()
+        if !self.commits_retention()
             || !consensus.is_primary()
             || !consensus.is_normal()
             || consensus.is_transferring()
@@ -1150,6 +1153,12 @@ where
             .map(|pending| pending.prefix)
     }
 
+    /// Whether the primary commits what retention removes from this
+    /// partition, instead of each replica expiring its own segments.
+    const fn commits_retention(&self) -> bool {
+        self.is_tiered() || self.runtime_options.geo_link_origin
+    }
+
     /// Whether this partition keeps a chain.
     #[must_use]
     pub const fn is_tiered(&self) -> bool {
@@ -1200,7 +1209,7 @@ where
     /// partition. Uploads and floor advances are judged against the highest
     /// one taken, so a pass that cannot read metadata still judges against a
     /// watermark that was committed.
-    pub fn note_committed_truncation(&mut self, committed_up_to: u64) {
+    pub fn note_committed_truncation(&mut self, committed_up_to: Option<u64>) {
         self.committed_truncation = self.committed_truncation.max(committed_up_to);
     }
 
@@ -1218,7 +1227,7 @@ where
     /// replica but a primary that applied the view it started, as for
     /// [`Self::total_retention_end`].
     #[must_use]
-    pub fn trim_point_to_commit(&self, committed_up_to: u64) -> Option<u64> {
+    pub fn trim_point_to_commit(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let consensus = &self.consensus;
         if !self.is_tiered()
             || !consensus.is_primary()
@@ -1230,6 +1239,6 @@ where
         }
         let trim_point = self.chain_trim_point()?;
         let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
-        (above_floor && trim_point > committed_up_to).then_some(trim_point)
+        (above_floor && Some(trim_point) > committed_up_to).then_some(trim_point)
     }
 }

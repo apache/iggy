@@ -700,7 +700,7 @@ impl Preflight<'_> {
     ) -> Result<Option<String>, RefusalReason> {
         let local = LocalFront {
             front: segments.first_start,
-            watermark: copy.metadata.deleted_up_to_offset,
+            watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
             stems_without_log: &segments.stems_without_log,
         };

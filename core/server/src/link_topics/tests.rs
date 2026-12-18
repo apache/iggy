@@ -551,6 +551,30 @@ fn given_a_topic_that_added_partitions_when_listing_again_should_count_them_unde
 }
 
 #[test]
+fn given_a_normal_topic_under_the_id_of_a_known_one_when_listed_should_call_the_id_reused() {
+    let normal = TopicCreateOptions::default();
+    let mut peer = FakePeer::default()
+        .with_stream(1, "orders", vec![(topic(1, "a", &normal), 41)])
+        .with_stream(2, "billing", vec![(topic(1, "b", &normal), 42)]);
+    peer.hidden.insert(2);
+
+    let known = [key(1, 1, 41), key(2, 1, 99), key(3, 1, 43)];
+    let listing = run(&peer, &known, &mut Incarnations::default()).unwrap();
+
+    assert_eq!(listing.gone, known);
+    assert_eq!(
+        listing.reused,
+        BTreeSet::from([key(1, 1, 41), key(2, 1, 99)]),
+        "also where the normal topic has the revision of the known one"
+    );
+    assert_eq!(
+        peer.partition_reads.get(),
+        2,
+        "the stream shows the first one"
+    );
+}
+
+#[test]
 fn given_a_topic_of_the_most_partitions_when_listed_should_count_them_after_one_partition_read() {
     let mut largest = topic(1, "a", &geo(GeoMode::GeoLink));
     largest.partitions_count = u32::try_from(MAX_PARTITIONS).unwrap();

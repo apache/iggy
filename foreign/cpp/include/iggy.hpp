@@ -1935,7 +1935,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
-    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
+    GeoLink,    ///< A batch is replicated first, and the other datacenters pull it over a link.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -4389,12 +4389,12 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later. GeoMode::GeoLink does the same, and the
-     *        other datacenters pull the messages over a link between the
+     *        sealed segments later. GeoMode::GeoLink replicates it first, and
+     *        the other datacenters pull the messages over a link between the
      *        clusters.
      * @return Reference to this options object.
-     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
-     *       tiered storage to on. Every mode fixes both durability policies
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and alone
+     *       takes tiered storage. Every mode fixes both durability policies
      *       to Durability::Persisted. A topic update switches a geo topic
      *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
      *       any mode on a normal topic.

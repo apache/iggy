@@ -1087,7 +1087,8 @@ async fn store_report<S: ObjectStore>(
     Ok(())
 }
 
-/// Restore every stream, then every topic in the order of its revision.
+/// Restore every stream, then every topic in the order of its revision, and
+/// record the recovery.
 async fn restore_metadata(
     shard: &ServerShard,
     retired_cluster_uid: u128,
@@ -1123,7 +1124,15 @@ async fn restore_metadata(
     {
         submit(shard, request).await?;
     }
-    Ok(())
+    // Last, so a peer follows this cluster only once it holds every topic
+    // that the store had, and also when the store had none.
+    submit(
+        shard,
+        ShadowTopicRequest::FinishRecovery {
+            source: restored_source(origin, retired_cluster_uid, 0),
+        },
+    )
+    .await
 }
 
 fn restored_source(origin: &str, retired_cluster_uid: u128, stream_id: u64) -> ShadowStream {
@@ -1251,6 +1260,8 @@ fn restored_topic(
             TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
             TopicGeoMode::GeoLink => GeoMode::GeoLink,
         }),
+        // Only a `geo_link` topic that tiers has an object.
+        tiered_storage: (object.geo_mode == TopicGeoMode::GeoLink).then_some(true),
         // The only duration of the topic that its object records.
         geo_durations: GeoTopicDurations {
             tombstone_grace: (object.tombstone_grace != 0)
@@ -1813,6 +1824,9 @@ mod tests {
                 | ShadowTopicRequest::SetReadCache { .. }
                 | ShadowTopicRequest::FollowSuccessor { .. }
                 | ShadowTopicRequest::SetGeoMode { .. }
+                | ShadowTopicRequest::StartTiering { .. }
+                | ShadowTopicRequest::ProveTopics { .. }
+                | ShadowTopicRequest::FinishRecovery { .. }
                 | ShadowTopicRequest::AddPartitions { .. }) => {
                     panic!("a restore of a topic: {other:?}")
                 }

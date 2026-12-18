@@ -194,12 +194,12 @@ pub fn topic_link_log(
 }
 
 /// Whether `topic` of `stream` carries its positions over the link: a
-/// `geo_link` topic of this cluster, or a linked shadow topic that is not
-/// detached.
+/// `geo_link` topic of this cluster, or a linked shadow topic that its peer
+/// is known to hold.
 #[must_use]
 pub const fn holds_link_log(stream: &Stream, topic: &Topic) -> bool {
     match (&stream.shadow, &topic.shadow) {
-        (Some(_), Some(shadow)) => shadow.is_linked() && !shadow.is_detached(),
+        (Some(_), Some(shadow)) => shadow.follows_link(),
         (None, None) => topic.resolved.runtime.geo_link_origin,
         _ => false,
     }
