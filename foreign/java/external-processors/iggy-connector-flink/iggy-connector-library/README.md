@@ -88,6 +88,13 @@ The sink uses the blocking TCP client because Flink's `SinkWriter` flush API is
 synchronous. Closing the writer flushes pending messages before closing the TCP
 connection.
 
+### Sink partitioning
+
+With partition ID or message key partitioning, the sink reads each record's key
+when it buffers the record. A flush sends one batch per key and keeps record
+order within each key. Records without a key use balanced partitioning.
+The batch size limits the total buffered records across all keys.
+
 ### Source offsets and checkpoints
 
 Flink assigns the partitions to the source readers, so the source runs at any
