@@ -563,11 +563,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.expired_heartbeat_tick().is_some()
     }
 
-    /// The original deadline on the group's tick clock, including while a
-    /// local vote is held. A fresh heartbeat or a vote restarts the timer.
+    /// The original vote deadline, including while a local vote is held.
+    /// A backup behind a newer view probes instead of voting.
     #[must_use]
     pub fn expired_heartbeat_tick(&self) -> Option<u64> {
-        if self.status.get() != Status::Normal || self.is_learner() || self.is_acting_primary() {
+        if self.status.get() != Status::Normal
+            || self.is_learner()
+            || self.is_acting_primary()
+            || self.has_observed_newer_view()
+        {
             return None;
         }
         self.timeouts.borrow().expired_heartbeat_tick()

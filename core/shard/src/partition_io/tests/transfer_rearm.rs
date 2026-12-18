@@ -1635,6 +1635,41 @@ async fn given_more_timed_out_backups_than_the_tick_limit_when_sweeping_should_c
 }
 
 #[compio::test]
+async fn given_a_newer_view_when_heartbeats_expire_should_probe_without_spending_votes() {
+    const HEARTBEAT_TICKS: u64 = 2;
+    const LIMIT: usize = PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    for replica in [REPAIR_BACKUP, REPAIR_NEXT_PEER] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        for id in 0..=LIMIT {
+            let namespace = IggyNamespace::new(0, 0, id);
+            let backup = quiet_backup_at(&bus, namespace, HEARTBEAT_TICKS, replica);
+            if id < LIMIT {
+                backup.consensus().observe_newer_view(REPAIR_VIEW + 1);
+            }
+            partitions.insert(namespace, backup);
+        }
+        for _ in 0..HEARTBEAT_TICKS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+        for id in 0..=LIMIT {
+            let namespace = IggyNamespace::new(0, 0, id);
+            let consensus = partitions.peek_by_ns(&namespace).unwrap().consensus();
+            if id < LIMIT {
+                assert_eq!(consensus.status(), consensus::Status::Recovering);
+            } else {
+                assert!(
+                    consensus.votes_to_leave_view(),
+                    "replica {replica} lost its vote"
+                );
+            }
+        }
+        assert_eq!(owner.metrics().partition_view_changes_value().1, 0);
+    }
+}
+
+#[compio::test]
 async fn given_expired_learners_when_sweeping_should_leave_the_vote_budget_for_a_later_voter() {
     const HEARTBEAT_TICKS: u64 = 2;
     let bus = Rc::new(IggyMessageBus::new(0));
