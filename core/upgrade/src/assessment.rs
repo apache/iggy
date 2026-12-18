@@ -65,8 +65,8 @@ pub struct SlotObservation {
     pub slot: NodeSlot,
     /// The disk bound to the slot.
     pub disk: DiskIncarnation,
-    /// The build line the running executable reports.
-    pub release: ReleaseKey,
+    /// The build line, absent when the running executable cannot report its identity.
+    pub release: Option<ReleaseKey>,
     /// The digest of the running executable.
     pub executable: Digest,
     /// The digest of the effective configuration, overrides included.
@@ -194,6 +194,8 @@ pub struct ControlProof {
 pub enum BlockerKind {
     /// No route reaches the target.
     NoRoute,
+    /// A running executable reports no build identity.
+    UnknownBuild,
     /// The slots run different build lines.
     MixedSource,
     /// A slot runs a different executable from its peers on the same build line.
@@ -402,28 +404,47 @@ pub fn assess(
 ) -> Result<Assessment, AssessmentError> {
     let digest = input_digest(matrix, request, observation, control)?;
     let mut blockers = Vec::new();
-    let source = observation
+    let mut releases = observation
         .slots
-        .first()
-        .filter(|first| {
-            observation
-                .slots
-                .iter()
-                .all(|slot| slot.release == first.release)
-        })
-        .map(|first| &first.release);
-    let Some(source_key) = source else {
-        let (kind, next_action) = if observation.slots.is_empty() {
-            (BlockerKind::IncompleteObservation, NextAction::ObserveAgain)
+        .iter()
+        .filter_map(|slot| slot.release.as_ref());
+    let source = releases.next();
+    for slot in &observation.slots {
+        if slot.release.is_some() {
+            continue;
+        }
+        if slot.health == SlotHealth::Unreachable {
+            blockers.push(Blocker {
+                kind: BlockerKind::UnhealthySlot,
+                owner: BlockerOwner::Operator,
+                subject: slot.slot.to_string(),
+                next_action: NextAction::RestoreHealth,
+            });
         } else {
-            (BlockerKind::MixedSource, NextAction::UnifySource)
-        };
+            blockers.push(Blocker {
+                kind: BlockerKind::UnknownBuild,
+                owner: BlockerOwner::Operator,
+                subject: format!("{} (missing --build-identity)", slot.slot),
+                next_action: NextAction::UnifySource,
+            });
+        }
+    }
+    if observation.slots.is_empty() {
         blockers.push(Blocker {
-            kind,
+            kind: BlockerKind::IncompleteObservation,
             owner: BlockerOwner::Operator,
             subject: "deployment".to_owned(),
-            next_action,
+            next_action: NextAction::ObserveAgain,
         });
+    } else if releases.any(|release| Some(release) != source) {
+        blockers.push(Blocker {
+            kind: BlockerKind::MixedSource,
+            owner: BlockerOwner::Operator,
+            subject: "deployment".to_owned(),
+            next_action: NextAction::UnifySource,
+        });
+    }
+    let Some(source_key) = source.filter(|_| blockers.is_empty()) else {
         return Ok(Assessment {
             source: None,
             routes: RouteSearch {
@@ -721,6 +742,7 @@ fn deployment_blockers(
 /// Slots on one build line must run one executable. Each slot's own configuration is pinned in the assessment digest.
 fn artifact_drift(observation: &DeploymentObservation, blockers: &mut Vec<Blocker>) {
     if let Some(first) = observation.slots.first()
+        && let Some(release) = &first.release
         && observation
             .slots
             .iter()
@@ -729,7 +751,7 @@ fn artifact_drift(observation: &DeploymentObservation, blockers: &mut Vec<Blocke
         blockers.push(Blocker {
             kind: BlockerKind::ArtifactDrift,
             owner: BlockerOwner::Operator,
-            subject: first.release.to_string(),
+            subject: release.to_string(),
             next_action: NextAction::UnifySource,
         });
     }
@@ -824,7 +846,7 @@ struct DigestInputs<'inputs> {
 struct DigestSlot<'inputs> {
     slot: NodeSlot,
     disk: DiskIncarnation,
-    release: &'inputs ReleaseKey,
+    release: Option<&'inputs ReleaseKey>,
     executable: Digest,
     configuration: Digest,
     role: SlotRole,
@@ -846,7 +868,7 @@ fn input_digest(
         .map(|slot| DigestSlot {
             slot: slot.slot,
             disk: slot.disk,
-            release: &slot.release,
+            release: slot.release.as_ref(),
             executable: slot.executable,
             configuration: slot.configuration,
             role: slot.role,

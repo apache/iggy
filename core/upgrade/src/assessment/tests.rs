@@ -243,6 +243,53 @@ fn given_an_eligible_pair_on_an_unsafe_deployment_when_assessing_should_block_wi
 }
 
 #[test]
+fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
+    let matrix = compiled_matrix().expect("catalog");
+    let candidate = crate::catalog::candidate_identity().expect("catalog").key;
+    let request = request(candidate.clone(), &[StepMode::Rolling]);
+    let mut observation = DeploymentObservation {
+        slots: slots(&candidate),
+        ..observation(15)
+    };
+    observation.slots[2].rack = Some(1);
+    observation.committed_groups = BTreeMap::from([
+        (GroupNamespace(METADATA_GROUP), revision(METADATA_GROUP)),
+        (GroupNamespace(2), revision(2)),
+        (GroupNamespace(3), revision(3)),
+    ]);
+    observation.groups = vec![
+        group(METADATA_GROUP, &[0, 1, 2], &[0, 1, 2]),
+        group(2, &[0, 1], &[0, 1]),
+        group(3, &[0, 1, 2], &[0, 2]),
+    ];
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    let named: Vec<(BlockerKind, String)> = assessment
+        .blockers
+        .iter()
+        .map(|blocker| (blocker.kind, blocker.subject.clone()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (
+                BlockerKind::GroupDegraded,
+                "stream 0 topic 0 partition 3".to_owned()
+            ),
+            (
+                BlockerKind::RackLoss,
+                GroupNamespace(METADATA_GROUP).to_string()
+            ),
+            (
+                BlockerKind::GroupTooSmall,
+                "stream 0 topic 0 partition 2".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn given_shuffled_pages_and_new_health_samples_when_reassessing_should_keep_the_digest() {
     let matrix = compiled_matrix().expect("catalog");
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
@@ -284,7 +331,7 @@ fn given_slots_on_different_builds_when_assessing_should_block_before_any_route(
     let matrix = compiled_matrix().expect("catalog");
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut observation = observation(15);
-    observation.slots[0].release = wire_key(14);
+    observation.slots[0].release = Some(wire_key(14));
 
     let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
 
@@ -371,7 +418,7 @@ fn slots(release: &ReleaseKey) -> Vec<SlotObservation> {
         .map(|slot| SlotObservation {
             slot: NodeSlot(slot),
             disk: DiskIncarnation(u128::from(slot) + 100),
-            release: release.clone(),
+            release: Some(release.clone()),
             executable: Digest::of(release.to_string().as_bytes()),
             configuration: Digest::of(b"configuration"),
             role: SlotRole::Voter,

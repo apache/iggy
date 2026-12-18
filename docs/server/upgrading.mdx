@@ -111,7 +111,7 @@ Replace one node at a time. Record the metadata and partition operations below b
 - For each hosted partition, use `OperationCommitted` events with `plane="partitions"` in the `iggy.sim` logs. Record the primary's `namespace_raw` and `op`. Wait for the restarted node to log an `op` at or above the recorded value in that namespace. If the partition is idle, an acknowledged write lets you observe a fresh commit.
 - Inspect `storage.revision` with `od -An -tx1 -j8 -N8 local_data/storage.revision`. Wait until its eight bytes are no longer all `ff`. The node logs `Metadata replica <id> left storage recovery in view <view>.` shortly before it writes the revision.
 - While the record is pending, look for `Node <id> waits for nodes [..]` in the local log. Check the named nodes and their replica links. If the peers answered but the proof could not be written, the local error is `Cannot record the storage proof of this node`. The metrics endpoint becomes available once verification succeeds.
-- Wait until both `partitions_awaiting_load` and `partitions_storage_recovering` read 0 on every shard. Partitions load in batches after metadata recovery. The first gauge counts copies awaiting load and reads -1 when the initial inventory is still unknown. The second counts mounted copies in recovery.
+- Wait until both `partitions_awaiting_load` and `partitions_storage_recovering` read 0 on every shard. Partitions load in batches after metadata recovery. The first gauge includes assigned copies that recovery refused and reads -1 until the initial inventory is known. The second counts mounted copies in recovery.
 - Check `partitions_untrusted_log` for groups waiting for trusted history. Search each peer's log for `partition_refused` and the namespace. A refused copy stays unmounted and does not appear in the mounted recovery gauges. A recovered copy logs `Partition <id> of topic <id> in stream <id> left storage recovery in view <view>.`
 
 A restarted node votes and acknowledges again in a group only after the other voters of that group answered it: the metadata group and every replicated partition it hosts. A disk with valid checksums can still hold an older copy, and their answers rule out a newer view it no longer remembers. A voter with a mounted copy registers the restarted node's new boot before answering. From then on it refuses any `DoViewChange` the node sent before the restart.
@@ -235,6 +235,111 @@ Revisions 17 and 18 refuse each other's replica links. Finish membership changes
 Run [storage preflight](#storage-preflight) on every stopped replica with the revision 18 binary. Resolve each refusal and verify the donors and remote objects in the reports. Restart all replicas with the same revision 18 build and verify reads and writes before resuming traffic. For Kubernetes, use the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
 
 To roll back, stop every replica and restore the coordinated backup before starting revision 17. This discards writes after the backup.
+
+## Plan and run upgrades with iggy-upgrade
+
+Build `iggy-upgrade` on Linux from the same source as the server with `cargo build --release --bin iggy-upgrade`. The binary is in `target/release`. Compare the server release and replica wire revision in `iggy-upgrade --version` with `iggy-server --build-identity`.
+
+`iggy-upgrade` supervises one deployment on one host. It starts and stops `iggy-server` itself. Disable automatic restarts in every service manager before the upgrade. Run the supervisor as the operating system user that owns the data directories. It starts each server with the user and group of its data directory and refuses the start if it cannot assume them.
+
+Run the supervisor in a session and cgroup that outlive the command. Each restarted server gets its own process group but stays in the supervisor's cgroup. A systemd unit with `KillMode=control-group`, a login session cleaned up at logout or a temporary CI job can kill every restarted replica together when the command exits.
+
+Use absolute paths for `journal` and the password file. Check the journal path printed by `status` before resuming an interrupted upgrade. Keep the control journal outside every data directory. The deployment file lists the cluster user and password source, then the launch settings and addresses of each replica. Passwords come from an environment variable or a file and never appear in output.
+
+```toml
+journal = "/var/lib/iggy-upgrade/journal"
+restart_policies_disabled = true
+
+[cluster]
+username = "iggy"
+password = { source = "file", path = "/etc/iggy-upgrade/password" }
+activation_level = 2
+
+[[slots]]
+slot = 0
+executable = "/opt/iggy/current/iggy-server"
+data_directory = "/var/lib/iggy/node-0"
+configuration = "/etc/iggy/node-0.toml"
+arguments = ["--replica-id", "0"]
+environment = { IGGY_CONFIG_PATH = "/etc/iggy/node-0.toml", IGGY_PATH = "/var/lib/iggy/node-0" }
+working_directory = "/var/lib/iggy/node-0"
+log_file = "/var/log/iggy/node-0.log"
+tcp = "10.0.0.10:8090"
+http = "http://10.0.0.10:3000"
+```
+
+Add one `[[slots]]` table per replica. Pass the file before the subcommand, for example `iggy-upgrade --deployment deployment.toml status`. The supervisor clears the inherited environment. Set the server arguments and environment explicitly, including the replica ID, data directory and configuration path for each slot. The TCP endpoint must accept plain TCP. HTTP uses the system trust configuration.
+
+Set `data_directory` to the server's resolved `path`, including any `IGGY_PATH` override. Resolve relative paths from the server's working directory. Keep `--fresh`, `-f` and `--lost-voter` out of the launch arguments. If the running process still has a one-time recovery flag, complete recovery and restart it without the flag before supervision.
+
+Each slot needs a writable lease file next to its data directory. For example, the slot above uses `/var/lib/iggy/node-0.iggy-upgrade.lock`. The supervisor opens or creates the lease during assessment and passes it to the new server as standard input. Give the supervisor permission to create the file in the parent directory or provision a writable file in advance.
+
+List every `IGGY_*` environment variable set by the service manager. Use the same absolute file for `configuration` and `IGGY_CONFIG_PATH`. If you set `IGGY_PATH`, it must resolve to `data_directory` from the process working directory. Arguments are compared literally, so use the same spelling and order as the running server.
+
+The supervisor checks visible working directories, executables and open files in `/proc`. It refuses an inaccessible server process, but an inaccessible backup or restore process under another user may be invisible. Stop those jobs and keep them disabled until all slots have rejoined. Close shells and log viewers holding files in the data directory.
+
+`assess` and `roll` need access to `/cluster/identity`, local membership, `/stats` and the HTTP metrics endpoint on every replica. Set `http.metrics.enabled` to `true` on each server. All TCP and HTTP endpoints must report the same cluster UID. Before opening maintenance, the supervisor checks each replica ID, process ID and partition recovery gauges. A running build without `--build-identity` blocks the roll.
+
+A roll requires at least three metadata voters. If the voters span racks, at least two racks must remain represented after any one voter stops. The supervisor checks the metadata group during assessment. Before each stop, the server checks the affected partition copies.
+
+Read `GET /cluster/members` on the metadata primary. The supervisor checks `iggy-activation-level` and `iggy-replica-auth` against the deployment settings. A nonzero `iggy-pending-activation` identifies an unfinished activation. Wait for it to settle and reassess the deployment before starting an upgrade.
+
+| Setting | Meaning |
+| --- | --- |
+| `cluster.activation_level` | Expected published activation level. Use 1 until the first activation completes. |
+| `cluster.replica_auth` | Expected replica authentication setting. Defaults to false. |
+| `cluster.installed_client_protocols` | List each fixed protocol as a packed number. For clients that negotiate, give the packed login version and supported range, for example `{ registration = 12291, minimum = 12291, maximum = 12293 }` for a client that registers at 0.12.3 and can negotiate through 0.12.5. |
+| `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
+| `cluster.call_timeout_ms` | Timeout for one cluster call, from 100 to 3600000 ms. Defaults to 10000 ms. |
+| `cluster.metrics_path` | Set this to the server's `http.metrics.endpoint` path. Defaults to `/metrics`. |
+| `policy.poll_interval_ms` | Delay between observations, from 100 to 60000 ms. Defaults to 250 ms. While waiting for a node to rejoin, the supervisor waits at least one second between gauge checks unless the deadline comes sooner. |
+| `policy.stop_budget_ms`, `policy.rejoin_budget_ms` | Time to obtain a safe stop and to wait for rejoin, each from 1000 to 86400000 ms. Defaults to 120000 and 300000 ms. |
+| `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request, from 1000 to 86400000 ms, and grace period before forced termination, from 1000 to 3600000 ms. Defaults to 60000 and 30000 ms. |
+| `slots.http` | HTTP or HTTPS origin with a host and optional port. Omit credentials, paths, trailing slashes, queries and fragments. |
+| `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
+
+Before closing a maintenance window, the supervisor checks that the expected process returned on the assigned disk and caught up with metadata. A change of metadata primary requires a fresh observation. Before the roll finishes, every slot must report zero partitions waiting to load, recovering or holding an untrusted log. If the primary, membership or readiness changes during the final checks, let the cluster settle and run `resume` to repeat them.
+
+If another controller holds the journal, `cancel` leaves a request for the current plan generation. Check `status` to confirm cancellation. A later `resume` also reads the request if the original controller exited. When `assess --json` cannot record its digest because the journal is locked, it writes a warning to standard error.
+
+A cancellation stops new shutdown requests. A server that still answers can already be shutting down. If the journal records a pending stop, the supervisor waits for evidence that the process exited. If it cannot establish the outcome in time, it leaves the stop pending. Keep the maintenance window open until you resolve the stop.
+
+A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
+
+If the original process exits while a cancelled roll closes an unused window, restore it on its original disk. That exit alone does not authorize the target. If the supervisor confirmed the planned stop and the target then exits, keep the disk available. Use `resume` to retry the selected executable. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+
+If a server exits after its maintenance window closed, the final check cannot verify its recorded process. Use `cancel` to end the plan, even if every restart was dispatched. Exit code 4 means cancellation. Restore the selected build on the original disk and assess again before another roll.
+
+Use the cause and next action printed by `status` to decide how to recover.
+
+| Cause | Next action |
+| --- | --- |
+| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker before resuming. |
+| `verification_failed` | For `fix_then_resume`, let the primary, membership and readiness settle and repeat the checks with `resume`. |
+| `stop_not_safe` | For `fix_then_resume`, disable competing restart policies before resuming. |
+| `configuration_changed` | For `fix_then_resume`, restore the configuration recorded by the plan before resuming. |
+| `stop_outcome_unknown`, `stop_failed` | `reconcile_stop_then_resume` means restore the maintenance window or confirm the slot can safely stop, stop the named process manually and verify that it exited. Then resume. |
+| `supervisor_unavailable` | `fix_then_resume` means restore process visibility and free the reported system resources before retrying. |
+| `node_did_not_return`, `another_node_lost` | `restore_node_then_resume` means return the named voter on its own disk and verify its health. |
+| `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
+| `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
+| `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
+| `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
+| `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
+
+A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
+
+| Command | What it does |
+| --- | --- |
+| `assess --target <path> [--json]` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It leaves server processes alone. It can create the journal, claim ownership and record the assessment digest. |
+| `roll --target <path> [--order <slots>]` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
+| `status [--json]`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
+
+Pass `--json` to `assess` or `status` for machine-readable output. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
+
+After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
+
+Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog permits rolling restarts only for the same build with identical executable digests. Check the exact release pair and activation level before planning a coordinated restart.
 
 ## Check the cutover
 

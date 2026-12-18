@@ -58,6 +58,9 @@ pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").tri
 /// The test that restarts stopped revision 10 voters on a later build.
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
     include_str!("stopped_revision_10.txt").trim_ascii_end();
+/// The test that rolls three voters of one build through the supervisor.
+pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
+
 /// The candidate build as this source tree defines it.
 ///
 /// # Errors
@@ -186,6 +189,20 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             ));
         }
     }
+    steps.push(MigrationStep {
+        from: candidate_key.clone(),
+        to: candidate_key.clone(),
+        mode: StepMode::Rolling,
+        conditions: StepConditions {
+            requires_replica_auth: false,
+            max_source_level: CANDIDATE_ACTIVATION_LEVEL,
+            interruption: Interruption::ConnectionResets,
+            rollback: Rollback::PreviousBinary,
+        },
+        qualification: Qualification::Qualified {
+            evidence: vec![SAME_BUILD_ROLL_EVIDENCE.to_owned()],
+        },
+    });
     steps.push(coordinated_restart(
         candidate_key.clone(),
         candidate_key,

@@ -6528,6 +6528,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twox-hash",
+ "upgrade",
  "uuid",
  "wiremock",
  "zbus-secret-service-keyring-store",
@@ -12080,14 +12081,26 @@ checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 name = "upgrade"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
+ "clap",
+ "dotenvy",
+ "iggy",
  "iggy_binary_protocol",
+ "iggy_common",
+ "reqwest 0.13.5",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",
  "server",
  "strum 0.28.0",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
