@@ -42,6 +42,8 @@ const ISSUED_IDS_KEPT: usize = 65_536;
 /// The bit that marks a Kafka producer id built from an Iggy id.
 const IGGY_ID_MARK: u32 = 46;
 const BELOW_MARK: u64 = (1 << IGGY_ID_MARK) - 1;
+/// Maximum random SDK draws to find one fitting below 2^62 for the Kafka mark bit.
+const MAX_MARKED_ID_DRAWS: usize = 64;
 
 /// The Kafka producer id for `iggy_id`. `None` from 2^62 on, where the mark leaves no room.
 #[must_use]
@@ -69,14 +71,19 @@ impl IggyBridge {
     /// [`BridgeError::Iggy`] if the id client cannot connect or sign in, or Iggy refuses the id.
     pub async fn next_producer_id(&self) -> Result<i64, BridgeError> {
         let mut renewed = false;
+        let mut draws = 0usize;
         loop {
             let client = self.id_client.connected(&self.config).await?;
             match client.next_producer_id().await {
                 Ok(id) => {
-                    let id = kafka_producer_id(id)
-                        .ok_or(BridgeError::Iggy(IggyError::ProducerIdsExhausted))?;
-                    self.issued_producer_ids.remember(id);
-                    return Ok(id);
+                    if let Some(id) = kafka_producer_id(id) {
+                        self.issued_producer_ids.remember(id);
+                        return Ok(id);
+                    }
+                    draws += 1;
+                    if draws >= MAX_MARKED_ID_DRAWS {
+                        return Err(BridgeError::Iggy(IggyError::ProducerIdsExhausted));
+                    }
                 }
                 // The session handed out its whole range. A new session starts a new one.
                 Err(IggyError::ProducerIdsExhausted) if !renewed => {

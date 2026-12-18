@@ -31,7 +31,6 @@ use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
 };
-use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::partitions::{
@@ -207,7 +206,7 @@ where
             .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
         let (_, _, kind) = ManageClusterRequest::decode_header(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
-        if kind == WireClusterActionKind::ImportCatalog && header.user_id != DEFAULT_ROOT_USER_ID {
+        if kind.is_migration() && header.user_id != DEFAULT_ROOT_USER_ID {
             return Err(IggyError::Unauthorized);
         }
         let request = ManageClusterRequest::decode_from(request_body)

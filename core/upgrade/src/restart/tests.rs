@@ -1909,11 +1909,14 @@ mod local_execution {
         let root = TempDir::new().unwrap();
         let mut settings = local_settings(root.path());
         settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf '%s\\n' \"$1\"".to_owned(),
+            "sh".to_owned(),
             "Local storage preflight passed.\nAwaiting history: 1.\nChain rebuild unverified: 2."
                 .to_owned(),
         ];
         let mut build = source();
-        build.executable = PathBuf::from("/bin/echo");
+        build.executable = PathBuf::from("/bin/sh");
         build.digest = crate::supervisor::digest_file(&build.executable).unwrap();
         let mut executor = LocalRestartExecutor::new(settings).unwrap();
         let report = executor.preflight(NodeSlot(0), &build).await.unwrap();
@@ -1927,9 +1930,14 @@ mod local_execution {
     async fn given_changed_preflight_executable_when_checking_storage_should_refuse() {
         let root = TempDir::new().unwrap();
         let mut settings = local_settings(root.path());
-        settings.launches[0].arguments = vec!["Local storage preflight passed.".to_owned()];
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "printf '%s\\n' \"$1\"".to_owned(),
+            "sh".to_owned(),
+            "Local storage preflight passed.".to_owned(),
+        ];
         let mut build = source();
-        build.executable = PathBuf::from("/bin/echo");
+        build.executable = PathBuf::from("/bin/sh");
         assert_ne!(
             build.digest,
             crate::supervisor::digest_file(&build.executable).unwrap()

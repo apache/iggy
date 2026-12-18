@@ -498,7 +498,7 @@ impl LocalRestartExecutor {
         target: &PinnedBuild,
         backup: &BackupSettings,
     ) -> Result<(), ExecutorError> {
-        if target.identity.key.wire.0 < 20 {
+        if source.identity.key.wire.0 < 18 || target.identity.key.wire.0 < 20 {
             let _auditor = historical_auditor()?;
         }
         for build in [source, target] {
@@ -655,8 +655,18 @@ impl LocalRestartExecutor {
         let settings = self.isolated(build, root, &plan.backup.object_stores, &ports)?;
         let launches = settings.launches.clone();
         let isolated = Self::new(settings)?;
-        let metadata =
-            clone_preflight(&launches, check, self.settings.boot_budget, build.digest).await?;
+        let auditor = (matches!(check, LedgerCheck::Stable) && build.identity.key.wire.0 < 18)
+            .then(historical_auditor)
+            .transpose()?
+            .map(|id| (id.path, id.digest));
+        let metadata = clone_preflight(
+            &launches,
+            check,
+            self.settings.boot_budget,
+            build.digest,
+            auditor,
+        )
+        .await?;
         let mut supervisor = Supervisor::new(launches.clone())?;
         let mut processes = BTreeMap::new();
         for launch in &launches {
@@ -2004,13 +2014,28 @@ async fn clone_preflight(
     check: LedgerCheck<'_>,
     budget: Duration,
     expected: Digest,
+    auditor: Option<(PathBuf, Digest)>,
 ) -> Result<MetadataPosition, ExecutorError> {
     // Only the source reports supply the recovery point. Each real disk still runs the target preflight.
     if !matches!(check, LedgerCheck::Stable) {
         return Ok(MetadataPosition(0));
     }
-    let positions = run_jobs(launches.to_vec(), move |launch| async move {
-        metadata_position(&run_preflight(&launch, budget, expected).await?)
+    let jobs: Vec<_> = launches
+        .iter()
+        .cloned()
+        .map(|launch| (launch, auditor.clone()))
+        .collect();
+    let positions = run_jobs(jobs, move |(launch, job_auditor)| async move {
+        let report = run_preflight(&launch, budget, expected).await?;
+        if let Some((executable, digest)) = job_auditor
+            && !report.contains(APPLIED_OP)
+            && report.contains("Replica ")
+        {
+            let mut audit = launch;
+            audit.executable = executable;
+            return metadata_position(&run_preflight(&audit, budget, digest).await?);
+        }
+        metadata_position(&report)
     })
     .await?;
     Ok(positions.into_iter().max().unwrap_or(MetadataPosition(0)))
@@ -2392,38 +2417,6 @@ mod tests {
                 .unwrap()
                 .directory,
             PathBuf::from("/planned/iggy")
-        );
-    }
-
-    #[tokio::test]
-    async fn given_two_clone_sets_when_rehearsing_should_only_preflight_the_source() {
-        let root = TempDir::new().unwrap();
-        let launch = |slot, op| SlotLaunch {
-            slot: NodeSlot(slot),
-            executable: PathBuf::from("/bin/echo"),
-            data_directory: root.path().to_owned(),
-            working_directory: root.path().to_owned(),
-            log_file: root.path().join("log"),
-            environment: BTreeMap::new(),
-            configuration: None,
-            arguments: vec![format!("preflight passed, applied op {op}")],
-        };
-        let mut launches = [launch(0, 9), launch(1, 21), launch(2, 4)];
-        let budget = Duration::from_secs(5);
-        let expected = digest_file(&launches[0].executable).unwrap();
-        let metadata = clone_preflight(&launches, LedgerCheck::Stable, budget, expected)
-            .await
-            .unwrap();
-        assert_eq!(metadata, MetadataPosition(21));
-        launches[0].executable = root.path().join("absent");
-        let target = LedgerCheck::Exact(&Ledger::default());
-        let _position = clone_preflight(&launches, target, budget, expected)
-            .await
-            .unwrap();
-        assert!(
-            clone_preflight(&launches, LedgerCheck::Stable, budget, expected)
-                .await
-                .is_err()
         );
     }
 

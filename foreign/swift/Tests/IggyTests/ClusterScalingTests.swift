@@ -28,8 +28,9 @@ struct ClusterScalingTests {
     @Test func negotiatedVersions() throws {
         #expect(ProtocolVersion.minimum.routeCommand == .getPartitionRoute)
         #expect(ProtocolVersion.placement.routeCommand == .getPartitionEpochRoute)
-        #expect(ProtocolVersion(major: 0, minor: 12, patch: 6).negotiated == .current)
+        #expect(ProtocolVersion(major: 0, minor: 12, patch: 6).negotiated == .migration)
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 7).negotiated == .current)
+        #expect(ProtocolVersion(major: 0, minor: 12, patch: 8).negotiated == .current)
         #expect(ProtocolVersion.releaseActivation.negotiated == .releaseActivation)
         let bind = try Requests.bindSession(
             clientID: 1, session: 100, metadataWatermark: 120, bindSecret: [UInt8](repeating: 0x5a, count: Requests.bindSecretSize),
@@ -126,6 +127,10 @@ struct ClusterScalingTests {
         #expect(maintenance.placement?.stop == .assessed(nodeID: 1, safe: true, primaries: 0, revision: maintenance.revision))
         let metadata = try status("metadata_transition", .placement)
         #expect(metadata.metadata?.targetVoters == [0, 1, 2, 31])
+        var metadataCurrent = golden.bytes("cluster.operations.metadata_transition_0_12_4")
+        metadataCurrent.insert(contentsOf: [3, 0x0a, 0, 0, 0], at: metadataCurrent.count - 5)
+        #expect(try Responses.clusterOperation(metadataCurrent[...], version: .current) == metadata)
+        #expect(throws: IggyError.self) { try Responses.clusterOperation(metadataCurrent.dropLast(), version: .current) }
         let activation = try status("activation_nonempty", .releaseActivation)
         #expect(activation.activation?.blocker?.storageIncarnation == id)
         #expect(activation.groups.items.map(\.namespace) == [7, 42])

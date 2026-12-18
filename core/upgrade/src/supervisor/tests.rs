@@ -27,18 +27,23 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::ExitStatus;
 use tempfile::TempDir;
 
-const SLEEP: &str = "/bin/sleep";
+const SHELL: &str = "/bin/sh";
+const SLEEP_SCRIPT: &str = "(cd / && exec sleep 600) & pid=$!; trap 'kill $pid 2>/dev/null; wait $pid; exit 0' TERM INT; wait $pid";
 const TEXT_BUSY: i32 = 26;
+
+fn sleep_arguments() -> Vec<String> {
+    vec!["-c".to_owned(), SLEEP_SCRIPT.to_owned()]
+}
 
 #[cfg(target_os = "linux")]
 #[test]
 fn given_a_configured_slot_when_starting_should_prove_the_process_and_stop_it_gracefully() {
     let root = TempDir::new().expect("root");
     let mut supervisor = supervisor(root.path(), &[1]);
-    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let expected = digest_file(Path::new(SHELL)).expect("digest");
 
     let started = supervisor
-        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .start(NodeSlot(1), Path::new(SHELL), expected)
         .expect("start");
     let occupants = supervisor.occupants(NodeSlot(1)).expect("occupants");
     let launch = supervisor.launch(NodeSlot(1)).unwrap();
@@ -92,9 +97,9 @@ fn given_a_recorded_lifetime_that_no_longer_matches_when_stopping_should_never_s
 {
     let root = TempDir::new().expect("root");
     let mut supervisor = supervisor(root.path(), &[1]);
-    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let expected = digest_file(Path::new(SHELL)).expect("digest");
     let running = supervisor
-        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .start(NodeSlot(1), Path::new(SHELL), expected)
         .expect("start");
     let reused_pid = ProcessIdentity {
         start: StartTicks(running.start.0.saturating_sub(1)),
@@ -131,9 +136,9 @@ fn given_a_new_supervisor_after_a_lost_stop_reply_when_reconciling_should_prove_
 {
     let root = TempDir::new().expect("root");
     let mut first = supervisor(root.path(), &[1]);
-    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let expected = digest_file(Path::new(SHELL)).expect("digest");
     let running = first
-        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .start(NodeSlot(1), Path::new(SHELL), expected)
         .expect("start");
     let mut restarted = supervisor(root.path(), &[1]);
 
@@ -165,20 +170,20 @@ fn given_a_new_supervisor_after_a_lost_stop_reply_when_reconciling_should_prove_
 fn given_another_executable_or_a_held_volume_when_starting_should_refuse_before_any_spawn() {
     let root = TempDir::new().expect("root");
     let mut supervisor = supervisor(root.path(), &[1]);
-    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let expected = digest_file(Path::new(SHELL)).expect("digest");
     let volume = supervisor
         .launch(NodeSlot(1))
         .expect("launch")
         .data_directory
         .clone();
-    let mut foreign = Command::new(SLEEP)
+    let mut foreign = Command::new("/bin/sleep")
         .arg("600")
         .current_dir(&volume)
         .spawn()
         .expect("foreign process");
     let foreign_pid = foreign.id();
 
-    let held = supervisor.start(NodeSlot(1), Path::new(SLEEP), expected);
+    let held = supervisor.start(NodeSlot(1), Path::new(SHELL), expected);
     foreign.kill().expect("kill foreign");
     let _: ExitStatus = foreign.wait().expect("reap foreign");
 
@@ -186,7 +191,7 @@ fn given_another_executable_or_a_held_volume_when_starting_should_refuse_before_
         matches!(&held, Err(SupervisorError::VolumeHeld { pids, .. }) if pids.contains(&foreign_pid)),
         "{held:?}"
     );
-    let mismatch = supervisor.start(NodeSlot(1), Path::new(SLEEP), Digest::of(b"another build"));
+    let mismatch = supervisor.start(NodeSlot(1), Path::new(SHELL), Digest::of(b"another build"));
     assert!(
         matches!(mismatch, Err(SupervisorError::ExecutableMismatch { .. })),
         "{mismatch:?}"
@@ -285,10 +290,10 @@ fn launch(root: &Path, slot: u8) -> SlotLaunch {
     fs::create_dir_all(&data_directory).expect("data directory");
     SlotLaunch {
         slot: NodeSlot(slot),
-        executable: PathBuf::from(SLEEP),
+        executable: PathBuf::from(SHELL),
         data_directory: data_directory.clone(),
         configuration: None,
-        arguments: vec!["600".to_owned()],
+        arguments: sleep_arguments(),
         environment: BTreeMap::from([(
             "IGGY_PATH".to_owned(),
             data_directory.display().to_string(),
@@ -352,14 +357,17 @@ fn given_an_unreaped_server_when_checking_volume_holders_should_ignore_its_close
     let root = TempDir::new().expect("root");
     let supervisor = supervisor(root.path(), &[1]);
     let executable = root.path().join("iggy-server");
-    let _: u64 = fs::copy(SLEEP, &executable).expect("executable");
-    let mut child = Command::new(&executable).arg("10").spawn().expect("child");
+    let _: u64 = fs::copy(SHELL, &executable).expect("executable");
+    let mut child = Command::new(&executable)
+        .args(sleep_arguments())
+        .spawn()
+        .expect("child");
     let pid = ProcessId(child.id());
     let descriptor = pidfd_of(pid).expect("pidfd");
-    let live = inaccessible_server(pid, Path::new(SLEEP));
+    let live = inaccessible_server(pid, Path::new(SHELL));
     child.kill().expect("kill");
     assert!(wait_readable(&descriptor, Duration::from_secs(10), pid).expect("exit"));
-    let zombie = inaccessible_server(pid, Path::new(SLEEP));
+    let zombie = inaccessible_server(pid, Path::new(SHELL));
     let holders = supervisor.volume_holders(NodeSlot(1));
     let _: ExitStatus = child.wait().expect("reap");
     assert!(live.expect("live server must block"));
@@ -380,8 +388,8 @@ fn given_an_unlisted_iggy_setting_when_observing_a_running_launch_should_refuse_
     let running = supervisor
         .start(
             NodeSlot(1),
-            Path::new(SLEEP),
-            digest_file(Path::new(SLEEP)).expect("digest"),
+            Path::new(SHELL),
+            digest_file(Path::new(SHELL)).expect("digest"),
         )
         .expect("start");
     let observed = observed_configuration(&desired, running.pid).expect("observation");
@@ -413,7 +421,7 @@ fn given_a_foreign_holder_when_observing_the_volume_should_name_its_pid_and_comm
     let root = TempDir::new().expect("root");
     let supervisor = supervisor(root.path(), &[1]);
     let launch = supervisor.launch(NodeSlot(1)).expect("launch");
-    let mut foreign = Command::new(SLEEP)
+    let mut foreign = Command::new("/bin/sleep")
         .arg("10")
         .current_dir(&launch.data_directory)
         .spawn()
@@ -577,8 +585,8 @@ fn given_two_config_paths_when_observing_the_process_should_refuse_the_substitut
     let running = supervisor
         .start(
             NodeSlot(1),
-            Path::new(SLEEP),
-            digest_file(Path::new(SLEEP)).unwrap(),
+            Path::new(SHELL),
+            digest_file(Path::new(SHELL)).unwrap(),
         )
         .unwrap();
     let observed = observed_configuration(&desired, running.pid).unwrap();
@@ -784,7 +792,7 @@ fn given_planned_service_credentials_when_a_process_runs_with_another_uid_gid_or
  {
     let root = TempDir::new().expect("root");
     let planned = ServiceCredentials::planned(&launch(root.path(), 1)).expect("credentials");
-    let mut child = Command::new(SLEEP).arg("60").spawn().expect("child");
+    let mut child = Command::new("/bin/sleep").arg("60").spawn().expect("child");
     let pid = ProcessId(child.id());
     let verified = planned.verify(pid, NodeSlot(1));
     let foreign_group = (1..=u32::MAX)
@@ -864,12 +872,12 @@ fn given_a_data_directory_of_another_user_when_planning_without_root_should_refu
 fn given_a_supervised_start_when_inspecting_the_child_should_keep_the_planned_service_groups() {
     let root = TempDir::new().expect("root");
     let mut supervisor = supervisor(root.path(), &[1]);
-    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let expected = digest_file(Path::new(SHELL)).expect("digest");
     let planned = ServiceCredentials::planned(supervisor.launch(NodeSlot(1)).expect("launch"))
         .expect("credentials");
 
     let started = supervisor
-        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .start(NodeSlot(1), Path::new(SHELL), expected)
         .expect("start");
     let status = fs::read_to_string(proc_path(started.pid, "status")).expect("status");
     let report = supervisor
