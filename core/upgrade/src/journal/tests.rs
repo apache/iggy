@@ -863,6 +863,19 @@ fn given_an_unknown_journal_record_format_when_reopening_should_refuse() {
 }
 
 #[test]
+fn given_rolling_journal_types_when_decoding_should_reject_coordinated_records() {
+    let effect = serde_json::json!({"coordinated":"sample_ledger"});
+    assert!(serde_json::from_value::<IntendedEffect>(effect).is_err());
+    let outcome = serde_json::json!({"coordinated":{"sampled":{"ledger":null}}});
+    assert!(serde_json::from_value::<StepOutcome>(outcome).is_err());
+    let state = JournalState::<String>::empty();
+    let mut json = serde_json::to_value(&state).unwrap();
+    assert_eq!(json["selection"], serde_json::Value::Null);
+    json["selection"] = serde_json::json!({"epoch":1,"plan":1,"disks":"original","build":"00".repeat(32),"slots":{}});
+    assert!(serde_json::from_value::<JournalState<String>>(json).is_err());
+}
+
+#[test]
 fn given_an_initialized_journal_when_the_first_records_disappear_should_refuse_to_reset() {
     let directory = TempDir::new().unwrap();
     let (mut journal, _) = TestJournal::open(directory.path()).unwrap();

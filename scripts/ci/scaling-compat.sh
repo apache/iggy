@@ -89,6 +89,8 @@ growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_
 activation=cluster::release_activation
 stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
 chain=$(<"$repo/core/upgrade/src/stopped_chain.txt")
+coordinated_restore=$(<"$repo/core/upgrade/src/coordinated_restore.txt")
+coordinated_restore=${coordinated_restore##*::}
 
 build_server() (
   cd "$1"
@@ -105,6 +107,14 @@ build_tests() (
   cp "$executable" "$3"
 )
 
+build_restart_tests() (
+  cd "$1"
+  local executable
+  executable="$(CARGO_TARGET_DIR="$2" cargo test "${cargo_options[@]}" -p upgrade --test restart \
+    --no-run --message-format=json-render-diagnostics |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "restart" and .executable) | .executable')"
+  cp "$executable" "$3"
+)
 
 build_historical() {
   local revision="${3:-$1}" ref="$2" tree="$scratch/$1"
@@ -184,8 +194,8 @@ pending_kinds=()
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
   local log="$scratch/case-$BASHPID.log" status=0 start=$SECONDS
-  local expected_refusal="${5:-}" test_mode="${6:-ignored}"
-  local executable="$target/iggy-server"
+  local expected_refusal="${5:-}" test_mode="${6:-ignored}" test_binary="${7:-integration}"
+  local executable="$target/iggy-server" crate=core/integration
   local test_env=()
   local test_options=(--exact --nocapture)
   if [[ "$test_mode" == ignored ]]; then
@@ -197,10 +207,13 @@ run_case() {
   if [[ "$selector" == "$seed" ]]; then
     test_env+=("IGGY_SHARDING_CPU_ALLOCATION=1")
   fi
+  if [[ "$test_binary" == upgrade-restart ]]; then
+    crate=core/upgrade
+  fi
   (
-    cd "$tree/core/integration" || exit 1
+    cd "$tree/$crate" || exit 1
     env "CARGO_MANIFEST_DIR=$PWD" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
-      "$target/integration" "$selector" "${test_options[@]}"
+      "$target/$test_binary" "$selector" "${test_options[@]}"
   ) >"$log" 2>&1 || status=$?
 
   local expected_status=0 expected_result='test result: ok. 1 passed; 0 failed; 0 ignored;'
@@ -306,7 +319,7 @@ candidate_case() {
     wait_for_case
   fi
   set -m
-  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
+  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" "${5:-integration}") &
   pending+=("$!")
   pending_kinds+=("${4:-matrix}")
   set +m
@@ -355,6 +368,9 @@ cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
 # A second path lets the candidate restart onto itself past the distinct-executable check.
 cp "$candidate_target/iggy-server" "$candidate_target/iggy-server-copy"
 build_tests "$repo" "$candidate_build" "$candidate_target/integration"
+if [[ "$partition" != storage ]]; then
+  build_restart_tests "$repo" "$candidate_build" "$candidate_target/upgrade-restart"
+fi
 candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
 test -n "$candidate_wire"
@@ -517,11 +533,13 @@ use_pair edge10 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
+use_chain
+candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of the 15 backup' "$coordinated_restore" ignored evidence upgrade-restart
 
 wait_for_cases
 
-if [[ $evidence_cases != 8 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 8 cases passed" >&2
+if [[ $evidence_cases != 9 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 9 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (8 exact test executions including one history through revisions 14 to 17, six stopped restarts and one candidate restart onto itself).'
+report 'Upgrade evidence passed (9 exact test executions: one history through revisions 14 to 17 and the candidate, six stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'

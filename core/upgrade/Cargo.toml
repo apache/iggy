@@ -27,15 +27,19 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
 dotenvy = { workspace = true }
+fs2 = { workspace = true }
+futures-util = { workspace = true }
 iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
+iggy_object_store = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
@@ -44,7 +48,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 server = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

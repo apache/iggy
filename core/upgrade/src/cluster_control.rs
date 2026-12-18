@@ -509,7 +509,10 @@ impl SdkClusterControl {
         self.get(slot, base, LOCAL_READ_PATH).await
     }
 
-    async fn session(&self, endpoint: &ClusterEndpoint) -> Result<Arc<TcpClient>, ControlError> {
+    pub(crate) async fn session(
+        &self,
+        endpoint: &ClusterEndpoint,
+    ) -> Result<Arc<TcpClient>, ControlError> {
         if let Some(session) = self.sessions.lock().await.get(&endpoint.slot) {
             return Ok(Arc::clone(session));
         }
@@ -552,7 +555,7 @@ impl SdkClusterControl {
         }
     }
 
-    async fn bounded<T>(
+    pub(crate) async fn bounded<T>(
         &self,
         call: impl Future<Output = Result<T, IggyError>> + Send,
     ) -> Result<T, ControlError> {
@@ -588,7 +591,10 @@ impl SdkClusterControl {
             })
     }
 
-    async fn read_members(&self, session: &TcpClient) -> Result<ClusterMembers, ControlError> {
+    pub(crate) async fn read_members(
+        &self,
+        session: &TcpClient,
+    ) -> Result<ClusterMembers, ControlError> {
         let mut query = PageQuery::default();
         let mut first = self
             .bounded(session.get_cluster_members_page(&query))
@@ -601,6 +607,18 @@ impl SdkClusterControl {
                 .bounded(session.get_cluster_members_page(&next))
                 .await?;
             if page.revision != first.revision
+                || page.cluster_id != first.cluster_id
+                || page.observation.observer != first.observation.observer
+                || page.observation.observer_role != first.observation.observer_role
+                || page.observation.metadata_view != first.observation.metadata_view
+                || page.active_operation != first.active_operation
+                || page.members.items.is_empty()
+                || first
+                    .members
+                    .items
+                    .last()
+                    .zip(page.members.items.first())
+                    .is_none_or(|(last, following)| last.node_id.get() >= following.node_id.get())
                 || page.observation.configuration_epoch != first.observation.configuration_epoch
             {
                 return Err(ControlError::Uncertain(ControlFailure::MembershipChanged));

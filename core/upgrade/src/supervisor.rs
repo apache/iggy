@@ -24,9 +24,9 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
 use rustix::process::{Signal, getegid, geteuid};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -40,6 +40,7 @@ pub const KERNEL_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 pub const BUILD_IDENTITY_FLAG: &str = "--build-identity";
 /// The index of `starttime` among the `/proc/<pid>/stat` fields after the command name.
 const STAT_START_INDEX: usize = 19;
+pub(crate) const BOOT_LOG_BOUNDARY: &str = "[iggy-upgrade] starting server";
 const DEFAULT_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 const BOOT_DOMAIN: &[u8] = b"iggy-upgrade boot identity";
 
@@ -474,6 +475,13 @@ impl Supervisor {
     /// [`SupervisorError::OverlappingVolumes`] when two data directories
     /// nest, or the failure to read the machine boot.
     pub fn new(launches: impl IntoIterator<Item = SlotLaunch>) -> Result<Self, SupervisorError> {
+        Self::with_pending_swaps(launches, &BTreeSet::new())
+    }
+
+    pub(crate) fn with_pending_swaps(
+        launches: impl IntoIterator<Item = SlotLaunch>,
+        pending: &BTreeSet<NodeSlot>,
+    ) -> Result<Self, SupervisorError> {
         let mut by_slot = BTreeMap::new();
         for launch in launches {
             if launch
@@ -503,9 +511,23 @@ impl Supervisor {
                     return Err(SupervisorError::NotAbsolute(path.clone()));
                 }
             }
+            let path = &launch.data_directory;
+            let data_directory = match fs::canonicalize(path) {
+                Ok(resolved) => resolved,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && pending.contains(&launch.slot)
+                        && !path.is_symlink() =>
+                {
+                    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+                        return Err(io_at(path)(error));
+                    };
+                    fs::canonicalize(parent).map_err(io_at(parent))?.join(name)
+                }
+                Err(error) => return Err(io_at(path)(error)),
+            };
             let launch = SlotLaunch {
-                data_directory: fs::canonicalize(&launch.data_directory)
-                    .map_err(io_at(&launch.data_directory))?,
+                data_directory,
                 ..launch
             };
             let _: Option<SlotLaunch> = by_slot.insert(launch.slot, launch);
@@ -667,12 +689,16 @@ impl Supervisor {
             check_disk(launch, plan.disk)?;
         }
         let owner = fs::metadata(&launch.data_directory).map_err(io_at(&launch.data_directory))?;
-        let log = OpenOptions::new()
+        let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&launch.log_file)
             .map_err(io_at(&launch.log_file))?;
         let log_copy = log.try_clone().map_err(io_at(&launch.log_file))?;
+        // Persist the boundary before spawn so a resumed controller can adopt the child and read only this boot.
+        writeln!(log, "\n{BOOT_LOG_BOUNDARY}")
+            .and_then(|()| log.sync_data())
+            .map_err(io_at(&launch.log_file))?;
         let mut command = Command::new(executable);
         let _: &mut Command = command
             .args(&launch.arguments)
@@ -844,6 +870,57 @@ impl Supervisor {
         })
     }
 
+    pub(crate) async fn stop_async(
+        &mut self,
+        recorded: &ProcessIdentity,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Result<StopReport, ExecutorError> {
+        if self.signal_stop(recorded)? == ProcessState::Exited {
+            return Ok(StopReport { forced: false });
+        }
+        let mut forced = false;
+        let mut deadline = Instant::now() + grace;
+        loop {
+            if self.wait_exit(recorded, Duration::ZERO)? {
+                return Ok(StopReport { forced });
+            }
+            if Instant::now() >= deadline {
+                if forced {
+                    return Err(SupervisorError::StopFailed {
+                        slot: recorded.slot,
+                        pid: recorded.pid.0,
+                    }
+                    .into());
+                }
+                tracing::warn!(
+                    slot = recorded.slot.0,
+                    pid = recorded.pid.0,
+                    "Process {} of {} did not exit within its grace period and is killed.",
+                    recorded.pid.0,
+                    recorded.slot
+                );
+                let _: ProcessState = self.kill(recorded)?;
+                forced = true;
+                deadline = Instant::now() + grace;
+            }
+            if let Some(held) = self.held.get(&recorded.slot) {
+                let handle = held
+                    .pidfd
+                    .try_clone()
+                    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
+                let pid = recorded.pid;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ready =
+                    tokio::task::spawn_blocking(move || wait_readable(&handle, remaining, pid))
+                        .await
+                        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
+            } else {
+                tokio::time::sleep(poll_interval).await;
+            }
+        }
+    }
+
     /// Every process that uses the data directory of `slot`, identified.
     ///
     /// # Errors
@@ -895,7 +972,26 @@ impl Supervisor {
     /// # Errors
     /// Returns the failure to list the process table.
     pub fn volume_holders(&self, slot: NodeSlot) -> Result<Vec<ProcessId>, SupervisorError> {
-        let volume = &self.launch(slot)?.data_directory;
+        let launch = self.launch(slot)?;
+        Self::holders(
+            std::slice::from_ref(&launch.data_directory),
+            &launch.executable,
+            false,
+        )
+    }
+
+    pub(crate) fn path_holders(
+        volumes: &[PathBuf],
+        executable: &Path,
+    ) -> Result<Vec<ProcessId>, SupervisorError> {
+        Self::holders(volumes, executable, true)
+    }
+
+    fn holders(
+        volumes: &[PathBuf],
+        executable: &Path,
+        mappings: bool,
+    ) -> Result<Vec<ProcessId>, SupervisorError> {
         let own = std::process::id();
         let proc_root = Path::new("/proc");
         let mut holders = Vec::new();
@@ -912,7 +1008,7 @@ impl Supervisor {
             let base = entry.path();
             let mut retries = 0;
             let in_volume = loop {
-                match holds_volume(&base, volume) {
+                match holds_volume(&base, volumes, mappings) {
                     Ok(held) => break held,
                     Err(error)
                         if process_missing(&error)
@@ -925,7 +1021,7 @@ impl Supervisor {
                         std::thread::yield_now();
                     }
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                        if inaccessible_server(ProcessId(pid), &self.launch(slot)?.executable)? {
+                        if inaccessible_server(ProcessId(pid), executable)? {
                             return Err(io_at(&base)(error));
                         }
                         break false;
@@ -1128,49 +1224,9 @@ impl SlotExecutor for LocalExecutor {
     }
 
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
-        if self.supervisor.signal_stop(recorded)? == ProcessState::Exited {
-            return Ok(StopReport { forced: false });
-        }
-        let mut forced = false;
-        let mut deadline = Instant::now() + self.grace;
-        loop {
-            if self.supervisor.wait_exit(recorded, Duration::ZERO)? {
-                return Ok(StopReport { forced });
-            }
-            if Instant::now() >= deadline {
-                if forced {
-                    return Err(SupervisorError::StopFailed {
-                        slot: recorded.slot,
-                        pid: recorded.pid.0,
-                    }
-                    .into());
-                }
-                tracing::warn!(
-                    slot = recorded.slot.0,
-                    pid = recorded.pid.0,
-                    "Process {} of {} did not exit within its grace period and is killed.",
-                    recorded.pid.0,
-                    recorded.slot
-                );
-                let _: ProcessState = self.supervisor.kill(recorded)?;
-                forced = true;
-                deadline = Instant::now() + self.grace;
-            }
-            if let Some(held) = self.supervisor.held.get(&recorded.slot) {
-                let handle = held
-                    .pidfd
-                    .try_clone()
-                    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
-                let pid = recorded.pid;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let _ready =
-                    tokio::task::spawn_blocking(move || wait_readable(&handle, remaining, pid))
-                        .await
-                        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
-            } else {
-                tokio::time::sleep(self.poll_interval).await;
-            }
-        }
+        self.supervisor
+            .stop_async(recorded, self.grace, self.poll_interval)
+            .await
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
@@ -1407,9 +1463,9 @@ fn process_missing(error: &io::Error) -> bool {
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
-fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
+fn holds_volume(base: &Path, volumes: &[PathBuf], mappings: bool) -> io::Result<bool> {
     let uses = |path: &Path| match fs::read_link(path) {
-        Ok(target) => Ok(target.starts_with(volume)),
+        Ok(target) => Ok(volumes.iter().any(|volume| target.starts_with(volume))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
@@ -1419,6 +1475,13 @@ fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
     for descriptor in fs::read_dir(base.join("fd"))? {
         if uses(&descriptor?.path())? {
             return Ok(true);
+        }
+    }
+    if mappings {
+        for entry in fs::read_dir(base.join("map_files"))? {
+            if uses(&entry?.path())? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -1440,7 +1503,7 @@ fn probe_lease(launch: &SlotLaunch, process: &ProcessIdentity) -> Result<(), Sup
     }
 }
 
-fn verify_inherited_lease(
+pub(crate) fn verify_inherited_lease(
     launch: &SlotLaunch,
     process: &ProcessIdentity,
 ) -> Result<(), SupervisorError> {

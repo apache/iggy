@@ -64,6 +64,9 @@ pub fn cancel_marker(plan: &PlanState<RollingPlan>) -> String {
 /// The immutable inputs of one rolling plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollingPlan {
+    /// The coordinated selection this roll is allowed to advance, if any.
+    #[serde(default)]
+    pub selection_epoch: Option<crate::selection::SelectionEpoch>,
     /// Release and authentication state to recheck before opening each window.
     pub release_state: ReleaseState,
     /// A unique identity assigned on acceptance even if a lost journal write reuses a generation.
@@ -84,6 +87,11 @@ pub struct RollingPlan {
     pub disks: BTreeMap<NodeSlot, DiskIncarnation>,
     /// The process lifetime of each slot when the plan was made.
     pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
+}
+
+impl crate::journal::PlanPayload for RollingPlan {
+    type Effect = crate::journal::Absent;
+    type Selection = crate::journal::Absent;
 }
 
 /// How long the controller waits for each condition and how often it looks.
@@ -501,6 +509,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             IntendedEffect::CloseMaintenance => {
                 self.close_within(intent.target.slot, Some(intent)).await
             }
+            IntendedEffect::Coordinated(_) => Err(RollingError::IncompleteStep(
+                "a rolling plan holds a coordinated step",
+            )),
         }
     }
 
@@ -2348,6 +2359,7 @@ pub fn rolling_plan(
         return Err(InvalidPlan::MixedSource.into());
     }
     let plan = RollingPlan {
+        selection_epoch: None,
         release_state: survey.release_state.ok_or(ControlError::Evidence(
             ControlFailure::ReleaseState(survey.members.observer),
         ))?,
@@ -2466,7 +2478,7 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
                 progress.phase = Phase::Stopped;
                 progress.started = None;
             }
-            Some(StepOutcome::Withheld { .. }) | None => {}
+            Some(StepOutcome::Withheld { .. } | StepOutcome::Coordinated(_)) | None => {}
         }
     }
     progress
