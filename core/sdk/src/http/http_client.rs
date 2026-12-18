@@ -746,6 +746,10 @@ impl HttpClient {
                 return Err(error);
             }
             sleep(pause).await;
+            // The sleep can end late, and no retry starts past the deadline.
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
             pause = (pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
