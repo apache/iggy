@@ -524,10 +524,10 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
     );
 }
 
-#[compio::test]
-async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_filling_a_buffer() {
-    const REACTOR_TURNS_MAX: usize = 1024;
-    let directory = tempfile::tempdir().unwrap();
+fn receiver_reading_prefix(
+    directory: &std::path::Path,
+    slot: crate::state_transfer::TransferSlot,
+) -> IggyPartition<RecordingBus> {
     let (mut partition, _) = recording_partition_at(1, 3);
     let (body, prefix_len) = held_and_pulled_batches(b"held");
     let artifact = consensus::StateArtifact::for_bytes(
@@ -535,7 +535,7 @@ async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_f
         0,
         &body,
     );
-    let held = directory.path().join("held.log");
+    let held = directory.join("held.log");
     std::fs::write(&held, &body[..prefix_len]).unwrap();
     partition.set_transfer(Some(crate::state_transfer::PartitionTransferSession {
         nonce: 1,
@@ -557,11 +557,41 @@ async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_f
             len: prefix_len as u64,
         }),
         pulled_len: 0,
-        slot: crate::state_transfer::TransferSlot::new(&Rc::default()),
+        slot,
     }));
     assert!(
         partition.drive_prefix_seed(),
         "the pull must wait for the read"
+    );
+    partition
+}
+
+#[compio::test]
+async fn given_a_retired_receiver_when_a_prefix_read_is_outstanding_should_keep_its_lease_until_drained()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let slots = Rc::default();
+    let mut partition = receiver_reading_prefix(
+        directory.path(),
+        crate::state_transfer::TransferSlot::new(&slots),
+    );
+    let teardown = partition.capture_teardown();
+    partition.cancel_retired_transfer();
+    assert_eq!(slots.get(), 1);
+    assert!(partition.transfer().unwrap().seed.is_none());
+    teardown.drain().await.unwrap();
+    partition.cancel_retired_transfer();
+    assert_eq!(slots.get(), 0);
+    assert!(partition.transfer().is_none());
+}
+
+#[compio::test]
+async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_filling_a_buffer() {
+    const REACTOR_TURNS_MAX: usize = 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = receiver_reading_prefix(
+        directory.path(),
+        crate::state_transfer::TransferSlot::new(&Rc::default()),
     );
     let Some(crate::state_transfer::PrefixSeed::Reading { read, .. }) = partition
         .transfer()
