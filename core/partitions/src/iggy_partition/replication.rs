@@ -47,6 +47,20 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Whether this replica applied the op of `header` already or holds this
+    /// prepare, so a prepare that arrives again carries nothing new. A replay
+    /// in a newer view rewrites only the view, so the checksum still matches.
+    #[must_use]
+    pub fn holds_prepare(&self, header: &PrepareHeader) -> bool {
+        header.op <= self.consensus.commit_min()
+            || self
+                .log
+                .journal()
+                .inner
+                .header_by_op(header.op)
+                .is_some_and(|held| held.checksum == header.checksum)
+    }
+
     /// # Panics
     /// Panics on a primary when a prepare's op is ahead of the local
     /// sequencer: journaling it would make the next op assignment collide,
@@ -571,6 +585,10 @@ where
     fn record_prepare_gap(&self, header: &PrepareHeader, sequence: u64, message: &'static str) {
         self.prepare_gap_drops
             .set(self.prepare_gap_drops.get().saturating_add(1));
+        if header.op > sequence.saturating_add(1) {
+            self.prepare_gap_skipped_op
+                .set(self.prepare_gap_skipped_op.get().max(header.op));
+        }
         let now = self.consensus().message_bus().monotonic_micros();
         if now < self.prepare_gap_log_after.get() {
             return;
@@ -787,6 +805,15 @@ where
             return Vec::new();
         };
         self.persist_repaired_prefix();
+        // `select_commit` would turn the whole run down, so the primary does not
+        // collect it again for each quorum that advances during the flush.
+        if self.running_flush_blocks_commit(
+            first.op,
+            first.operation == Operation::SendMessages,
+            config,
+        ) {
+            return Vec::new();
+        }
         let through = self.persistence.as_ref().map_or_else(
             || self.consensus.commit_max(),
             |persistence| self.consensus.commit_max().min(persistence.head()),
@@ -856,6 +883,18 @@ where
 
         let from_op = self.consensus.commit_min() + 1;
         if self.view_fenced() && self.recovered_commit < from_op {
+            return Vec::new();
+        }
+        // `select_commit` would turn the whole run down, so a follower does not
+        // collect it again for each prepare that arrives during the flush.
+        if self.materialization.is_some()
+            && let Some(first) = self.log.journal().inner.header_by_op(from_op)
+            && self.running_flush_blocks_commit(
+                from_op,
+                first.operation == Operation::SendMessages,
+                config,
+            )
+        {
             return Vec::new();
         }
         // Stop below the pipeline head. The drain above holds rather than pops

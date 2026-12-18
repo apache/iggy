@@ -103,9 +103,6 @@ where
         let () = self.plane.metadata().mux_stm.streams().read(|state| {
             enforce_published_partition_release(&state.cluster.activation, partition);
         });
-        if partition.consensus().is_storage_recovering() {
-            self.metrics.record_recovering_partition_mount();
-        }
     }
 
     pub(crate) fn release_activation_partition_step(

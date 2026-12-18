@@ -32,8 +32,8 @@ Notes:
   - validate requires Helm, Python 3 and PyYAML.
   - smoke requires helm, kubectl, curl, openssl, docker, and kind, plus the kind cluster HELM_SMOKE_KIND_NAME with Gateway API CRDs and Envoy Gateway installed (scripts/ci/setup-helm-smoke-cluster.sh).
   - smoke builds the Kafka gateway image from this checkout and loads it into kind. Set HELM_SMOKE_KAFKA_GATEWAY_IMAGE=name:tag to load that local image instead.
-  - smoke builds the StatefulSet server and CLI from this checkout. Set HELM_SMOKE_SERVER_IMAGE=name:tag to load that local image instead.
-  - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.1-edge.2, a build that takes protocol 0.12.3 of the gateway SDK), since the iggy chart's server can lag that SDK.
+  - smoke builds the server and CLI from this checkout. Set HELM_SMOKE_SERVER_IMAGE=name:tag to load that local image instead.
+  - the gateways use a separate server with the same image. Set HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG to test a specific published apache/iggy tag.
   - pass --cleanup with smoke to remove the Helm smoke namespace after a successful run.
   - cleanup-smoke requires kubectl and optionally helm.
   - collect-smoke-diagnostics is best-effort and does not fail on missing resources.
@@ -66,7 +66,7 @@ HELM_SMOKE_KAFKA_GATEWAY_REPLICAS="${HELM_SMOKE_KAFKA_GATEWAY_REPLICAS:-2}"
 HELM_SMOKE_KAFKA_GATEWAY_PF_PORT="${HELM_SMOKE_KAFKA_GATEWAY_PF_PORT:-19096}"
 HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE:-${HELM_SMOKE_RELEASE}-kafka}"
 # Must speak the protocol of the SDK in this checkout.
-HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-0.10.1-edge.2}"
+HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-}"
 # A well-formed 32-byte AES-256-GCM key, base64 encoded. Render-only: it never
 # reaches a running server.
 HELM_TEST_ENCRYPTION_KEY="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
@@ -708,7 +708,7 @@ validate_dns_cluster() {
   assert_render_rejected "an empty static roster" -f "$roster" --set-json 'server.cluster.nodes=[]'
 
   local join_options=(-f "$roster" -f "$join")
-  assert_render_rejected "a DNS roster on the default image" -f "$roster" --set server.image.tag=null
+  assert_render_rejected "a DNS roster on a pre-DNS release" -f "$roster" --set server.image.tag=0.10.0
   assert_render_rejected "a DNS roster on a pre-DNS edge release" -f "$roster" \
     --set server.image.repository=docker.io/apache/iggy,server.image.tag=0.10.1-edge.2
   assert_render_rejected "a literal join on an old image" "${join_options[@]}" --set-json 'server.cluster.nodes=[]' \
@@ -852,9 +852,9 @@ validate_dns_cluster() {
 
 validate_stateful_set() {
   local example="$CHART_DIR/examples/cluster-statefulset.yaml"
-  local options=(-f "$example" --set server.image.tag=local --kube-version 1.32.0)
+  local options=(-f "$example" --kube-version 1.32.0)
   local notes="$HELM_RENDER_DIR/statefulset-notes.txt"
-  local install=(install iggy-test "$CHART_DIR" -n example --dry-run=client -f "$example" --set server.image.tag=local)
+  local install=(install iggy-test "$CHART_DIR" -n example --dry-run=client -f "$example")
   local value name label key
   helm template iggy "$CHART_DIR" --set server.statefulSet=null --is-upgrade | cmp - "$HELM_RENDER_DIR/default.yaml"
   helm lint --strict "$CHART_DIR" "${options[@]}"
@@ -868,7 +868,7 @@ validate_stateful_set() {
   grep -Fq 'run storage preflight' "$notes"
   test "$(grep -Ec 'before sending traffic|port-forward' "$notes")" -eq 0
   assert_helm_rejected "requires Kubernetes 1.32+" template iggy "$CHART_DIR" -f "$example" --set server.image.tag=local --kube-version 1.31.0
-  assert_helm_rejected "predates replica DNS support" template iggy "$CHART_DIR" -f "$example" --kube-version 1.32.0
+  assert_helm_rejected "predates replica DNS support" template iggy "$CHART_DIR" -f "$example" --set server.image.tag=0.10.0 --kube-version 1.32.0
   local render_args=(template iggy "$CHART_DIR" "${options[@]}")
   assert_helm_rejected "predates replica DNS support" "${render_args[@]}" --set server.image.tag=0.10.1-edge.3
   helm "${render_args[@]}" --set server.image.tag=0.10.1-edge.4 >/dev/null
@@ -1209,6 +1209,12 @@ smoke_kafka_gateway() {
   local release="$HELM_SMOKE_KAFKA_GATEWAY_RELEASE"
   local iggy_release="$HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE"
   local image="$HELM_SMOKE_KAFKA_GATEWAY_IMAGE"
+  local server_image="$HELM_SMOKE_SERVER_IMAGE"
+  local pull_policy=Never
+  if [ -n "$HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG" ]; then
+    server_image="apache/iggy:$HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG"
+    pull_policy=Always
+  fi
   local base_url="http://127.0.0.1:${HELM_SMOKE_KAFKA_GATEWAY_PF_PORT}"
   local pods
   local pod
@@ -1219,7 +1225,9 @@ smoke_kafka_gateway() {
   cat > "$HELM_SMOKE_VALUES_FILE" <<EOF
 server:
   image:
-    tag: "${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG}"
+    repository: "${server_image%:*}"
+    tag: "${server_image##*:}"
+    pullPolicy: "$pull_policy"
   env:
     - name: IGGY_HTTP_ADDRESS
       value: "0.0.0.0:3000"
@@ -1472,6 +1480,10 @@ EOF
 
   cat > "$HELM_SMOKE_VALUES_FILE" <<EOF
 server:
+  image:
+    repository: "${HELM_SMOKE_SERVER_IMAGE%:*}"
+    tag: "${HELM_SMOKE_SERVER_IMAGE##*:}"
+    pullPolicy: Never
   env:
     - name: RUST_LOG
       value: info

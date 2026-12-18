@@ -245,7 +245,8 @@ fn read_keys(calls: &[StoreCall]) -> Vec<&str> {
             | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
-            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
+            | StoreCall::Copy { .. }
+            | StoreCall::Compose { .. }) => panic!("the follower sent {other:?}"),
         })
         .collect()
 }

@@ -23,10 +23,10 @@
 
 use super::*;
 use compio::fs::File;
-use compio::io::AsyncWriteAtExt;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
+use server_common::disk_io::DataFile;
 use std::cell::RefCell;
 use std::rc::Rc;
 use tempfile::tempdir;
@@ -41,6 +41,7 @@ use server_common::fs_utils::supports_preallocation;
 use std::os::unix::fs::MetadataExt;
 
 mod aged_segments;
+mod direct;
 mod frontier_slots;
 mod linked_gaps;
 mod owned_segments;
@@ -50,6 +51,18 @@ mod reopen;
 mod roll_segment_rewinds;
 mod segment_durability;
 
+// Exercise the real-file recovery suites with the same mode as the server.
+fn test_storage() -> DiskStorage {
+    std::env::var("IGGY_PARTITION_DISK_IO").map_or_else(
+        |_| DiskStorage::default(),
+        |value| DiskStorage::new(value.parse().unwrap()),
+    )
+}
+
+async fn open_test_wal(directory: &Path) -> io::Result<PartitionPrepareJournal> {
+    PartitionPrepareJournal::open_with_storage(directory, 42, 7, test_storage()).await
+}
+
 async fn write_segment(
     partition: &Path,
     generation: u64,
@@ -58,12 +71,18 @@ async fn write_segment(
 ) -> SegmentReference {
     let body = &prepare.as_slice()[size_of::<PrepareHeader>()..];
     let path = partition.join(format!("{start_offset:020}.log"));
-    let mut file = DiskStorage.open(&path, OpenMode::Create).await.unwrap();
+    let mut file = DiskStorage::default()
+        .open(&path, OpenMode::Create)
+        .await
+        .unwrap();
     DurableFile::write(&mut file, 0, body.to_vec())
         .await
         .unwrap();
     DurableFile::sync(&file).await.unwrap();
-    DiskStorage.sync_directory(partition).await.unwrap();
+    DiskStorage::default()
+        .sync_directory(partition)
+        .await
+        .unwrap();
     SegmentReference {
         generation,
         start_offset,
@@ -123,6 +142,15 @@ enum FileStep {
 }
 
 impl FaultyStorage {
+    fn sampled_file(&self, path: &Path, file: DataFile) -> SampledFile {
+        SampledFile {
+            file,
+            path: path.to_path_buf(),
+            file_steps: Rc::clone(&self.file_steps),
+            body_writes: self.body_writes.clone(),
+        }
+    }
+
     /// Also records the charge held during each body write. Sampling
     /// re-bases the process-wide [`DISK_USAGE`], which every other test
     /// thread charges, so only a test alone in its process may use it.
@@ -158,6 +186,14 @@ impl FaultyStorage {
         Ok(())
     }
 
+    fn check_open(&self, path: &Path) -> io::Result<()> {
+        self.injected_fault(path)?;
+        if self.failing_open_path.borrow().as_deref() == Some(path) {
+            return Err(INJECTED_FAULT.into());
+        }
+        Ok(())
+    }
+
     fn take_directory_sync_fault(&self, path: &Path) -> bool {
         self.fail_directory_sync
             .borrow_mut()
@@ -170,24 +206,21 @@ impl DurableStorage for FaultyStorage {
     type File = SampledFile;
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        DiskStorage.writer_identity(path)
+        DiskStorage::default().writer_identity(path)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
-        self.injected_fault(path)?;
-        if self.failing_open_path.borrow().as_deref() == Some(path) {
-            return Err(INJECTED_FAULT.into());
-        }
-        Ok(SampledFile {
-            file: DiskStorage.open(path, mode).await?,
-            path: path.to_path_buf(),
-            file_steps: Rc::clone(&self.file_steps),
-            body_writes: self.body_writes.clone(),
-        })
+        self.check_open(path)?;
+        Ok(self.sampled_file(path, test_storage().open(path, mode).await?))
+    }
+
+    async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+        self.check_open(path)?;
+        Ok(self.sampled_file(path, test_storage().open_data(path, mode).await?))
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
@@ -197,7 +230,7 @@ impl DurableStorage for FaultyStorage {
                 "simulated crash before directory sync",
             ));
         }
-        DiskStorage.sync_directory(path).await?;
+        DiskStorage::default().sync_directory(path).await?;
         self.synced_directories
             .borrow_mut()
             .push(path.to_path_buf());
@@ -208,13 +241,13 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.injected_fault(path)?;
         let bytes = std::fs::read(path);
-        DiskStorage.remove_file(path).await?;
+        DiskStorage::default().remove_file(path).await?;
         if let Ok(bytes) = bytes {
             self.volatile_unlinks
                 .borrow_mut()
@@ -224,19 +257,19 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -254,7 +287,7 @@ struct BodyWrite {
 /// volume fill past its limit, and one charged too much refuses appends
 /// early.
 struct SampledFile {
-    file: File,
+    file: DataFile,
     path: PathBuf,
     file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
@@ -279,6 +312,14 @@ impl SampledFile {
 }
 
 impl DurableFile for SampledFile {
+    fn is_direct(&self) -> bool {
+        self.file.is_direct()
+    }
+
+    fn cached_pages(&self) -> io::Result<u64> {
+        self.file.cached_pages()
+    }
+
     async fn preallocate(&self, path: &Path, length: u64) -> u64 {
         self.file.preallocate(path, length).await
     }
@@ -306,6 +347,13 @@ impl DurableFile for SampledFile {
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<4096>) -> io::Result<()> {
+        assert!(
+            bytes.backing_capacity() <= bytes.as_slice().len().max(REWRITE_EXTENT_BYTES),
+            "retained {} bytes for a {} byte write to {}",
+            bytes.backing_capacity(),
+            bytes.as_slice().len(),
+            self.path.display()
+        );
         self.file.write_aligned(offset, bytes).await?;
         self.record_step(FileStep::AlignedWrite);
         Ok(())
@@ -329,7 +377,17 @@ impl DurableFile for SampledFile {
     }
 
     async fn truncate(&self, length: u64) -> io::Result<()> {
-        self.file.truncate(length).await
+        self.file.truncate(length).await?;
+        if self.is_direct() {
+            self.record_step(FileStep::Sync);
+        }
+        Ok(())
+    }
+
+    async fn truncate_sealed(&self, length: u64) -> io::Result<()> {
+        self.file.truncate_sealed(length).await?;
+        self.record_step(FileStep::Sync);
+        Ok(())
     }
 
     async fn sync(&self) -> io::Result<()> {
@@ -387,7 +445,7 @@ async fn given_an_installed_checkpoint_body_outside_its_segment_when_writing_it_
 
 #[compio::test]
 async fn given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged() {
-    const BODY_BYTES: usize = 4096;
+    const BODY_BYTES: usize = REWRITE_EXTENT_BYTES;
     if !in_own_process(
         "partition_journal::tests::given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged",
     ) {

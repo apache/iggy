@@ -15,8 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Swift Package Index builds and hosts the DocC reference for the SDK.
-version: 1
-builder:
-  configs:
-    - documentation_targets: [Iggy]
+AS_IF([test "$PHP_THREAD_SAFETY" = yes], [AC_MSG_ERROR([iggy_php requires non-thread-safe PHP])])
+PHP_SUBST([PHP_CONFIG])
+PHP_MODULES="modules/iggy_php.so"
+PHP_ADD_MAKEFILE_FRAGMENT([$abs_srcdir/Makefile.frag])

@@ -914,7 +914,7 @@ where
                     }
                 }
                 CommitStep::Publish => {
-                    self.finish_pending_commit().await;
+                    self.finish_pending_commit(config).await;
                     return;
                 }
             }

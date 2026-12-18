@@ -39,7 +39,7 @@ use message_bus::MessageBus;
 use server_common::Message;
 use server_common::poll::AutoCommitReservation;
 use server_common::sharding::IggyNamespace;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -217,8 +217,8 @@ where
         self.mark_consumer_group_offsets_dirty();
     }
 
-    pub(crate) fn set_fence_published_flag(&mut self, flag: Rc<Cell<bool>>) {
-        self.fence_published = flag;
+    pub(crate) fn set_commit_signals(&mut self, signals: Rc<crate::types::CommitSignals>) {
+        self.commit_signals = signals;
     }
 
     pub(super) fn mark_consumer_group_offsets_dirty(&self) {

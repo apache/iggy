@@ -21,16 +21,20 @@ use super::remote_poll::{attach, layout, polled_all};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
-    LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError, upload_segment,
+    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadDemand,
+    UploadError, UploadPace, upload_segment,
 };
+use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
 };
-use std::cell::Cell;
+use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported};
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 fn key(start_offset: u64, object: SegmentObject) -> String {
@@ -66,6 +70,38 @@ fn flip_last_byte(path: &str) {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(path, bytes).unwrap();
+}
+
+#[compio::test]
+async fn given_direct_io_when_uploading_a_padded_sealed_segment_should_send_only_the_recorded_bytes()
+ {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    partition.set_disk_io(DiskIo::Direct);
+    let next = partition.next_segment_upload().unwrap();
+    let expected = std::fs::read(&next.log_path).unwrap();
+    let file = compio::fs::OpenOptions::new()
+        .write(true)
+        .open(&next.log_path)
+        .await
+        .unwrap();
+    let padded = next.record.size.next_multiple_of(BLOCK_SIZE as u64);
+    assert!(padded > next.record.size);
+    file.set_len(padded).await.unwrap();
+    file.sync_all().await.unwrap();
+    DiskIo::Direct.drop_cached(&file).await.unwrap();
+
+    let store = MemoryStore::new();
+    upload(&store, &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    assert_eq!(object(&store, &log_key).await, expected);
+    let data = DataFile::open(&next.log_path, DiskIo::Direct)
+        .await
+        .unwrap();
+    assert_eq!(data.cached_pages().unwrap(), 0);
 }
 
 #[compio::test]
@@ -160,7 +196,7 @@ async fn given_an_upload_and_its_advance_when_the_segment_is_evicted_should_poll
 }
 
 #[compio::test]
-async fn given_a_damaged_log_when_uploading_should_fail_before_anything_reaches_the_store() {
+async fn given_a_damaged_log_when_uploading_should_fail_and_leave_no_object() {
     let (_directory, partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let store = MemoryStore::new();
@@ -846,6 +882,134 @@ async fn given_an_upload_when_submitted_should_name_the_upload_class_and_the_seg
     );
 }
 
+/// Keeps the bytes of every read it was asked for, and lets each one through
+/// at once.
+#[derive(Default)]
+struct RecordingPace {
+    asked: RefCell<Vec<u64>>,
+}
+
+impl UploadPace for RecordingPace {
+    fn admit(&self, bytes: u64) -> LocalBoxFuture<'static, ()> {
+        self.asked.borrow_mut().push(bytes);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Rewrites the segment of `upload` as whole batches that take several reads,
+/// and its record to match.
+fn lengthen(upload: &mut SegmentUpload) {
+    let batches = std::fs::read(&upload.log_path).unwrap();
+    let log = batches.repeat((3 << 20) / batches.len() + 1);
+    let mut hasher = crate::segment_chain::SegmentHasher::default();
+    hasher.update(&log);
+    let sums = hasher.finalize();
+    upload.record.size = log.len() as u64;
+    upload.record.hash = sums.blake3;
+    upload.record.crc32c = sums.crc32c;
+    std::fs::write(&upload.log_path, log).unwrap();
+}
+
+#[compio::test]
+async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (mut next, scope, _attempt) = partition.begin_segment_upload().unwrap();
+    lengthen(&mut next);
+    let pace = Rc::new(RecordingPace::default());
+    let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
+        .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
+
+    let outcome = uploader.upload(next.clone(), scope).await;
+
+    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    let asked = pace.asked.take();
+    assert!(asked.len() > 1, "the log takes several reads");
+    assert_eq!(asked.iter().sum::<u64>(), next.record.size);
+    assert_eq!(
+        object(uploader.executor().store(), &key(0, SegmentObject::Log)).await,
+        std::fs::read(&next.log_path).unwrap()
+    );
+}
+
+#[compio::test]
+async fn given_direct_io_and_a_pace_when_uploading_should_pace_each_read_and_cache_no_page() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    partition.set_disk_io(DiskIo::Direct);
+    let (mut next, scope, _attempt) = partition.begin_segment_upload().unwrap();
+    lengthen(&mut next);
+    let file = compio::fs::File::open(&next.log_path).await.unwrap();
+    file.sync_all().await.unwrap();
+    DiskIo::Direct.drop_cached(&file).await.unwrap();
+    let pace = Rc::new(RecordingPace::default());
+    let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
+        .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
+
+    let outcome = uploader.upload(next.clone(), scope).await;
+
+    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    let asked = pace.asked.take();
+    assert!(asked.len() > 1, "the log takes several reads");
+    assert_eq!(asked.iter().sum::<u64>(), next.record.size);
+    let log = DataFile::open(&next.log_path, DiskIo::Direct)
+        .await
+        .unwrap();
+    assert_eq!(log.cached_pages().unwrap(), 0);
+    assert_eq!(
+        object(uploader.executor().store(), &key(0, SegmentObject::Log)).await,
+        log.read_vec(0, usize::try_from(next.record.size).unwrap())
+            .await
+            .unwrap()
+    );
+}
+
+/// The first pieces are on their way when the last one turns out damaged.
+#[compio::test]
+async fn given_damage_in_the_last_piece_of_a_log_when_uploading_should_leave_no_object() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let store = MemoryStore::new();
+    let mut next = partition.next_segment_upload().unwrap();
+    lengthen(&mut next);
+    flip_last_byte(&next.log_path);
+
+    let failure = upload(&store, &next).await.unwrap_err();
+
+    assert!(
+        matches!(
+            failure,
+            UploadError::MediaFault {
+                start_offset: 0,
+                reason: "a batch does not match its checksum",
+            }
+        ),
+        "{failure}"
+    );
+    assert!(store.is_empty());
+}
+
+#[compio::test]
+async fn given_a_log_that_ends_early_when_uploading_should_report_the_failed_read() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let store = MemoryStore::new();
+    let next = partition.next_segment_upload().unwrap();
+    let log = std::fs::read(&next.log_path).unwrap();
+    std::fs::write(&next.log_path, &log[..log.len() - 1]).unwrap();
+
+    let failure = upload(&store, &next).await.unwrap_err();
+
+    assert!(
+        matches!(&failure, UploadError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{failure}"
+    );
+    assert!(store.is_empty());
+}
+
 #[compio::test]
 async fn given_an_admission_that_refuses_when_beginning_an_upload_should_start_none_and_ask_its_size()
  {
@@ -867,8 +1031,8 @@ async fn given_an_admission_that_refuses_when_beginning_an_upload_should_start_n
     assert_eq!(first.record.start_offset, 0);
 }
 
-/// What the admission charges is charged to an upload that starts, so it is
-/// not asked about one that cannot.
+/// What the admission gives goes to an upload that starts, so it is not asked
+/// about one that cannot.
 #[compio::test]
 async fn given_an_upload_that_cannot_start_when_beginning_should_not_ask_the_admission() {
     let (_directory, mut partition) =
@@ -910,6 +1074,105 @@ async fn given_a_backup_when_a_segment_becomes_uploadable_should_want_no_upload(
     partition.want_upload();
 
     assert!(!partition.take_upload_wanted());
+}
+
+#[compio::test]
+async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_the_newest_fill() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    for (segment, filled_in_secs) in partition.log.segments_mut().iter_mut().zip([100, 10]) {
+        segment.size = IggyByteSize::from(1_000);
+        segment.start_timestamp = 1_000_000;
+        segment.end_timestamp = 1_000_000 + filled_in_secs * 1_000_000;
+    }
+
+    let sealed_at = IggyTimestamp::from(partition.log.segments()[1].end_timestamp);
+    let demand = |bytes_per_sec| UploadDemand {
+        bytes_per_sec,
+        segment_bytes: 1_000,
+    };
+    let twice = "two wait, so twice the rate";
+    assert_eq!(partition.upload_demand(sealed_at), demand(200), "{twice}");
+
+    let oldest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&oldest).unwrap();
+    assert_eq!(partition.upload_demand(sealed_at), demand(100));
+
+    let newest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&newest).unwrap();
+    let same = "the next segment fills as this one did";
+    assert_eq!(partition.upload_demand(sealed_at), demand(100), "{same}");
+
+    let view = partition.consensus.view() + 1;
+    partition.consensus.set_view(view);
+    let backup = "a backup uploads nothing";
+    assert_eq!(
+        partition.upload_demand(sealed_at),
+        UploadDemand::default(),
+        "{backup}"
+    );
+}
+
+/// Marks the two sealed segments of the fixture as stored.
+fn store_sealed_segments(partition: &mut IggyPartition<IggyMessageBus>) {
+    while let Some(upload) = partition.next_segment_upload() {
+        partition.note_segment_uploaded(&upload.record).unwrap();
+    }
+}
+
+/// Sets when each sealed segment of the fixture took its first and its last
+/// batch, in milliseconds, and its size to 1,200 bytes.
+fn set_fills(partition: &mut IggyPartition<IggyMessageBus>, fills: [(u64, u64); 2]) {
+    for (segment, (from, to)) in partition.log.segments_mut().iter_mut().zip(fills) {
+        segment.size = IggyByteSize::from(1_200);
+        segment.start_timestamp = from * 1_000;
+        segment.end_timestamp = to * 1_000;
+    }
+}
+
+#[compio::test]
+async fn given_segments_that_fill_within_a_second_when_asked_for_the_demand_should_count_successive_ones()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    store_sealed_segments(&mut partition);
+    let mut rate = |fills: [(u64, u64); 2]| {
+        set_fills(&mut partition, fills);
+        let sealed_at = IggyTimestamp::from(fills[1].1 * 1_000);
+        partition.upload_demand(sealed_at).bytes_per_sec
+    };
+
+    assert_eq!(rate([(5_000, 5_600), (5_600, 6_200)]), 2_000);
+    assert_eq!(rate([(5_000, 5_250), (5_250, 5_500)]), 2_400);
+    let quiet = "the time without sends before the newest one does not count";
+    assert_eq!(rate([(5_000, 5_250), (95_000, 95_250)]), 1_200, "{quiet}");
+    let alone = "the newest one covers a second by itself";
+    assert_eq!(rate([(5_000, 5_001), (5_001, 7_001)]), 600, "{alone}");
+}
+
+#[compio::test]
+async fn given_no_segment_that_waits_when_the_next_seal_is_late_should_lower_the_demand() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    set_fills(&mut partition, [(1_000, 2_000), (2_000, 4_000)]);
+    let after = |millis: u64| IggyTimestamp::from((4_000 + millis) * 1_000);
+    let demand = |bytes_per_sec, segment_bytes| UploadDemand {
+        bytes_per_sec,
+        segment_bytes,
+    };
+    let oldest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&oldest).unwrap();
+    let waits = "a segment waits";
+    let late = after(8_000);
+    assert_eq!(partition.upload_demand(late), demand(600, 1_200), "{waits}");
+
+    store_sealed_segments(&mut partition);
+
+    assert_eq!(partition.upload_demand(after(2_000)), demand(600, 1_200));
+    assert_eq!(partition.upload_demand(after(4_000)), demand(300, 0));
+    assert_eq!(partition.upload_demand(late), demand(150, 0));
+    let never = after(3_600_000_000);
+    assert_eq!(partition.upload_demand(never), UploadDemand::default());
 }
 
 #[compio::test]

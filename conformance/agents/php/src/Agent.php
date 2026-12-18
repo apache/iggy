@@ -52,7 +52,7 @@ final class Agent
     /** Serves the requests on stdin until it closes. */
     public function serve(): void
     {
-        $version = phpversion('iggy-php') ?: throw new Failure('PHP did not load the iggy-php extension');
+        $version = phpversion('iggy_php') ?: throw new Failure('PHP did not load the iggy_php extension');
         $this->write(json(['hello' => [
             'sdk' => 'php',
             'sdk_version' => $version,
