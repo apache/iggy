@@ -341,6 +341,48 @@ tests:
           count: 1
           messages: [{offset: 0, id: "1", payload: routed}]
 
+  - description: Look up a missing cluster operation by its full-width operation and request IDs.
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: client0
+        name: get_cluster_operation
+        arguments: {selector: {operation: 18446744073709551615}}
+        expect_error: {name: cluster_operation_not_found}
+      - object: client0
+        name: get_cluster_operation
+        arguments: {selector: {request: "fedcba98765432100123456789abcdef"}}
+        expect_error: {name: cluster_operation_not_found}
+
+  - description: Refuse truncated migration requests and reads without a provisioned key or matching import.
+    run_on:
+      - topology: cluster
+        transports: [tcp]
+        capabilities: [cluster_scaling, raw_command]
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: client0
+        name: send_binary_request
+        arguments: {code: 703, payload_hex: "0100000000000000"}
+        expect_error: {name: invalid_command}
+      - object: client0
+        name: send_binary_request
+        arguments: {code: 703, payload_hex: "0100000000002000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+        expect_error: {name: feature_unavailable}
+      - object: client0
+        name: send_binary_request
+        arguments: {code: 704, payload_hex: "0100000000000000"}
+        expect_error: {name: invalid_command}
+      - object: client0
+        name: send_binary_request
+        arguments: {code: 704, payload_hex: "0100000000002000000000000000008001000000020000000000000003"}
+        expect_error: {name: cluster_operation_not_found}
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          active_operation: null
+
   - description: Refuse admission, placement and activation at a stale full-width revision.
     create_entities:
       - client: {id: client0, node: leader}
@@ -373,7 +415,7 @@ tests:
         arguments:
           request_id: "44444444444444444444444444444403"
           expected_revision: 18446744073709551615
-          node_ids: [0, 1]
+          node_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
         expect_error: {name: cluster_revision_changed}
       - object: client0
         name: replace_cluster_node

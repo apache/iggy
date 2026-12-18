@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, nth_oldest_sealed_end,
-    prepare_body_length,
+    CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
+    nth_oldest_sealed_end, prepare_body_length,
 };
 use crate::PartitionsConfig;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
@@ -1196,19 +1196,12 @@ where
         message: Message<PrepareHeader>,
         batch: BatchHeader,
     ) -> Result<Frozen<4096>, IggyError> {
-        let (base_offset, base_timestamp, total_size, message_count) = (
-            batch.base_offset,
+        let (base_timestamp, total_size, message_count) = (
             batch.base_timestamp,
             prepare_body_length(&message),
             batch.message_count,
         );
-        if message_count == 0 {
-            return Err(IggyError::InvalidCommand);
-        }
-
-        let last_offset = base_offset
-            .checked_add(u64::from(message_count) - 1)
-            .ok_or(IggyError::CannotAppendMessage)?;
+        let last_offset = checked_batch_last_offset(&batch)?;
         let dirty = self.dirty_offset.load(Ordering::Relaxed);
 
         let segment_index = self.log.segments().len() - 1;

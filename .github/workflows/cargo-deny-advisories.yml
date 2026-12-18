@@ -68,7 +68,9 @@ jobs:
     name: Report advisory failure
     needs: advisories
     if: ${{ github.ref == 'refs/heads/master' && !cancelled() && needs.advisories.result == 'failure' }}
-    concurrency: cargo-deny-advisories-report
+    concurrency:
+      group: cargo-deny-advisories-report
+      queue: max
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:

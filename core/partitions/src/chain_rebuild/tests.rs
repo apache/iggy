@@ -173,7 +173,7 @@ impl Local {
         RebuildInput {
             local: LocalFront {
                 front: Some(self.front),
-                watermark: self.watermark,
+                watermark: (self.watermark > 0).then_some(self.watermark),
                 floor: self.floor,
                 stems_without_log: &self.stems,
             },
@@ -196,7 +196,7 @@ impl Local {
 fn local_front(front: Option<u64>, watermark: u64, floor: Option<u64>, stems: &[u64]) -> ChainLoss {
     chain_loss(&LocalFront {
         front,
-        watermark,
+        watermark: (watermark > 0).then_some(watermark),
         floor,
         stems_without_log: stems,
     })
@@ -1511,9 +1511,9 @@ fn given_a_request_when_the_incarnation_or_the_trim_changes_should_no_longer_be_
         local_sealed: Vec::new(),
     };
 
-    assert!(request.is_for(PREFIX.created_revision, 19));
-    assert!(!request.is_for(PREFIX.created_revision + 1, 19));
-    assert!(!request.is_for(PREFIX.created_revision, 29));
+    assert!(request.is_for(PREFIX.created_revision, Some(19)));
+    assert!(!request.is_for(PREFIX.created_revision + 1, Some(19)));
+    assert!(!request.is_for(PREFIX.created_revision, Some(29)));
 }
 
 /// The turns that a failing HEAD waits, and the error it fails with, made

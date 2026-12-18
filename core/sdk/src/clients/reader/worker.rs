@@ -387,7 +387,12 @@ impl Worker {
             let enabled = self.shared.can_poll.load(ORDERING)
                 || !self.config.client.read().await.can_recover().await;
             self.flush_errors();
-            if enabled {
+            let checked = self
+                .shared
+                .membership
+                .as_ref()
+                .is_none_or(|membership| !membership.awaits_check());
+            if enabled && checked {
                 self.schedule();
             }
             let retry_at = self

@@ -21,6 +21,7 @@
 //! entry, and the wire/domain identifier resolvers the read and data-plane
 //! routes ground their scopes through.
 
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::offset_names_link_group;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
@@ -499,6 +500,25 @@ pub(in crate::http) fn resolve_gate_topic_ids(
     resolve_gate_topic(state, &wire_stream, &wire_topic)
 }
 
+pub(in crate::http) fn resolve_read_topic(
+    state: &HttpInner,
+    user_id: u32,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    effect: ReadEffect,
+) -> Result<Option<(usize, usize)>, IggyError> {
+    let (Ok(stream), Ok(topic)) = (identifier_to_wire(stream_id), identifier_to_wire(topic_id))
+    else {
+        return Ok(None);
+    };
+    effect.topic(
+        state.shard.plane.metadata().mux_stm.streams(),
+        user_id,
+        &stream,
+        &topic,
+    )
+}
+
 pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<(), IggyError> {
     if state
         .shard
@@ -702,6 +722,7 @@ pub(in crate::http) mod tests {
     use iggy_binary_protocol::requests::users::{
         CreateUserRequest, DeleteUserRequest, UpdatePermissionsRequest,
     };
+    use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
     use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_binary_protocol::{
@@ -711,7 +732,7 @@ pub(in crate::http) mod tests {
     use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID as ROOT_USER_ID;
     use iggy_common::{
-        Identifier, IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor,
+        AttestMigration, Identifier, IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor,
         MetadataChangePhase, MetadataChangeStatus, UserStatus,
     };
     use message_bus::installer::conn_info::ClientTransportKind;
@@ -733,9 +754,9 @@ pub(in crate::http) mod tests {
     use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
     use shard::shards_table::{PapayaShardsTable, ShardsTable};
     use shard::{
-        ConnectedClientInfo, LifecycleFrame, ListClientsReply, PARTITION_BUILD_HOLD,
-        PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology, ShardFrame,
-        ShardIdentity, TaggedSender, shard_channel,
+        ConnectedClientInfo, LifecycleFrame, ListClientsReply, MetadataSubmit,
+        PARTITION_BUILD_HOLD, PartitionConsensusConfig, PartitionRead, PartitionReadReply,
+        ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, shard_channel,
     };
     use tokio::sync::Mutex;
 
@@ -753,7 +774,8 @@ pub(in crate::http) mod tests {
     use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
     use crate::http::extractor::{Authenticated, Identity, resolve_credential};
     use crate::http::handlers::{
-        create_pat, get_client, get_clients, get_metadata_changes, get_metrics, get_stats, get_user,
+        attest_cluster_migration, create_pat, get_client, get_clients, get_metadata_changes,
+        get_metrics, get_stats, get_user,
     };
     use crate::http::metrics::HttpMetrics;
     use crate::http::relay_proof::RelayKey;
@@ -972,6 +994,59 @@ pub(in crate::http) mod tests {
         assert_eq!(users.phase, MetadataChangePhase::Current);
         assert_eq!(users.items.len(), 2, "root and the reader");
         assert_eq!(users.current_page_token, None);
+    }
+
+    #[compio::test]
+    async fn given_an_http_attestation_when_the_owner_replies_should_recheck_the_account() {
+        for replace in [None, Some(true), Some(false)] {
+            let (sender, inbox, _replies) = shard_channel(0, 1, 1);
+            let mut state = read_state_on(Some(sender), None);
+            Rc::get_mut(&mut Rc::get_mut(&mut *state).unwrap().shard)
+                .unwrap()
+                .id = 1;
+            let mut reader = create_reader_request();
+            reader.permissions.as_mut().unwrap().global.manage_servers = true;
+            commit_user_request(
+                &state,
+                READER_CREATED_AT,
+                Operation::CreateUser,
+                &reader.to_bytes(),
+            );
+            let identity = authenticated_identity(&state, READER_ID, READER_CREATED_AT).await;
+            let mut handler = pin!(attest_cluster_migration(
+                State(state.clone()),
+                identity,
+                Query(ConsistencyQuery::default()),
+                Json(AttestMigration {
+                    operation_id: 7,
+                    challenge: [1; 32].into()
+                }),
+            ));
+            assert!(poll!(handler.as_mut()).is_pending());
+            let Ok(ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                MetadataSubmit::AttestMigration(submit),
+            ))) = inbox.try_recv()
+            else {
+                panic!("the attestation must reach its owner");
+            };
+            let status = replace.map_or(StatusCode::OK, |replace| change_reader(&state, replace));
+            submit
+                .reply
+                .try_send(Ok(MigrationAttestationResponse {
+                    operation_id: 7,
+                    challenge: [1; 32],
+                    slot: 1,
+                    disk: 2,
+                    boot: 3,
+                    decision_op: 4,
+                    decision_checksum: 5,
+                    configuration_epoch: 6,
+                    decision_digest: [8; 32],
+                    mac: [9; 32],
+                }))
+                .unwrap();
+            assert_eq!(handler.await.into_response().status(), status);
+        }
     }
 
     /// The client reads gather from every shard after their gate, and the

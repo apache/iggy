@@ -868,6 +868,8 @@ pub enum ClusterOperationKind {
     Maintenance,
     MetadataMembership,
     ReleaseActivation,
+    /// A kind this SDK does not model, such as a migration export or import.
+    Unknown,
 }
 
 #[gen_stub_pymethods]
@@ -887,6 +889,7 @@ impl ClusterOperationKind {
             Self::Maintenance => "maintenance",
             Self::MetadataMembership => "metadata_membership",
             Self::ReleaseActivation => "release_activation",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -902,6 +905,9 @@ impl From<RustClusterOperationKind> for ClusterOperationKind {
             RustClusterOperationKind::Maintenance => Self::Maintenance,
             RustClusterOperationKind::MetadataMembership => Self::MetadataMembership,
             RustClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            RustClusterOperationKind::MigrationExport
+            | RustClusterOperationKind::MigrationImport
+            | RustClusterOperationKind::Unknown => Self::Unknown,
         }
     }
 }
@@ -2519,6 +2525,34 @@ mod tests {
             assert!(targets.is_instance_of::<PyList>());
             assert_eq!(targets.extract::<Vec<u8>>().unwrap(), [0, 1, 2, 31]);
         });
+    }
+
+    #[test]
+    fn given_migration_fixtures_when_converting_operations_should_report_an_unknown_kind() {
+        let fixture = scaling_fixture();
+        Python::initialize();
+        let operations = fixture["operations"].as_object().expect("operations");
+        let migrations: Vec<_> = operations
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("migration_export_") || name.starts_with("migration_import_")
+            })
+            .filter(|(name, _)| name.ends_with("_http_json"))
+            .collect();
+        assert_eq!(migrations.len(), 9);
+        for (name, json) in migrations {
+            let rust_operation: RustClusterOperation =
+                serde_json::from_value(json.clone()).expect(name);
+            let operation = ClusterOperation::try_from(rust_operation).unwrap();
+            assert_eq!(operation.kind, ClusterOperationKind::Unknown, "{name}");
+            assert_eq!(operation.kind.__str__(), "unknown");
+            assert_eq!(json["operation_id"].as_u64(), Some(operation.operation_id));
+            assert_eq!(operation.request_id, "fedcba98765432100123456789abcdef");
+            assert!(operation.placement.is_none() && operation.metadata.is_none());
+            assert!(operation.activation.is_none() && operation.groups.is_empty());
+        }
+        let future = fixture["operations"]["migration_future_kind_http_json"].clone();
+        assert!(serde_json::from_value::<RustClusterOperation>(future).is_err());
     }
 
     #[test]

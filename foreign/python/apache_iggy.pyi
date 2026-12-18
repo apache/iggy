@@ -81,6 +81,10 @@ __all__ = [
     "ConsumerOffsetInfo",
     "DirectProducerConfig",
     "GeoMode",
+    "GeoOrigin",
+    "GeoReadError",
+    "GeoReceivedMessage",
+    "GeoSources",
     "GlobalPermissions",
     "HeaderKey",
     "HeaderValue",
@@ -90,6 +94,7 @@ __all__ = [
     "IggyConsumer",
     "IggyError",
     "IggyExpiry",
+    "IggyGeoConsumer",
     "IggyProducer",
     "JoinGrantSecret",
     "JoinGrantVerifier",
@@ -1442,6 +1447,10 @@ class ClusterOperationKind:
     Maintenance: typing.ClassVar[ClusterOperationKind]
     MetadataMembership: typing.ClassVar[ClusterOperationKind]
     ReleaseActivation: typing.ClassVar[ClusterOperationKind]
+    Unknown: typing.ClassVar[ClusterOperationKind]
+    r"""
+    A kind this SDK does not model, such as a migration export or import.
+    """
     def __str__(self) -> builtins.str: ...
 
 class ClusterOperationSelector:
@@ -1954,8 +1963,105 @@ class GeoMode:
     """
     GeoLink: typing.ClassVar[GeoMode]
     r"""
-    A batch is replicated first, sealed segments are uploaded later, and
-    the other datacenters pull it over a link between the clusters.
+    A batch is replicated first, and the other datacenters pull it over a
+    link between the clusters. Sealed segments are uploaded only with
+    `tiered_storage`.
+    """
+
+@typing.final
+class GeoOrigin:
+    r"""
+    Where a message of an `IggyGeoConsumer` was written: the topic in this cluster, or the
+    shadow topic that serves the log of another datacenter.
+    """
+    @property
+    def name(self) -> builtins.str | None:
+        r"""
+        The origin of the datacenter that wrote the message: the `shadow_origin` of its shadow
+        stream. `None` for the topic in this cluster.
+        """
+    @property
+    def is_local(self) -> builtins.bool:
+        r"""
+        Whether the message comes from the topic in this cluster.
+        """
+    @property
+    def is_shadow(self) -> builtins.bool:
+        r"""
+        Whether the message comes from a shadow topic.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __str__(self) -> builtins.str: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class GeoReadError(ReadError):
+    r"""
+    An error of one topic of an `IggyGeoConsumer`, or of its search for shadow topics. The consumer
+    stays usable after it and the other topics read on.
+    """
+    @property
+    def origin(self) -> GeoOrigin | None:
+        r"""
+        The origin of the topic of the error, to pass to `IggyGeoConsumer.seek()`. `None` for an
+        error of the consumer itself, such as a listing of the streams that failed.
+        """
+    @property
+    def stream(self) -> builtins.str | None:
+        r"""
+        The stream of the topic: the stream of the consumer or a shadow stream. `None` when
+        `origin` is `None`.
+        """
+
+@typing.final
+class GeoReceivedMessage:
+    r"""
+    A message handed over by an `IggyGeoConsumer`, with the origin of the message.
+    """
+    @property
+    def message(self) -> ReceiveMessage:
+        r"""
+        The message itself.
+        """
+    @property
+    def current_offset(self) -> builtins.int:
+        r"""
+        The offset of the newest message in the partition at the time it was polled.
+        """
+    @property
+    def partition_id(self) -> builtins.int:
+        r"""
+        The partition this message was read from, in the topic of its origin.
+        """
+    @property
+    def origin(self) -> GeoOrigin:
+        r"""
+        Where the message was written. Offsets and order hold within one origin and partition.
+        """
+    def checkpoint(self) -> Checkpoint:
+        r"""
+        The position after this message, to commit it and every earlier message of its partition
+        in its log with `IggyGeoConsumer.commit()`.
+        """
+
+@typing.final
+class GeoSources:
+    r"""
+    The topics of a geo topic that an `IggyGeoConsumer` reads.
+    """
+
+    Both: typing.ClassVar[GeoSources]
+    r"""
+    The topic in this cluster and each of its shadow topics.
+    """
+    LocalOnly: typing.ClassVar[GeoSources]
+    r"""
+    Only the topic in this cluster: the messages written in this datacenter.
+    """
+    ShadowsOnly: typing.ClassVar[GeoSources]
+    r"""
+    Only the shadow topics: the messages written in the other datacenters.
     """
 
 @typing.final
@@ -4295,6 +4401,44 @@ class IggyClient:
         Consumer groups are not available over HTTP: this call raises `FeatureUnavailable`.
         Use `Consumer.Single(...)` with `poll_messages(...)` or `reader(...)` there.
         """
+    def geo_consumer_group(
+        self,
+        name: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
+        *,
+        sources: GeoSources | None = None,
+        discovery_interval: datetime.timedelta | None = None,
+        polling_strategy: PollingStrategy | None = None,
+        poll_options: PollOptions | None = None,
+        prefetch_bytes: builtins.int | None = None,
+        prefetch_messages: builtins.int | None = None,
+        create_consumer_group_if_not_exists: builtins.bool = True,
+        polling_retry_interval: datetime.timedelta | None = None,
+        init_retries: builtins.int | None = None,
+        init_retry_interval: datetime.timedelta | None = None,
+        offset_drain_timeout: datetime.timedelta | None = None,
+        allow_replay: builtins.bool = False,
+    ) -> collections.abc.Awaitable[IggyGeoConsumer]:
+        r"""
+        Creates one consumer over a geo topic and its shadow topics, the topics in this cluster
+        that serve the messages written in the other datacenters. `stream` and `topic` name the
+        topic in this cluster, and the consumer joins a group called `name` on each topic.
+
+        `sources` says which of these topics it reads, `GeoSources.Both` by default, and
+        `discovery_interval` how often it looks for shadow topics that appeared or went away,
+        five seconds by default. The other arguments are those of `consumer_group()` and apply to
+        the consumer of each topic. The call waits for the group of the topic in this cluster and
+        not for those of the shadow topics: each is read from the moment its consumer joins. It
+        always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+        decides about the one on the topic in this cluster.
+        Call `shutdown()` before dropping the consumer.
+
+        Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+        cluster and that is not a geo topic or its stream is a shadow stream,
+        `FeatureUnavailable` (5) over HTTP, `ValueError` if
+        `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
+        """
     def consumer(
         self,
         name: builtins.str,
@@ -4588,6 +4732,79 @@ class IggyExpiry:
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
 
     ...
+
+@typing.final
+class IggyGeoConsumer:
+    r"""
+    Reads a geo topic and its shadow topics as one stream of messages, through one consumer
+    group name. Get one from `IggyClient.geo_consumer_group()`.
+
+    Each topic is a separate log with its own group of that name, its own offsets and its own
+    partition assignment. Order holds within one origin and partition only. The consumer starts
+    reading a shadow topic that appears and stops reading one that is gone while the application
+    iterates. Call `shutdown()` before dropping it, or use it with `async with`.
+    """
+    def name(self) -> builtins.str:
+        r"""
+        Gets the name of the consumer group.
+        """
+    def stream(self) -> builtins.str | builtins.int:
+        r"""
+        Gets the identifier of the stream of the topic in this cluster.
+        """
+    def topic(self) -> builtins.str | builtins.int:
+        r"""
+        Gets the identifier of the topic in this cluster.
+        """
+    def commit(self, checkpoint: Checkpoint) -> collections.abc.Awaitable[None]:
+        r"""
+        Stores the offset of a checkpoint that this consumer yielded, in the log that yielded it,
+        as `IggyConsumer.commit()` does. It works also while an iteration waits for a message.
+        Raises `IggyError` with `InvalidCommand` (3) for a checkpoint that no log of this consumer
+        yielded, also one of a shadow topic that is gone, and the errors of
+        `IggyConsumer.commit()`.
+        """
+    def mark(self, checkpoint: Checkpoint) -> collections.abc.Awaitable[None]:
+        r"""
+        Counts a checkpoint that this consumer yielded under `CommitPolicy.Auto`, in the log that
+        yielded it, as `IggyConsumer.mark()` does. Await it: a running `seek()` finishes first.
+        Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
+        checkpoint that no log of this consumer yielded.
+        """
+    def seek(
+        self, origin: GeoOrigin, partition_id: builtins.int, start: PollingStrategy
+    ) -> collections.abc.Awaitable[None]:
+        r"""
+        Sets the next read position of `partition_id` in the log of `origin`, as
+        `IggyConsumer.seek()` does. Take `origin` from the `GeoReadError` that stopped the
+        partition.
+        Raises `IggyError` with `InvalidCommand` (3) when the consumer reads no log of `origin`,
+        with `InvalidConfiguration` (2) after `shutdown()`, and the errors of
+        `IggyConsumer.seek()`.
+        """
+    def shutdown(self) -> collections.abc.Awaitable[None]:
+        r"""
+        Shuts down the consumer of each log, as `IggyConsumer.shutdown()` does: each one stores
+        what its commit policy says and leaves its group. It ends a parked iteration at once,
+        which then raises `StopAsyncIteration`. Repeated calls are safe.
+        Raises the first error of the shutdowns. Every log shuts down whatever the others return.
+        """
+    def __aenter__(self) -> collections.abc.Awaitable[IggyGeoConsumer]: ...
+    def __aexit__(
+        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+    ) -> collections.abc.Awaitable[builtins.bool]:
+        r"""
+        Shuts the consumer down as `shutdown()` does, also when the block raised.
+        """
+    def iter_messages(self) -> collections.abc.AsyncIterator[GeoReceivedMessage]:
+        r"""
+        Asynchronously iterate over `GeoReceivedMessage`s of every log.
+        Returns an async iterator that raises `StopAsyncIteration` after `shutdown()`, and a
+        `GeoReadError` for an error of one log or of the search for shadow topics. The consumer
+        stays usable after it and the other logs read on. Under `CommitPolicy.Auto`, a message
+        counts as `IggyConsumer.iter_messages()` says.
+        A cancelled iteration leaves its message for the next one.
+        """
 
 @typing.final
 class IggyProducer:
@@ -6751,7 +6968,6 @@ class QuicReconnectionConfig:
         """
     def __repr__(self) -> builtins.str: ...
 
-@typing.final
 class ReadError(IggyError):
     r"""
     A failed read of a `PartitionReader` or an `IggyConsumer`. The reader stays usable after
@@ -7977,17 +8193,17 @@ class TopicOptions:
                 same as `None`. The server refuses a size above a finite
                 `max_topic_size`.
             `topic_type`: `TopicType.Geo` also makes the topic's messages
-                readable in the other datacenters, through the object store.
-                `None` creates a normal topic. A geo topic needs an object
-                store on every node of the cluster: while one is not ready,
-                the server refuses `TopicType.Geo` with `FeatureUnavailable`.
+                readable in the other datacenters. `None` creates a normal
+                topic. A geo topic in any mode but `GeoMode.GeoLink` needs an
+                object store on every node of the cluster: while one is not
+                ready, the server refuses it with `FeatureUnavailable`.
                 A geo topic refuses an encrypted stream, and tiered storage
                 outside `GeoMode.GeoLink`, keeps its name and options, and can
                 add partitions but never delete one.
             `geo_mode`: How a geo topic writes its messages, as `GeoMode | None`.
                 `None` resolves to `GeoMode.Geo` on a geo topic.
-                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
-                fixes `tiered_storage` to on. Every mode fixes both durability
+                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and an
+                object store only for `tiered_storage`. Every mode fixes both durability
                 policies to `Durability.PERSISTED`. A topic update switches a
                 geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
                 server refuses any mode on a normal topic.
@@ -8101,8 +8317,8 @@ class TopicType:
     """
     Geo: typing.ClassVar[TopicType]
     r"""
-    Its messages also become readable in the other datacenters, through
-    the object store.
+    Its messages also become readable in the other datacenters. The geo
+    mode says how they get there.
     """
 
 @typing.final

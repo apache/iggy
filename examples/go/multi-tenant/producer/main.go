@@ -47,7 +47,7 @@ const (
 )
 
 func main() {
-	serverAddr, tcpOptions := common.ServerOptions()
+	serverAddr, tcpOptions := common.ServerOptions(common.DefaultServerAddress)
 	tenantsCount := common.TenantsFromEnv()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

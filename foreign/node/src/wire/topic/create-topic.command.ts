@@ -112,9 +112,10 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
    * topic needs an object store on every node of the cluster: while one is
    * not ready, the server refuses `geo` with error 5, feature unavailable. A
    * geo topic refuses an encrypted stream, keeps its name and options, and can
-   * add partitions but never delete one. Its mode fixes `tieredStorage`:
-   * `true` in the `geo_link` mode and `false` in the others. The server
-   * refuses any other value with error 4042, invalid option value.
+   * add partitions but never delete one. Only the `geo_link` mode takes
+   * `tieredStorage: true`, and without it that mode needs no object store. The
+   * server refuses `true` in the other modes with error 4042, invalid option
+   * value. Every mode takes `false`.
    */
   topicType?: TopicType,
   /**
@@ -122,8 +123,7 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
    * `geo`. A topic update switches a geo topic between `geo` and
    * `geo_tiered`. Every mode fixes both durabilities to `persisted`, so the
    * server ignores `durability` and `consumerOffsetDurability` on a geo topic.
-   * `geo_link` needs a cluster that sets a `[geo] origin`, and fixes
-   * `tieredStorage` to `true`. Only a geo
+   * `geo_link` needs a cluster that sets a `[geo] origin`. Only a geo
    * topic takes a mode: the server refuses one on a normal topic with error
    * 4042, invalid option value.
    */

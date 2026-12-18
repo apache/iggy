@@ -137,6 +137,7 @@ private extension ClusterObserverRole {
 private extension ClusterOperationKind {
     func canonical() -> JSON {
         switch self {
+        case .unknown: .string("unknown")
         case .admission: .string("admission")
         case .partitionMove: .string("partition_move")
         case .evacuation: .string("evacuation")

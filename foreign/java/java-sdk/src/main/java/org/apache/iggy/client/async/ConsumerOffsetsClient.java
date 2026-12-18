@@ -138,12 +138,26 @@ public interface ConsumerOffsetsClient {
             StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer);
 
     /**
+     * Deletes a stored consumer offset asynchronously.
+     *
+     * @param streamId The stream identifier (numeric ID)
+     * @param topicId The topic identifier (numeric ID)
+     * @param partitionId The partition identifier. A delete without one is refused.
+     * @param consumerId The consumer identifier (numeric ID)
+     * @return A CompletableFuture that completes when the operation is done
+     */
+    default CompletableFuture<Void> deleteConsumerOffset(
+            Long streamId, Long topicId, Optional<Long> partitionId, Long consumerId) {
+        return deleteConsumerOffset(StreamId.of(streamId), TopicId.of(topicId), partitionId, Consumer.of(consumerId));
+    }
+
+    /**
      * Deletes a stored consumer offset asynchronously. The server deletes the offset of a consumer group only for the
      * member it assigned the partition to, and refuses the delete of an offset that does not exist.
      *
      * @param streamId The stream identifier
      * @param topicId The topic identifier
-     * @param partitionId The partition identifier (optional)
+     * @param partitionId The partition identifier. A delete without one is refused.
      * @param consumer The consumer
      * @return A CompletableFuture that completes when the operation is done
      */

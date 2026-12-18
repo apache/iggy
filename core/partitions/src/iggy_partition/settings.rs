@@ -17,9 +17,11 @@
 
 use super::IggyPartition;
 use crate::PartitionsConfig;
-use crate::state_transfer::PartitionTransferSession;
+use crate::state_transfer::{PartitionTransferSession, PendingTransferRearm};
 use crate::types::RepairSession;
+use consensus::StateTransferStage;
 use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
@@ -245,12 +247,10 @@ where
         self.transfer_refusals = 0;
     }
 
-    /// Charge one TRANSIENT refusal and return the consecutive count.
+    /// Count a transient peer refusal or a local rejection of a stale offer.
     ///
     /// Separate from [`Self::record_transfer_failure`] on purpose: a transient
-    /// refusal must not touch the exponential backoff (the flat retry interval
-    /// is the point), but a partition refused for hours still has to be
-    /// visible, so the count exists only to escalate logging and feed a metric.
+    /// refusal keeps a flat retry interval, even as the donor turn grows.
     /// Reset by [`Self::note_transfer_installed`] alongside the failure count.
     pub const fn record_transfer_refusal(&mut self) -> u32 {
         self.transfer_refusals = self.transfer_refusals.saturating_add(1);
@@ -283,8 +283,37 @@ where
     /// ordinary rather than a stall. The budget bounds consecutive stalls within
     /// one attempt; `transfer_failures` and its backoff are what bound livelock
     /// across attempts.
-    pub const fn note_transfer_rearm_scheduled(&mut self) {
+    pub fn schedule_transfer_rearm(&mut self, peer: u8, after_ticks: u32) {
+        self.set_transfer(None);
+        // A missing materialization cannot heal from the live journal. Keep
+        // it fenced and retain the source instead of probing for a new view
+        // every time the local transfer slots fill up.
+        let stage = self.consensus.state_transfer_stage();
+        if self.requires_state_transfer() {
+            self.set_repair(None);
+            if stage == StateTransferStage::Installing {
+                self.consensus
+                    .set_state_transfer_stage(StateTransferStage::Idle);
+            }
+            if stage != StateTransferStage::AwaitingTarget {
+                self.consensus.begin_state_transfer_await();
+            }
+        } else if stage != StateTransferStage::Idle {
+            self.consensus
+                .set_state_transfer_stage(StateTransferStage::Idle);
+        }
         self.transfer_attempts = 0;
+        let retry_at = self
+            .consensus
+            .tick_clock()
+            .now()
+            .saturating_add(u64::from(after_ticks) + 1);
+        self.transfer_rearm = Some(PendingTransferRearm {
+            peer,
+            retry_at,
+            priority: false,
+            slot_deferred: false,
+        });
     }
 
     /// Read-only view of the stall budget, for diagnostics. The counters
@@ -302,7 +331,13 @@ where
     /// The partition of a linked shadow topic takes its log from the link,
     /// see [`Self::set_linked`], so every build of it calls this before the
     /// partition opens its WAL and restores its offsets.
-    pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
+    pub fn set_runtime_options(
+        &mut self,
+        runtime: impl Into<server_common::PartitionRuntimeOptions>,
+    ) {
+        let partition = runtime.into();
+        let runtime_options = partition.topic;
+        self.migration_import = partition.migration_import;
         self.runtime_options = runtime_options;
         self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
@@ -365,19 +400,40 @@ where
     /// The batch of a message prepare this replica did not stamp, checked in
     /// full. The prepare must carry what this partition's segments may hold:
     /// the whole batch, or a placed one. It must come from where this partition's
-    /// log does: a link, or the clients of this cluster.
+    /// log does: a link, the clients of this cluster, or both after an import.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
     ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
+        let accepted_origin = if let Some(start) = batch.linked
+            && let Some(fence) = self.import_fence()
+        {
+            message.header().op < fence.op
+                || (message.header().op > fence.op
+                    && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
+                    && batch.header.base_offset == fence.target.next_offset)
+        } else {
+            self.holds_batches_from(batch.linked.is_some())
+        };
         if !self.holds_batches_of(batch.placement.is_some())
             || self.peer_log.is_some()
-            || batch.linked.is_some() != self.linked
+            || !accepted_origin
         {
             return Err(IggyError::CannotAppendMessage);
         }
         Ok(batch)
+    }
+
+    /// Whether this partition's log takes a batch of a link (`linked`) or of
+    /// a client. A log a link feeds takes only the link's, an imported one
+    /// takes both, and any other only the clients'.
+    pub(super) const fn holds_batches_from(&self, linked: bool) -> bool {
+        if linked {
+            self.linked || self.migration_import
+        } else {
+            !self.linked
+        }
     }
 
     /// A replica whose materialization is missing lost the prepares it

@@ -98,6 +98,10 @@ fn shadow_metadata(
             deleted_at: shadow.detached.then_some(1_000_000),
             retention: ShadowRetention::default(),
             geo_mode: shadow.geo_mode,
+            origin_tiers: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         }),
         ..Default::default()
     };

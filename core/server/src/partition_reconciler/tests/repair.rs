@@ -1568,7 +1568,7 @@ async fn given_an_unbuilt_namespace_that_no_change_names_when_a_cycle_starts_sho
     reconcile_pass(&ctx).await;
     let ns = IggyNamespace::new(3, 0, 0);
     std::fs::create_dir_all(&partition_dir).expect("files of a prior life");
-    ctx.mark_unbuilt([ns]);
+    ctx.mark_unbuilt([(ns, 1)]);
 
     repair_pass(&ctx).await;
 

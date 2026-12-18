@@ -90,6 +90,8 @@ SYNC_CONSUMER_GROUP = 606                 # non-replicated
 GET_CLUSTER_MEMBERS = 700                 # non-replicated
 GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
+ATTEST_MIGRATION = 703                    # non-replicated
+IMPORT_PARTITION = 704                    # non-replicated, root only
 ```
 
 Protocol 0.12.3 returns admission status for command 701. Its observation is followed directly by the page of 37-byte group records. Other operations and admission states or blockers that this layout cannot carry return `ReplyNeedsNewerProtocol` (99).
@@ -133,9 +135,10 @@ Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope
 ```text
 [name_len: u32][name: N][geo_origin_len: u32][geo_origin: N][has_cluster_uid: u8][cluster_uid: u128]
 [predecessor_count: u32][predecessor: u128]*
+[restored_revision: u64]?
 ```
 
-`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed. Each `predecessor` is the `cluster_uid` of a cluster that lost every disk and whose geo topics this cluster took back in an origin recovery, at most 1024. A geo link that expects one of them follows this cluster as its successor once the peer proves it: through the recovery record in the origin's bucket, or, for a peer that only dials the origin, its `[geo.peers.link] accept_successor_uid`. A reply that ends after `cluster_uid` names none.
+`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed. Each `predecessor` is the `cluster_uid` of a cluster that lost every disk and whose geo topics this cluster took back in an origin recovery, at most 1024. A geo link that expects one of them follows this cluster as its successor once the peer proves it: through the recovery record in the origin's bucket, or, for a peer that only dials the origin, its `[geo.peers.link] accept_successor_uid`. A reply that ends after `cluster_uid` names none. `restored_revision` is the highest revision that a topic which the last of these recoveries restored can have. It is there only after such a recovery, and only a geo link reads it.
 
 **Get me. Code: 20.** Empty payload.
 
@@ -541,7 +544,7 @@ GetIpcKey is code 23. The request body is empty. The UTF-8 reply contains the [s
 
 ### Cluster membership
 
-The three commands need root or the global `manage_servers` permission. The two reads end with the [page block](/docs/binary-protocol/encodings#page-block) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
+Commands 700 through 703 need root or the global `manage_servers` permission. Only root can install a catalog or use command 704. The two paged reads end with the [page block](/docs/binary-protocol/encodings#page-block) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
 
 ```text
 [metadata_view: u32][configuration_epoch: u64][observer: u8][observer_role: u8][served_at_us: u64]
@@ -621,7 +624,7 @@ For activation group records, `namespace` and `created_revision` identify the fr
 
 | Field | Codes |
 | --- | --- |
-| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership, 18 ReleaseActivation |
+| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership, 18 ReleaseActivation, 19 MigrationExport, 20 MigrationImport |
 | Operation state | 1 Pending, 2 Bound, 3 Cancelled, 4 Expired, 8 InProgress, 9 Completed, 10 Abandoned |
 | Blocker | 0 None, 1 AwaitingJoiner, 2 Expired, 8 NoEligibleDestination, 9 FailureBudget, 10 GroupBusy, 11 AwaitingMetadataMembership, 12 AwaitingMoves, 13 StorageUnknown, 14 HistoryFull, 15 PrimaryDuties, 16 UnavailableVoter, 17 RackLoss, 18 UniqueRepairSource, 19 StoreDuty, 20 ConfigurationEpochExhausted |
 | Placement phase | 1 AwaitingMetadataMembership, 2 Moving, 3 Completed, 4 Cancelled, 5 Maintaining |
@@ -644,7 +647,15 @@ MaintainNode (11):   [node: u8]
 PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
 RemoveMetadataVoter (17): [node: u8][primary_node: u8]
 ActivateRelease (18): [source_level: u32][target_level: u32]
-reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u8]
+BeginMigration (19):  [migration_id:16][generation:8][target_cluster:16]
+SealMigration (20):   [operation_id:8]
+DecideMigration (21): [operation_id:8][decision:1][grant fields if decision is 1]
+BeginImport (22):     [migration_id:16][generation:8][source_cluster:16][manifest:32][verification_key:32]
+PrepareImport (23):   [operation_id:8][target_root:32]
+OpenImport (24):      [operation_id:8][evidence:32][signature:64]
+ImportCatalog (25):   [operation_id:8][generation:8][kind:1][catalog step]
+reply except kind 25: [operation_id: u64][revision: u64][node_id: u8][existing: u8]
+reply for kind 25:    empty
 ```
 
 Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
@@ -676,4 +687,125 @@ Admission requires `manage_servers` before checking the cluster configuration an
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 
-A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release. Every grant expires within 7 days of its admission, so a full history has room again once its oldest unbound grant expires.
+A bound admission keeps the slot and replica endpoint until evacuation or replacement releases that disk. A delegated object namespace can still reserve a slot after removal. Wait for the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) and use a fresh admission for a new disk.
+
+#### Migration status and requests
+
+Protocol 0.12.6 adds actions 19 through 25 to ManageCluster. Actions 19 through 24 use the usual request ID, revision and reply. ImportCatalog uses a nonzero request ID, revision zero and the import operation ID and generation. Success returns an empty body.
+
+The numbers in the layouts below are byte widths. Integers are unsigned and little-endian. Decision 1 grants the export and appends `[evidence:32][final_manifest:32][target_root:32]`. Decision 2 aborts it and has no further fields.
+
+GetClusterOperation inserts a migration block before the group page for operation kinds 19 and 20 only. Older protocol versions receive `ReplyNeedsNewerProtocol` (99) for these kinds. Each presence flag is 0 or 1. A zero flag omits the corresponding record.
+
+```text
+[migration_id:16][generation:8][peer_cluster:16][phase:1][catalog_revision:8]
+[groups_total:8][groups_sealed:8][groups_unsealed:8][receipts_total:8][receipts_present:8]
+[manifest:32][target_root:32][evidence:32]
+[has_decision:1][decision record if present][has_blocker:1][blocker record if present]
+decision record: [decision:1][decision_op:8][decision_checksum:16][decision_digest:32]
+blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][disk:16]
+```
+
+Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1), a missing unseal receipt (2) or retained producer state (3). Use the sealed export's manifest in the grant.
+
+The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means no deletion. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
+
+```text
+1 Stream: [stream_id:4][created_at_us:8][name:Name][options_len:4][options]
+2 Topic:  [topic_id:4][created_at_us:8][body_len:4][body]
+  body:   [request_len:4][request][derived_len:4][derived_options]
+          [watermark_count:4] watermark_count x [deleted_up_to_offset:8]
+          [assignment_count:4]
+3 Groups: [stream_id:4][topic_id:4][next_group_id:8][count:4] count x [group_id:4][name:Name]
+4 Users:  [count:4] count x [user_id:4][create_len:4][CreateUser request]
+```
+
+Send AttestMigration (703) to the specific voter whose decision you need. Use a fresh nonzero challenge. Check the operation, challenge, voter and disk on the reply. Verify the keyed BLAKE3 digest with that voter's key over the ASCII domain `iggy/migration/attestation/v1`, one zero byte and every reply byte from `operation_id` through the end of `challenge`, in wire order. Exclude the MAC itself.
+
+```text
+request: [operation_id:8][challenge:32]
+reply:   [operation_id:8][slot:1][disk:16][boot:16][decision_op:8][decision_checksum:16]
+         [configuration_epoch:8][decision_digest:32][challenge:32][mac:32]
+```
+
+ImportPartition (704) transfers one partition at a time. It does not use request number deduplication. A retry must retain the original source offsets and contents.
+
+A `Messages` request carries 1 to 65,536 messages in total. Offsets must be contiguous across batch boundaries. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
+
+```text
+request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1][step]
+1 Messages: [count:4] native batches containing count messages in total
+  batch: [batch header:256] followed by the declared message frames
+  frame: [message header:48][payload][user_headers]
+2 Offsets:  [consumers table][groups table][external groups table]
+  table:    [count:4] count x [id:4][offset:8]
+3 ReadOffsets, 4 ReadGroupCounter, 5 ReadEnd: empty
+6 Fence:    [start_offset:8][next_offset:8]
+
+reply: [kind:1][result]
+1 Appended: [next_offset:8][appended:4]
+2 Installed: [stored:4]
+3 Offsets: [consumers table][groups table][external groups table]
+4 GroupCounter: [next_consumer_group_id:8]
+5 End: [start_offset:8][next_offset:8][deleted_up_to_offset:8]
+```
+
+Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
+
+Read the source with `ReadEnd` and copy from `start_offset` through the offset before `next_offset`. The start excludes committed deletions even if a lagging consumer has delayed local trimming. Once the source reaches `Sealed`, read its final ranges again. Resume a message copy at the returned `next_offset`. An exact resend can return zero newly appended messages.
+
+Copy all three offset tables from the sealed source. An `Offsets` request can install only a prefix. Advance by `stored` entries in consumer, consumer group and external group order. A retry must match the installed offsets. Compare the complete tables with `ReadOffsets` before preparing the import.
+
+After `PrepareImport`, send each sealed source range to the destination with `Fence`. An empty range has equal start and end offsets. A fence returns the same `End` reply as `ReadEnd`. Invalid layouts return `InvalidCommand`.
+
+If a session expires while the owner processes a write, the server can refuse the reply after the write commits. Sign in again and compare the stored messages or offsets before retrying. Do the same if the reply is lost. A timeout does not establish how many records committed.
+
+Recompute the decision digest with BLAKE3 in derive-key mode and the context `apache.iggy migration decision v1`. Use the source export operation ID and the UID of the destination. For an abort, set the three 32-byte fields after the decision byte to zero.
+
+```text
+[operation_id:8][migration_id:16][generation:8][target_cluster:16]
+[decision:1][evidence:32][final_manifest:32][target_root:32]
+[decision_op:8][decision_checksum:16]
+```
+
+Before signing, confirm the grant with two distinct voters from the original source configuration. Match the voter slots, disks and configuration epoch. Require a nonzero boot identity and verify each reply with that voter's own key. Both replies must match the request challenge and the committed decision, including its operation, checksum and digest.
+
+The Ed25519 signature for OpenImport covers the ASCII domain `apache.iggy migration opening v1` without a terminator. Append the following fields in order. Encode each integer as unsigned and little-endian.
+
+```text
+[migration_id:16][generation:8][source_cluster:16][target_cluster:16][manifest:32]
+[operation_id:8][target_root:32][fence_root:32][evidence:32]
+```
+
+Use the distinct, nonzero cluster UIDs from GetClusterIdentity (19). The operation ID belongs to the destination import. Here `evidence` is the verified decision digest of the source grant. The OpenImport action still carries only the operation ID, evidence and signature. The destination uses its own committed cluster UID to verify the signature.
+
+Derive `fence_root` from the sealed **source**. Call `ReadEnd` with the export operation ID and generation for every partition in the frozen catalog. Migration status exposes the manifest digest without the individual ranges. The destination computes its own root from fence receipts. Using destination replies as the signing input would let an incomplete copy pass this check.
+
+Use BLAKE3 in derive-key mode with context `apache.iggy import fence ranges v1`. Sort by packed partition namespace. For each partition, feed the namespace, inclusive `start_offset` and exclusive `next_offset` as three little-endian 64-bit integers. The packed namespace is `(stream_id << 32) | (topic_id << 20) | partition_id`. Rust signers can use `iggy_binary_protocol::namespace::partition_namespace` and `MigrationOpening::fence_root`.
+
+Migration needs authenticated replica links and release level 2. A source topic with more than 1,000 partitions returns `ClusterMigrationUnsupportedProfile` before capture. Import at most two users per step over a protected connection. The destination hashes passwords before replication and rejects a retry with a different password.
+
+| Error | When it occurs |
+| --- | --- |
+| `FeatureUnavailable` (5) | Clustering is disabled, or the voter lacks the key or disk identity required for attestation. |
+| `TransientNotCommitted` (57) | An ImportPartition request timed out after submission. Check what committed before retrying. |
+| `TransientNotAccepted` (58) | A fence awaits durable receipts or the partition changed during a retry. Retry the same step. |
+| `LifecycleBusy` (88) | Pending lifecycle work blocks capture. |
+| `ReplyTooLarge` (97) | The complete reply exceeds the frame limit. The server never truncates an offset table. |
+| `InvalidReplicationFactor` (2018) | A source topic does not have three replicas. |
+| `ClusterRequestMismatch` (15001) | A transfer step disagrees with stored data. |
+| `ClusterOperationActive` (15002) | The voter has no applied decision to attest, the migration blocks a change, or a fence arrived before PrepareImport applied. |
+| `ClusterOperationNotFound` (15003) | The operation is unknown or the destination received a different generation. |
+| `ClusterHistoryFull` (15005) | The migration cannot fit in retained history after evicting finished exports. |
+| `ClusterNodeStorageUnknown` (15011) | A participating node lacks a registered disk identity. |
+| `ClusterOperationFinished` (15034) | The generation was already used or the operation no longer accepts this step. |
+| `ClusterMetadataGroupTooSmall` (15042) | The metadata group has too few voters. |
+| `ClusterActivationRequiresAuth` (15053) | Replica authentication is disabled. |
+| `ClusterActivationLevelMismatch` (15054) | The cluster has yet to reach release level 2. |
+| `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
+| `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |
+| `ClusterMigrationProducerState` (15059) | The export or seal cannot preserve producer state. |
+| `ClusterMigrationUnsupportedProfile` (15061) | The transfer cannot preserve a stream, topic, user option or offset table. |
+| `ClusterImportNotEmpty` (15062) | The destination has existing state or a previous migration. |
+| `ClusterMigrationReceiptMismatch` (15063) | The manifest or receipt differs from the frozen inventory. |
+| `ClusterImportSignatureInvalid` (15064) | The opening signature does not match the prepared import and grant evidence. |

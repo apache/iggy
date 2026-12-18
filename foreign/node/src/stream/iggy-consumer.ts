@@ -23,7 +23,10 @@ import { ensureConsumerGroup } from '../wire/consumer-group/ensure-group.virtual
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
 import type { PollOptions } from '../wire/message/poll-options.js';
 import type { Checkpoint, PolledBatch } from '../wire/message/checkpoint.js';
+import { ResponseError } from '../wire/error.utils.js';
 import { PartitionReader, ReadError } from './partition-reader.js';
+
+const CONSUMER_GROUP_NAME_ALREADY_EXISTS = 5004;
 
 /** One message that a consumer hands over. */
 export type ConsumerMessage = {
@@ -112,8 +115,7 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     while (!this.stopped) {
       const batch = await this.nextBatch();
       if (!batch) return;
-      this.current = batch;
-      while (this.index < batch.messages.length && this.current === batch && this.reader.keepsBatch(batch)) {
+      while (this.current === batch && this.holds(batch)) {
         if (this.stopped) return;
         const message = this.hand(batch, this.index++);
         yield message;
@@ -133,8 +135,7 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     while (!this.stopped) {
       const batch = await this.nextBatch();
       if (!batch) return;
-      this.current = batch;
-      while (this.index < batch.messages.length && this.current === batch && this.reader.keepsBatch(batch)) {
+      while (this.current === batch && this.holds(batch)) {
         if (this.stopped) return;
         const message = this.hand(batch, this.index++);
         // A shutdown while the handler runs must not count its message.
@@ -214,21 +215,44 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     });
   }
 
-  private async nextBatch(): Promise<PolledBatch | undefined> {
-    if (this.current && this.index < this.current.messages.length && this.reader.keepsBatch(this.current))
-      return this.current;
-    this.current = undefined;
+  /**
+   * @internal Waits until the consumer holds a message, and hands nothing over, so the message does not count. False
+   * once the consumer stopped. Rejects with every `ReadError`, and with the reason of `signal` once that aborts.
+   */
+  async hold({ signal }: { signal?: AbortSignal } = {}): Promise<boolean> {
+    return await this.nextBatch({ signal, throwsRetried: true }) !== undefined;
+  }
+
+  /** @internal Hands over a message that `hold` left, without a wait. */
+  takeHeld(): ConsumerMessage | undefined {
+    return !this.stopped && this.holds(this.current) ? this.hand(this.current, this.index++) : undefined;
+  }
+
+  /**
+   * The batch that holds the next message, undefined once the consumer stopped. An error that the reader retries goes to
+   * `onError` unless `throwsRetried`, for a geo consumer that reports it itself.
+   */
+  private async nextBatch(
+    { signal, throwsRetried = false }: { signal?: AbortSignal, throwsRetried?: boolean } = {}
+  ): Promise<PolledBatch | undefined> {
     while (true) {
+      if (this.holds(this.current)) return this.current;
+      this.current = undefined;
       try {
-        const batch = await this.reader.next();
+        const batch = await this.reader.next({ signal });
         this.index = 0;
+        this.current = batch;
         return batch;
       } catch (error) {
         if (this.stopped && !(error instanceof ReadError)) return undefined;
-        if (!(error instanceof ReadError) || error.skip || error.stopsPartition || error.lost) throw error;
+        if (throwsRetried || !isRetried(error)) throw error;
         this.onError?.(error);
       }
     }
+  }
+
+  private holds(batch: PolledBatch | undefined): batch is PolledBatch {
+    return batch !== undefined && this.index < batch.messages.length && this.reader.keepsBatch(batch);
   }
 
   private hand(batch: PolledBatch, index: number): ConsumerMessage {
@@ -240,12 +264,17 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     return { partitionId: batch.partitionId, message: batch.messages[index], checkpoint };
   }
 
-  private countProcessed(): void {
+  /** @internal Counts the message handed over last under `after: processing`. */
+  countProcessed(): void {
     const uncounted = this.uncounted;
     this.uncounted = undefined;
     if (uncounted) this.reader.countDelivered(uncounted.checkpoint, 1, uncounted.endsBatch);
   }
 }
+
+/** @internal Whether the reader retries after the error by itself and lost nothing, so a loop goes on. */
+export const isRetried = (error: unknown): error is ReadError =>
+  error instanceof ReadError && !error.skip && !error.stopsPartition && !error.lost;
 
 const afterOf = (options?: Partial<PollOptions>): string | undefined =>
   options?.commit?.kind === 'auto' ? options.commit.after : undefined;
@@ -257,21 +286,31 @@ export const openConsumer = (getClient: ClientProvider) =>
       streamId, topicId, consumer: { kind: ConsumerKind.Single, id: name }, partitions, start, options
     }), afterOf(options), onError);
 
-/** Opens a member of the consumer group `name`, created when it is missing. */
-export const openConsumerGroup = (getClient: ClientProvider) =>
+/**
+ * Opens a member of the consumer group `name`, created when it is missing. `map` passes an index as the second argument
+ * of its callback, so the hook stays out of the public function.
+ */
+export const openConsumerGroup = (getClient: ClientProvider) => {
+  const open = openCheckedConsumerGroup(getClient);
+  return (request: ConsumerGroupRequest): Promise<IggyConsumer> => open(request);
+};
+
+/** @internal As `openConsumerGroup`, with a check that runs before and after each join that follows the first one. */
+export const openCheckedConsumerGroup = (getClient: ClientProvider) =>
   async ({
     name, streamId, topicId, start, options, onError, createGroup = true
-  }: ConsumerGroupRequest): Promise<IggyConsumer> => {
+  }: ConsumerGroupRequest, rejoinCheck?: () => Promise<void>): Promise<IggyConsumer> => {
     if (createGroup) {
       try {
         await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
       } catch (error) {
         // No later step takes this create on, so nobody resolves it.
         await PartitionReader.abandonUnknown(getClient, error);
-        throw error;
+        // Another member created the group after the lookup.
+        if (!(error instanceof ResponseError && error.errorCode === CONSUMER_GROUP_NAME_ALREADY_EXISTS)) throw error;
       }
     }
-    return new IggyConsumer(await PartitionReader.open(getClient, {
+    return new IggyConsumer(await PartitionReader.openChecked(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options
-    }), afterOf(options), onError);
+    }, rejoinCheck), afterOf(options), onError);
   };

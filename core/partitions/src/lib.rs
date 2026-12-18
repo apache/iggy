@@ -34,7 +34,7 @@ pub use chain_rebuild::{
     ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
     StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    rebuild_front,
+    read_store_view, rebuild_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -45,6 +45,8 @@ mod iggy_index_reader;
 mod iggy_index_writer;
 mod iggy_partition;
 mod iggy_partitions;
+/// Read-only checks of one partition copy, for a stopped replica.
+pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
@@ -55,6 +57,9 @@ pub use linked_append::{
 };
 mod log;
 mod messages_writer;
+/// Stored batches rebuilt from another cluster's messages, and the checks of an import request.
+pub mod migration_import;
+pub mod migration_seal;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
@@ -195,7 +200,7 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve, TransferSlots};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;
@@ -209,7 +214,7 @@ pub use iggy_partition::{
     PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
     UploadDemand, copy_has_prior_life,
 };
-pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
+pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;
 pub use io::{
     CapturedPartitionIo, MaterializationIoJob, MaterializationIoResult, PARTITION_IO_DRAIN_TIMEOUT,
@@ -259,8 +264,9 @@ pub use poll_plan::{
 };
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
+    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
+    inspect_segments, load_long_term_segments, load_persisted_segments,
     load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
     read_gap_start,
 };

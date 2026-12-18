@@ -88,6 +88,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getClusterMembers = 700
     case getClusterOperation = 701
     case manageCluster = 702
+    case attestMigration = 703
+    case importPartition = 704
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -154,6 +156,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getClusterMembers: "cluster.members"
         case .getClusterOperation: "cluster.operation"
         case .manageCluster: "cluster.manage"
+        case .attestMigration: "cluster.attest_migration"
+        case .importPartition: "cluster.import_partition"
         }
     }
 

@@ -26,6 +26,10 @@ impl<S> PartitionJournal<S>
 where
     S: Storage<Buffer = JournalBuffer>,
 {
+    pub(crate) fn any_command(&self, from: u64, matches: impl FnMut(&[u8]) -> bool) -> bool {
+        self.commands.borrow().any_command(from, matches)
+    }
+
     /// Lowest resident op at or above `op`.
     pub fn held_from(&self, op: u64) -> Option<u64> {
         let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };

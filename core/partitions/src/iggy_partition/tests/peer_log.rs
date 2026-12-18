@@ -564,7 +564,7 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
         assert!(follower.next_segment_upload().is_none());
         assert!(follower.begin_segment_upload().is_none());
         assert!(follower.begin_manifest_publish(now).is_none());
-        assert!(follower.begin_object_delete(now, u64::MAX).is_none());
+        assert!(follower.begin_object_delete(now, Some(u64::MAX)).is_none());
         let shape = log_shape(&follower);
         let evicted = Box::pin(evict(&mut follower, u64::MAX, KEEP_NOTHING)).await;
         assert_eq!(evicted.segments, 0);
