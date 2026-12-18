@@ -250,7 +250,6 @@ struct TransferSource {
     reserved: Option<(u64, IggyNamespace)>,
     exclusive: Option<Rc<DonorTurn>>,
     queued: bool,
-    extra_retries: u32,
 }
 
 impl TransferSource {
@@ -642,14 +641,8 @@ where
         slot.donor = Some(if let Some(turn) = source.exclusive.take() {
             turn
         } else {
-            let turn = DonorTurn::acquire(
-                self.transfer_slots.as_ref(),
-                node,
-                self.shard_id,
-                source.extra_retries,
-            )?;
+            let turn = DonorTurn::acquire(self.transfer_slots.as_ref(), node, self.shard_id)?;
             source.queued = false;
-            source.extra_retries = 0;
             turn
         });
         source.active = Rc::downgrade(&slot.lease);
@@ -725,23 +718,10 @@ where
         reservation_window: u32,
     ) {
         if let Some(turn) = &previous.donor
+            && turn.retries.get() < reservation_window
             && let Some(waiter) = self.transfer_waiter(partition)
             && waiter.donor == Some(turn.node)
         {
-            // Only competing groups can renew each other's reservation on a slower donor.
-            if turn.retries.get() >= reservation_window.saturating_add(turn.extra_retries) {
-                let mut sources = self.transfer_sources.borrow_mut();
-                let source = sources.entry(waiter.donor).or_default();
-                if source
-                    .waiting
-                    .iter()
-                    .any(|&(_, ns)| ns != partition.namespace())
-                    || turn.another_shard_waits()
-                {
-                    source.extra_retries = turn.retries.get();
-                }
-                return;
-            }
             turn.retries.set(turn.retries.get() + 1);
             self.update_transfer_waiter(partition.namespace(), Some(waiter), Some(Rc::clone(turn)));
         }

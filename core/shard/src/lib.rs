@@ -2764,6 +2764,8 @@ where
     /// refused request. Free slots go to the front of this queue, and a group
     /// that stops asking ages out on the clock of an abandoned build.
     partition_transfer_waiters: RefCell<Vec<(u64, u32)>>,
+    /// Bounds how long rotating reservations can leave a serving slot idle.
+    partition_transfer_claim_deadline: Cell<Option<u64>>,
     /// Partition transfer requests that wait for their plan pin, keyed like
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays

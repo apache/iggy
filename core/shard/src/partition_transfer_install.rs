@@ -1419,8 +1419,6 @@ where
         };
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
-        // The donor ages reservations on its own clock. Contending groups
-        // take longer turns if they keep missing the reservation.
         if let Some(previous) = previous {
             self.plane.partitions().reserve_recovery_retry(
                 partition,

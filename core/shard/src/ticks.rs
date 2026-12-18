@@ -64,6 +64,13 @@ where
         self.plane.partitions().tick_clock().now()
     }
 
+    pub(super) fn transfer_offer_expiry_ticks(&self) -> u32 {
+        self.repair_retry_ticks
+            .get()
+            .max(1)
+            .saturating_mul(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
+    }
+
     /// Tick partition consensuses. Loop partitions. No partitions-plane journal.
     /// Returns the commit fault that fenced a partition on this shard, if one
     /// has. The pump turns it into a server shutdown: a fenced partition is
@@ -274,11 +281,7 @@ where
         let partitions = self.plane.partitions();
         partitions.tick_clock().advance();
         let repair_retry_ticks = self.repair_retry_ticks.get();
-        // The serving side ages an idle offer on this clock, `max(1)` included.
-        let local_work_ticks_max = repair_retry_ticks
-            .max(1)
-            .saturating_mul(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE)
-            / LOCAL_WORK_WAIT_DIVISOR;
+        let local_work_ticks_max = self.transfer_offer_expiry_ticks() / LOCAL_WORK_WAIT_DIVISOR;
         self.partition_io.tick();
         for identity in self.partition_io.interrupted() {
             if let Some(partition) = partitions.get_io_owner(&identity.namespace) {

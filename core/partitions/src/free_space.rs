@@ -320,7 +320,6 @@ impl TransferSlots {
 pub struct DonorTurn {
     donors: Option<Arc<[Donor; consensus::REPLICAS_MAX]>>,
     pub(crate) node: u8,
-    pub(crate) extra_retries: u32,
     pub(crate) retries: Cell<u32>,
 }
 
@@ -329,7 +328,6 @@ impl DonorTurn {
         slots: Option<&TransferSlots>,
         node: u8,
         shard: ShardId,
-        extra_retries: u32,
     ) -> Option<Rc<Self>> {
         if let Some(slots) = slots {
             let donor = slots.donors.get(usize::from(node))?;
@@ -344,15 +342,8 @@ impl DonorTurn {
         Some(Rc::new(Self {
             donors: slots.map(|slots| Arc::clone(&slots.donors)),
             node,
-            extra_retries,
             retries: Cell::new(0),
         }))
-    }
-
-    pub(crate) fn another_shard_waits(&self) -> bool {
-        self.donors
-            .as_ref()
-            .is_some_and(|donors| !donors[usize::from(self.node)].waiting.lock().is_empty())
     }
 }
 

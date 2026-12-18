@@ -146,6 +146,47 @@ async fn given_a_lone_refused_group_when_another_arrives_should_yield_after_one_
 }
 
 #[compio::test]
+async fn given_two_empty_groups_when_a_third_arrives_after_several_turns_should_bound_its_wait() {
+    const RETRY_TICKS: u32 = 1;
+    const TURN_TICKS: u32 = (1 + crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE) * (1 + RETRY_TICKS);
+    const WARMUP_TICKS: u32 = 6 * TURN_TICKS;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(1);
+    let (owner, _sender) = receiver(&bus, &slots, 0, RETRY_TICKS);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [one, two, waiting] = [1, 2, 3].map(|id| IggyNamespace::new(0, 0, id));
+    for namespace in [one, two] {
+        arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
+    }
+
+    for tick in 0..WARMUP_TICKS + 2 * TURN_TICKS {
+        if tick == WARMUP_TICKS {
+            arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+        }
+        if let Some((namespace, nonce)) = [one, two].into_iter().find_map(|ns| {
+            let session = partitions.peek_by_ns(&ns)?.transfer()?;
+            Some((ns, session.nonce))
+        }) {
+            owner
+                .on_message(transient_transfer_refusal(
+                    namespace,
+                    (REPAIR_PRIMARY, nonce),
+                ))
+                .await;
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        if partitions
+            .peek_by_ns(&waiting)
+            .is_some_and(|copy| copy.transfer().is_some())
+        {
+            return;
+        }
+    }
+    panic!("the third group waited longer than two donor turns");
+}
+
+#[compio::test]
 async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
     let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
     Box::pin(claim_free_slot(groups, 1, 1, (1, 1), false)).await;
@@ -183,15 +224,17 @@ async fn given_two_receivers_sharing_one_slot_when_the_donor_ticks_faster_should
 }
 
 #[compio::test]
-async fn given_three_groups_when_the_donor_ticks_twice_in_three_ticks_should_claim_the_slot() {
-    Box::pin(claim_free_slot(
-        3,
-        1,
-        partitions::REPAIR_RETRY_TICKS,
-        (2, 3),
-        false,
-    ))
-    .await;
+async fn given_three_groups_when_the_donor_ticks_slower_should_claim_the_slot() {
+    for clocks in [(2, 3), (1, 3)] {
+        Box::pin(claim_free_slot(
+            3,
+            1,
+            partitions::REPAIR_RETRY_TICKS,
+            clocks,
+            false,
+        ))
+        .await;
+    }
 }
 
 fn receiver(
@@ -348,6 +391,7 @@ async fn claim_free_slot(
             source.state_transfer_offers.borrow_mut().clear();
         }
         for _ in tick * donor_ticks / receiver_ticks..(tick + 1) * donor_ticks / receiver_ticks {
+            source.plane.partitions().tick_clock().advance();
             source.expire_idle_state_transfer_offers();
         }
         if let Some((owner, namespace, nonce)) = voters.iter().find_map(|&(owner, ns)| {
@@ -374,7 +418,9 @@ async fn claim_free_slot(
             assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
         }
     }
-    panic!("no group with data claimed the free transfer slot");
+    panic!(
+        "no group claimed the slot at {donor_ticks} donor ticks per {receiver_ticks} receiver ticks"
+    );
 }
 
 #[compio::test]
@@ -2415,6 +2461,29 @@ async fn given_waiter_that_stops_asking_when_its_idle_window_passes_should_free_
     }
 
     assert!(owner.admit_partition_transfer(asking));
+}
+
+#[compio::test]
+async fn given_rotating_waiters_when_a_slot_stays_free_should_let_one_queued_group_pass() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = one_transfer_slot_owner(&bus);
+    owner.set_repair_retry_ticks(1);
+    let [served, silent, next, retrying, newcomer] =
+        [0, 1, 2, 3, 4].map(|id| IggyNamespace::new(0, 0, id).inner());
+    serve_partition_offer(&owner, served, false);
+    assert!(!owner.admit_partition_transfer(silent));
+    owner.state_transfer_offers.borrow_mut().clear();
+    for _ in 0..crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+        assert!(!owner.admit_partition_transfer(next));
+        assert!(!owner.admit_partition_transfer(retrying));
+        owner.plane.partitions().tick_clock().advance();
+        owner.expire_idle_state_transfer_offers();
+    }
+
+    assert!(!owner.admit_partition_transfer(newcomer));
+    assert!(owner.admit_partition_transfer(retrying));
+    assert!(!owner.admit_partition_transfer(newcomer));
+    assert!(owner.admit_partition_transfer(next));
 }
 
 /// A replica that is not the primary of a group refuses a transfer request
