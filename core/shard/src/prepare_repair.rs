@@ -1245,7 +1245,6 @@ where
                     header.replica,
                     "RepairRangeReply",
                 ) {
-                    partition.consensus().begin_state_transfer_await();
                     self.arm_partition_transfer(partition, header.replica).await;
                 }
             } else {

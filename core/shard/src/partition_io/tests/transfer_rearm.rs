@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use server_common::tracing_capture::logged_events_while;
+
 use super::*;
 
 async fn arm_missing_voter(
@@ -419,7 +421,14 @@ async fn given_a_live_gap_when_another_shard_is_first_should_keep_its_retry_and_
     let deadline = waiting().transfer_rearm.unwrap().retry_at;
     drop(held);
     for _ in 0..3 {
-        assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
+        let (result, events) = logged_events_while(second.tick_partitions(&mut Vec::new())).await;
+        assert!(result.is_none());
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.field("message") == Some("state transfer stage")),
+            "a queued journal gap changed stage: {events:?}"
+        );
         assert_eq!(waiting().transfer_rearm.unwrap().retry_at, deadline);
         assert_eq!(
             waiting().consensus().state_transfer_stage(),
@@ -439,6 +448,10 @@ async fn given_a_live_gap_when_another_shard_is_first_should_keep_its_retry_and_
     assert!(partitions.try_transfer_slot(1).is_none());
     assert!(second.tick_partitions(&mut Vec::new()).await.is_none());
     assert!(waiting().transfer().is_some());
+    assert_eq!(
+        waiting().consensus().state_transfer_stage(),
+        StateTransferStage::AwaitingTarget
+    );
 }
 
 #[compio::test]

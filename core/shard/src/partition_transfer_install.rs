@@ -51,9 +51,7 @@ where
     SB: SuperblockStore,
 {
     /// Arm a fresh partition transfer session against `peer` and request its
-    /// descriptor. Every partition arming site goes through here. Drops any
-    /// repair session (transfer supersedes repair) and leaves the stage to its
-    /// callers (they own the `AwaitingTarget` transition).
+    /// descriptor. A live journal gap can still heal while it waits for a slot.
     ///
     /// When [`PARTITION_TRANSFERS_INFLIGHT_MAX`] is reached, the receiver
     /// schedules a retry without charging the peer a failure.
@@ -138,6 +136,9 @@ where
             self.note_transfer_slot_deferral(partition);
             return;
         };
+        if partition.consensus().state_transfer_stage() == StateTransferStage::Idle {
+            partition.consensus().begin_state_transfer_await();
+        }
         partition.transfer_rearm = None;
         partition.set_repair(None);
         partition.restart_repair_budget();

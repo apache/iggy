@@ -1207,7 +1207,6 @@ where
             rotations = partition.repair_rotations(),
             "partition repair stalled past the ring budget; converting to state transfer"
         );
-        partition.consensus().begin_state_transfer_await();
         self.arm_partition_transfer(partition, primary).await;
     }
 
@@ -1654,7 +1653,7 @@ where
             };
             let consensus = partition.consensus();
             match consensus.state_transfer_stage() {
-                StateTransferStage::Idle => consensus.begin_state_transfer_await(),
+                StateTransferStage::Idle => {}
                 StateTransferStage::AwaitingTarget
                     if consensus.is_learner() || partition.requires_state_transfer() => {}
                 StateTransferStage::AwaitingTarget
