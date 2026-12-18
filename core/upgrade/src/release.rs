@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {
-        let line = r#"{"format":2,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"server":"0.10.1-edge.10","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
+        let line = r#"{"format":2,"snapshot_migration":27,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"server":"0.10.1-edge.13","replica_wire_revision":19,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
         let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
         let identity = ReleaseIdentity::try_from(reported).expect("identity");
         assert!(identity.exporter);

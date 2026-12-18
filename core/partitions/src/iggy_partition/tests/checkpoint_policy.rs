@@ -138,9 +138,9 @@ fn ops_of(prepares: &[Message<PrepareHeader>]) -> Vec<u64> {
 }
 
 /// Boots the partition under `config` again in the order of the server: the
-/// WAL, the receipts at its checkpoint, the segments that the WAL vouches
-/// for, then the replay of the WAL.
-async fn reboot(
+/// WAL, the receipts at its checkpoint, the stored offsets, the segments that
+/// the WAL vouches for, then the replay of the WAL.
+pub(super) async fn reboot(
     config: &PartitionsConfig,
     created_revision: u64,
     replicas: u8,
@@ -150,9 +150,18 @@ async fn reboot(
     let (mut partition, _) = recording_partition_at(u8::from(replicas > 1), replicas);
     partition.set_disk_io(config.disk_io);
     partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
     Box::pin(partition.restore_retry_checkpoint(wal.0.checkpoint_op()))
         .await
         .unwrap();
+    crate::partition_storage::recover_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut partition,
+        config,
+        IggyNamespace::new(1, 1, 0),
+    )
+    .await
+    .unwrap();
     let segments = crate::segment_recovery::load_persisted_segments_with_checkpoint(
         config,
         IggyNamespace::new(1, 1, 0),
