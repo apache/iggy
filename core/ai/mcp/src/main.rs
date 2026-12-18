@@ -26,10 +26,10 @@ use ::configs::{
 use clap::Parser;
 use configs::{McpServerConfig, McpTransport};
 use dotenvy::dotenv;
-use error::McpRuntimeError;
+use error::{McpRuntimeError, ToolError};
 use figlet_rs::FIGlet;
 use iggy::prelude::{Client, Identifier};
-use rmcp::{ServiceExt, model::ErrorData, transport::stdio};
+use rmcp::{ServiceExt, transport::stdio};
 use service::IggyService;
 use std::{env, sync::Arc};
 use tokio::runtime::Builder;
@@ -236,69 +236,42 @@ pub(crate) struct Permissions {
 impl Permissions {
     /// Recovery only touches operations this process started, and `read` can
     /// start offset writes and committing polls.
-    pub fn ensure_recovery(self) -> Result<(), ErrorData> {
+    pub fn ensure_recovery(self) -> Result<(), ToolError> {
         if self.read || self.create || self.update || self.delete {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'recovery' permissions",
-                None,
-            ))
+            return Ok(());
         }
+        Err(ToolError::permission_denied(
+            "Insufficient permissions, recovery requires 'read', 'create', 'update' or 'delete'",
+        ))
     }
 
-    pub fn ensure_read(self) -> Result<(), ErrorData> {
-        if self.read {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'read' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_read(self) -> Result<(), ToolError> {
+        ensure(self.read, "read")
     }
 
-    pub fn ensure_create(self) -> Result<(), ErrorData> {
-        if self.create {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'create' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_create(self) -> Result<(), ToolError> {
+        ensure(self.create, "create")
     }
 
-    pub fn ensure_update(self) -> Result<(), ErrorData> {
-        if self.update {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'update' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_update(self) -> Result<(), ToolError> {
+        ensure(self.update, "update")
     }
 
-    pub fn ensure_delete(self) -> Result<(), ErrorData> {
-        if self.delete {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'delete' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_delete(self) -> Result<(), ToolError> {
+        ensure(self.delete, "delete")
     }
 
-    pub fn ensure_admin(self) -> Result<(), ErrorData> {
-        if self.admin {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_request(
-                "Insufficient 'admin' permissions",
-                None,
-            ))
-        }
+    pub fn ensure_admin(self) -> Result<(), ToolError> {
+        ensure(self.admin, "admin")
+    }
+}
+
+fn ensure(granted: bool, permission: &str) -> Result<(), ToolError> {
+    if granted {
+        Ok(())
+    } else {
+        Err(ToolError::permission_denied(format!(
+            "Insufficient '{permission}' permissions"
+        )))
     }
 }
