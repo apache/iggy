@@ -34,7 +34,7 @@ pub use chain_rebuild::{
     ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
     StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    rebuild_front,
+    read_store_view, rebuild_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -45,6 +45,8 @@ mod iggy_index_reader;
 mod iggy_index_writer;
 mod iggy_partition;
 mod iggy_partitions;
+/// Read-only checks of one partition copy, for a stopped replica.
+pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
@@ -259,8 +261,9 @@ pub use poll_plan::{
 };
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
+    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
+    inspect_segments, load_long_term_segments, load_persisted_segments,
     load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
     read_gap_start,
 };

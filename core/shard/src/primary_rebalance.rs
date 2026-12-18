@@ -119,6 +119,7 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 #[derive(Debug, Default)]
 pub struct PartitionStatusOutbox {
     entries: RefCell<BTreeMap<u64, OutboxEntry>>,
+    probe_view: Cell<Option<(u32, u64, Instant)>>,
     /// Namespaces whose incarnation, epoch, view or in-sync nodes changed
     /// since a reply last carried them, oldest first, each once.
     changes: RefCell<VecDeque<u64>>,
@@ -128,6 +129,9 @@ pub struct PartitionStatusOutbox {
 #[derive(Debug)]
 struct OutboxEntry {
     status: PartitionStatusEntry,
+    confirmed_at: Instant,
+    /// A probe sent a zero mask. Send fresh evidence before the cycle returns.
+    expired: Cell<bool>,
     /// Waits in `changes`.
     changed: bool,
 }
@@ -141,7 +145,22 @@ pub struct OutboxUnsent {
 }
 
 impl PartitionStatusOutbox {
+    fn observe_probe_view(&self, view: u32, installed_at: u64, now: Instant) {
+        if self
+            .probe_view
+            .get()
+            .is_none_or(|(previous, installed, _)| (previous, installed) != (view, installed_at))
+        {
+            self.probe_view.set(Some((view, installed_at, now)));
+        }
+    }
+
+    #[cfg(test)]
     pub fn record(&self, statuses: &[PartitionStatusEntry]) {
+        self.record_at(statuses, Instant::now());
+    }
+
+    pub(crate) fn record_at(&self, statuses: &[PartitionStatusEntry], confirmed_at: Instant) {
         let mut entries = self.entries.borrow_mut();
         let mut changes = self.changes.borrow_mut();
         for status in statuses {
@@ -149,23 +168,32 @@ impl PartitionStatusOutbox {
             let entry = entries
                 .entry(status.namespace)
                 .and_modify(|held| {
-                    moved = (
-                        held.status.created_revision,
-                        held.status.configuration_epoch,
-                        held.status.view,
-                        held.status.in_sync_nodes,
-                    ) != (
-                        status.created_revision,
-                        status.configuration_epoch,
-                        status.view,
-                        status.in_sync_nodes,
-                    );
+                    held.confirmed_at = confirmed_at;
+                    let expired = held.expired.replace(false);
+                    if held.status == *status {
+                        moved = expired;
+                        return;
+                    }
+                    moved = expired
+                        || (
+                            held.status.created_revision,
+                            held.status.configuration_epoch,
+                            held.status.view,
+                            held.status.in_sync_nodes,
+                        ) != (
+                            status.created_revision,
+                            status.configuration_epoch,
+                            status.view,
+                            status.in_sync_nodes,
+                        );
+                    held.status = *status;
                 })
-                .or_insert(OutboxEntry {
+                .or_insert_with(|| OutboxEntry {
                     status: *status,
+                    confirmed_at,
+                    expired: Cell::new(false),
                     changed: false,
                 });
-            entry.status = *status;
             if moved && !entry.changed {
                 entry.changed = true;
                 changes.push_back(status.namespace);
@@ -179,7 +207,29 @@ impl PartitionStatusOutbox {
     /// cycle reaches each report within twice the batches all reports fill. A
     /// retraction leaves once it goes out as a change. Returns where the
     /// outbox stood before, for a reply that does not leave this node.
+    #[cfg(test)]
     pub fn next_batch(&self, limit: usize) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
+        self.next_batch_at(limit, Instant::now())
+    }
+
+    fn next_batch_at(
+        &self,
+        limit: usize,
+        now: Instant,
+    ) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
+        let confirmed = |entry: &OutboxEntry| {
+            let mut status = entry.status;
+            if now.saturating_duration_since(entry.confirmed_at) >= PROBE_TIMEOUT
+                || self
+                    .probe_view
+                    .get()
+                    .is_some_and(|(_, _, since)| entry.confirmed_at <= since)
+            {
+                entry.expired.set(true);
+                status.in_sync_nodes = 0;
+            }
+            status
+        };
         let mut entries = self.entries.borrow_mut();
         let mut changes = self.changes.borrow_mut();
         let changes_max = if changes.len() < entries.len() {
@@ -195,7 +245,7 @@ impl PartitionStatusOutbox {
                 continue;
             };
             entry.changed = false;
-            batch.push(entry.status);
+            batch.push(confirmed(entry));
             if entry.status.in_sync_nodes == 0 {
                 let _: Option<OutboxEntry> = entries.remove(&namespace);
             }
@@ -209,7 +259,7 @@ impl PartitionStatusOutbox {
                 .range((start, Bound::Unbounded))
                 .chain(entries.range((Bound::Unbounded, end)))
                 .take((limit - changes_sent).min(entries.len()))
-                .map(|(_, entry)| entry.status),
+                .map(|(_, entry)| confirmed(entry)),
         );
         if batch.len() > changes_sent
             && let Some(last) = batch.last()
@@ -229,10 +279,14 @@ impl PartitionStatusOutbox {
         let mut entries = self.entries.borrow_mut();
         let mut changes = self.changes.borrow_mut();
         for status in batch.iter().take(unsent.changes_sent).rev() {
-            let entry = entries.entry(status.namespace).or_insert(OutboxEntry {
-                status: *status,
-                changed: false,
-            });
+            let entry = entries
+                .entry(status.namespace)
+                .or_insert_with(|| OutboxEntry {
+                    status: *status,
+                    confirmed_at: Instant::now(),
+                    expired: Cell::new(false),
+                    changed: false,
+                });
             if !entry.changed {
                 entry.changed = true;
                 changes.push_front(status.namespace);
@@ -998,7 +1052,7 @@ where
                 node,
                 entry.view,
                 entry.timestamp_monotonic,
-                !entry.storage_recovering() && !entry.leaving(),
+                !entry.storage_recovering() && !entry.leaving() && !entry.copy_unavailable(),
             );
         }
     }
@@ -1130,7 +1184,11 @@ where
         };
         if self.id == 0 {
             self.sync_probe_configuration(consensus);
-            self.retain_partition_directories(self.bus.monotonic_now());
+            self.retain_partition_directories(
+                self.bus.monotonic_now(),
+                consensus.is_primary()
+                    && self.primary_rebalance.borrow().view == Some(consensus.view()),
+            );
         }
         if self.id != 0
             || !metadata.applied_frontier().storage_verified()
@@ -1731,6 +1789,29 @@ where
             .collect()
     }
 
+    /// Oldest acceptable report for a maintenance assessment. Evidence must
+    /// come from this metadata view and fall inside the freshness window.
+    #[must_use]
+    pub fn partition_report_cutoff(&self) -> Option<Instant> {
+        let consensus = self.plane.metadata().consensus.as_ref()?;
+        let state = self.primary_rebalance.borrow();
+        (self.id == 0
+            && state.view == Some(consensus.view())
+            && state.installed_at == consensus.installed_at())
+        .then(|| {
+            let count = self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .partition_status_count();
+            self.bus
+                .monotonic_now()
+                .checked_sub(report_stale_after(count))
+                .map_or(state.view_since, |cutoff| cutoff.max(state.view_since))
+        })
+    }
+
     fn sync_probe_configuration(&self, consensus: &VsrConsensus<B>) {
         let mut state = self.primary_rebalance.borrow_mut();
         if state.installed_at != consensus.installed_at() {
@@ -1791,12 +1872,7 @@ where
 
     /// Once per probe interval, check one chunk of the directory for deleted
     /// partitions. The cross shard directory lock is held for one chunk only.
-    ///
-    /// The metadata primary also feeds a reply's worth of its own reports into
-    /// its directory. It never probes itself, so no reply refreshes them, and
-    /// its quiet partitions send no new report: without the feed they would
-    /// age out of the directory.
-    fn retain_partition_directories(&self, now: Instant) {
+    fn retain_partition_directories(&self, now: Instant, primary: bool) {
         if self
             .partition_directory_retained_at
             .get()
@@ -1805,31 +1881,35 @@ where
             return;
         }
         self.partition_directory_retained_at.set(Some(now));
-        let next = self
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .retain_partition_directory(
-                self.partition_directory_retain_cursor.get(),
-                DIRECTORY_RETAIN_CHUNK,
-            );
-        self.partition_directory_retain_cursor.set(next);
-        // Only a coordinator holds a view. Its start marks the outbox's reports
-        // as changed, retractions included, so the feed waits for it.
-        if self
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .is_some_and(|consensus| self.primary_rebalance.borrow().view == Some(consensus.view()))
-        {
-            let (own, _) = self.next_reported_statuses();
-            self.record_partition_statuses(&own);
+        let streams = self.plane.metadata().mux_stm.streams();
+        if primary {
+            let outbox = &self.partition_status_outbox;
+            let (batch, _) = outbox.next_batch_at(DIRECTORY_RETAIN_CHUNK, now);
+            let mut entries = outbox.entries.borrow_mut();
+            let () = streams.read(|inner| {
+                for status in batch {
+                    if entries
+                        .get(&status.namespace)
+                        .is_some_and(|entry| !entry.changed)
+                        && inner
+                            .committed_partition(IggyNamespace::from_raw(status.namespace))
+                            .is_none_or(|partition| {
+                                partition.created_revision != status.created_revision
+                            })
+                    {
+                        let _removed = entries.remove(&status.namespace);
+                    }
+                }
+            });
         }
+        let next = streams.retain_partition_directory(
+            self.partition_directory_retain_cursor.get(),
+            DIRECTORY_RETAIN_CHUNK,
+        );
+        self.partition_directory_retain_cursor.set(next);
     }
 
-    /// Take in partition reports, this node's own or a peer's.
+    /// Take in partition reports from peers.
     pub(crate) fn record_partition_statuses(&self, statuses: &[PartitionStatusEntry]) {
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
@@ -1948,6 +2028,11 @@ where
                     .tiered_storage_ready(),
         );
         if header.kind == PrimaryRebalanceKind::MetadataProbe {
+            self.partition_status_outbox.observe_probe_view(
+                header.view,
+                consensus.installed_at(),
+                now,
+            );
             let (statuses, unsent) = self.next_reported_statuses();
             if !self.send_rebalance(header.replica, reply, &statuses).await {
                 self.partition_status_outbox
@@ -2619,7 +2704,7 @@ where
     /// The next run of this node's own partition reports for a metadata reply.
     fn next_reported_statuses(&self) -> (Vec<PartitionStatusEntry>, OutboxUnsent) {
         self.partition_status_outbox
-            .next_batch(STATUS_ENTRIES_PER_FRAME)
+            .next_batch_at(STATUS_ENTRIES_PER_FRAME, self.bus.monotonic_now())
     }
 }
 
@@ -2698,21 +2783,6 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
         && consensus.commit_min() == consensus.commit_max()
         && partition_kept_up(partition, probation)
         && !partition.history_is_busy()
-}
-
-/// Whether this backup may take the primary of `partition` when its primary
-/// gives it up. It must hold every op that it knows is committed. Under
-/// traffic, the heartbeat that asks also brings commits that the I/O lane has
-/// yet to apply, so those do not count against it.
-fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
-    partition: &IggyPartition<B, SB>,
-    probation: bool,
-) -> bool {
-    // `holds_known_commits` can walk the journal, so it runs last.
-    partition_log_ready(partition)
-        && partition.repair().is_none()
-        && partition_kept_up(partition, probation)
-        && partition.holds_known_commits()
 }
 
 /// Whether this replica of `partition` kept up with its commit point for

@@ -157,7 +157,6 @@ use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -174,7 +173,9 @@ mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
 mod partition_release_activation;
-pub use partition_release_activation::enforce_published_partition_release;
+pub use partition_release_activation::{
+    enforce_published_partition_release, published_partition_release_floor,
+};
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;
@@ -1677,7 +1678,11 @@ pub enum LifecycleFrame {
     /// Serving views that changed, with the statuses of the partitions this
     /// node leads. A status with no node in sync retracts one this node
     /// stopped leading.
-    PartitionPlacementViews(Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>),
+    PartitionPlacementViews(
+        Vec<PartitionPlacementView>,
+        Vec<PartitionStatusEntry>,
+        Instant,
+    ),
     /// A rebalance probe or grant for a partition of this shard, which the
     /// metadata owner checked first.
     PrimaryRebalance(Box<primary_rebalance::LocalRebalance>),
@@ -4160,18 +4165,6 @@ where
         segments_count: stats.segments_count_inconsistent(),
         in_sync_nodes,
     }
-}
-
-/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
-/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
-fn counters_hash(status: &PartitionStatusEntry) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        status.commit,
-        status.current_offset,
-        status.messages_count,
-        status.size_bytes,
-        status.segments_count,
-    ))
 }
 
 /// Floor under the gap detector's debounce, in ticks.

@@ -20,17 +20,27 @@ use super::membership_admin::{
     READER, READER_PASSWORD, assert_status, assert_unauthorized, binary_reader, http_reader,
 };
 use super::metadata_membership::metadata_primary;
+use super::partition_primary_routing::partition_route;
+use super::replication_factor::root_client;
 use crate::server::http_client::leader_and_follower;
 use iggy::prelude::*;
 use integration::harness::TestHarness;
 use integration::iggy_harness;
 use reqwest::StatusCode;
-use server_common::sharding::METADATA_GROUP;
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+use std::fs;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 const ASSESSMENT_BUDGET: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// A primary counts a copy out of sync once it trails a commit for 30
+/// seconds, and the report then reaches the metadata primary.
+const REFUSED_COPY_BUDGET: Duration = Duration::from_secs(120);
+/// Mirrors `partitions::CREATED_REVISION_FILE`, which the `integration` crate
+/// does not depend on.
+const CREATED_REVISION_FILE: &str = "created.revision";
+const PARTITION_REFUSED_LOG: &str = "recovery refused this partition";
 
 /// A user without `manage_servers` is refused every placement, move and
 /// metadata voter operation on binary and HTTP, directly and through a
@@ -614,19 +624,30 @@ async fn given_an_impossible_mixed_rf_evacuation_when_evacuating_should_block_be
 
     let deadline = Instant::now() + ASSESSMENT_BUDGET;
     let observed = loop {
-        let op = root
-            .get_cluster_operation(
-                ClusterOperationSelector::Operation(evac.operation_id),
-                &PageQuery::default(),
-            )
-            .await
-            .expect("read evacuation status");
-        if op.blocker == ClusterOperationBlocker::NoEligibleDestination {
-            break op;
+        let mut blocked = None;
+        for node in 0..3 {
+            let Ok(client) = harness.root_client_for_node(node).await else {
+                continue;
+            };
+            if let Ok(operation) = client
+                .get_cluster_operation(
+                    ClusterOperationSelector::Operation(evac.operation_id),
+                    &PageQuery::default(),
+                )
+                .await
+                && operation.observation.observer_role == ClusterObserverRole::Primary
+                && operation.blocker == ClusterOperationBlocker::NoEligibleDestination
+            {
+                blocked = Some(operation);
+                break;
+            }
+        }
+        if let Some(operation) = blocked {
+            break operation;
         }
         assert!(
             Instant::now() < deadline,
-            "evacuation did not report NoEligibleDestination: {op:?}"
+            "The metadata primary did not report NoEligibleDestination"
         );
         sleep(POLL_INTERVAL).await;
     };
@@ -895,4 +916,152 @@ async fn given_a_staging_move_when_deleting_and_recreating_the_topic_should_fenc
             .active_operation,
         None
     );
+}
+
+/// Recovery refuses a partition copy on a node that stays ready, so only two
+/// of the three copies vote. Stopping another member would leave one, and the
+/// stop assessment names the refused copy once its primary stops counting it
+/// in sync. Repairing the copy makes the same stop safe again.
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-refused-copy-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_refused_partition_copy_when_assessing_a_stop_of_another_member_should_block_until_repaired(
+    harness: &mut TestHarness,
+) {
+    let root = harness.tcp_root_client().await.expect("root client");
+    let _bound = await_static_disks_bound(&root, 3).await;
+    let stream_id = root
+        .create_stream("refused-copy-stream", &StreamCreateOptions::default())
+        .await
+        .expect("create the stream")
+        .id;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = root
+        .create_topic(
+            &stream,
+            "refused-copy-topic",
+            &TopicCreateOptions {
+                partitions_count: Some(1),
+                replication_factor: Some(3),
+                durability: Durability::Persisted,
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .expect("create the topic");
+    let topic_id = Identifier::numeric(topic.id).expect("topic id");
+    send(&root, &stream, &topic_id, 0, 0..3).await;
+    root.store_consumer_offset(&Consumer::default(), &stream, &topic_id, Some(0), 2)
+        .await
+        .expect("store offset 2");
+    let primary = partition_route(&root_client(harness, 0).await, &stream, &topic_id, 0)
+        .await
+        .primary_replica;
+    let [refused, maintained] = [0, 1, 2]
+        .into_iter()
+        .filter(|node| *node != primary)
+        .collect::<Vec<u8>>()
+        .try_into()
+        .expect("two members that do not lead the partition");
+    let group = IggyNamespace::new(
+        usize::try_from(stream_id).expect("stream id"),
+        usize::try_from(topic.id).expect("topic id"),
+        0,
+    )
+    .inner();
+    drop(root);
+
+    let refused_index = usize::from(refused);
+    harness
+        .stop_node(refused_index)
+        .expect("stop the member before damaging its copy");
+    let marker = harness
+        .node(refused_index)
+        .data_path()
+        .join(format!(
+            "streams/{stream_id}/topics/{}/partitions/0",
+            topic.id
+        ))
+        .join(CREATED_REVISION_FILE);
+    let recorded = fs::read(&marker).expect("read the created revision of the copy");
+    fs::write(&marker, [0u8; 3]).expect("make the created revision unreadable");
+    harness
+        .start_node(refused_index)
+        .expect("boot the member with a damaged copy");
+    let deadline = Instant::now() + ASSESSMENT_BUDGET;
+    while !harness
+        .node(refused_index)
+        .stdout_contains(PARTITION_REFUSED_LOG)
+    {
+        assert!(Instant::now() < deadline, "recovery never refused the copy");
+        sleep(POLL_INTERVAL).await;
+    }
+
+    let root = harness.tcp_root_client().await.expect("root client");
+    let revision = root
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("members page")
+        .revision;
+    let window = root
+        .maintain_cluster_node(&maintenance(revision, maintained))
+        .await
+        .expect("open maintenance on the other member");
+    await_blocker(harness, window.operation_id, group, refused).await;
+
+    drop(root);
+    harness
+        .stop_node(refused_index)
+        .expect("stop the member before repairing its copy");
+    fs::write(&marker, recorded).expect("restore the created revision of the copy");
+    harness
+        .start_node(refused_index)
+        .expect("boot the member with its copy repaired");
+    await_assessment(harness, window.operation_id, None, true).await;
+}
+
+/// Reads the stop assessment of window `operation_id` from the metadata
+/// primary until it is unsafe because `node` holds no copy of `group` in sync.
+async fn await_blocker(harness: &TestHarness, operation_id: u64, group: u64, node: u8) {
+    let deadline = Instant::now() + REFUSED_COPY_BUDGET;
+    loop {
+        for observer in 0..3 {
+            let Ok(client) = harness.root_client_for_node(observer).await else {
+                continue;
+            };
+            let Ok(operation) = client
+                .get_cluster_operation(
+                    ClusterOperationSelector::Operation(operation_id),
+                    &PageQuery::default(),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Some(placement) = operation.placement else {
+                continue;
+            };
+            if operation.observation.observer_role == ClusterObserverRole::Primary
+                && matches!(
+                    placement.stop,
+                    Some(ClusterNodeStop::Assessed { safe: false, .. })
+                )
+                && operation.blocker == ClusterOperationBlocker::UnavailableVoter
+                && placement.blocked_group == Some(group)
+                && placement.blocked_node == Some(node_id(node))
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the assessment never named node {node} of group {group}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
 }

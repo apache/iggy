@@ -1395,8 +1395,8 @@ where
             LifecycleFrame::MetadataCommitTick => {
                 self.on_metadata_commit_tick();
             }
-            LifecycleFrame::PartitionPlacementViews(reports, statuses) => {
-                self.on_partition_placement_views(&reports, &statuses);
+            LifecycleFrame::PartitionPlacementViews(reports, statuses, confirmed_at) => {
+                self.on_partition_placement_views(&reports, &statuses, confirmed_at);
             }
             LifecycleFrame::PrimaryRebalance(frame) => {
                 self.on_local_rebalance(*frame).await;
@@ -1804,6 +1804,7 @@ where
         &self,
         reports: &[PartitionPlacementView],
         statuses: &[PartitionStatusEntry],
+        confirmed_at: Instant,
     ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -1813,8 +1814,15 @@ where
     {
         if self.id == 0 {
             self.observe_partition_views(reports);
-            self.partition_status_outbox.record(statuses);
-            self.record_partition_statuses(statuses);
+            self.partition_status_outbox
+                .record_at(statuses, confirmed_at);
+            let metadata = self.plane.metadata();
+            if metadata.consensus.is_some() && !statuses.is_empty() {
+                metadata
+                    .mux_stm
+                    .streams()
+                    .record_local_partition_statuses(statuses, confirmed_at);
+            }
         } else {
             self.metrics.record_frame_drop(
                 frame_drop_variant::PARTITION_PLACEMENT_VIEWS,

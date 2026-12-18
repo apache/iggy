@@ -32,8 +32,6 @@ fn own_status(namespace: u64, view: u32, in_sync_nodes: u32) -> PartitionStatusE
     }
 }
 
-/// Shards report a partition only when its report changes, so a quiet one is
-/// never refreshed and must stay.
 #[test]
 fn given_outbox_reports_when_no_shard_refreshes_them_should_keep_cycling_them() {
     let outbox = PartitionStatusOutbox::default();
@@ -437,6 +435,40 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
     );
 }
 
+/// A stop assessment trusts an unmarked report only once a whole pass of the
+/// coordinator's view could mark it stale.
+#[compio::test]
+async fn given_a_new_metadata_view_when_assessing_a_stop_should_use_the_later_cutoff() {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(IggyNamespace::new(1, 1, 0), 1, 0);
+    // The probes carry reports, which the recording bus does not take.
+    shard.bus.disconnected.set(true);
+    shard.primary_rebalance.borrow_mut().view = None;
+    shard.tick_primary_rebalance().await;
+    let start = shard.bus.monotonic_now();
+    let scan = async |at: Instant| {
+        for peer in &mut shard.primary_rebalance.borrow_mut().peers {
+            peer.heard = true;
+            peer.live_at = Some(at);
+        }
+        shard.bus.now.set(Some(at));
+        shard.tick_primary_rebalance().await;
+        shard.partition_report_cutoff()
+    };
+
+    assert_eq!(
+        scan(start + PROBE_INTERVAL).await,
+        Some(shard.primary_rebalance.borrow().view_since)
+    );
+    assert_eq!(
+        scan(start + report_stale_after(streams.partition_status_count()) + PROBE_INTERVAL).await,
+        Some(start + PROBE_INTERVAL)
+    );
+    shard.primary_rebalance.borrow_mut().view = None;
+    assert!(shard.partition_report_cutoff().is_none());
+}
+
 /// Answers the newest probe sent to `peer`, reporting `tiered_storage_ready`.
 async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: u8) {
     let (_, mut reply) = *shard
@@ -678,11 +710,22 @@ async fn given_a_metadata_probe_when_a_node_answers_should_report_its_tiered_sto
     }
 }
 
-/// The metadata primary never probes itself, so no reply refreshes its own
-/// reports, and its shards report a quiet partition only once.
+#[test]
+fn given_no_shard_confirmation_when_replying_to_probes_should_expire_the_mask() {
+    let outbox = PartitionStatusOutbox::default();
+    let report = own_status(1, 0, 0b111);
+    let at = Instant::now();
+    outbox.record_at(&[report], at);
+    assert_eq!(outbox.next_batch_at(1, at).0, [report]);
+    let later = at + PROBE_TIMEOUT;
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+    outbox.record_at(&[report], later);
+    assert_eq!(outbox.next_batch_at(1, later).0, [report]);
+}
+
 #[compio::test]
-async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wait_should_keep_it_in_sync()
- {
+async fn given_a_stalled_partition_shard_when_the_metadata_primary_scans_should_expire_its_report()
+{
     let (shard, _inbox) = owner();
     let streams = shard.plane.metadata().mux_stm.streams();
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -720,12 +763,8 @@ async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wa
         shard.tick_primary_rebalance().await;
     }
     assert_eq!(
-        shard.primary_rebalance.borrow().partition_replication(),
-        PartitionReplication::default()
-    );
-    assert_eq!(
         streams.partition_status(namespace).unwrap().in_sync_nodes,
-        0b111
+        0
     );
 }
 
@@ -992,4 +1031,59 @@ async fn given_an_isolated_learner_when_voters_answer_should_open_admission_and_
         .expect("the learner is observed");
     assert_eq!(learner.reachability, PeerReachability::Unknown);
     assert!(matches!(learner.role, GroupRole::Learner { .. }));
+}
+
+#[test]
+fn given_a_new_metadata_view_when_probed_should_require_fresh_owner_confirmation() {
+    let outbox = PartitionStatusOutbox::default();
+    let at = Instant::now();
+    let reports = [own_status(1, 0, 0b11), own_status(2, 0, 0b11)];
+    outbox.record_at(&reports, at);
+    assert_eq!(outbox.next_batch_at(2, at).0, reports);
+    outbox.observe_probe_view(2, 0, at);
+    let expired = outbox.next_batch_at(1, at).0;
+    assert_eq!(expired[0].namespace, reports[0].namespace);
+    assert_eq!(expired[0].in_sync_nodes, 0);
+    let later = at + Duration::from_millis(1);
+    outbox.record_at(&reports, later);
+    outbox.observe_probe_view(2, 0, later);
+    assert_eq!(
+        outbox.next_batch_at(1, later).0,
+        [reports[0]],
+        "reconfirmed before the cursor wraps"
+    );
+    assert_eq!(outbox.next_batch_at(1, later).0, [reports[1]]);
+    outbox.observe_probe_view(3, 0, later);
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+}
+
+#[compio::test]
+async fn given_a_metadata_primary_when_retaining_should_forget_deleted_reports_without_refreshing_live_ones()
+ {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let current = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(current, 1, 0);
+    let status = PartitionStatusEntry {
+        created_revision: streams.created_revision_for_namespace(current).unwrap(),
+        ..own_status(current.inner(), 0, 0b11)
+    };
+    let removed = IggyNamespace::new(1, 1, 1);
+    let retracted = IggyNamespace::new(1, 1, 2);
+    let outbox = &shard.partition_status_outbox;
+    let now = shard.bus.monotonic_now();
+    outbox.record_at(
+        &[
+            status,
+            own_status(removed.inner(), 0, 0b11),
+            own_status(retracted.inner(), 0, 0),
+        ],
+        now,
+    );
+    shard.retain_partition_directories(now + PROBE_TIMEOUT, true);
+    assert_eq!(outbox.namespaces(), [current.inner()]);
+    assert_eq!(
+        outbox.next_batch_at(1, now + PROBE_TIMEOUT).0[0].in_sync_nodes,
+        0
+    );
 }

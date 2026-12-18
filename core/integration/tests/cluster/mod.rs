@@ -63,6 +63,7 @@ mod replication_factor;
 mod rolling_sigkill_repro;
 mod root_credentials;
 mod staggered_bootstrap;
+mod storage_preflight;
 mod storage_recovery_fence;
 mod storage_verification_gate;
 mod stream_encryption;

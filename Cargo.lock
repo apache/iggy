@@ -10239,7 +10239,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.10"
+version = "0.10.1-edge.11"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -10309,6 +10309,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "vergen-git2",
 ]
