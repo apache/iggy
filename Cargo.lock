@@ -10239,7 +10239,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.10"
+version = "0.10.1-edge.11"
 dependencies = [
  "ahash",
  "arc-swap",

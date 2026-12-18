@@ -865,6 +865,15 @@ where
             return Vec::new();
         };
         self.persist_repaired_prefix();
+        // `select_commit` would turn the whole run down, so the primary does not
+        // collect it again for each quorum that advances during the flush.
+        if self.running_flush_blocks_commit(
+            first.op,
+            first.operation == Operation::SendMessages,
+            config,
+        ) {
+            return Vec::new();
+        }
         let through = self.persistence.as_ref().map_or_else(
             || self.consensus.commit_max(),
             |persistence| self.consensus.commit_max().min(persistence.head()),
@@ -934,6 +943,18 @@ where
 
         let from_op = self.consensus.commit_min() + 1;
         if self.view_fenced() && self.recovered_commit < from_op {
+            return Vec::new();
+        }
+        // `select_commit` would turn the whole run down, so a follower does not
+        // collect it again for each prepare that arrives during the flush.
+        if self.materialization.is_some()
+            && let Some(first) = self.log.journal().inner.header_by_op(from_op)
+            && self.running_flush_blocks_commit(
+                from_op,
+                first.operation == Operation::SendMessages,
+                config,
+            )
+        {
             return Vec::new();
         }
         // Stop below the pipeline head. The drain above holds rather than pops
