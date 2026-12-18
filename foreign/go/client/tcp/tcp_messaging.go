@@ -48,6 +48,30 @@ func (c *IggyTcpClient) SendMessages(
 	partitioning iggcon.Partitioning,
 	messages []iggcon.IggyMessage,
 ) (*iggcon.SendMessagesResponse, error) {
+	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, c.MessageCompression)
+}
+
+// SendCompressedMessages is SendMessages for payloads that already have the
+// compression of PayloadCompression, so it sends them as they are. A wrapper
+// that compresses them itself can check their size one by one.
+func (c *IggyTcpClient) SendCompressedMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, iggcon.MESSAGE_COMPRESSION_NONE)
+}
+
+func (c *IggyTcpClient) sendMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
+	compression iggcon.IggyMessageCompression,
+) (*iggcon.SendMessagesResponse, error) {
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
@@ -69,7 +93,7 @@ func (c *IggyTcpClient) SendMessages(
 	}
 
 	request := &command.SendMessages{
-		Compression: c.MessageCompression, StreamId: streamId, TopicId: topicId,
+		Compression: compression, StreamId: streamId, TopicId: topicId,
 		Partitioning: resolved, Messages: messages,
 	}
 	// The request is encoded once, behind the room of its frame header, into a

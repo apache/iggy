@@ -26,6 +26,7 @@ mod consumer;
 mod durability;
 mod duration;
 mod event_loop;
+mod geo_consumer;
 mod identifier;
 mod metadata_changes;
 mod options;
@@ -46,7 +47,8 @@ mod user;
 mod user_headers;
 
 use client::{
-    ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
+    ConnectionInfo, GeoReadError, IggyClient, OptionError, PendingOperationError, PyIggyError,
+    ReadError,
 };
 use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
 use cluster::{
@@ -67,6 +69,9 @@ use config::{
 use consumer::{
     Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember, ConsumerOffsetInfo,
     IggyConsumer, ReceiveMessageIterator,
+};
+use geo_consumer::{
+    GeoOrigin, GeoReceivedMessage, GeoReceivedMessageIterator, GeoSources, IggyGeoConsumer,
 };
 use metadata_changes::{
     MetadataChangeCursor, MetadataChangeGroup, MetadataChangeKind, MetadataChangePhase,
@@ -131,6 +136,7 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PendingOperationError>()?;
     m.add_class::<OptionError>()?;
     m.add_class::<ReadError>()?;
+    m.add_class::<GeoReadError>()?;
     m.add_class::<IggyProducer>()?;
     m.add_class::<ProducerSendError>()?;
     m.add_class::<DirectProducerConfig>()?;
@@ -176,6 +182,11 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PartitionReader>()?;
     m.add_class::<IggyConsumer>()?;
     m.add_class::<ReceiveMessageIterator>()?;
+    m.add_class::<GeoSources>()?;
+    m.add_class::<GeoOrigin>()?;
+    m.add_class::<GeoReceivedMessage>()?;
+    m.add_class::<IggyGeoConsumer>()?;
+    m.add_class::<GeoReceivedMessageIterator>()?;
     m.add_class::<IdentityInfo>()?;
     m.add_class::<TokenInfo>()?;
     m.add_class::<UserStatus>()?;
