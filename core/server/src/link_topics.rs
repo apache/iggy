@@ -41,7 +41,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::codes::{
     GET_CLUSTER_IDENTITY_CODE, GET_PARTITIONS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
     LOGOUT_USER_CODE,
@@ -97,6 +96,9 @@ pub enum LinkListError {
     Link(LinkError),
     #[error("the link started another session during the listing")]
     SessionChanged,
+    /// A sign-in on the side reached another cluster than the checked one.
+    #[error("a sign-in on the side reached the cluster {:?}", .0.cluster_uid)]
+    OtherCluster(ClusterIdentityResponse),
 }
 
 impl From<LinkError> for LinkListError {
@@ -154,8 +156,13 @@ impl Incarnations {
         catalog: &impl PeerCatalog,
         known: &KnownTopics,
         conflicts: &BTreeSet<(u32, u32)>,
-    ) -> Result<(), LinkError> {
-        let committed = catalog.committed_op(self.cluster_uid).await?;
+    ) -> Result<(), LinkListError> {
+        let committed = match catalog.committed_op(self.cluster_uid).await? {
+            CommittedOp::At(op) => op,
+            CommittedOp::OtherCluster(identity) => {
+                return Err(LinkListError::OtherCluster(identity));
+            }
+        };
         self.observed_op = self.observed_op.max(committed);
         self.started = true;
         let cluster_uid = self.cluster_uid;
@@ -269,39 +276,49 @@ pub trait PeerCatalog {
     type Source: PartialEq;
 
     /// A metadata op that the peer, the cluster `cluster_uid`, committed
-    /// after this call started.
-    fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>>;
+    /// after this call started, or the identity of another cluster that
+    /// answered instead.
+    async fn committed_op(&self, cluster_uid: u128) -> Result<CommittedOp, LinkError>;
 
-    fn streams(
+    async fn streams(
         &self,
         cursor: Option<WirePageCursor>,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>>;
+    ) -> Result<PageResponse<StreamResponse>, LinkError>;
 
     /// The stream and its topics. `None` when the peer has no such stream.
-    fn stream(
+    async fn stream(
         &self,
         stream_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>>;
+    ) -> Result<Option<GetStreamResponse>, LinkError>;
 
     /// [`Self::stream`] from the node that gave an earlier answer, which must
     /// not have restarted since.
-    fn stream_from<'a>(
-        &'a self,
-        source: &'a Self::Source,
+    async fn stream_from(
+        &self,
+        source: &Self::Source,
         stream_id: u32,
-    ) -> LocalBoxFuture<'a, Result<Option<GetStreamResponse>, LinkError>>;
+    ) -> Result<Option<GetStreamResponse>, LinkError>;
 
     /// The first partition of a topic, with the node that answered. `None`
     /// when the peer has no such stream or topic, or the topic has no
     /// partition.
-    fn first_partition(
+    async fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<FirstPartition<Self::Source>>, LinkError>>;
+    ) -> Result<Option<FirstPartition<Self::Source>>, LinkError>;
+}
+
+/// What [`PeerCatalog::committed_op`] learned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedOp {
+    /// An op that the expected cluster committed.
+    At(u64),
+    /// Another cluster answered the sign-in, with this identity.
+    OtherCluster(ClusterIdentityResponse),
 }
 
 impl PeerCatalog for PeerLink {
@@ -311,34 +328,33 @@ impl PeerCatalog for PeerLink {
     /// holds for long does not. So this signs in once more, on the side, and
     /// asks the node that signed it in: a backup can sign in while the
     /// leader stalls.
-    fn committed_op(&self, cluster_uid: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>> {
-        Box::pin(async move {
-            let (link, registrar) = self.connect_separate().await?;
-            let session = link.session().ok_or(LinkError::ConnectionLost)?;
-            let link = link.bound_to(session);
-            let identity: Result<ClusterIdentityResponse, LinkError> = link
-                .call_source(
-                    &registrar,
-                    GET_CLUSTER_IDENTITY_CODE,
-                    &GetClusterIdentityRequest,
-                )
-                .await;
-            if let Err(error) = link.send(LOGOUT_USER_CODE, &LogoutUserRequest).await {
-                debug!(%error, "a session on the peer stays until the peer expires it");
-            }
-            if identity?.cluster_uid == Some(cluster_uid) {
-                Ok(session.registered_op())
-            } else {
-                Err(LinkError::SessionChanged)
-            }
+    async fn committed_op(&self, cluster_uid: u128) -> Result<CommittedOp, LinkError> {
+        let (link, registrar) = self.connect_separate().await?;
+        let session = link.session().ok_or(LinkError::ConnectionLost)?;
+        let link = link.bound_to(session);
+        let identity: Result<ClusterIdentityResponse, LinkError> = link
+            .call_source(
+                &registrar,
+                GET_CLUSTER_IDENTITY_CODE,
+                &GetClusterIdentityRequest,
+            )
+            .await;
+        if let Err(error) = link.send(LOGOUT_USER_CODE, &LogoutUserRequest).await {
+            debug!(%error, "a session on the peer stays until the peer expires it");
+        }
+        let identity = identity?;
+        Ok(if identity.cluster_uid == Some(cluster_uid) {
+            CommittedOp::At(session.registered_op())
+        } else {
+            CommittedOp::OtherCluster(identity)
         })
     }
 
-    fn streams(
+    async fn streams(
         &self,
         cursor: Option<WirePageCursor>,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>> {
+    ) -> Result<PageResponse<StreamResponse>, LinkError> {
         let request = GetStreamsRequest {
             page: WirePageQuery {
                 limit: MAX_PAGE_LIMIT,
@@ -346,52 +362,42 @@ impl PeerCatalog for PeerLink {
                 ..WirePageQuery::default()
             },
         };
-        Box::pin(async move {
-            self.call_at(GET_STREAMS_CODE, &request, minimum_metadata_op)
-                .await
-        })
+        self.call_at(GET_STREAMS_CODE, &request, minimum_metadata_op)
+            .await
     }
 
-    fn stream(
+    async fn stream(
         &self,
         stream_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
+    ) -> Result<Option<GetStreamResponse>, LinkError> {
         let request = GetStreamRequest {
             stream_id: WireIdentifier::numeric(stream_id),
         };
-        Box::pin(async move {
-            self.call_at::<_, Maybe<GetStreamResponse>>(
-                GET_STREAM_CODE,
-                &request,
-                minimum_metadata_op,
-            )
+        self.call_at::<_, Maybe<GetStreamResponse>>(GET_STREAM_CODE, &request, minimum_metadata_op)
             .await
             .map(|found| found.0)
-        })
     }
 
-    fn stream_from<'a>(
-        &'a self,
-        source: &'a ReplySource,
+    async fn stream_from(
+        &self,
+        source: &ReplySource,
         stream_id: u32,
-    ) -> LocalBoxFuture<'a, Result<Option<GetStreamResponse>, LinkError>> {
-        Box::pin(async move {
-            let request = GetStreamRequest {
-                stream_id: WireIdentifier::numeric(stream_id),
-            };
-            self.call_source::<_, Maybe<GetStreamResponse>>(source, GET_STREAM_CODE, &request)
-                .await
-                .map(|found| found.0)
-        })
+    ) -> Result<Option<GetStreamResponse>, LinkError> {
+        let request = GetStreamRequest {
+            stream_id: WireIdentifier::numeric(stream_id),
+        };
+        self.call_source::<_, Maybe<GetStreamResponse>>(source, GET_STREAM_CODE, &request)
+            .await
+            .map(|found| found.0)
     }
 
-    fn first_partition(
+    async fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<FirstPartition<ReplySource>>, LinkError>> {
+    ) -> Result<Option<FirstPartition<ReplySource>>, LinkError> {
         let request = GetPartitionsRequest {
             stream_id: WireIdentifier::numeric(stream_id),
             topic_id: WireIdentifier::numeric(topic_id),
@@ -400,24 +406,20 @@ impl PeerCatalog for PeerLink {
                 ..WirePageQuery::default()
             },
         };
-        Box::pin(async move {
-            match self
-                .call_at_with_source::<_, PageResponse<PartitionResponse>>(
-                    GET_PARTITIONS_CODE,
-                    &request,
-                    minimum_metadata_op,
-                )
-                .await
-            {
-                Ok((page, source)) => {
-                    Ok(page.items.into_iter().next().map(|first| (first, source)))
-                }
-                Err(LinkError::Rejected(
-                    IggyError::StreamIdNotFound(_) | IggyError::TopicIdNotFound(..),
-                )) => Ok(None),
-                Err(error) => Err(error),
-            }
-        })
+        match self
+            .call_at_with_source::<_, PageResponse<PartitionResponse>>(
+                GET_PARTITIONS_CODE,
+                &request,
+                minimum_metadata_op,
+            )
+            .await
+        {
+            Ok((page, source)) => Ok(page.items.into_iter().next().map(|first| (first, source))),
+            Err(LinkError::Rejected(
+                IggyError::StreamIdNotFound(_) | IggyError::TopicIdNotFound(..),
+            )) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -463,7 +465,18 @@ pub async fn list_peer(
         now,
     )
     .await
-    .inspect_err(|error| links.note_failure(origin, error))?;
+    .map_err(|error| match error {
+        LinkListError::Link(error) => {
+            links.note_failure(origin, &error);
+            LinkListError::Link(error)
+        }
+        // The check of the link stands no longer: the next listing checks
+        // again, and a cluster it refuses counts as a mismatch.
+        LinkListError::OtherCluster(identity) => links
+            .admit_separate(origin, &identity)
+            .map_or_else(LinkListError::Unusable, |()| LinkListError::SessionChanged),
+        error @ (LinkListError::Unusable(_) | LinkListError::SessionChanged) => error,
+    })?;
     // A backup that lags can meet the minimum op of every later listing and
     // never show what the leader created since.
     link.return_to_leader().await;
@@ -493,7 +506,8 @@ fn names_unknown_cluster(
 /// `cluster_uid`, through `catalog`.
 ///
 /// # Errors
-/// The first [`LinkError`] of a read, but for a refused permission to read
+/// [`LinkListError::OtherCluster`] when a sign-in on the side reached
+/// another cluster. Else the first [`LinkError`] of a read, but for a refused permission to read
 /// a `known` topic or a topic the peer refuses to read alone, which count as
 /// unlisted.
 pub async fn list(
@@ -503,7 +517,7 @@ pub async fn list(
     known: &KnownTopics,
     incarnations: &mut Incarnations,
     now: u64,
-) -> Result<LinkListing, LinkError> {
+) -> Result<LinkListing, LinkListError> {
     incarnations.enter(cluster_uid);
     let mut is_fresh = !incarnations.started;
     if is_fresh {

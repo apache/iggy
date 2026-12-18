@@ -1519,11 +1519,13 @@ impl PeerLink {
         let seeds = &self.inner.settings.addresses;
         let mut nodes = self.inner.nodes.borrow_mut();
         nodes.retain(|node| {
-            if listed.contains(&node.address) {
+            // A seed the roster omits may be the node that answered, and its
+            // connection still carries the reads of that sign-in.
+            if listed.contains(&node.address) || seeds.contains(&node.address) {
                 return true;
             }
             node.close_connection();
-            seeds.contains(&node.address)
+            false
         });
     }
 

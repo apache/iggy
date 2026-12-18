@@ -747,6 +747,35 @@ async fn given_a_stalled_leader_when_reading_over_a_separate_sign_in_should_ask_
 }
 
 #[compio::test]
+async fn given_a_roster_that_omits_the_seed_when_reading_over_a_separate_sign_in_should_ask_the_seed()
+ {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let start = |stalls: bool| {
+        let listed = Rc::clone(&listed);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+            GET_STREAMS_CODE if stalls => Some(Answer::Silent),
+            _ => echo_streams(request),
+        })
+    };
+    let seed = start(false).await;
+    let leader = start(true).await;
+    let backup = start(true).await;
+    listed.borrow_mut().extend([leader.address, backup.address]);
+    let link = link_to(&seed);
+
+    let (separate, registrar) = link.connect_separate().await.unwrap();
+    let reply: Text = separate
+        .call_source(&registrar, GET_STREAMS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(reply, text("streams"));
+    assert!(leader.with_code(GET_STREAMS_CODE).is_empty());
+    assert!(backup.with_code(GET_STREAMS_CODE).is_empty());
+}
+
+#[compio::test]
 async fn given_a_moved_leader_when_returning_to_it_should_leave_the_node_that_answered_last() {
     let leader = Rc::new(Cell::new(0));
     let [first, second] = cluster_led_by(&leader).await;

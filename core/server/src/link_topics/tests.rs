@@ -16,6 +16,7 @@
 // under the License.
 
 use std::cell::{Cell, RefCell};
+use std::future::{Future, ready};
 use std::time::Duration;
 
 use futures::executor::block_on;
@@ -65,6 +66,8 @@ struct FakePeer {
     /// The op that a new session registers at.
     committed_op: Cell<u64>,
     committed_op_reads: Cell<usize>,
+    /// The identity of another cluster that answers the sign-in instead.
+    other_cluster: Option<ClusterIdentityResponse>,
     /// What `GetStream` calls a stream that took the id since the page.
     renamed: BTreeMap<u32, WireName>,
     partition_reads: Cell<usize>,
@@ -78,19 +81,23 @@ struct FakePeer {
 impl PeerCatalog for FakePeer {
     type Source = u8;
 
-    fn committed_op(&self, _: u128) -> LocalBoxFuture<'_, Result<u64, LinkError>> {
+    fn committed_op(&self, _: u128) -> impl Future<Output = Result<CommittedOp, LinkError>> {
         self.committed_op_reads
             .set(self.committed_op_reads.get() + 1);
-        Box::pin(async move { Ok(self.committed_op.get()) })
+        let committed = self.other_cluster.clone().map_or_else(
+            || CommittedOp::At(self.committed_op.get()),
+            CommittedOp::OtherCluster,
+        );
+        ready(Ok(committed))
     }
 
-    fn streams(
+    async fn streams(
         &self,
         cursor: Option<WirePageCursor>,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<PageResponse<StreamResponse>, LinkError>> {
+    ) -> Result<PageResponse<StreamResponse>, LinkError> {
         if let Some(current) = self.current_for(minimum_metadata_op) {
-            return current.streams(cursor, minimum_metadata_op);
+            return Box::pin(current.streams(cursor, minimum_metadata_op)).await;
         }
         self.pages.borrow_mut().push(cursor);
         self.page_minimums.borrow_mut().push(minimum_metadata_op);
@@ -115,51 +122,51 @@ impl PeerCatalog for FakePeer {
             .collect();
         let next = (index + 1 < listed.len())
             .then(|| WirePageCursor::Id(u64::from(listed[index].stream.id)));
-        Box::pin(async move { Ok(PageResponse { items, next }) })
+        Ok(PageResponse { items, next })
     }
 
-    fn stream(
+    async fn stream(
         &self,
         stream_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<GetStreamResponse>, LinkError>> {
+    ) -> Result<Option<GetStreamResponse>, LinkError> {
         if let Some(current) = self.current_for(minimum_metadata_op) {
-            return current.stream(stream_id, minimum_metadata_op);
+            return Box::pin(current.stream(stream_id, minimum_metadata_op)).await;
         }
         self.stream_minimums.borrow_mut().push(minimum_metadata_op);
         let read_before = self.stream_reads.replace(self.stream_reads.get() + 1) > 0;
         let found = self.stream_of(stream_id, read_before);
-        Box::pin(async move { Ok(found) })
+        Ok(found)
     }
 
-    fn stream_from<'a>(
-        &'a self,
-        source: &'a u8,
+    fn stream_from(
+        &self,
+        source: &u8,
         stream_id: u32,
-    ) -> LocalBoxFuture<'a, Result<Option<GetStreamResponse>, LinkError>> {
+    ) -> impl Future<Output = Result<Option<GetStreamResponse>, LinkError>> {
         self.confirmed_by.borrow_mut().push(*source);
-        let answer = if self.lost_sources.contains(source) {
+        ready(if self.lost_sources.contains(source) {
             Err(LinkError::ConnectionLost)
         } else {
             Ok(self.stream_of(stream_id, true))
-        };
-        Box::pin(async move { answer })
+        })
     }
 
-    fn first_partition(
+    async fn first_partition(
         &self,
         stream_id: u32,
         topic_id: u32,
         minimum_metadata_op: u64,
-    ) -> LocalBoxFuture<'_, Result<Option<(PartitionResponse, u8)>, LinkError>> {
+    ) -> Result<Option<(PartitionResponse, u8)>, LinkError> {
         if let Some(current) = self.current_for(minimum_metadata_op) {
-            return current.first_partition(stream_id, topic_id, minimum_metadata_op);
+            return Box::pin(current.first_partition(stream_id, topic_id, minimum_metadata_op))
+                .await;
         }
         self.partition_reads.set(self.partition_reads.get() + 1);
         self.partition_minimums
             .borrow_mut()
             .push(minimum_metadata_op);
-        let answer = if self.fail_partitions.get() {
+        if self.fail_partitions.get() {
             Err(LinkError::Unreachable)
         } else if self.forbidden.contains(&(stream_id, topic_id)) {
             Err(LinkError::Permission(IggyError::Unauthorized))
@@ -180,8 +187,7 @@ impl PeerCatalog for FakePeer {
                 .copied()
                 .unwrap_or_default();
             Ok(found.map(|found| (found, source)))
-        };
-        Box::pin(async move { answer })
+        }
     }
 }
 
@@ -306,7 +312,7 @@ fn run(
     peer: &FakePeer,
     known: &[TopicKey],
     incarnations: &mut Incarnations,
-) -> Result<LinkListing, LinkError> {
+) -> Result<LinkListing, LinkListError> {
     let known = known.iter().map(|key| (*key, CLUSTER)).collect();
     block_on(list(peer, ORIGIN, CLUSTER, &known, incarnations, NOW))
 }
@@ -501,7 +507,7 @@ fn given_a_read_that_fails_when_listed_should_fail_the_whole_listing() {
 
     assert!(matches!(
         run(&peer, &[key(1, 1, 41)], &mut Incarnations::default()),
-        Err(LinkError::Unreachable)
+        Err(LinkListError::Link(LinkError::Unreachable))
     ));
 }
 
@@ -927,4 +933,22 @@ fn given_a_shadow_stream_that_took_a_listed_id_when_read_should_not_adopt_its_to
 
     assert!(listing.topics.is_empty(), "{:?}", listing.topics);
     assert_eq!(peer.partition_reads.get(), 0);
+}
+
+#[test]
+fn given_a_sign_in_that_reaches_another_cluster_when_listing_should_report_its_identity() {
+    let other = ClusterIdentityResponse {
+        name: "other".to_owned(),
+        geo_origin: ORIGIN.to_owned(),
+        cluster_uid: Some(CLUSTER + 1),
+        predecessors: Vec::new(),
+    };
+    let peer = FakePeer {
+        other_cluster: Some(other.clone()),
+        ..FakePeer::default()
+    };
+
+    let listed = run(&peer, &[], &mut Incarnations::default());
+
+    assert!(matches!(listed, Err(LinkListError::OtherCluster(found)) if found == other));
 }

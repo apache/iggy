@@ -379,7 +379,8 @@ impl ShadowTopics {
             claimed: metadata.applied_frontier().store_claimed_by_another(),
             view,
         };
-        match leads.gate(self.state.borrow().view) {
+        let gate = leads.gate(self.state.borrow().view);
+        match gate {
             Gate::Run => {}
             Gate::Pause => return,
             Gate::Stop => {
@@ -614,12 +615,12 @@ fn start_listings<B, MJ, S, SB>(
         listing.running = true;
         listing.next_at = now.as_micros().saturating_add(micros(PASS_INTERVAL));
         let incarnations = mem::take(&mut listing.incarnations);
-        let (known, recorded) = shard.plane.metadata().mux_stm.streams().read(|inner| {
-            (
-                linked_shadow_keys(inner, origin),
-                inner.recorded_cluster_uids(origin),
-            )
-        });
+        let (known, recorded) = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| linked_shadow_keys(inner, origin));
         let task = ListingTask {
             state: Rc::clone(task_state),
             links: Rc::clone(&links),
@@ -637,24 +638,33 @@ fn start_listings<B, MJ, S, SB>(
 
 /// The incarnations of the shadow topics of the `geo_link` topics of
 /// `origin` that the peer still holds as far as committed metadata knows,
-/// each with the cluster that its stream came from.
-fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> KnownTopics {
-    shadow_streams_of(inner, origin)
-        .filter_map(|(_, stream)| Some((stream.shadow.as_ref()?, stream)))
-        .flat_map(|(source, stream)| {
-            stream.topics.iter().filter_map(move |(topic_id, topic)| {
-                let shadow = topic
-                    .shadow
-                    .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())?;
-                let key = TopicKey {
-                    stream_id: source.stream_id,
-                    topic_id: topic_id as u64,
-                    created_revision: shadow.created_revision,
-                };
-                Some((key, source.cluster_uid))
-            })
-        })
-        .collect()
+/// each with the cluster that its stream came from, and every cluster that
+/// a shadow stream of `origin` came from. The origin is not retired, so its
+/// shadow streams record all of its clusters.
+fn linked_shadow_keys(inner: &StreamsInner, origin: &str) -> (KnownTopics, BTreeSet<u128>) {
+    let mut known = KnownTopics::new();
+    let mut recorded = BTreeSet::new();
+    for (_, stream) in shadow_streams_of(inner, origin) {
+        let Some(source) = stream.shadow.as_ref() else {
+            continue;
+        };
+        let _: bool = recorded.insert(source.cluster_uid);
+        for (topic_id, topic) in &stream.topics {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|shadow| shadow.is_linked() && shadow.deleted_at.is_none())
+            else {
+                continue;
+            };
+            let key = TopicKey {
+                stream_id: source.stream_id,
+                topic_id: topic_id as u64,
+                created_revision: shadow.created_revision,
+            };
+            let _: Option<u128> = known.insert(key, source.cluster_uid);
+        }
+    }
+    (known, recorded)
 }
 
 /// One listing over the link of a peer.

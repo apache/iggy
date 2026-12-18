@@ -716,6 +716,24 @@ impl PeerLinks {
         }
     }
 
+    /// Judge the identity that a sign-in on the side of the link to `origin`
+    /// read, which named another cluster than the last check did. The last
+    /// check stands no longer either way.
+    ///
+    /// # Errors
+    /// [`LinkUnusable`] when the identity is not one the link may follow,
+    /// reported as a mismatch where it names another cluster.
+    pub fn admit_separate(
+        &self,
+        origin: &str,
+        identity: &ClusterIdentityResponse,
+    ) -> Result<(), LinkUnusable> {
+        let peer = self.peer(origin).ok_or(LinkUnusable::NotConfigured)?;
+        peer.checked.set(None);
+        let expected = peer.status.get().cluster_uid;
+        self.admit_identity(peer, expected, identity).map(drop)
+    }
+
     fn peer(&self, origin: &str) -> Option<&LinkedPeer> {
         self.peers.iter().find(|peer| peer.origin == origin)
     }
