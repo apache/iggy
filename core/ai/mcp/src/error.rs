@@ -113,9 +113,10 @@ pub struct ToolFailure {
 #[serde(rename_all = "snake_case")]
 enum Outcome {
     /// This call was refused or failed before it applied anything. It says nothing about
-    /// an earlier operation that `operation_id` names.
+    /// an earlier operation that `operation_id` names. A reply that decodes but holds a value
+    /// the SDK does not know is also `Failed`, although the server applied the call.
     Failed,
-    /// Sent with an unknown outcome, so it may or may not have been applied.
+    /// The call may or may not have been applied.
     Uncertain,
     /// Not sent, because an earlier operation with an unknown outcome blocks it.
     Blocked,
@@ -147,17 +148,12 @@ impl ToolError {
         if commit != CommitPolicy::OnRead || !undecoded {
             return Self::from(error);
         }
-        Self::Failed(ToolFailure {
-            code: error.as_string(),
-            id: Some(error.as_code()),
-            message: bounded(error.to_string()),
-            outcome: Outcome::Uncertain,
-            operation_id: None,
-            recovery: Some(
-                "The server may have stored the consumer offset past the messages of a reply that did not decode. Before polling again, call store_consumer_offset with the offset of the last message you processed from this partition. If you processed none, store the offset that get_consumer_offset returned before this poll, or call delete_consumer_offset to replay the partition from its first message."
-                    .to_owned(),
-            ),
-        })
+        let recovery = "The server may have stored the consumer offset past the messages of a reply that did not decode. Before polling again, call store_consumer_offset with the offset of the last message you processed from this partition. If you processed none, store the stored_offset that get_consumer_offset returned before this poll, or call delete_consumer_offset to replay the partition from its first message.";
+        Self::Failed(ToolFailure::new(
+            &error,
+            Outcome::Uncertain,
+            Some(recovery.to_owned()),
+        ))
     }
 
     fn refused(code: &'static str, message: String) -> Self {
@@ -188,13 +184,19 @@ impl From<IggyError> for ToolError {
             IggyError::FetchProgressUncertain(operation_id) => (
                 Outcome::Uncertain,
                 Some(format!(
-                    "The poll may or may not have stored the consumer offset. Call abandon_operation with operation_id {operation_id} before polling this partition again."
+                    "The poll may or may not have stored the consumer offset past messages you did not receive. Call abandon_operation with operation_id {operation_id}, then call store_consumer_offset with the offset of the last message you processed from this partition before polling it again. If you processed none, store the stored_offset that get_consumer_offset returned before this poll, or call delete_consumer_offset to replay the partition from its first message. The abandon does not stop the old poll on the server, so it can still store its offset after yours. Call get_consumer_offset before the next poll, and store your offset again if it changed."
                 )),
             ),
-            IggyError::TransientNotCommitted | IggyError::RequestTooOld => (
+            // TransientNotCommitted and RequestTooOld mean the server may have applied the request.
+            // InvalidFormat is a reply that does not decode, which arrives after the server applied
+            // the call. InvalidFormat can also refuse an argument before sending, which costs the
+            // caller one read.
+            IggyError::TransientNotCommitted
+            | IggyError::RequestTooOld
+            | IggyError::InvalidFormat => (
                 Outcome::Uncertain,
                 Some(
-                    "The call may or may not have been applied. Read the state it changes before retrying."
+                    "A call that changes state may or may not have been applied. Read the state it changes before retrying. A call that only reads applied nothing and can be retried."
                         .to_owned(),
                 ),
             ),
@@ -213,14 +215,20 @@ impl From<IggyError> for ToolError {
             ),
             _ => (Outcome::Failed, None),
         };
-        Self::Failed(ToolFailure {
+        Self::Failed(ToolFailure::new(&error, outcome, recovery))
+    }
+}
+
+impl ToolFailure {
+    fn new(error: &IggyError, outcome: Outcome, recovery: Option<String>) -> Self {
+        Self {
             code: error.as_string(),
             id: Some(error.as_code()),
             message: bounded(error.to_string()),
             outcome,
             operation_id: error.operation_id().map(|id| id.to_string()),
             recovery,
-        })
+        }
     }
 }
 
@@ -261,7 +269,8 @@ impl IntoCallToolResult for ToolError {
     }
 }
 
-fn bounded(mut message: String) -> String {
+/// Cuts a message to [`MAX_MESSAGE_BYTES`] on a char boundary, with `...` after a cut.
+pub fn bounded(mut message: String) -> String {
     if message.len() > MAX_MESSAGE_BYTES {
         message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES));
         message.push_str("...");
@@ -305,7 +314,9 @@ mod tests {
             (
                 IggyError::FetchProgressUncertain(u64::MAX),
                 "uncertain",
-                Some("abandon_operation"),
+                Some(
+                    "abandon_operation with operation_id 18446744073709551615, then call store_consumer_offset",
+                ),
             ),
             (
                 IggyError::TransientNotCommitted,
@@ -316,6 +327,11 @@ mod tests {
                 IggyError::RequestTooOld,
                 "uncertain",
                 Some("may or may not have been applied"),
+            ),
+            (
+                IggyError::InvalidFormat,
+                "uncertain",
+                Some("A call that only reads applied nothing"),
             ),
             (
                 IggyError::LaneBlocked(u64::MAX),

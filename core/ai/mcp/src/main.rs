@@ -237,10 +237,12 @@ impl Permissions {
     /// Recovery only touches operations this process started, and `read` can
     /// start offset writes and committing polls.
     pub fn ensure_recovery(self) -> Result<(), ToolError> {
-        ensure(
-            self.read || self.create || self.update || self.delete,
-            "recovery",
-        )
+        if self.read || self.create || self.update || self.delete {
+            return Ok(());
+        }
+        Err(ToolError::permission_denied(
+            "Insufficient permissions, recovery requires 'read', 'create', 'update' or 'delete'",
+        ))
     }
 
     pub fn ensure_read(self) -> Result<(), ToolError> {

@@ -34,20 +34,26 @@ use requests::{
     Snapshot, StoreConsumerOffset, UpdatePermissions, UpdateStream, UpdateTopic, UpdateUser,
 };
 use rmcp::{
-    ServerHandler,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
+    ErrorData, RoleServer, ServerHandler,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities,
+        ServerConfig,
+    },
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
+use std::mem;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::{Instrument, warn_span};
 
 use crate::Permissions;
-use crate::error::ToolError;
+use crate::error::{ToolError, bounded};
 mod requests;
 
 const OPERATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,6 +62,8 @@ const DEFAULT_PARTITION_ID: u32 = 0;
 /// The longest argument an error echoes, so a long one cannot push the valid choices that
 /// follow it past the message limit.
 const MAX_ECHOED_BYTES: usize = 128;
+/// The longest name that the binary protocol carries behind its one-byte length prefix.
+const MAX_NAME_BYTES: usize = 255;
 
 #[derive(Debug, Clone)]
 pub struct IggyService {
@@ -137,6 +145,7 @@ impl IggyService {
         Parameters(CreateStream { name }): Parameters<CreateStream>,
     ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
+        wire_name(&name, "stream name")?;
         request(
             self.client
                 .create_stream(&name, &StreamCreateOptions::default())
@@ -233,6 +242,7 @@ impl IggyService {
     ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         let stream_id = id(&create.stream_id)?;
+        wire_name(&create.name, "topic name")?;
         let name = create.name.clone();
         let create_options = TopicCreateOptions::try_from(create)?;
         request(
@@ -630,7 +640,7 @@ impl IggyService {
         self.permissions.ensure_admin()?;
         let compression = compression
             .map(|compression| {
-                compression.parse().map_err(|_: String| {
+                compression.parse().map_err(|_| {
                     ToolError::invalid_argument(format!(
                         "Failed to parse snapshot compression. Invalid compression type: {}. Use one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma' or 'xz'.",
                         Truncated(&compression)
@@ -643,7 +653,7 @@ impl IggyService {
             .into_iter()
             .flatten()
             .map(|snapshot_type| {
-                snapshot_type.parse().map_err(|_: String| {
+                snapshot_type.parse().map_err(|_| {
                     ToolError::invalid_argument(format!(
                         "Failed to parse snapshot type. Invalid snapshot type: {}. Use any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config' or 'all'.",
                         Truncated(&snapshot_type)
@@ -718,6 +728,7 @@ impl IggyService {
         }): Parameters<CreateConsumerGroup>,
     ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
+        wire_name(&name, "consumer group name")?;
         request(
             self.client
                 .create_consumer_group(&id(&stream_id)?, &id(&topic_id)?, &name)
@@ -864,6 +875,7 @@ impl IggyService {
     ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         self.permissions.ensure_admin()?;
+        wire_name(&name, "personal access token name")?;
         let expiry = expiry
             .map(|expiry| parsed(&expiry, "personal access token expiry"))
             .transpose()?
@@ -890,6 +902,7 @@ impl IggyService {
     ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         self.permissions.ensure_admin()?;
+        wire_name(&name, "personal access token name")?;
         request(self.client.delete_personal_access_token(&name).await)
     }
 
@@ -1064,6 +1077,33 @@ impl ServerHandler for IggyService {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions("Iggy service")
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // The failure log of a tool runs inside this span, so it names the tool. Warn level keeps
+        // the name on the warnings of uncertain calls when the log filter drops info.
+        let span = warn_span!("call_tool", tool = %request.name);
+        let mut response = Self::tool_router()
+            .call(ToolCallContext::new(self, request, context))
+            .instrument(span)
+            .await?;
+        // rmcp reports arguments that do not deserialize as a text-only error result, and the
+        // serde message in it can echo the whole argument.
+        if let CallToolResponse::Complete(result) = &mut response
+            && result.is_error == Some(true)
+            && result.structured_content.is_none()
+        {
+            for block in &mut result.content {
+                if let ContentBlock::Text(text) = block {
+                    text.text = bounded(mem::take(&mut text.text));
+                }
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -1280,6 +1320,18 @@ impl Display for Truncated<'_> {
     }
 }
 
+/// Refuses a name that the SDK would refuse before sending with `InvalidFormat`. That code also
+/// marks a reply that did not decode, so the agent would read it as an uncertain call.
+fn wire_name(name: &str, what: &str) -> Result<(), ToolError> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return Err(ToolError::invalid_argument(format!(
+            "The {what} must be 1 to {MAX_NAME_BYTES} bytes, got {} bytes",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
 fn operation_id_value(value: &str) -> Result<u64, ToolError> {
     value.parse().map_err(|_| {
         ToolError::invalid_argument("operation_id must be an unsigned 64-bit decimal string")
@@ -1479,6 +1531,19 @@ mod tests {
                 ..UserUpdateOptions::default()
             }
         );
+    }
+
+    #[test]
+    fn given_name_outside_wire_bounds_when_checking_should_refuse_it() {
+        assert!(wire_name("x", "stream name").is_ok());
+        assert!(wire_name(&"x".repeat(MAX_NAME_BYTES), "stream name").is_ok());
+        for name in [String::new(), "x".repeat(MAX_NAME_BYTES + 1)] {
+            assert!(
+                matches!(wire_name(&name, "stream name"), Err(ToolError::Failed(_))),
+                "{} bytes",
+                name.len()
+            );
+        }
     }
 
     fn update_topic(fields: &str) -> UpdateTopic {

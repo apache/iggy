@@ -310,6 +310,35 @@ async fn should_report_missing_argument_as_text_tool_error(harness: &TestHarness
 }
 
 #[iggy_harness(server(mcp))]
+async fn given_long_argument_of_wrong_type_when_calling_tool_should_bound_text_error(
+    harness: &TestHarness,
+) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let arguments = json!({
+        "stream_id": seeds::names::STREAM,
+        "topic_id": seeds::names::TOPIC,
+        "count": "x".repeat(8192),
+    });
+    let params = CallToolRequestParams::new("poll_messages")
+        .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+
+    let result = client
+        .call_tool(params)
+        .await
+        .expect("rmcp returns an argument error as a tool result");
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.structured_content, None);
+    let text = &result.content[0].as_text().expect("text content").text;
+    assert!(
+        text.starts_with("failed to deserialize parameters"),
+        "{text}"
+    );
+    assert!(text.len() <= 4096 + "...".len(), "{}", text.len());
+    assert!(text.ends_with("..."), "{text}");
+}
+
+#[iggy_harness(server(mcp))]
 async fn should_report_unknown_tool_as_json_rpc_error(harness: &TestHarness) {
     let client = harness.mcp_client().await.expect("MCP client required");
 
