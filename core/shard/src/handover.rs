@@ -36,7 +36,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 const HANDOVER_PASS_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -71,10 +71,19 @@ struct StoreCheck {
 
 impl Handovers {
     fn step_due(&mut self, operation_id: u64, step: Step, now: Instant) -> bool {
-        let due = self
+        let elapsed = self
             .sent
             .get(&(operation_id, step))
-            .is_none_or(|sent| now.saturating_duration_since(*sent) >= STEP_RESEND_INTERVAL);
+            .map(|sent| now.saturating_duration_since(*sent));
+        let due = elapsed.is_none_or(|elapsed| elapsed >= STEP_RESEND_INTERVAL);
+        trace!(
+            target: "iggy.placement",
+            operation_id,
+            ?step,
+            due,
+            since_last_attempt_ms = ?elapsed.map(|duration| duration.as_millis()),
+            "Partition handover step"
+        );
         if due {
             let _: Option<Instant> = self.sent.insert((operation_id, step), now);
         }
@@ -339,6 +348,7 @@ where
         }
         let mut handovers = self.handovers.borrow_mut();
         let installed = partition.consensus().configuration_epoch();
+        trace_handover(record, partition);
         if store_gates(&record.phase) && (partition.is_tiered() || partition.places_batches()) {
             let verified = self
                 .plane
@@ -420,6 +430,31 @@ where
             }
         }
     }
+}
+
+fn trace_handover<B: MessageBus, SB: SuperblockStore>(
+    record: &MoveRecord,
+    partition: &IggyPartition<B, SB>,
+) {
+    let consensus = partition.consensus();
+    trace!(
+        target: "iggy.placement",
+        operation_id = record.operation_id,
+        namespace_raw = record.namespace,
+        updated_op = record.updated_op,
+        node = consensus.node_id(),
+        epoch = consensus.configuration_epoch(),
+        view = consensus.view(),
+        primary = consensus.is_primary(),
+        learner = consensus.is_learner(),
+        status = ?consensus.status(),
+        transfer = ?consensus.state_transfer_stage(),
+        commit_min = consensus.commit_min(),
+        commit_max = consensus.commit_max(),
+        draining = partition.handover_drain_deadline().is_some(),
+        drained = partition.handover_drained(),
+        "Partition handover state"
+    );
 }
 
 fn drive_cut<B, SB>(
@@ -783,6 +818,14 @@ where
         .entry(record.operation_id)
         .or_insert(now + LEARNER_CUT_WAIT);
     if now < deadline {
+        trace!(
+            target: "iggy.placement",
+            operation_id = record.operation_id,
+            namespace_raw = record.namespace,
+            node = consensus.node_id(),
+            remaining_ms = deadline.saturating_duration_since(now).as_millis(),
+            "Source primary waits for learners to hold the committed cut"
+        );
         return false;
     }
     if handovers.blocked.insert(record.operation_id) {

@@ -111,8 +111,8 @@ fuzz_seeds! {
 }
 
 fuzz_seeds! {
-    // Seed 3 fences every group poll in its first 40,000 ticks.
-    &consumer_args("0.003", "50000"),
+    // Seed 3 fences every group poll in its first 80,000 ticks.
+    &consumer_args("0.003", "90000"),
     given_seed_3_when_consumers_poll_should_pass_every_floor => 3,
 }
 

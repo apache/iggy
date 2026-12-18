@@ -115,7 +115,7 @@ where
         // make the expiry zero, dropping every offer on the tick after it was
         // built and breaking transfers outright.
         let retry_ticks = self.repair_retry_ticks.get().max(1);
-        let idle_expiry_ticks = retry_ticks.saturating_mul(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE);
+        let idle_expiry_ticks = self.transfer_offer_expiry_ticks();
         let served_expiry_ticks = retry_ticks.saturating_mul(STATE_TRANSFER_SERVED_EXPIRY_MULTIPLE);
         // A build slot is released by the round that completes the offer, so a
         // requester that walked away mid-build would otherwise hold admission

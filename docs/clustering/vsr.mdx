@@ -44,7 +44,7 @@ Iggy splits replication by namespace:
 | Metadata | One group on shard 0 | Streams, topics, users, permissions, consumer groups, and access tokens |
 | Partition | One group per partition | Messages and consumer offsets |
 
-New partitions spread their primaries across eligible nodes, and the metadata primary rebalances them one at a time. Each group can have a different primary. Metadata writes route through the metadata primary. Partition writes route through the primary for that partition.
+New partitions spread their primaries across eligible nodes. The metadata primary can [rebalance several partition primaries concurrently](/docs/clustering/multi-leader#place-partition-primaries). Each group can have a different primary. Metadata writes route through the metadata primary. Partition writes route through the primary for that partition.
 
 Metadata reads can use local replicated state. Partition requests route to the current partition primary. Writes return after the required VSR commit or return a retryable error when the replica is changing view or catching up. See [Client failover](/docs/clustering/client-failover) for how the SDKs handle both.
 

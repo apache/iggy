@@ -200,7 +200,7 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve, TransferSlots};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;
@@ -214,7 +214,7 @@ pub use iggy_partition::{
     PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
     UploadDemand, copy_has_prior_life,
 };
-pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
+pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;
 pub use io::{
     CapturedPartitionIo, MaterializationIoJob, MaterializationIoResult, PARTITION_IO_DRAIN_TIMEOUT,

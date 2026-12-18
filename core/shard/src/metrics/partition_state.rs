@@ -88,7 +88,7 @@ impl ShardMetrics {
         self.partitions_reconcile_repairs_total.get()
     }
 
-    /// Bumped every time a serving peer refuses a partition state transfer.
+    /// Counts transient peer refusals and stale offers rejected locally.
     ///
     /// Transient refusals re-arm on a flat interval and charge no failure
     /// count -- deliberately, since the alternative routes through a 1024x
@@ -98,6 +98,14 @@ impl ShardMetrics {
     /// log level at the refusal site is that signal.
     pub fn record_partition_transfer_refusal(&self) {
         let _: u64 = self.partition_transfer_refusals_total.inc();
+    }
+
+    pub(crate) fn record_transfer_slot_deferral(&self) {
+        let _: u64 = self.partition_transfer_slot_deferrals.inc();
+    }
+
+    pub(crate) fn record_retention_removal(&self) {
+        let _: u64 = self.partition_retention_removals.inc();
     }
 
     /// Bumped when a view this replica adopts contradicts a partition op it
@@ -216,13 +224,32 @@ impl ShardMetrics {
 
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
-    pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {
+    pub fn set_partition_view_changes(
+        &self,
+        inflight: usize,
+        held_by_sweep: usize,
+        held_by_inflight: usize,
+    ) {
         let _: i64 = self
             .partitions_in_view_change
             .set(i64::try_from(inflight).unwrap_or(i64::MAX));
         let _: i64 = self
             .partition_view_change_votes_held
-            .set(i64::try_from(votes_held).unwrap_or(i64::MAX));
+            .set(i64::try_from(held_by_sweep + held_by_inflight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_view_change_votes_held_by_sweep
+            .set(i64::try_from(held_by_sweep).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_view_change_votes_held_by_inflight
+            .set(i64::try_from(held_by_inflight).unwrap_or(i64::MAX));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partition_vote_holds_value(&self) -> (i64, i64) {
+        (
+            self.partition_view_change_votes_held_by_sweep.get(),
+            self.partition_view_change_votes_held_by_inflight.get(),
+        )
     }
 
     /// Test-only read of [`Self::set_partition_view_changes`]: the partitions in

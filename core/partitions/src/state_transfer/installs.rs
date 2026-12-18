@@ -281,10 +281,37 @@ where
                 return self.plan_install_io();
             }
         }
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            self.note_install_progress(&mut install);
+        }
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             install,
         ));
         step
+    }
+
+    fn note_install_progress(&self, install: &mut PendingInstall) {
+        let now = self.consensus().message_bus().monotonic_micros();
+        let elapsed = now.saturating_sub(install.last_progress_micros);
+        install.last_progress_micros = now;
+        if let InstallPhase::Submitted(phase) = &install.phase {
+            tracing::debug!(
+                target: "iggy.partitions.install",
+                namespace_raw = self.namespace().inner(),
+                ?phase,
+                dispatch_to_accept_us = elapsed,
+                "accepted partition install file completion"
+            );
+        } else {
+            tracing::debug!(
+                target: "iggy.partitions.install",
+                namespace_raw = self.namespace().inner(),
+                phase = ?install.phase,
+                elapsed_us = now.saturating_sub(install.queued_at_micros),
+                since_progress_us = elapsed,
+                "resuming partition install"
+            );
+        }
     }
 
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
@@ -601,11 +628,13 @@ where
             | InstallPhase::Submitted(_)
             | InstallPhase::Done => return Err(iggy_common::IggyError::CannotWriteToFile),
         };
+        let now = self.consensus().message_bus().monotonic_micros();
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
             self.transition.as_mut()
         else {
             unreachable!("install exists");
         };
+        install.last_progress_micros = now;
         install.phase = InstallPhase::Submitted(phase);
         Ok(job)
     }
@@ -617,11 +646,13 @@ where
         let path = self
             .retry_checkpoint_path(commit_op)
             .map_err(|_| iggy_common::IggyError::CannotWriteToFile)?;
+        let now = self.consensus().message_bus().monotonic_micros();
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
             self.transition.as_mut()
         else {
             unreachable!("install exists");
         };
+        install.last_progress_micros = now;
         install.phase = InstallPhase::Submitted(InstallFilePhase::RetryCheckpoint);
         Ok(crate::PartitionIoJob::RetryCheckpoint {
             path,
@@ -871,6 +902,7 @@ where
         else {
             return;
         };
+        self.note_install_progress(&mut install);
         let submitted = std::mem::replace(&mut install.phase, InstallPhase::Done);
         let outcome = match (submitted, result) {
             (
@@ -1546,9 +1578,12 @@ where
         } else {
             Vec::new()
         };
+        let queued_at_micros = self.consensus().message_bus().monotonic_micros();
         Ok(PendingInstall {
             _floor: floor,
             transfer_slot: None,
+            queued_at_micros,
+            last_progress_micros: queued_at_micros,
             commit_op,
             cleared_journal_head: 0,
             peer,

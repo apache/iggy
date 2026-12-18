@@ -64,6 +64,30 @@ fn given_an_overloaded_node_when_it_leads_partitions_should_hand_them_off_withou
 }
 
 #[test]
+fn given_four_voters_when_shedding_should_require_a_view_change_quorum() {
+    const VOTERS: u8 = 4;
+    const OFFLINE: u8 = 3;
+    for (backups, offline, expected) in [
+        (&[TARGET][..], (1 << OFFLINE) | (1 << SOURCE), 0),
+        (&[SOURCE, TARGET][..], 1 << OFFLINE, 1),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.bus.links_down.set(offline);
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, backups, 0);
+        shard.tick_primary_handoff();
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            expected,
+            "backups {backups:?}"
+        );
+    }
+}
+
+#[test]
 fn given_an_overloaded_node_when_its_drain_outlasts_the_grant_of_a_node_that_leaves_should_keep_waiting()
  {
     let (shard, _inbox) = owner();
@@ -96,9 +120,13 @@ fn asleep(shard: &TestShard) -> Vec<IggyNamespace> {
         .collect()
 }
 
-fn send_to_sleep(shard: &TestShard, namespaces: &[IggyNamespace]) {
+pub(super) fn send_to_sleep(shard: &TestShard, namespaces: &[IggyNamespace]) {
+    let deadline = partitions::WakeAt {
+        tick: u64::MAX,
+        micros: u64::MAX,
+    };
     for namespace in namespaces {
-        shard.plane.partitions().settle(namespace, Some(u64::MAX));
+        shard.plane.partitions().settle(namespace, Some(deadline));
     }
 }
 
@@ -254,6 +282,33 @@ fn given_an_overloaded_peer_shard_when_this_shard_leads_should_hand_off_too() {
     shard.tick_primary_shedding();
 
     assert!(shedding(&shard));
+}
+
+#[compio::test]
+async fn given_an_overloaded_coordinator_when_one_peer_declines_should_keep_the_local_follower() {
+    let (shard, _inbox) = owner();
+    let _ = arm(&shard, MovePhase::Capture);
+    let now = shard.bus.monotonic_now();
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for peer in &mut state.peers {
+            peer.heard = true;
+            peer.live_at = Some(now);
+        }
+        state.peers[usize::from(TARGET)].ready_at = None;
+    }
+    set_overloaded(&shard, true);
+    shard.tick_primary_rebalance().await;
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.readiness_known);
+    assert_eq!(state.eligible, [false, true, false]);
+    assert!(state.local_follower);
+    drop(state);
+
+    shard.begin_primary_handoff();
+    let leaving = shard.primary_rebalance.borrow();
+    assert_eq!(leaving.eligible, [false, true, false]);
+    assert!(!leaving.local_follower);
 }
 
 /// An overloaded node takes no primary: the coordinator counts itself out, a

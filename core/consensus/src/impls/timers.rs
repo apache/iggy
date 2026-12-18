@@ -560,9 +560,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// restarts the timer and so ends it.
     #[must_use]
     pub fn heartbeat_timed_out(&self) -> bool {
-        self.status.get() == Status::Normal
-            && !self.is_acting_primary()
-            && self.timeouts.borrow().fired(TimeoutKind::NormalHeartbeat)
+        self.expired_heartbeat_tick().is_some()
+    }
+
+    /// The original vote deadline, including while a local vote is held.
+    /// A backup behind a newer view probes instead of voting.
+    #[must_use]
+    pub fn expired_heartbeat_tick(&self) -> Option<u64> {
+        if self.status.get() != Status::Normal
+            || self.is_learner()
+            || self.is_acting_primary()
+            || self.has_observed_newer_view()
+        {
+            return None;
+        }
+        self.timeouts.borrow().expired_heartbeat_tick()
+    }
+
+    /// A peer asked for the next view before this heartbeat expired.
+    /// Only affects scheduling once the local heartbeat vote is due.
+    #[must_use]
+    pub fn declined_early_vote(&self) -> bool {
+        self.timeouts.borrow().early_view_change && !self.has_observed_newer_view()
     }
 
     /// Drop the vote of this replica to leave its view, and the votes it counted
@@ -987,13 +1006,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// The tick of [`Self::tick_clock`] at which a tick next has timer work,
     /// provided no frame and no request reaches the group before: the
-    /// earliest timeout deadline, `u64::MAX` when every timeout is stopped.
+    /// earliest timeout deadline, `u64::MAX` for learners or when every timeout is stopped.
     ///
     /// `None` while the next tick can have work that no timeout announces: a
     /// heartbeat that waits for its grid tick, an eager Commit, or an idle
     /// group whose `view` or `commit_min` moved.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<u64> {
+        if self.is_learner() {
+            return Some(u64::MAX);
+        }
         if self.heartbeat_due.get() || self.eager_commit.get() || self.idle_group_moved() {
             return None;
         }
