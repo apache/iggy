@@ -31,12 +31,15 @@ use crate::repair_memory::{RepairFloor, RepairRingBudget};
 use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use iggy_common::PollingStrategy;
 #[cfg(unix)]
-use journal::superblock::PingPongSuperblock;
+use journal::superblock::{PingPongSuperblock, SuperblockContents};
 #[cfg(unix)]
 use server_common::disk_io::DiskIo;
 #[cfg(unix)]
 use std::task::Poll;
 use std::time::Duration;
+
+#[cfg(unix)]
+mod install_retry_frontier;
 
 const NAMESPACE: (usize, usize, usize) = (1, 1, 0);
 
@@ -1703,6 +1706,82 @@ async fn given_a_cancelled_swap_after_journal_clear_when_commits_rewind_should_k
 
 #[cfg(unix)]
 #[compio::test]
+async fn given_a_cancelled_install_without_wal_when_the_same_op_rewinds_offsets_should_refuse_it() {
+    let (_donor, offer) = Box::pin(offer_of(&[origin_batch(40, 2)])).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    receiver.io_notifier.borrow_mut().take();
+    let directory = config.get_partition_path(1, 1, 0);
+    let superblock = Rc::new(
+        PingPongSuperblock::open(Path::new(&directory))
+            .await
+            .unwrap(),
+    );
+    receiver.set_superblock(Rc::clone(&superblock), None);
+    assert!(receiver.persistence.is_none());
+    let mut stale = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let frontier = stale.next_offset;
+    assert_eq!(frontier, 42);
+    assert_eq!(receiver.offset_frontier(), 0);
+
+    let bytes = offered_segment_bytes(&offer);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &offer, &bytes)).await;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let (started, release, finished) = crate::io::test_file_op::hold(log, 0);
+    let mut first = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+    ));
+    assert!(matches!(
+        futures::future::select(started, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    assert_eq!(receiver.durable_offset_frontier.get(), frontier);
+    assert_eq!(receiver.offset_frontier(), 0);
+    assert!(!Path::new(&directory).join(".install-backup").exists());
+
+    stale.next_offset -= 1;
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        Vec::new(),
+        &stale.encode(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::OfferRewindsDurableData {
+                offer_next_offset,
+                local_next_offset,
+            }) if offer_next_offset == stale.next_offset && local_next_offset == frontier
+        ),
+        "{result:?}"
+    );
+    let from_disk = PingPongSuperblock::open(Path::new(&directory))
+        .await
+        .unwrap();
+    let SuperblockContents::Present(bytes_on_disk) = from_disk.read_latest().await.unwrap() else {
+        panic!("the first install must have persisted its frontier");
+    };
+    let record = consensus::VsrState::try_from(bytes_on_disk.as_slice()).unwrap();
+    assert_eq!(record.offset_frontier, frontier);
+    assert_eq!(receiver.offset_frontier(), 0);
+
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &offer, &bytes)).await;
+    Box::pin(receiver.install_state_transfer(&config, offer.commit_op, staged, &offer.offsets.1))
+        .await
+        .unwrap();
+    assert_eq!(receiver.offset_frontier(), frontier);
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_the_acknowledged_offset()
  {
     let donor_root = tempfile::tempdir().unwrap();
@@ -1710,33 +1789,13 @@ async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_t
         Box::pin(offset_rewind_offers(donor_root.path())).await;
 
     let root = tempfile::tempdir().unwrap();
-    let mut config = repair_config();
-    config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
+    let (config, mut receiver) = Box::pin(no_wal_backup_with_acked_offset(
+        root.path(),
+        send_prepare,
+        offset_prepare,
+    ))
+    .await;
     let directory = config.get_partition_path(1, 1, 0);
-    let (mut receiver, _) = recording_partition_at(1, 3);
-    receiver.set_runtime_options(TopicRuntimeOptions {
-        durability: Replicated,
-        consumer_offset_durability: Replicated,
-        ..Default::default()
-    });
-    receiver.set_linked(true);
-    set_offset_dirs_under(&mut receiver, Path::new(&directory));
-    receiver.set_partition_dir(directory.clone());
-    receiver.log.retire_front().unwrap();
-    receiver.install_empty_segment(&config, 0).await.unwrap();
-    Box::pin(receiver.on_replicate(send_prepare)).await;
-    receiver.consensus.advance_commit_max(1);
-    Box::pin(settle_partition_io(&mut receiver, &config)).await;
-    Box::pin(receiver.on_replicate(offset_prepare)).await;
-    let bus = receiver.consensus.message_bus();
-    assert!(bus.sent_to_replicas.borrow().iter().any(|(_, frame)| {
-        bytemuck::checked::try_from_bytes::<PrepareOkHeader>(frame.as_slice())
-            .is_ok_and(|header| header.command == Command::PrepareOk && header.op == 2)
-    }));
-    assert!(receiver.persistence.is_none());
-    assert_eq!(receiver.acknowledged_op.get(), 2);
-    assert_eq!(receiver.consensus.commit_min(), 1);
-    assert!(receiver.log.journal().inner.holds_op(2));
 
     let (obsolete, _) = persist_obsolete_install_offset(&receiver).await;
     let bytes = offered_segment_bytes(&latest);
@@ -1787,6 +1846,110 @@ async fn given_a_cancelled_install_without_wal_when_commits_rewind_should_keep_t
         std::fs::read(offset).unwrap(),
         crate::offset_storage::encode_offset_record(1)
     );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_failed_convergence_when_a_retry_erases_an_acked_op_should_refuse_it() {
+    let donor_root = tempfile::tempdir().unwrap();
+    let ([send_prepare, offset_prepare], [older, latest]) =
+        Box::pin(offset_rewind_offers(donor_root.path())).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(no_wal_backup_with_acked_offset(
+        root.path(),
+        send_prepare,
+        offset_prepare,
+    ))
+    .await;
+    // Block deletion of the live log in both swap and convergence. The
+    // failed offer names an op beyond the one this replica acknowledged.
+    let log = config.get_messages_path(1, 1, 0, 0);
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let failed_wire = ConsumerOffsetsWire {
+        next_offset: receiver.offset_frontier(),
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        ..Default::default()
+    };
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        latest.commit_op + 1,
+        Vec::new(),
+        &failed_wire.encode(),
+    ))
+    .await;
+    assert!(
+        matches!(result, Err(PartitionInstallError::ConvergeFailed { .. })),
+        "{result:?}"
+    );
+    assert!(receiver.transition.is_none());
+    assert!(!receiver.log.journal().inner.holds_op(2));
+    assert_eq!(receiver.consensus.commit_min(), 1);
+    assert_eq!(receiver.discarded_install_op_floor, 2);
+    std::fs::remove_dir(&log).unwrap();
+
+    let bytes = offered_segment_bytes(&older);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &older, &bytes)).await;
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        older.commit_op,
+        staged,
+        &older.offsets.1,
+    ))
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PartitionInstallError::OfferErasesHeldOps {
+                commit_op: 1,
+                held_max: 2,
+            })
+        ),
+        "{result:?}"
+    );
+    let bytes = offered_segment_bytes(&latest);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &latest, &bytes)).await;
+    Box::pin(receiver.install_state_transfer(&config, latest.commit_op, staged, &latest.offsets.1))
+        .await
+        .unwrap();
+    assert_eq!(receiver.consensus.commit_min(), 2);
+    assert_eq!(receiver.discarded_install_op_floor, 0);
+}
+
+#[cfg(unix)]
+async fn no_wal_backup_with_acked_offset(
+    root: &Path,
+    send_prepare: Message<PrepareHeader>,
+    offset_prepare: Message<PrepareHeader>,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    let (mut receiver, _) = recording_partition_at(1, 3);
+    receiver.set_runtime_options(TopicRuntimeOptions {
+        durability: Replicated,
+        consumer_offset_durability: Replicated,
+        ..Default::default()
+    });
+    receiver.set_linked(true);
+    set_offset_dirs_under(&mut receiver, Path::new(&directory));
+    receiver.set_partition_dir(directory);
+    receiver.log.retire_front().unwrap();
+    receiver.install_empty_segment(&config, 0).await.unwrap();
+    Box::pin(receiver.on_replicate(send_prepare)).await;
+    receiver.consensus.advance_commit_max(1);
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    Box::pin(receiver.on_replicate(offset_prepare)).await;
+    let bus = receiver.consensus.message_bus();
+    assert!(bus.sent_to_replicas.borrow().iter().any(|(_, frame)| {
+        bytemuck::checked::try_from_bytes::<PrepareOkHeader>(frame.as_slice())
+            .is_ok_and(|header| header.command == Command::PrepareOk && header.op == 2)
+    }));
+    assert!(receiver.persistence.is_none());
+    assert_eq!(receiver.acknowledged_op.get(), 2);
+    assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(receiver.log.journal().inner.holds_op(2));
+    (config, receiver)
 }
 
 #[cfg(unix)]
@@ -2380,11 +2543,13 @@ async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retr
     assert!(receiver.accept_io(captured.identity, result).is_err());
     retry.quiescence.settle(retry.identity);
 
-    let retry = Box::pin(capture_unlink(&mut receiver, Path::new(&fallback_log))).await;
-    let result = Box::pin(retry.job.execute()).await;
-    receiver.accept_io(retry.identity, result).unwrap();
+    // The old lane has settled without delivering its completion. Retry as
+    // the isolated owner so it inherits the active install's cleanup state.
+    receiver.io_notifier.borrow_mut().take();
+    Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &offsets))
+        .await
+        .unwrap();
     assert!(!receiver.has_install_removals());
-    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
     assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
     assert_eq!(receiver.stats.messages_count_inconsistent(), 0);
 }

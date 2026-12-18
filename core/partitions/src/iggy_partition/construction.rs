@@ -139,6 +139,7 @@ where
             recovered_log_view: None,
             pending_persisted_acks: RefCell::new(BTreeMap::new()),
             acknowledged_op: Cell::new(0),
+            discarded_install_op_floor: 0,
             repair: None,
             gap_ticks: Cell::new(0),
             gap_journal_head: Cell::new(None),
