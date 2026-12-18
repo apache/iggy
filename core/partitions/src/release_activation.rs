@@ -311,6 +311,38 @@ impl PartitionStateMachine for ReleaseActivation {
     }
 }
 
+pub(crate) fn validate_release_snapshot(
+    snapshot: Option<&StateMachineSnapshot>,
+    op: u64,
+    identity: (u64, u64),
+    floors: [Option<PartitionReleaseFloor>; 2],
+) -> Result<(), MachineRestoreError> {
+    let Some(part) = release_part(snapshot) else {
+        return if floors.into_iter().any(|floor| floor.is_some()) {
+            Err(MachineRestoreError {
+                reason: "release activation floor is missing",
+            })
+        } else {
+            Ok(())
+        };
+    };
+    let observed = PartitionReleaseFloor::decode(part).ok_or(MachineRestoreError {
+        reason: "invalid release activation floor",
+    })?;
+    if observed.checkpoint_op() > op
+        || observed.group() != identity
+        || floors
+            .into_iter()
+            .flatten()
+            .any(|floor| !observed.covers(floor))
+    {
+        return Err(MachineRestoreError {
+            reason: "release activation floor does not match the checkpoint",
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn release_part(snapshot: Option<&StateMachineSnapshot>) -> Option<&[u8]> {
     snapshot?
         .machines()
@@ -413,30 +445,12 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             self.release_floor(),
             self.expected_release_floor.as_deref().copied(),
         ];
-        let Some(part) = release_part(snapshot) else {
-            return if floors.into_iter().any(|floor| floor.is_some()) {
-                Err(MachineRestoreError {
-                    reason: "release activation floor is missing",
-                })
-            } else {
-                Ok(())
-            };
-        };
-        let observed = PartitionReleaseFloor::decode(part).ok_or(MachineRestoreError {
-            reason: "invalid release activation floor",
-        })?;
-        if observed.checkpoint_op() > op
-            || observed.group() != (self.consensus().group(), self.created_revision())
-            || floors
-                .into_iter()
-                .flatten()
-                .any(|floor| !observed.covers(floor))
-        {
-            return Err(MachineRestoreError {
-                reason: "release activation floor does not match the checkpoint",
-            });
-        }
-        Ok(())
+        validate_release_snapshot(
+            snapshot,
+            op,
+            (self.consensus().group(), self.created_revision()),
+            floors,
+        )
     }
 
     pub(crate) fn request_release_activation_checkpoint(&mut self) {

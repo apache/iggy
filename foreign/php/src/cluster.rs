@@ -1147,7 +1147,14 @@ impl ClusterOperation {
 
     #[php(getter, change_case = "snake_case")]
     pub fn kind(&self) -> String {
-        self.inner.kind.to_string()
+        if matches!(
+            self.inner.kind,
+            sdk::ClusterOperationKind::MigrationExport | sdk::ClusterOperationKind::MigrationImport
+        ) {
+            "unknown".to_owned()
+        } else {
+            self.inner.kind.to_string()
+        }
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -1253,4 +1260,35 @@ impl ClusterMutation {
 
 fn slots(nodes: &[sdk::ClusterNodeId]) -> Vec<u8> {
     nodes.iter().copied().map(sdk::ClusterNodeId::get).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_migration_status_when_reading_kind_should_keep_the_receipt_and_report_unknown()
+    -> Result<(), serde_json::Error> {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../core/common/fixtures/cluster_scaling.json"
+        ))?;
+        let mut count = 0;
+        for (name, status) in fixture["operations"].as_object().into_iter().flatten() {
+            if !(name.starts_with("migration_export_") || name.starts_with("migration_import_"))
+                || !name.ends_with("_http_json")
+            {
+                continue;
+            }
+            let value: sdk::ClusterOperation = serde_json::from_value(status.clone())?;
+            let operation = ClusterOperation::from(value);
+            assert_eq!(operation.kind(), "unknown", "{name}");
+            assert_eq!(operation.operation_id(), status["operation_id"].to_string());
+            assert_eq!(operation.request_id(), "fedcba98765432100123456789abcdef");
+            assert!(operation.placement().is_none() && operation.metadata().is_none());
+            assert!(operation.activation().is_none() && operation.groups().items().is_empty());
+            count += 1;
+        }
+        assert_eq!(count, 9);
+        Ok(())
+    }
 }

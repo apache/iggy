@@ -201,7 +201,7 @@ pub fn bounded_capacity(count: usize, remaining: usize, min_element_size: usize)
 /// # Errors
 /// Returns `WireError::UnexpectedEof` if fewer than `N` bytes remain.
 #[inline]
-fn read_array<const N: usize>(buf: &[u8], offset: usize) -> Result<[u8; N], WireError> {
+pub(crate) fn read_array<const N: usize>(buf: &[u8], offset: usize) -> Result<[u8; N], WireError> {
     buf.get(offset..)
         .and_then(<[u8]>::first_chunk::<N>)
         .copied()

@@ -814,6 +814,7 @@ mod ffi {
         Maintenance,
         MetadataMembership,
         ReleaseActivation,
+        Unknown,
     }
 
     #[derive(Debug)]

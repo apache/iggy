@@ -789,6 +789,30 @@ async fn given_metadata_calls_when_the_same_link_is_lost_should_share_one_backup
     assert_ne!(requests[reads].endpoint, endpoint(0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_a_replica_refuses_should_report_the_first_refusal() {
+    for refusal in [
+        IggyError::TransientNotAccepted,
+        IggyError::TransientNotCommitted,
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.cluster.script(
+            &endpoint(2),
+            GET_STREAMS_CODE,
+            [Answer::Refuse(refusal.clone())],
+        );
+        let result = fixture
+            .driver
+            .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), 2)
+            .await;
+        assert_eq!(result, Err(refusal));
+        assert_eq!(
+            endpoints(&fixture.cluster.received(GET_STREAMS_CODE)),
+            [endpoint(2)]
+        );
+    }
+}
+
 /// Discovery asks replica 1 first once the link to the metadata primary is lost.
 #[tokio::test(start_paused = true)]
 async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_should_ask_the_next_one()
@@ -816,4 +840,18 @@ async fn given_a_first_replica_that_knows_no_new_primary_when_the_link_is_lost_s
             started.elapsed()
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_single_attempt_when_the_fresh_roster_omits_the_replica_should_reject_its_id() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    let result = fixture
+        .driver
+        .send_to_replica_once(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), REPLICAS)
+        .await;
+
+    assert_eq!(result, Err(IggyError::InvalidIdentifier));
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    assert!(fixture.cluster.received(GET_STREAMS_CODE).is_empty());
 }

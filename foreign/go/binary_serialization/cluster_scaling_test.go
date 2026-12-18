@@ -24,6 +24,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -33,6 +34,9 @@ import (
 )
 
 type scalingFixture struct {
+	Protocol struct {
+		Migration uint32
+	}
 	Members, Operations, Mutations map[string]json.RawMessage
 }
 
@@ -172,6 +176,29 @@ func TestScalingRejectsMismatchedOperationVersions(t *testing.T) {
 	clear(data[8:24])
 	_, err := DeserializeClusterOperation(data, vsr.ProtocolVersionMin)
 	require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+}
+
+func TestScalingRejectsMigrationStatus(t *testing.T) {
+	fixture := scalingVectors(t)
+	negotiated := vsr.ServerProtocol(fixture.Protocol.Migration)
+	vectors := 0
+	for name, value := range fixture.Operations {
+		if !strings.HasPrefix(name, "migration_") || !strings.HasSuffix(name, "_0_12_6_hex") {
+			continue
+		}
+		vectors++
+		t.Run(name, func(t *testing.T) {
+			data := vectorBytes(t, value)
+			op, err := DeserializeClusterOperation(data, negotiated)
+			require.Nil(t, op)
+			require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+			require.ErrorContains(t, err, "invalid cluster tag")
+			op, err = DeserializeClusterOperation(data, fixture.Protocol.Migration|vsr.RoutesByEpoch)
+			require.Nil(t, op)
+			require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+		})
+	}
+	require.Equal(t, 11, vectors)
 }
 
 func TestScalingMovementBlockers(t *testing.T) {

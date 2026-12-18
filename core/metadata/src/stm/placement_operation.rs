@@ -364,8 +364,15 @@ impl ClusterState {
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => 0,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => 0,
         };
         if self
             .active_placements()
@@ -511,10 +518,15 @@ impl ClusterState {
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => {
-                Err(ManageClusterResult::InvalidCommand)
-            }
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => Err(ManageClusterResult::InvalidCommand),
         }
     }
 
@@ -1104,6 +1116,7 @@ mod tests {
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
                 metadata_primary: Some(0),
                 revisions: (inner.revision, inner.cluster.revision),
+                report_cutoff: None,
             };
             let record = inner.cluster.placement(20).expect("the evacuation");
             plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
@@ -1189,6 +1202,7 @@ mod tests {
             primaries: [0; CLUSTER_NODE_SLOTS as usize],
             metadata_primary: Some(0),
             revisions: (leaving.revision, leaving.cluster.revision),
+            report_cutoff: None,
         };
         let record = leaving.cluster.placement(20).unwrap();
         assert!(matches!(

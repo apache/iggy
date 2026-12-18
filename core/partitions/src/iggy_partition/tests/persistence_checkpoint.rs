@@ -762,6 +762,431 @@ async fn a_pending_checkpoint_holds_persisted_commits_and_passes_replicated_ones
     }
 }
 
+/// Committed in one run, a message behind an offset store must not pass the
+/// checkpoint with it, nor may the store flush into the files being synced.
+#[compio::test]
+async fn given_a_store_ahead_of_a_message_when_a_checkpoint_is_pending_should_commit_the_store_alone()
+ {
+    const CONSUMER: u32 = 7;
+    let kind = ConsumerKind::Consumer;
+    for dispatched in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut partition, replies, mut config, parent) =
+            partition_with_committed_send(root.path(), iggy_common::Durability::Persisted, 3).await;
+        // Every offset op makes a flush due.
+        config.messages_required_to_save = 1;
+        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+        let request = store_offset_request(42, 1, kind, CONSUMER, 0, AckLevel::Quorum);
+        let store = offset_prepare(&partition, request, 2, parent);
+        let store_header = *store.header();
+        let send = checksummed_segment_prepare(3, store_header.checksum, 1, b"second");
+        let send_header = *send.header();
+        for prepare in [store, send] {
+            let entry = partition.apply_replicated_operation(prepare).await.unwrap();
+            persistence.append(entry, true).unwrap();
+        }
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        partition.consensus.with_pipeline_mut(|pipeline| {
+            pipeline.push(PipelineEntry::new(store_header));
+            pipeline.push(PipelineEntry::new(send_header));
+        });
+        Box::pin(partition.persist_retry_checkpoint(1))
+            .await
+            .unwrap();
+        persistence.checkpoint(1);
+        if dispatched {
+            dispatch_io(&partition);
+        }
+        partition.consensus.advance_commit_max(3);
+        let path = partition.persisted_offset_path(kind, CONSUMER).unwrap();
+
+        let writer = hold_wal_writer(&persistence);
+        partition.commit_journal(&config).await;
+        if dispatched {
+            settle_partition_io(&mut partition, &config).await;
+        }
+
+        assert!(partition.fatal().is_none());
+        assert!(partition.persistence_checkpoint_pending());
+        assert!(partition.materialization.is_none());
+        assert_eq!(
+            partition.log.journal().inner.resident_control_ops(),
+            1,
+            "the flush that the store makes due must wait for the checkpoint"
+        );
+        assert_eq!(partition.consensus.commit_min(), 2);
+        assert_eq!(replies.borrow().len(), 2);
+
+        writer.await;
+        persistence.drain().await.unwrap();
+        assert!(!partition.persistence_checkpoint_pending());
+        partition.commit_journal(&config).await;
+        if dispatched {
+            settle_partition_io(&mut partition, &config).await;
+        }
+        assert!(partition.fatal().is_none());
+        assert_eq!(partition.consensus.commit_min(), 3);
+        assert_eq!(partition.log.journal().inner.resident_control_ops(), 0);
+        assert_eq!(replies.borrow().len(), 3);
+
+        let created_revision = partition.created_revision();
+        drop(partition);
+        drop(persistence);
+        std::fs::remove_file(&path).unwrap();
+        let mut recovered = super::checkpoint_policy::reboot(&config, created_revision, 3).await;
+        recovered.consensus.advance_commit_max(3);
+        recovered.commit_journal(&config).await;
+        assert!(recovered.fatal().is_none(), "{:?}", recovered.fatal());
+        assert_eq!(
+            recovered
+                .durable_consumer_offsets
+                .get(kind, CONSUMER)
+                .map(|state| state.committed_offset),
+            Some(0),
+            "the WAL must restore the store that committed during the checkpoint"
+        );
+    }
+}
+
+/// A partition with a store at op 2 in its pipeline and its WAL, on the I/O
+/// lane when `dispatched`, where a checkpoint through op 1 is pending and every offset op makes a
+/// flush due. `completions` collects what the WAL writer reports.
+async fn store_during_a_checkpoint(
+    root: &std::path::Path,
+    completions: &Rc<RefCell<Vec<PersistenceCompletion>>>,
+    dispatched: bool,
+) -> (IggyPartition<RecordingBus>, SentFrames, PartitionsConfig) {
+    let (mut partition, replies, mut config, parent) =
+        partition_with_committed_send(root, iggy_common::Durability::Persisted, 3).await;
+    config.messages_required_to_save = 1;
+    let reported = Rc::clone(completions);
+    partition.set_persistence_notifier(Rc::new(move |completion| {
+        reported.borrow_mut().push(completion);
+    }));
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
+    let store = offset_prepare(&partition, request, 2, parent);
+    let header = *store.header();
+    let entry = partition.apply_replicated_operation(store).await.unwrap();
+    persistence.append(entry, true).unwrap();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    partition.consensus.with_pipeline_mut(|pipeline| {
+        pipeline.push(PipelineEntry::new(header));
+    });
+    Box::pin(partition.persist_retry_checkpoint(1))
+        .await
+        .unwrap();
+    persistence.checkpoint(1);
+    if dispatched {
+        dispatch_io(&partition);
+    }
+    partition.consensus.advance_commit_max(header.op);
+    completions.borrow_mut().clear();
+    (partition, replies, config)
+}
+
+/// Hands the offset write of the selected commit to the caller, as the lane
+/// does with a job that is still running.
+async fn submit_offset_write(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) -> crate::CapturedPartitionIo<journal::superblock::PingPongSuperblock> {
+    partition.commit_journal(config).await;
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(config).await else {
+        panic!("the commit must ask for its offset write");
+    };
+    partition.capture_io(plan, config).unwrap().unwrap()
+}
+
+#[compio::test]
+async fn given_no_later_commit_when_a_checkpoint_ends_should_flush_what_a_store_left_due() {
+    for write_outlives_checkpoint in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let completions = Rc::default();
+        let (mut partition, replies, config) =
+            Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+        let writer = hold_wal_writer(&persistence);
+        let write = submit_offset_write(&mut partition, &config).await;
+        // Another commit message must leave the submitted write alone.
+        partition.commit_journal(&config).await;
+        assert!(partition.has_pending_commit());
+
+        let mut writer = Some(writer);
+        if write_outlives_checkpoint {
+            writer.take().unwrap().await;
+            for completion in completions.take() {
+                partition
+                    .on_persistence_completed(completion, &config)
+                    .await;
+            }
+            assert!(!partition.persistence_checkpoint_pending());
+        }
+        let result = write.job.execute().await;
+        partition.accept_io(write.identity, result).unwrap();
+        settle_partition_io(&mut partition, &config).await;
+        assert_eq!(partition.consensus.commit_min(), 2);
+        assert_eq!(replies.borrow().len(), 2);
+        if let Some(writer) = writer {
+            assert_eq!(partition.log.journal().inner.resident_control_ops(), 1);
+            writer.await;
+            for completion in completions.take() {
+                partition
+                    .on_persistence_completed(completion, &config)
+                    .await;
+            }
+            settle_partition_io(&mut partition, &config).await;
+        }
+
+        assert!(partition.fatal().is_none());
+        assert_eq!(
+            partition.log.journal().inner.resident_control_ops(),
+            0,
+            "write outlives the checkpoint: {write_outlives_checkpoint}"
+        );
+    }
+}
+
+/// Replicates a send at op 3 to `partition` and commits it on a quorum.
+async fn commit_a_send_after_the_store(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let parent = partition.consensus.last_prepare_checksum();
+    let send = checksummed_segment_prepare(3, parent, 1, b"second");
+    let header = *send.header();
+    let entry = partition.apply_replicated_operation(send).await.unwrap();
+    persistence.append(entry, true).unwrap();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    partition.consensus.with_pipeline_mut(|pipeline| {
+        pipeline.push(PipelineEntry::new(header));
+    });
+    partition.consensus.advance_commit_max(header.op);
+    partition.commit_journal(config).await;
+}
+
+#[compio::test]
+async fn given_a_running_flush_when_a_later_send_commits_should_flush_the_send_before_it_publishes()
+{
+    let root = tempfile::tempdir().unwrap();
+    let completions = Rc::default();
+    let (mut partition, _, config) =
+        Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+    partition.commit_journal(&config).await;
+    settle_partition_io(&mut partition, &config).await;
+    writer.await;
+    assert_eq!(partition.consensus.commit_min(), 2);
+    partition.flush_held_by_checkpoint(&config).await;
+    let through = partition.maintenance.flush_through.unwrap();
+    assert!(partition.begin_materialization(through, u64::MAX).unwrap());
+
+    commit_a_send_after_the_store(&mut partition, &config).await;
+    assert!(
+        partition.select_persistable_commits(&config).is_empty(),
+        "the walk of a primary must not collect what the flush blocks"
+    );
+    partition
+        .consensus
+        .with_pipeline_mut(consensus::LocalPipeline::clear);
+    assert!(
+        partition
+            .collect_committable_from_journal(usize::MAX, &config)
+            .is_empty(),
+        "the walk of a follower must not collect what the flush blocks"
+    );
+
+    assert!(partition.materialization.is_some());
+    assert!(!partition.has_pending_commit());
+    assert_eq!(partition.consensus.commit_min(), 2);
+
+    settle_partition_io(&mut partition, &config).await;
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.consensus.commit_min(), 3);
+    assert_eq!(partition.log.active_segment().end_offset, 1);
+    assert_eq!(partition.log.journal().inner.resident_messages(), 0);
+}
+
+#[compio::test]
+async fn given_a_lost_checkpoint_notice_when_the_shard_ticks_should_flush_what_a_store_left_due() {
+    let root = tempfile::tempdir().unwrap();
+    let completions = Rc::default();
+    let (mut partition, _, config) =
+        Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+    partition.commit_journal(&config).await;
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 2);
+
+    writer.await;
+    completions.borrow_mut().clear();
+    partition.drive_persistence().await;
+    assert!(partition.needs_io_retry());
+    settle_partition_io(&mut partition, &config).await;
+
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.log.journal().inner.resident_control_ops(), 0);
+    assert!(partition.maintenance.is_idle());
+}
+
+/// An install removes the segments some steps before it clears the journal,
+/// and a checkpoint notice can arrive at any of them.
+#[compio::test]
+async fn given_a_flush_left_by_a_store_when_an_install_replaces_the_log_should_drop_it() {
+    let root = tempfile::tempdir().unwrap();
+    let completions = Rc::default();
+    let (mut partition, _, config) =
+        Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+    partition.commit_journal(&config).await;
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.maintenance.flush_after_checkpoint, Some(2));
+    let prepare = checksummed_segment_prepare(3, 0, 8, b"installed");
+    let wire = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        prepare_checksum: Some(prepare.header().checksum),
+        checkpoint_prepare: prepare.as_slice().to_vec(),
+        next_offset: 9,
+        ..Default::default()
+    };
+    partition
+        .queue_state_transfer_install(3, Vec::new(), &wire.encode(), 1)
+        .unwrap();
+    writer.await;
+
+    let mut installed = false;
+    for _ in 0..128 {
+        partition.schedule_held_flush();
+        assert_eq!(partition.maintenance.flush_through, None);
+        let _ = partition.persist_superblock_if_needed().await;
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Ready(plan) => {
+                execute_partition_io_plan(&mut partition, &config, plan).await;
+            }
+            crate::PartitionIoStep::Pending => persistence
+                .drain_with_timeout(compio::runtime::time::sleep)
+                .await
+                .unwrap(),
+            crate::PartitionIoStep::InstallFinished { outcome, .. } => {
+                assert_eq!(outcome.unwrap().applied_commit_op, 3);
+                installed = true;
+                break;
+            }
+            crate::PartitionIoStep::Progress => {}
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
+        }
+    }
+
+    assert!(installed);
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.maintenance.flush_after_checkpoint, None);
+}
+
+#[compio::test]
+async fn given_idle_maintenance_when_the_shard_ticks_should_allocate_nothing() {
+    let mut partition = test_partition();
+
+    partition.schedule_held_flush();
+    partition.flush_held_by_checkpoint(&repair_config()).await;
+
+    assert!(partition.maintenance.0.is_none());
+}
+
+#[compio::test]
+async fn given_no_io_lane_when_a_checkpoint_ends_should_flush_inline_and_queue_nothing() {
+    for a_send_flushes_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let completions = Rc::default();
+        let (mut partition, _, config) =
+            Box::pin(store_during_a_checkpoint(root.path(), &completions, false)).await;
+        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+        let writer = hold_wal_writer(&persistence);
+        partition.commit_journal(&config).await;
+        assert_eq!(partition.consensus.commit_min(), 2);
+        assert_eq!(partition.log.journal().inner.resident_control_ops(), 1);
+
+        writer.await;
+        let reported = completions.take();
+        if a_send_flushes_first {
+            commit_a_send_after_the_store(&mut partition, &config).await;
+            assert_eq!(partition.consensus.commit_min(), 3);
+        }
+        for completion in reported {
+            partition
+                .on_persistence_completed(completion, &config)
+                .await;
+        }
+
+        assert!(partition.fatal().is_none());
+        assert_eq!(partition.log.journal().inner.resident_control_ops(), 0);
+        assert_eq!(partition.maintenance.flush_through, None);
+        assert_eq!(partition.maintenance.flush_after_checkpoint, None);
+    }
+}
+
+#[compio::test]
+async fn given_a_full_io_lane_when_a_store_waits_for_it_should_leave_the_commit_to_the_lane() {
+    let root = tempfile::tempdir().unwrap();
+    let completions = Rc::default();
+    let (mut partition, _, config) =
+        Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let writer = hold_wal_writer(&persistence);
+
+    partition.commit_journal(&config).await;
+
+    assert!(partition.has_pending_commit());
+    assert!(partition.commit_waits_for_checkpoint());
+    assert!(partition.needs_io_retry());
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 2);
+    writer.await;
+}
+
+#[compio::test]
+async fn given_a_store_passing_a_checkpoint_when_the_wal_fails_should_not_publish_it() {
+    for fails_during_the_write in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let completions = Rc::default();
+        let (mut partition, replies, config) =
+            Box::pin(store_during_a_checkpoint(root.path(), &completions, true)).await;
+        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+
+        if fails_during_the_write {
+            let write = submit_offset_write(&mut partition, &config).await;
+            persistence.fail(std::io::Error::other("checkpoint failed"));
+            let result = write.job.execute().await;
+            partition.accept_io(write.identity, result).unwrap();
+            settle_partition_io(&mut partition, &config).await;
+        } else {
+            persistence.fail(std::io::Error::other("checkpoint failed"));
+            partition.commit_journal(&config).await;
+        }
+
+        assert!(partition.fatal().is_some());
+        assert_eq!(partition.consensus.commit_min(), 1);
+        assert_eq!(replies.borrow().len(), 1);
+        assert!(
+            partition
+                .durable_consumer_offsets
+                .get(ConsumerKind::Consumer, 7)
+                .is_none()
+        );
+    }
+}
+
 /// A half that failed never advanced its cursor, so the retry rewrites
 /// the same positions: one copy of the batch, one index entry.
 #[cfg(target_os = "linux")]

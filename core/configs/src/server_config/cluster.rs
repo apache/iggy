@@ -450,6 +450,9 @@ pub struct ClusterConfig {
     /// Admission of this node into a running cluster whose roster does not list it.
     #[serde(default)]
     pub join: ClusterJoinConfig,
+    /// Migration of this cluster's state to an independent cluster.
+    #[serde(default)]
+    pub migration: ClusterMigrationConfig,
 }
 
 /// Placement tunables for the shard-0 coordinator, converted into the shard
@@ -555,6 +558,16 @@ pub struct ClusterAuthConfig {
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub previous_shared_secret: String,
+}
+
+/// Migration of this cluster's state to an independent cluster.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterMigrationConfig {
+    /// Path to a file containing 64 hexadecimal characters (32 bytes).
+    /// Each node reads its own key once at boot. An empty path disables attestation.
+    #[serde(default)]
+    pub attestation_key_file: String,
 }
 
 /// Admission of a node that no `cluster.nodes` entry lists. Once admitted,
@@ -2031,6 +2044,7 @@ mod tests {
             coordinator: ClusterCoordinatorConfig::default(),
             overload: ClusterOverloadConfig::default(),
             join: ClusterJoinConfig::default(),
+            migration: ClusterMigrationConfig::default(),
         };
         let serialized = serde_json::to_string(&config).expect("serialize cluster config");
         assert!(

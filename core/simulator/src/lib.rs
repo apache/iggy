@@ -150,6 +150,8 @@ pub(crate) struct SimReplica {
     /// restart: distinct incarnations, byte-identical replay. See
     /// `VsrConsensus::set_incarnation`.
     pub metadata_incarnation: u128,
+    /// The local disk seen at boot, independent of the cluster's recorded binding.
+    storage_incarnation: StorageIncarnation,
     /// One durable superblock per materialised partition group, with the incarnation
     /// it belongs to, retained like `superblock` so a re-materialised group recovers
     /// its recorded `(view, log_view)` instead of re-entering view 0. Storeless, the
@@ -159,6 +161,10 @@ pub(crate) struct SimReplica {
     /// The disk under every partition WAL of this replica, retained across a
     /// restart like `superblock`. A crash keeps only what the WAL synced.
     pub partition_storage: SimStorage,
+    /// Times the simulator discarded a synced prefix because it cannot replay an interior WAL.
+    pub partial_wal_resets: Cell<usize>,
+    /// Persisted partitions whose reopened WAL falls behind their retained applied op.
+    pub persisted_wal_shortfalls: Cell<usize>,
     /// One retained message log per partition group, plus the offsets recovered from
     /// it. A real server's messages are in segment files; the simulator has none, so
     /// without this a rebuilt partition comes back empty and the monotonicity
@@ -233,8 +239,11 @@ impl SimReplica {
             superblock,
             metadata_journal,
             metadata_incarnation,
+            storage_incarnation: disk_incarnation(id),
             partition_superblocks: RefCell::new(HashMap::new()),
             partition_storage: SimStorage::new(disk_io),
+            partial_wal_resets: Cell::new(0),
+            persisted_wal_shortfalls: Cell::new(0),
             partition_logs: RefCell::new(HashMap::new()),
             unsynced_partition_logs: RefCell::new(BTreeSet::new()),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -1180,8 +1189,12 @@ impl Simulator {
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning
         // shard's inbox; the pumps drain those frames in phase 1b.
-        let packets = self.network.step();
-        for packet in &packets {
+        let mut packets = self.network.step();
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "recycle_buffer reuses the packet allocation on the next step"
+        )]
+        for packet in packets.drain(..) {
             match packet.to {
                 ProcessId::Replica(id) => {
                     if !self.crashed.contains(&id)
@@ -1202,15 +1215,19 @@ impl Simulator {
                             // here. Replica-sourced consensus frames route raw.
                             ProcessId::Client(client_id) if self.shell => {
                                 replica.shards[entry]
-                                    .deliver_client_request(client_id, packet.message.deep_copy());
+                                    .deliver_client_request(client_id, packet.message);
                             }
                             ProcessId::Client(_) => {
                                 let shard = &replica.shards[entry];
-                                shard.dispatch(stamp_metadata_watermark(shard, &packet.message));
+                                shard.dispatch(stamp_metadata_watermark(shard, packet.message));
                             }
                             ProcessId::Replica(sender) => {
-                                replica.shards[entry]
-                                    .dispatch_from_replica(sender, packet.message.deep_copy());
+                                let shard = &replica.shards[entry];
+                                if let Some(link) = packet.link {
+                                    shard.dispatch_from_replica_link(link, packet.message);
+                                } else {
+                                    shard.dispatch_from_replica(sender, packet.message);
+                                }
                             }
                         }
                     }
@@ -1228,7 +1245,6 @@ impl Simulator {
                     }
                     let reply: Message<ReplyHeader> = packet
                         .message
-                        .deep_copy()
                         .try_into_typed()
                         .expect("invalid message, wrong command type for a client response");
                     client_replies.push((from, reply));
@@ -1278,7 +1294,11 @@ impl Simulator {
                         .or_default();
                     *sent = (*sent).max(view);
                 }
-                self.network.submit(from, to, message);
+                let link = envelope
+                    .to_replica
+                    .and_then(|target| self.replicas.get(usize::from(target)))
+                    .and_then(|replica| replica.shards[0].bus.authenticated_metadata_link(i as u8));
+                self.network.submit_link(from, to, message, link);
             }
         }
 
@@ -1423,6 +1443,11 @@ impl Simulator {
                     self.seed,
                     self.executor.schedule_hash(),
                 );
+                // A pump awaiting a held metadata sync drains nothing until the
+                // sync completes, as a process blocked in fsync does.
+                if shard.id == 0 && replica.metadata_journal.syncs_held() {
+                    continue;
+                }
                 let pending = shard.inbox_len();
                 assert_eq!(
                     pending,
@@ -1822,6 +1847,9 @@ impl Simulator {
         self.replicas[replica_index as usize]
             .partition_storage
             .crash(crash);
+        self.replicas[replica_index as usize]
+            .metadata_journal
+            .crash(crash);
 
         // Block all network links to/from this process.
         self.network
@@ -1948,9 +1976,11 @@ impl Simulator {
     /// [`Self::replica_restart`] keeps every applied message, which such a
     /// topic does not promise. A `persisted` partition keeps its log.
     ///
+    /// If only part of the applied prefix survived, the simulator resets the
+    /// partition log and WAL to zero. A peer must supply the missing history.
+    ///
     /// # Panics
-    /// As [`Self::replica_restart`], and if a WAL kept only a part of the
-    /// applied prefix, which the harness cannot cut a retained log to.
+    /// As [`Self::replica_restart`].
     pub fn replica_restart_losing_unsynced_messages(&mut self, replica_index: u8) {
         self.restart_replica(replica_index, &[], true, false);
     }
@@ -2050,8 +2080,11 @@ impl Simulator {
             superblock,
             metadata_journal,
             metadata_incarnation,
+            storage_incarnation: self.replicas[idx].storage_incarnation,
             partition_superblocks: RefCell::new(partition_superblocks),
             partition_storage,
+            partial_wal_resets: self.replicas[idx].partial_wal_resets.clone(),
+            persisted_wal_shortfalls: self.replicas[idx].persisted_wal_shortfalls.clone(),
             partition_logs: RefCell::new(partition_logs),
             unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -2096,6 +2129,10 @@ impl Simulator {
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
+        #[cfg(test)]
+        outbox
+            .activation_disk
+            .set(Some(self.replicas[idx].storage_incarnation));
         let (senders, mut inboxes, mut reply_inboxes) =
             shard::shard_mesh_channels(shards_per_replica, SIM_INBOX_CAPACITY, SIM_INBOX_CAPACITY);
 
@@ -2696,7 +2733,7 @@ fn report_static_disk(replica: &SimReplica, node: u8, nodes: u8, now: u64) {
     shard.forward_metadata_submit(shard::MetadataSubmit::ReportClusterTransition(
         ReportClusterTransitionRequest::BindStaticDisk {
             slot: node,
-            incarnation: disk_incarnation(node).into(),
+            incarnation: replica.storage_incarnation.into(),
         },
     ));
 }
@@ -2826,18 +2863,26 @@ fn materialise_partition(
             epoch,
             retained.as_mut(),
         );
-        if unsynced_lost
-            && let Some(retained) = retained.as_mut()
-            && !owner_shard
+        if let Some(retained) = retained.as_mut() {
+            if owner_shard
                 .topic_runtime_options(namespace)
+                .topic
                 .durability
                 .is_persisted()
-        {
-            partition_wal::lose_unsynced(
-                retained,
-                &persistence,
-                owner_shard.plane.partitions().config().segment_size,
-            );
+            {
+                partition_wal::check_persisted(
+                    retained,
+                    &persistence,
+                    &replica.persisted_wal_shortfalls,
+                );
+            } else if unsynced_lost {
+                partition_wal::lose_unsynced(
+                    retained,
+                    &persistence,
+                    owner_shard.plane.partitions().config().segment_size,
+                    &replica.partial_wal_resets,
+                );
+            }
         }
         let materialisation = if let Some((placement, resolved)) = group {
             let group = placement.recover_group(resolved, &persistence);
@@ -3189,21 +3234,18 @@ pub(crate) fn rebalancing_timeout_micros() -> u64 {
 /// dispatches a partition write, so the raw path stamps it on delivery.
 fn stamp_metadata_watermark(
     shard: &Replica,
-    message: &Message<GenericHeader>,
+    message: Message<GenericHeader>,
 ) -> Message<GenericHeader> {
-    match message.try_as_typed::<RoutedRequestHeader>() {
-        Ok(request) if request.header().operation.is_partition() => {
-            let watermark = shard.plane.metadata().applied_frontier().get();
-            request
-                .deep_copy()
-                .transmute_header(|header, stamped: &mut RoutedRequestHeader| {
-                    *stamped = header;
-                    stamped.metadata_watermark = watermark;
-                })
-                .into_generic()
-        }
-        _ => message.deep_copy(),
+    if let Ok(request) = message.try_as_typed::<RoutedRequestHeader>()
+        && request.header().operation.is_partition()
+    {
+        let mut header = *request.header();
+        header.metadata_watermark = shard.plane.metadata().applied_frontier().get();
+        return message
+            .transmute_header(|_, stamped: &mut RoutedRequestHeader| *stamped = header)
+            .into_generic();
     }
+    message
 }
 
 #[cfg(test)]
@@ -3309,3 +3351,12 @@ mod unsynced_power_loss_tests;
 
 #[cfg(test)]
 mod heartbeat_schedule_sim_tests;
+
+#[cfg(test)]
+mod upgrade_schedule;
+
+#[cfg(test)]
+mod power_cut_tests;
+
+#[cfg(test)]
+mod selector_volume_tests;

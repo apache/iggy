@@ -399,6 +399,21 @@
         "certain": true
       },
       {
+        "status": 15002,
+        "error": "cluster_operation_active",
+        "certain": true
+      },
+      {
+        "status": 15057,
+        "error": "cluster_migrated",
+        "certain": true
+      },
+      {
+        "status": 15058,
+        "error": "cluster_import_closed",
+        "certain": true
+      },
+      {
         "status": 6,
         "error": "invalid_identifier",
         "certain": true
@@ -513,6 +528,21 @@
       {
         "status": 5,
         "error": "feature_unavailable",
+        "certain": false
+      },
+      {
+        "status": 15002,
+        "error": "cluster_operation_active",
+        "certain": false
+      },
+      {
+        "status": 15057,
+        "error": "cluster_migrated",
+        "certain": false
+      },
+      {
+        "status": 15058,
+        "error": "cluster_import_closed",
         "certain": false
       },
       {

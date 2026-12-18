@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -348,6 +349,51 @@ func TestScalingClusterReads(t *testing.T) {
 			require.Equal(t, fixture.Operations.Selectors[test.name], hex.EncodeToString(reads[0].payload))
 		})
 	}
+}
+
+func TestScalingRejectsMigrationStatus(t *testing.T) {
+	var fixture struct {
+		Protocol struct {
+			Migration uint32
+		}
+		Operations map[string]json.RawMessage
+	}
+	data, err := os.ReadFile("../../../../core/common/fixtures/cluster_scaling.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	negotiated := vsr.ServerProtocol(fixture.Protocol.Migration)
+	vectors := 0
+	for name, value := range fixture.Operations {
+		if !strings.HasPrefix(name, "migration_") || !strings.HasSuffix(name, "_0_12_6_hex") {
+			continue
+		}
+		vectors++
+		t.Run(name, func(t *testing.T) {
+			var statusHex string
+			require.NoError(t, json.Unmarshal(value, &statusHex))
+			status, err := hex.DecodeString(statusHex)
+			require.NoError(t, err)
+			client, conn := newPipeClient(t)
+			client.links.bootstrap.bindProtocol(client.sessionFence, negotiated)
+			server := serve(conn, func(_ int, _ request) []byte { return replyFrame(vsr.OperationNonReplicated, status) })
+			op, err := client.GetClusterOperation(t.Context(), iggcon.ClusterOperationSelector{}, iggcon.NewPageQuery())
+			require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+			require.ErrorContains(t, err, "invalid cluster tag")
+			require.Nil(t, op)
+			require.Len(t, server.recorded(), 1)
+		})
+	}
+	require.Equal(t, 11, vectors)
+
+	client, conn := newPipeClient(t)
+	client.links.bootstrap.bindProtocol(client.sessionFence, negotiated)
+	server := serve(conn, func(_ int, read request) []byte {
+		return statusReplyFrame(read.operation(), uint32(ierror.ReplyNeedsNewerProtocolCode), nil)
+	})
+	op, err := client.GetClusterOperation(t.Context(), iggcon.ClusterOperationSelector{}, iggcon.NewPageQuery())
+	require.ErrorIs(t, err, ierror.ErrReplyNeedsNewerProtocol)
+	require.Nil(t, op)
+	require.Len(t, server.recorded(), 1)
 }
 
 func TestScalingClusterMutations(t *testing.T) {

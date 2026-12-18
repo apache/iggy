@@ -515,7 +515,7 @@ fn partition_control_request<B: MessageBus>(
 /// Constructs a result awaiting owner acceptance, without reading messages or
 /// updating progress. `Some` adds a placeholder fragment so completion takes
 /// the nonempty path; these bytes are never decoded. `None` models an empty read.
-fn poll_read_result<B: MessageBus>(
+pub fn poll_read_result<B: MessageBus>(
     partition: &IggyPartition<B>,
     consumer: PollingConsumer,
     auto_commit: bool,
@@ -1669,6 +1669,9 @@ async fn partition_with_committed_send(
     set_offset_dirs_under(&mut partition, &directory);
     partition.runtime_options.durability = durability;
     partition.runtime_options.consumer_offset_durability = durability;
+    // The WAL keeps the segment size it opens with, which a reboot checks.
+    let segment_size = partition.effective_segment_size();
+    partition.log.active_segment_mut().max_size = segment_size;
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
@@ -1775,6 +1778,26 @@ fn store_offset_request(
         header.group = IggyNamespace::new(1, 1, 0).inner();
         header.size = u32::try_from(total).expect("request size fits u32");
     })
+}
+
+/// The prepare of `op` after `parent` that the primary of `partition` builds
+/// from an offset request, with the owner generation that a replay strips.
+fn offset_prepare<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    request: Message<RoutedRequestHeader>,
+    op: u64,
+    parent: u128,
+) -> Message<PrepareHeader> {
+    let consensus = partition.consensus();
+    consensus.sequencer().set_sequence(op - 1);
+    consensus.set_last_prepare_checksum(parent);
+    let prepare = consensus::seal_prepare_capacity(
+        request.project(consensus),
+        consensus::PARTITION_DEDUP_CLIENTS_MAX,
+    );
+    consensus.sequencer().set_sequence(op);
+    consensus.set_last_prepare_checksum(prepare.header().checksum);
+    prepare
 }
 
 pub(super) async fn install_test_owner<B: MessageBus>(
@@ -2198,6 +2221,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;

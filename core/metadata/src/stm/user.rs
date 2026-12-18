@@ -31,6 +31,7 @@ use crate::stm::snapshot::{
     encode_array_len, encode_value,
 };
 use crate::stm::stream::{PatchError, patched_options, public_reply_options};
+use crate::stm::user_import::ImportUsersRequest;
 use crate::stm::walk::{Directed, range_after};
 use crate::stm::{ApplyContext, StateHandler};
 use crate::{collect_handlers, define_state, impl_fill_restore};
@@ -180,7 +181,7 @@ collect_handlers! {
         CreatePersonalAccessToken,
         DeletePersonalAccessToken,
     }
-    internal { RemoveGrants, IndexReadGrants }
+    internal { RemoveGrants, IndexReadGrants, ImportUsers }
 }
 
 impl UsersInner {
@@ -327,7 +328,7 @@ impl UsersInner {
     /// apply paths feed it from here, reading the just-stored user so the two
     /// never drift.
     #[must_use]
-    fn permissions_of(&self, id: usize) -> Option<Permissions> {
+    pub(crate) fn permissions_of(&self, id: usize) -> Option<Permissions> {
         self.items
             .get(id)
             .and_then(|user| user.permissions.as_deref().cloned())
@@ -435,7 +436,7 @@ impl UsersInner {
 
     /// Drop the token map of `user_id` with the index and expiry entries of
     /// every token in it.
-    fn remove_personal_access_tokens(&mut self, user_id: UserId) {
+    pub(crate) fn remove_personal_access_tokens(&mut self, user_id: UserId) {
         let Some(tokens) = self.personal_access_tokens.remove(&user_id) else {
             return;
         };
@@ -500,6 +501,19 @@ impl Users {
                 command,
                 UsersCommand::IndexReadGrants(index, timestamp, context),
             ])
+            .map_err(|_| IggyError::InvalidConfiguration)?;
+        Ok(self.read(|users| users.last_result.clone().unwrap_or_default()))
+    }
+
+    /// Install the users of a migration import step at their ids.
+    pub(crate) fn import_users(
+        &self,
+        request: ImportUsersRequest,
+        timestamp: IggyTimestamp,
+        context: ApplyContext,
+    ) -> Result<ApplyReply, IggyError> {
+        self.inner
+            .try_apply(UsersCommand::ImportUsers(request, timestamp, context))
             .map_err(|_| IggyError::InvalidConfiguration)?;
         Ok(self.read(|users| users.last_result.clone().unwrap_or_default()))
     }
