@@ -127,7 +127,7 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
-	ctx, cancel := signInContext(ctx, epoch)
+	ctx, cancel := c.signInContext(ctx, epoch)
 	defer cancel()
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -213,10 +213,10 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 }
 
 // Registration waits follow their caller owner, including an initial Connect.
-func signInContext(ctx context.Context, epoch *signInEpoch) (context.Context, context.CancelFunc) {
+func (c *IggyTcpClient) signInContext(ctx context.Context, epoch *signInEpoch) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(ctx, responseReadTimeout)
 	stop := context.AfterFunc(epoch.ctx, cancel)
-	return context.WithValue(ctx, operationScope{}, epoch), func() { stop(); cancel() }
+	return context.WithValue(ctx, operationScope{c}, epoch), func() { stop(); cancel() }
 }
 
 func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, body []byte, secret [vsr.BindSecretBytes]byte, credentials Credentials, automatic bool) (*iggcon.IdentityInfo, error) {

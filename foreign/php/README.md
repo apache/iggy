@@ -554,6 +554,11 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   create or join with an unknown outcome throws its error, and the next `groupReader()`
   or `consumerGroup()` joins again. A join that landed keeps its member in the group
   until the session ends.
+- `geoConsumerGroup()` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its
+  shadow topics as one consumer. Each topic has its own group of the same name, with its own
+  offsets. `iterMessages()` yields `Iggy\GeoReceivedMessage` objects with a `message` and an
+  `origin`, and an error of one topic throws `Iggy\Exception\GeoReadException` with its `origin`
+  and its `stream`.
 - `PartitionReader::next()` waits until a batch arrives. Give `timeout_micros` to
   limit the wait. At the timeout, `next()` returns `null`, and the script gets control
   back. A batch that arrives later stays in the reader for the next call.

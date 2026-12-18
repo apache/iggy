@@ -27,9 +27,10 @@ use ext_php_rs::{
     types::{ZendObject, Zval},
     zend::{ClassEntry, ExecutorGlobals, ce},
 };
-use iggy::prelude::{IggyError, ReadError};
+use iggy::prelude::{GeoReadError, IggyError, ReadError};
 use serde_json::Value;
 
+use crate::geo_consumer::GeoOrigin;
 use crate::receive_message::PollingStrategy;
 
 #[php_class]
@@ -179,6 +180,73 @@ impl From<&ReadError> for ReadException {
     }
 }
 
+/// A failed read of one topic of a `GeoConsumer`, or of its search for shadow topics. The
+/// consumer stays usable and the other topics read on.
+///
+/// The code and the previous exception are those of a `ReadException`.
+#[php_class]
+#[php(name = "Iggy\\Exception\\GeoReadException")]
+#[php(extends(IggyException))]
+#[derive(Default)]
+pub struct GeoReadException {
+    // ext-php-rs binds the properties of a class to its own Rust type, so this class cannot
+    // extend `ReadException` and reads its properties from here.
+    read: ReadException,
+    origin: Option<GeoOrigin>,
+    stream: Option<String>,
+}
+
+#[php_impl]
+impl GeoReadException {
+    /// The origin of the topic of the error, for `GeoConsumer::seek()`. Null for an error of the
+    /// consumer itself, such as a listing of the streams that failed.
+    #[php(getter)]
+    pub fn origin(&self) -> Option<GeoOrigin> {
+        self.origin.clone()
+    }
+
+    /// The stream of that topic, which can be a shadow stream. Null when `origin` is null.
+    #[php(getter)]
+    pub fn stream(&self) -> Option<String> {
+        self.stream.clone()
+    }
+
+    /// The partition of the error in the topic of `origin`, or null for an error of the whole
+    /// topic or of the consumer.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn partition_id(&self) -> Option<u32> {
+        self.read.partition_id()
+    }
+
+    /// As `skip` of a `ReadException`.
+    #[php(getter)]
+    pub fn skip(&self) -> Option<PollingStrategy> {
+        self.read.skip()
+    }
+
+    /// As `is_lasting_refusal` of a `ReadException`.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn is_lasting_refusal(&self) -> bool {
+        self.read.is_lasting_refusal()
+    }
+
+    /// As `lost` of a `ReadException`.
+    #[php(getter)]
+    pub fn lost(&self) -> Option<Vec<u64>> {
+        self.read.lost()
+    }
+}
+
+impl From<GeoReadError> for GeoReadException {
+    fn from(error: GeoReadError) -> Self {
+        Self {
+            read: ReadException::from(&error.error),
+            origin: error.origin.map(|inner| GeoOrigin { inner }),
+            stream: error.stream,
+        }
+    }
+}
+
 pub trait IntoPhpException {
     fn into_php_exception(self) -> PhpException;
 }
@@ -212,6 +280,17 @@ impl IntoPhpException for ReadError {
             error_object(&self.error)
                 .and_then(|error| exception_object(exception, &message, code, Some(error))),
         )
+    }
+}
+
+impl IntoPhpException for GeoReadError {
+    fn into_php_exception(self) -> PhpException {
+        let message = self.to_string();
+        let code = self.error.error.as_code().cast_signed();
+        let previous = error_object(&self.error.error);
+        let exception = GeoReadException::from(self);
+
+        thrown(previous.and_then(|error| exception_object(exception, &message, code, Some(error))))
     }
 }
 
