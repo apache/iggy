@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
+    CommitPhase, ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
     PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
     SuperblockIntent, checkpoint_policy::CheckpointTrigger,
 };
@@ -614,6 +614,7 @@ where
         {
             self.commit_journal(config).await;
         }
+        self.flush_held_by_checkpoint(config).await;
         self.notify_io();
     }
 
@@ -891,6 +892,7 @@ where
         self.maintenance.checkpoint = None;
         self.maintenance.retention = None;
         self.maintenance.eviction = None;
+        self.maintenance.flush_after_checkpoint = None;
     }
 
     pub(super) fn capture_checkpoint_phase(
@@ -1012,9 +1014,45 @@ where
 
     /// Persisted commits keep their earned quorum and reply slots in the
     /// pipeline while the checkpoint worker synchronizes this partition's
-    /// materialized files. Replicated commits continue.
-    pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
+    /// materialized files. Replicated commits continue, and so do offset
+    /// stores, see [`passes_checkpoint`].
+    pub(super) fn messages_wait_for_checkpoint(&self) -> bool {
         self.durability().is_persisted() && self.persistence_checkpoint_pending()
+    }
+
+    /// Whether a pending checkpoint holds the running commit, or the op that
+    /// commits next. True as well while the offset writes of the commit run or
+    /// wait for room on the I/O lane: the lane resumes the commit, and until
+    /// then a scan of the run gains nothing. A view fence proves its window
+    /// before it commits more, so it waits for the checkpoint too.
+    pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
+        if !self.messages_wait_for_checkpoint() {
+            return false;
+        }
+        if let Some(pending) = &self.pending_commit {
+            let lane_resumes = match pending.phase {
+                CommitPhase::OffsetSubmitted(_) => true,
+                CommitPhase::OffsetReady(_) => self.has_io_dispatcher(),
+                CommitPhase::Start
+                | CommitPhase::Materialize
+                | CommitPhase::Offsets
+                | CommitPhase::SegmentDirectory
+                | CommitPhase::SegmentDirectorySubmitted
+                | CommitPhase::OffsetDirectories
+                | CommitPhase::OffsetDirectoriesSubmitted
+                | CommitPhase::Publish => false,
+            };
+            return lane_resumes
+                || pending.materialize
+                || !pending.headers.iter().all(passes_checkpoint);
+        }
+        self.view_fenced()
+            || !self
+                .log
+                .journal()
+                .inner
+                .header_by_op(self.consensus.commit_min() + 1)
+                .is_some_and(|next| passes_checkpoint(&next))
     }
 
     /// A lifecycle fence applies its owner and history state before its commit
@@ -1043,7 +1081,7 @@ where
         if self.fatal.is_some() {
             return;
         }
-        let Some(persistence) = self.persistence.as_ref() else {
+        let Some(persistence) = self.persistence.clone() else {
             return;
         };
         if let Some(error) = persistence.failure() {
@@ -1073,6 +1111,7 @@ where
         if self.superblock.is_some() && self.consensus.needs_superblock_persist() {
             return;
         }
+        self.schedule_held_flush();
         loop {
             let pending = self
                 .pending_persisted_acks
@@ -1494,4 +1533,18 @@ where
         }
         self.notify_io();
     }
+}
+
+/// Whether an op commits while a checkpoint is pending under any durability.
+///
+/// The op a checkpoint truncates the WAL through is fixed when it is
+/// requested, and an op that commits meanwhile is above it, so the checkpoint
+/// never drops the entry of an offset store that passes it.
+///
+/// That says nothing about whether the entry is on this disk yet. Under the
+/// persisted offset policy each replica counted in the quorum synced the entry
+/// before it voted, and the primary need not be one of them. A replicated
+/// store may commit with its append still queued behind the checkpoint.
+pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
+    header.operation == Operation::StoreConsumerOffset
 }
