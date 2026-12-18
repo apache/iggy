@@ -299,6 +299,8 @@ func (s *sessionTransport) DeferredContext(ctx context.Context, timeout time.Dur
 	return context.WithTimeout(context.WithValue(ctx, epochKey{}, s.epoch), timeout)
 }
 
+func (s *sessionTransport) SessionDone(context.Context) <-chan struct{} { return nil }
+
 func (s *sessionTransport) SessionErr(ctx context.Context) error {
 	if ctx.Value(epochKey{}) != s.epoch {
 		return ierror.ErrUnauthenticated
@@ -1010,5 +1012,168 @@ func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryptingIt(t *testing
 				t.Fatalf("Encrypt ran %d times, want %d", wrapper.calls, test.calls)
 			}
 		})
+	}
+}
+
+func TestEncryptorTurnEndsWithItsSession(t *testing.T) {
+	for _, operation := range []string{"encrypt", "decrypt"} {
+		t.Run(operation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				defer close(release)
+				encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { <-release }}
+				transport := tcp.NewIggyTcpClient(nil)
+				client := newIggyClient(transport, encryptor)
+				go func() { _, _ = client.encrypt(t.Context(), nil, []byte("active")) }()
+				synctest.Wait()
+				ctx, cancel := transport.OperationContext(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					var err error
+					if operation == "encrypt" {
+						_, err = client.encrypt(ctx, transport, []byte("waiting"))
+					} else {
+						_, err = client.decrypt(ctx, transport, []byte("waiting"))
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				if err := transport.Disconnect(); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case err := <-result:
+					if !errors.Is(err, ierror.ErrUnauthenticated) {
+						t.Fatalf("waiting call: %v, want ErrUnauthenticated", err)
+					}
+				default:
+					t.Fatal("waiting call did not end with its session")
+				}
+				if ctx.Err() != nil || encryptor.calls != 1 {
+					t.Fatalf("context error %v and %d encryptor calls, want nil and 1", ctx.Err(), encryptor.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestEncryptorPollKeepsCallErrorsWhenDecryptionFails(t *testing.T) {
+	for _, field := range []string{"payload", "user headers"} {
+		for _, ended := range []string{"session", "context"} {
+			t.Run(field+"/"+ended, func(t *testing.T) {
+				transport := &sessionTransport{}
+				send(t, newIggyClient(transport, testEncryptor(t, 1)), []iggcon.IggyMessage{testMessage(t, "payload", true)})
+				transport.polled = transport.sent
+				endAt := 1
+				if field == "user headers" {
+					endAt = 2
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
+				encryptor.before = func() {
+					if encryptor.calls != endAt {
+						return
+					}
+					if field == "payload" {
+						transport.polled[0].Payload[0] ^= 1
+					} else {
+						transport.polled[0].UserHeaders[0] ^= 1
+					}
+					if ended == "session" {
+						transport.epoch++
+					} else {
+						cancel()
+					}
+				}
+				polled, err := newIggyClient(transport, encryptor).PollMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, 0,
+					iggcon.DefaultConsumer(), iggcon.OffsetPollingStrategy(0), iggcon.DefaultPollOptions())
+				var want error = ierror.ErrTransientNotAccepted
+				if ended == "session" {
+					want = ierror.ErrUnauthenticated
+				}
+				if polled != nil || !errors.Is(err, want) || errors.Is(err, ierror.ErrCannotDecryptData) {
+					t.Fatalf("PollMessages: %v, %v, want %v", polled, err, want)
+				}
+			})
+		}
+	}
+}
+
+func TestEncryptorRefusesOversizedHeadersBeforeCustomEncryption(t *testing.T) {
+	encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
+	built, err := NewIggyClient(WithTcp(tcp.WithPendingOperations(1, 1<<20)), WithEncryptor(encryptor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identifier, err := iggcon.NewIdentifier(uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := make([]iggcon.IggyMessage, 22_000)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = built.SendMessages(t.Context(), identifier, identifier, iggcon.PartitionId(0), messages)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ierror.ErrInvalidSizeBytes) || encryptor.calls != 0 {
+		t.Fatalf("SendMessages: %v with %d encryptor calls, want ErrInvalidSizeBytes and 0", err, encryptor.calls)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 1<<20 {
+		t.Fatalf("rejected headers allocated %d bytes", allocated)
+	}
+}
+
+func TestCustomEncryptorDoesNotCopyAResultAfterFailure(t *testing.T) {
+	result := make([]byte, 1<<20)
+	for _, failure := range []string{"cipher", "context", "session"} {
+		t.Run(failure, func(t *testing.T) {
+			transport := &sessionTransport{}
+			client := newIggyClient(transport, testEncryptor(t, 1))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx, end := transport.OperationContext(ctx)
+			defer end()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			got, err := client.callCustom(ctx, transport, func() ([]byte, error) {
+				switch failure {
+				case "context":
+					cancel()
+				case "session":
+					transport.epoch++
+				}
+				return result, ierror.ErrCannotEncryptData
+			})
+			runtime.ReadMemStats(&after)
+			var want error = ierror.ErrCannotEncryptData
+			switch failure {
+			case "context":
+				want = ierror.ErrTransientNotAccepted
+			case "session":
+				want = ierror.ErrUnauthenticated
+			}
+			if got != nil || !errors.Is(err, want) {
+				t.Fatalf("callCustom: %d bytes and %v, want nil and %v", len(got), err, want)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= uint64(len(result)) {
+				t.Fatalf("discarded result allocated %d bytes", allocated)
+			}
+		})
+	}
+}
+
+func TestEncryptorRefusesAutoCommitBeforePolling(t *testing.T) {
+	transport := &messageTransport{}
+	client := newIggyClient(transport, testEncryptor(t, 1))
+	options := iggcon.DefaultPollOptions()
+	options.Commit = iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())
+	_, err := poll(client, options)
+	if !errors.Is(err, ierror.ErrInvalidConfiguration) || !strings.Contains(err.Error(), "ManualCommit") {
+		t.Fatalf("PollMessages: %v, want ErrInvalidConfiguration with ManualCommit guidance", err)
+	}
+	if transport.polls != 0 {
+		t.Fatalf("server polled %d times, want 0", transport.polls)
 	}
 }

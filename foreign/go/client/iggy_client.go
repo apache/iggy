@@ -111,6 +111,7 @@ type callTransport interface {
 	OperationContext(ctx context.Context) (context.Context, context.CancelFunc)
 	DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc)
 	SessionErr(ctx context.Context) error
+	SessionDone(ctx context.Context) <-chan struct{}
 	CheckSendSize(streamId, topicId iggcon.Identifier, partitioning iggcon.Partitioning,
 		messagesCount int, payloads, userHeaders uint64) error
 	PayloadCompression() iggcon.IggyMessageCompression
@@ -201,6 +202,9 @@ func (c IggyClient) SendMessages(
 			return nil, err
 		}
 	}
+	if err := checkSize(0, 0); err != nil {
+		return nil, err
+	}
 	var payloads, userHeaders uint64
 	var compressed []byte // reused, since S2 needs more room than its output takes
 	encrypted := make([]iggcon.IggyMessage, 0, len(messages))
@@ -219,6 +223,9 @@ func (c IggyClient) SendMessages(
 		}
 		if command.Compresses(compression) {
 			if compressed, err = command.CompressPayload(compression, compressed, payload); err != nil {
+				return nil, err
+			}
+			if err := callEnded(ctx, transport); err != nil {
 				return nil, err
 			}
 			payload = bytes.Clone(compressed)
@@ -320,10 +327,16 @@ func (c IggyClient) decrypt(ctx context.Context, transport callTransport, data [
 // copies its result before another call can overwrite it. call makes the copy of
 // its input itself, so a call that waits holds none.
 func (c IggyClient) callCustom(ctx context.Context, transport callTransport, call func() ([]byte, error)) ([]byte, error) {
+	var sessionDone <-chan struct{}
+	if transport != nil {
+		sessionDone = transport.SessionDone(ctx)
+	}
 	select {
 	case c.encryptorTurn <- struct{}{}:
 	case <-ctx.Done():
 		return nil, callEnded(ctx, transport)
+	case <-sessionDone:
+		return nil, transport.SessionErr(ctx)
 	}
 	defer func() { <-c.encryptorTurn }()
 	// The call can end while it waits for its turn.
@@ -331,7 +344,13 @@ func (c IggyClient) callCustom(ctx context.Context, transport callTransport, cal
 		return nil, err
 	}
 	result, err := call()
-	return bytes.Clone(result), err
+	if ended := callEnded(ctx, transport); ended != nil {
+		return nil, ended
+	}
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(result), nil
 }
 
 // PollMessages polls messages as the client of the protocol does. With an
@@ -354,6 +373,10 @@ func (c IggyClient) PollMessages(
 	}
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
+	}
+	if options.Commit.Kind == iggcon.CommitAuto {
+		return nil, fmt.Errorf("%w: a client with an encryptor cannot use a partition reader; "+
+			"use ManualCommit and store the offset after decrypting", ierror.ErrInvalidConfiguration)
 	}
 	if options.Commit.Kind == iggcon.CommitOnRead {
 		return nil, fmt.Errorf("%w: the server would store the offset of messages that fail to decrypt; "+
@@ -379,6 +402,9 @@ func (c IggyClient) PollMessages(
 		}
 		message := &polled.Messages[i]
 		payload, err := c.decrypt(ctx, transport, message.Payload)
+		if ended := callEnded(ctx, transport); ended != nil {
+			return nil, ended
+		}
 		if err != nil {
 			return nil, fmt.Errorf("payload of the message at offset %d: %w", message.Header.Offset, err)
 		}
@@ -389,6 +415,9 @@ func (c IggyClient) PollMessages(
 				return nil, err
 			}
 			userHeaders, err := c.decrypt(ctx, transport, message.UserHeaders)
+			if ended := callEnded(ctx, transport); ended != nil {
+				return nil, ended
+			}
 			if err != nil {
 				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)
 			}

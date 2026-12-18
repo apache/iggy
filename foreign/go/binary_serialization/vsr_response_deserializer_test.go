@@ -267,6 +267,7 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 			assert.Empty(t, polled.Messages[0].Payload)
 			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
 			assert.Equal(t, following, polled.Messages[1].Payload)
+			assert.Equal(t, uint32(len(following)), polled.Messages[1].Header.PayloadLength)
 		})
 	}
 }

@@ -357,7 +357,7 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 					Timestamp:        record.BaseTimestamp,
 					OriginTimestamp:  record.OriginTimestamp + uint64(frame.TimestampDelta),
 					UserHeaderLength: frame.UserHeadersLength,
-					PayloadLength:    frame.PayloadLength,
+					PayloadLength:    uint32(len(payloadSlice)),
 				},
 				Payload:     payloadSlice,
 				UserHeaders: userHeaders,

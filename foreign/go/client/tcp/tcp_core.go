@@ -323,6 +323,11 @@ func (c *IggyTcpClient) SessionErr(ctx context.Context) error {
 	return c.callEpoch(ctx).err()
 }
 
+// SessionDone closes when the sign-in that the call started in ends.
+func (c *IggyTcpClient) SessionDone(ctx context.Context) <-chan struct{} {
+	return c.callEpoch(ctx).ended
+}
+
 // PayloadCompression is the compression that SendMessages applies to payloads.
 func (c *IggyTcpClient) PayloadCompression() iggcon.IggyMessageCompression {
 	return c.MessageCompression
