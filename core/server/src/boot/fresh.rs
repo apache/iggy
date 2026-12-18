@@ -49,9 +49,10 @@ pub(super) async fn wipe_system_path(config: &ServerConfig) -> Result<(), Server
     }
 
     warn!(path = %resolved.display(), "--fresh: deleting ALL contents of the system path");
+    let directory = resolved.clone();
     run_blocking("iggy-fresh", move || {
-        check_wipe_tree(&resolved)?;
-        for entry in std::fs::read_dir(&resolved)? {
+        check_wipe_tree(&directory)?;
+        for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 std::fs::remove_dir_all(entry.path())?;
@@ -62,7 +63,10 @@ pub(super) async fn wipe_system_path(config: &ServerConfig) -> Result<(), Server
         Ok(())
     })
     .await
-    .map_err(|source| ServerError::FreshWipeFailed { path, source })
+    .map_err(|source| ServerError::FreshWipeFailed {
+        path: resolved,
+        source,
+    })
 }
 
 /// Fail before deleting any files if a subtree is unreadable. Keep one
@@ -153,14 +157,17 @@ mod tests {
 
     #[compio::test]
     async fn given_a_file_as_the_data_path_when_starting_fresh_should_fail_without_removing_it() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(&directory).unwrap();
+        let link = directory.path().join("data");
+        symlink(file.path(), &link).unwrap();
         let config = ServerConfig {
-            path: file.path().to_string_lossy().into_owned(),
+            path: link.to_string_lossy().into_owned(),
             ..ServerConfig::default()
         };
         assert!(matches!(
             wipe_system_path(&config).await,
-            Err(ServerError::FreshWipeFailed { .. })
+            Err(ServerError::FreshWipeFailed { path, .. }) if path == file.path().canonicalize().unwrap()
         ));
         assert!(file.path().is_file());
     }
