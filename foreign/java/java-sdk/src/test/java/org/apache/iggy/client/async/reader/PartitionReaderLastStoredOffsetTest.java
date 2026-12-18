@@ -154,6 +154,30 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
+    /**
+     * The partition came back with the 4 of its earlier assignment after another member deleted the stored offset, and
+     * the close cancels its read from offset 0. As in the Rust SDK, the move before offset 0 finds no stored offset, so
+     * it forgets the 4 without a delete.
+     */
+    @Test
+    void shouldForgetTheEarlierValueWhenTheCloseFindsNoOffsetToDeleteBeforeOffsetZeroUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = memberFromZero(transport);
+        try {
+            comeBackWithoutAStoredOffset(transport, reader, 0, 1, 2, 3, 4);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
+            reader.next();
+            assertThat(transport.nextRead().targets()).containsEntry(1L, PollingStrategy.offset(BigInteger.ZERO));
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+
+        assertThat(transport.lookups).contains(1L);
+        assertThat(transport.deleted).isEmpty();
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
     /** With the default start too, a partition that comes back keeps its earlier value until it reads, as in Rust. */
     @Test
     void shouldKeepTheEarlierValueOfAPartitionThatCameBackWithTheNextStartUntilItsFirstReadUnderOnRead()

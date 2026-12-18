@@ -150,6 +150,21 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         });
     }
 
+    /**
+     * Deletes the stored offset if the server holds one, as a move before offset 0 does. As the Rust SDK does, the
+     * offset is forgotten once the lookup answers, also when the server holds none, so a value of an earlier
+     * assignment that another member deleted goes too. A failed lookup leaves it as it was.
+     */
+    CompletableFuture<Void> deleteIfStored(long partition, PartitionContext context) {
+        return storedOffset(partition).thenCompose(stored -> {
+            if (stored.isPresent()) {
+                return delete(partition, context);
+            }
+            storedOffsets.remove(partition);
+            return CompletableFuture.completedFuture(null);
+        });
+    }
+
     @Override
     public boolean group() {
         return transport.group();

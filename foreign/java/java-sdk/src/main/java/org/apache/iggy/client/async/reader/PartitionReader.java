@@ -407,7 +407,8 @@ public final class PartitionReader implements AutoCloseable {
      * whose start finds no stored offset, as one that comes back to a group member, is empty until its first read.
      * When the reader cannot tell whether a store happened, as after a read that the close cancelled, a read whose
      * reply was lost or a write with an unknown outcome, the value stays unchanged until a later write or read of
-     * this reader succeeds. The close sends no lookup to settle it.
+     * this reader succeeds. The close sends no lookup to settle it. A close that moves the offset before offset 0
+     * empties it once its lookup answers, also when the server holds none, as in the Rust SDK.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transport.getStoredOffset(partitionId);

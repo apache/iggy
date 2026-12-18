@@ -122,10 +122,14 @@ final class ReaderSupport {
 
     /**
      * If the server holds an offset at or past {@code from}, this runs {@link #storeBefore}. Otherwise no read stored
-     * from there, and the server refuses a delete of a missing offset and a store past the last message.
+     * from there, and the server refuses a delete of a missing offset and a store past the last message. At offset 0
+     * it runs {@link ReaderTransportWithOffsetTracker#deleteIfStored}.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
-            ReaderTransport transport, long partitionId, BigInteger from, PartitionContext context) {
+            ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger from, PartitionContext context) {
+        if (from.signum() == 0) {
+            return transport.deleteIfStored(partitionId, context);
+        }
         return transport
                 .storedOffset(partitionId)
                 .thenCompose(stored ->
@@ -139,7 +143,7 @@ final class ReaderSupport {
      * server holds one.
      */
     static CompletableFuture<Void> restoreBefore(
-            ReaderTransport transport, long partitionId, BigInteger point, PartitionContext context) {
+            ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger point, PartitionContext context) {
         return point.signum() == 0
                 ? storeBeforeIfStored(transport, partitionId, point, context)
                 : storeBefore(transport, partitionId, point, context);
@@ -277,7 +281,7 @@ final class ReaderSupport {
      * refusal stands.
      */
     static CompletableFuture<Void> ownedWrite(
-            ReaderTransport transport,
+            ReaderTransportWithOffsetTracker transport,
             long partitionId,
             BigInteger offset,
             PartitionContext context,
@@ -543,6 +547,9 @@ final class ReaderSupport {
     @FunctionalInterface
     interface OffsetWrite {
         CompletableFuture<Void> write(
-                ReaderTransport transport, long partitionId, BigInteger offset, PartitionContext context);
+                ReaderTransportWithOffsetTracker transport,
+                long partitionId,
+                BigInteger offset,
+                PartitionContext context);
     }
 }
