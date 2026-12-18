@@ -559,6 +559,38 @@ async fn given_a_quiet_backup_that_owes_retirement_when_report_ticks_pass_should
     assert_eq!(shard.metrics.partitions_owing_retirement_value(), 1);
 }
 
+#[compio::test]
+async fn given_a_committed_gap_on_a_disconnected_peer_when_ticks_run_should_sleep_until_retry() {
+    let (shard, inbox) = owner(1);
+    let namespace = insert(&shard, 0, 7, 0);
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    let op = 1;
+    let peer = 2;
+    assert!(consensus.admit_replication(peer, op, 1, consensus::ReplicationSend::Live));
+    consensus.record_replication_failure(peer, op);
+    consensus.sequencer().set_sequence(op);
+    consensus.advance_commit_max(op);
+    consensus.advance_commit_min(op);
+    // Let the first eager heartbeat and its placement report leave.
+    let grid_ticks = consensus.heartbeat_schedule().grid_ticks;
+    let mut scratch = Vec::new();
+    for _ in 0..=grid_ticks {
+        assert!(shard.tick_partitions(&mut scratch).await.is_none());
+        while inbox.try_recv().is_ok() {}
+    }
+    let now = partitions.tick_clock().now();
+    let sleeper = partitions.sleeper(0, now).expect("waiting for the retry");
+    let consensus = sleeper.partition.consensus();
+    assert!(!consensus.replication_is_idle());
+    assert!(consensus.member_lag_pending(consensus::MEMBER_LAG_MAX));
+    assert_eq!(sleeper.wake_at.micros, consensus.replication_deadline());
+    assert!(sleeper.wake_at.tick > now + 1);
+    let visits = shard.metrics.partition_tick_visits_value();
+    assert!(shard.tick_partitions(&mut scratch).await.is_none());
+    assert_eq!(shard.metrics.partition_tick_visits_value(), visits);
+}
+
 /// A quiet partition costs a visit per timeout, not a visit per tick.
 #[compio::test]
 async fn given_quiet_partitions_when_ticks_run_should_visit_each_once_per_timeout() {

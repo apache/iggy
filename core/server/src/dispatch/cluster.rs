@@ -266,14 +266,12 @@ where
                 .streams()
                 .read(|inner| inner.cluster.active_placements().next().is_some())
         {
-            let available = evidence
+            let peers = evidence
                 .nodes
                 .iter()
-                .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
-                .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
-                .fold(0, |mask, bit| mask | bit);
+                .map(|node| (node.node, node.reachability, node.ready));
             evidence.placement = metadata
-                .placement_context(available, shard.partition_report_cutoff())
+                .placement_context(peers, shard.partition_report_cutoff())
                 .map(Box::new);
         }
     }

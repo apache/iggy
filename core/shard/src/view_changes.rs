@@ -489,6 +489,16 @@ where
             && partition.consensus().state_transfer_stage()
                 == consensus::StateTransferStage::AwaitingTarget
         {
+            if partition.requires_state_transfer()
+                && let Some(rearm) = &mut partition.transfer_rearm
+            {
+                if rearm.peer != peer {
+                    rearm.peer = peer;
+                    rearm.priority = false;
+                    rearm.retry_at = self.ticks();
+                }
+                return;
+            }
             tracing::info!(
                 target: "shard",
                 shard = self.id,
