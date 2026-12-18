@@ -184,9 +184,9 @@ public final class IggyConsumer {
     }
 
     /**
-     * The offset this consumer last stored on the server for {@code partitionId}, or empty until a store of it
-     * succeeded. Under {@code OnRead}, each read of the reader stores its end, so the value can be ahead of the
-     * messages that the consumer handed over. See {@link PartitionReader#lastStoredOffset}.
+     * The offset that this consumer last stored for {@code partitionId}, or empty if it has stored none. The call sends
+     * no request. Under {@code OnRead} the value can be ahead of the messages that the consumer handed over. See
+     * {@link PartitionReader#lastStoredOffset}.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return reader.lastStoredOffset(partitionId);

@@ -122,8 +122,8 @@ final class ReaderSupport {
 
     /**
      * If the server holds an offset at or past {@code from}, this runs {@link #storeBefore}. Otherwise no read stored
-     * from there, and the server refuses a delete of a missing offset and a store past the last message. At offset 0
-     * it runs {@link ReaderTransportWithOffsetTracker#forget}.
+     * from there, and the server refuses a delete of a missing offset and a store past the last message. When the
+     * server holds no offset, the tracked offset is forgotten.
      */
     static CompletableFuture<Void> storeBeforeIfStored(
             ReaderTransportWithOffsetTracker transport, long partitionId, BigInteger from, PartitionContext context) {

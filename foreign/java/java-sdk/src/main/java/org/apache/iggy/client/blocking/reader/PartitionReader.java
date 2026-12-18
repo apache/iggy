@@ -102,7 +102,10 @@ public final class PartitionReader implements Closeable {
         return reader.partitions();
     }
 
-    /** See {@link org.apache.iggy.client.async.reader.PartitionReader#lastStoredOffset}. */
+    /**
+     * The offset that this reader last stored for {@code partitionId}, or empty if it has stored none. The call sends
+     * no request. See {@link org.apache.iggy.client.async.reader.PartitionReader#lastStoredOffset}.
+     */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return reader.lastStoredOffset(partitionId);
     }

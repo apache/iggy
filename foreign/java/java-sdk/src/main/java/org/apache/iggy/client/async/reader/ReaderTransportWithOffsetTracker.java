@@ -43,13 +43,11 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
- * A {@link ReaderTransport} that records the offset of each store that succeeds before the future of the request
- * completes, and forgets it once a delete completes unless the server refused it. A committing read records its end the same
- * way, before the reader takes in the reply, and under {@code OnRead} the reader records each batch that it hands
- * over. Any thread reads the offsets, so each is set before the future that reveals it completes. A cancelled or lost
- * committing read and a store with an unknown outcome record nothing. After a lost read or a seek write with an
- * unknown outcome, the reader forgets an offset that equals its last delivered message, as the Rust SDK does, since
- * either can have stored past it. A lookup of the stored offset records nothing.
+ * A {@link ReaderTransport} that tracks the offset that its reader last stored for each partition, for
+ * {@link PartitionReader#lastStoredOffset}. A store records its offset once it succeeds, and a committing read records
+ * the end of each section that returned messages. Both record before their future completes, so whoever sees the reply
+ * also sees the offset. A delete forgets the offset unless the server refused it. A cancelled read, a store or read
+ * with an unknown outcome, and a lookup record nothing. Any thread can read the offsets.
  */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
@@ -61,18 +59,14 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         this.commitPolicy = commitPolicy;
     }
 
-    /**
-     * The offset of the last store, committing read or batch handed over of {@code partitionId}, or empty before one,
-     * after a delete completed that the server did not refuse, and after it was forgotten.
-     */
+    /** The tracked offset of {@code partitionId}, or empty if none is tracked. */
     Optional<BigInteger> getStoredOffset(long partitionId) {
         return Optional.ofNullable(storedOffsets.get(partitionId));
     }
 
     /**
-     * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
-     * offset before it. At offset 0 the server holds no offset anymore. Under another policy, or for a target other
-     * than an offset, the seek wrote nothing, so nothing is recorded.
+     * Records a seek under {@code OnRead} to {@code target}. A seek to an offset above 0 stored the offset before it,
+     * and one to offset 0 left the server without an offset. Other policies and targets wrote nothing.
      */
     void recordMove(long partitionId, PollingStrategy target) {
         if (!(commitPolicy instanceof CommitPolicy.OnRead) || target.kind() != PollingKind.Offset) {
@@ -86,9 +80,9 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * Records the last offset of a batch under {@code OnRead} before the reader gives the batch to its caller, as the
-     * Rust SDK does, so the caller sees the value with the batch. Its read stored it, or a lost read that the batch
-     * reads again did. The returned undo puts the value from before back for a batch that no caller took.
+     * Records the last offset of {@code batch} under {@code OnRead} before the reader hands it over, so the caller sees
+     * the value together with the batch. The read of the batch, or a lost read that it reads again, stored that offset.
+     * The returned undo restores the earlier value for a batch that no caller took, unless a later write changed it.
      */
     Runnable recordHandOver(PolledMessages batch) {
         Checkpoint last =
@@ -110,8 +104,8 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * Forgets the offset of {@code partitionId} if it is {@code delivered}, the last message that the reader delivered,
-     * as the Rust SDK does after a lost read or a seek write with an unknown outcome, which can have stored past it.
+     * Forgets the offset of {@code partitionId} if it equals {@code delivered}, the last message the reader delivered.
+     * A lost read or a seek write with an unknown outcome can have stored past it, so that value is no longer known.
      */
     void forgetDelivered(long partitionId, Checkpoint delivered) {
         if (delivered != null) {
@@ -119,6 +113,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         }
     }
 
+    /** Forgets the offset of {@code partition}, for when a lookup shows that the server holds none. */
     void forget(long partition) {
         storedOffsets.remove(partition);
     }
@@ -133,9 +128,10 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * Forgets the offset once the delete completes, unless the server refused it. A delete with an unknown outcome or a
-     * cancel can have landed, so it forgets the offset too, as the Rust SDK does. A refusal leaves the offset on the
-     * server, so the offset stays. A record made while the delete was in flight is newer, so it stays as well.
+     * Forgets the offset once the delete completes, unless the server refused it, since a delete with an unknown
+     * outcome or a cancel can have landed. Only the value tracked when the delete was sent is forgotten. A value
+     * recorded while the delete was in flight stays: it came from a later read, or from a batch handed over during the
+     * seek, which the seek clears once its delete succeeds or ends with an unknown outcome.
      */
     @Override
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
@@ -160,13 +156,11 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * A committing read completes with its reply once the offset that it stored is recorded: the last offset of each
-     * section that returned messages. As the Rust SDK records the batch of a read, that end counts also when it is
-     * below an offset that the server keeps. The reader takes in the reply only through the returned future, so
-     * {@link #getStoredOffset} covers each batch it hands over and a later seek records over it. A cancel of the
-     * returned future cancels the read of the transport, so the transport sees the cancel, and that read alone decides
-     * whether the cancel won. A cancelled or lost read records nothing, also when the server stored before it answered
-     * the cancel.
+     * Records the end of each section of a committing read that returned messages, then completes with the reply, so
+     * the reader never hands over a batch before its offset is recorded. The end is recorded even when the server
+     * already held a higher offset. A cancel of the returned future cancels the read of the transport, which decides
+     * whether the cancel won. A cancelled or failed read records nothing, even when the server stored before it
+     * answered.
      */
     @Override
     public CompletableFuture<List<FetchedMessages>> read(
