@@ -729,7 +729,7 @@ reply:   [operation_id:8][slot:1][disk:16][boot:16][decision_op:8][decision_chec
 
 ImportPartition (704) transfers one partition at a time. It does not use request number deduplication. A retry must retain the original source offsets and contents.
 
-A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
+A `Messages` request carries 1 to 65,536 messages in total. Offsets must be contiguous across batch boundaries. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
 
 ```text
 request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1][step]
@@ -751,9 +751,11 @@ reply: [kind:1][result]
 
 Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
-Read the source with `ReadEnd` and copy from `start_offset` through the offset before `next_offset`. The start excludes committed deletions even if a lagging consumer has delayed local trimming. Once the source reaches `Sealed`, read its final ranges again. Copy all three offset tables in a single `Offsets` step per partition only after sealing. A retry must match the installed offsets.
+Read the source with `ReadEnd` and copy from `start_offset` through the offset before `next_offset`. The start excludes committed deletions even if a lagging consumer has delayed local trimming. Once the source reaches `Sealed`, read its final ranges again. Resume a message copy at the returned `next_offset`. An exact resend can return zero newly appended messages.
 
-After `PrepareImport`, send each sealed source range to the destination with `Fence`. An empty range has equal start and end offsets. A fence returns the same End reply as ReadEnd. An exact resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
+Copy all three offset tables from the sealed source. An `Offsets` request can install only a prefix. Advance by `stored` entries in consumer, consumer group and external group order. A retry must match the installed offsets. Compare the complete tables with `ReadOffsets` before preparing the import.
+
+After `PrepareImport`, send each sealed source range to the destination with `Fence`. An empty range has equal start and end offsets. A fence returns the same `End` reply as `ReadEnd`. Invalid layouts return `InvalidCommand`.
 
 If a session expires while the owner processes a write, the server can refuse the reply after the write commits. Sign in again and compare the stored messages or offsets before retrying. Do the same if the reply is lost. A timeout does not establish how many records committed.
 

@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 /// Before bumping the server version, preserve the published candidate in
 /// [`historical_identities`] and qualify each supported restart with its own
 /// source binary and configuration in the scaling compatibility tests.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.12";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.13";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -62,8 +62,8 @@ pub const STOPPED_REVISION_10_EVIDENCE: &str =
 /// The client protocol change on wire 18 rules out rolling even between two wire-18 builds.
 pub const PROTOCOL_RESTART_EVIDENCE: &str = include_str!("protocol_restart.txt").trim_ascii_end();
 const EDGE_4_RESTART_EVIDENCE: &str = include_str!("edge_4_restart.txt").trim_ascii_end();
-const EDGE_10_RESTART_EVIDENCE: &str = include_str!("edge_10_restart.txt").trim_ascii_end();
 const EDGE_11_RESTART_EVIDENCE: &str = include_str!("edge_11_restart.txt").trim_ascii_end();
+const EDGE_12_RESTART_EVIDENCE: &str = include_str!("edge_12_restart.txt").trim_ascii_end();
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -139,9 +139,10 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
-        historical("0.10.1-edge.10", 18, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.11", 18, v0_12_5, 25, 26, 2),
         historical(
-            "0.10.1-edge.11",
+            "0.10.1-edge.12",
             18,
             pack_protocol_version(0, 12, 6),
             25,
@@ -197,7 +198,10 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
-            WireRevision(17) if *from == ReleaseKey::parse("0.10.1-edge.9", 17)? => {
+            WireRevision(17)
+                if *from == ReleaseKey::parse("0.10.1-edge.9", 17)?
+                    || *from == ReleaseKey::parse("0.10.1-edge.10", 17)? =>
+            {
                 &[STOPPED_VOTERS_EVIDENCE]
             }
             _ => continue,
@@ -239,20 +243,20 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
 
 fn migration_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, MatrixError> {
     let mut steps = vec![coordinated_restart(
-        ReleaseKey::parse("0.10.1-edge.10", 18)?,
         ReleaseKey::parse("0.10.1-edge.11", 18)?,
+        ReleaseKey::parse("0.10.1-edge.12", 18)?,
         1,
         &[PROTOCOL_RESTART_EVIDENCE],
     )];
-    if *candidate_key == ReleaseKey::parse("0.10.1-edge.12", 19)? {
+    if *candidate_key == ReleaseKey::parse("0.10.1-edge.13", 19)? {
         for (server, wire, evidence) in [
             (
                 "0.10.1-edge.4",
                 17,
                 &[STOPPED_CHAIN_EVIDENCE, EDGE_4_RESTART_EVIDENCE][..],
             ),
-            ("0.10.1-edge.10", 18, &[EDGE_10_RESTART_EVIDENCE][..]),
             ("0.10.1-edge.11", 18, &[EDGE_11_RESTART_EVIDENCE][..]),
+            ("0.10.1-edge.12", 18, &[EDGE_12_RESTART_EVIDENCE][..]),
         ] {
             steps.push(coordinated_restart(
                 ReleaseKey::parse(server, wire)?,

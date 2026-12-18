@@ -30,6 +30,7 @@ revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
 revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
 revision_edge_9="server-0.10.1-edge.9"
+revision_edge_10="server-0.10.1-edge.10"
 
 partition=${SCALING_COMPAT_PARTITION:-all}
 case "$partition" in
@@ -43,9 +44,9 @@ esac
 # Pin the source tree, which stays identical when a squash changes only history.
 # Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
-  revision_edge_10=cc10506ab835ea4906dd51cf83d7e83624b7c878
-  revision_edge_11=3afad1368b49e5da6c46f0354f9d9c138e2af600
-  for edge in 10 11; do
+  revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
+  revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
+  for edge in 11 12; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
     if git -C "$repo" show-ref --verify --quiet "$tag"; then
@@ -262,7 +263,7 @@ run_case() {
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
-    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_12_wire_19_should_reopen_all_three_disks ]]; then
+    if [[ "$selector" == "$stopped_voters" || "$selector" == "$protocol_restart" || "$selector" == cluster::partition_move_storage::given_edge_*_wire_*_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks ]]; then
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
@@ -373,9 +374,11 @@ if [[ "$partition" != storage ]]; then
   build_historical 16 "$revision_16"
   build_historical 17 "$revision_17"
   build_historical 17 "$revision_edge_9" edge9
+  build_historical 17 "$revision_edge_10" edge10
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
-  build_historical 18 "$revision_edge_10" edge10
+  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
   build_historical 18 "$revision_edge_11" edge11
+  build_historical 18 "$revision_edge_12" edge12
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -417,7 +420,7 @@ select_build() {
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
     revision="${3:-$build}"
-    if [[ "$build" == edge9 ]]; then
+    if [[ "$build" == edge9 || "$build" == edge10 ]]; then
       revision=17
     fi
   fi
@@ -536,9 +539,9 @@ if [[ "$partition" == all ]]; then
 fi
 
 
-select_build OLD edge10 18
-select_build NEW edge11 18
-candidate_case 'Wire 18 edge.10 to edge.11 protocol restart' "$protocol_restart" ignored evidence
+select_build OLD edge11 18
+select_build NEW edge12 18
+candidate_case 'Wire 18 edge.11 to edge.12 protocol restart' "$protocol_restart" ignored evidence
 use_chain
 candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
 use_pair 14 15
@@ -547,18 +550,20 @@ use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
-for edge in 4 10 11; do
+for edge in 4 11 12; do
   case "$edge" in
     4) select_build OLD 17 ;;
-    10) select_build OLD edge10 18 ;;
     11) select_build OLD edge11 18 ;;
+    12) select_build OLD edge12 18 ;;
   esac
   select_build NEW candidate
   restart=$(<"$repo/core/upgrade/src/edge_${edge}_restart.txt")
-  candidate_case "Edge.$edge to wire 19 edge.12 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 19 edge.13 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain
@@ -566,8 +571,8 @@ candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of
 
 wait_for_cases
 
-if [[ $evidence_cases != 11 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 11 cases passed" >&2
+if [[ $evidence_cases != 12 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 12 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (11 exact test executions including the wire 18 protocol change and four stopped builds restarting on wire 19).'
+report 'Upgrade evidence passed (12 exact test executions including the wire 18 protocol change and five stopped builds restarting on wire 19).'
