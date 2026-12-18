@@ -30,6 +30,7 @@ revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
 revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
 revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
 revision_edge_9="server-0.10.1-edge.9"
+revision_edge_10="server-0.10.1-edge.10"
 
 partition=${SCALING_COMPAT_PARTITION:-all}
 case "$partition" in
@@ -340,7 +341,9 @@ if [[ "$partition" != storage ]]; then
   build_historical 16 "$revision_16"
   build_historical 17 "$revision_17"
   build_historical edge9 "$revision_edge_9" 17
+  build_historical edge10 "$revision_edge_10" 17
   "$history/edge9/iggy-server" --version | grep -Fqw 0.10.1-edge.9
+  "$history/edge10/iggy-server" --version | grep -Fqw 0.10.1-edge.10
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -379,7 +382,7 @@ select_build() {
     server="$history/$build/iggy-server"
     config="$scratch/$build/core/server/config.toml"
     revision="$build"
-    if [[ "$build" == edge9 ]]; then
+    if [[ "$build" == edge9 || "$build" == edge10 ]]; then
       revision=17
     fi
   fi
@@ -510,13 +513,15 @@ use_pair 17 candidate
 candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 
 wait_for_cases
 
-if [[ $evidence_cases != 7 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 7 cases passed" >&2
+if [[ $evidence_cases != 8 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 8 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (7 exact test executions including one history through revisions 14 to 17, five stopped restarts and one candidate restart onto itself).'
+report 'Upgrade evidence passed (8 exact test executions including one history through revisions 14 to 17, six stopped restarts and one candidate restart onto itself).'

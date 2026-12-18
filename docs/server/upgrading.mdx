@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.9 uses revision 17 and server 0.10.1-edge.10 uses revision 18.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 uses revision 18.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -89,7 +89,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":1,"server":"0.10.1-edge.10","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}
+{"format":1,"server":"0.10.1-edge.11","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":10,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12293`, is `client_protocol=0.12.5` in the log.
@@ -162,7 +162,7 @@ Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a s
 
 ## Storage preflight
 
-Starting with server 0.10.1-edge.10 on replica wire revision 18, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
+Starting with server 0.10.1-edge.11 on replica wire revision 18, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
 
 Exit status 1 means the check could not run to completion or refused at least one copy. Exit status 0 means the local check passed. A passing report can still list copies under `Awaiting history` or `Chain rebuild unverified`. Check those entries before restarting.
 
@@ -278,7 +278,9 @@ List every `IGGY_*` environment variable set by the service manager. Use the sam
 
 The supervisor checks visible working directories, executables and open files in `/proc`. It refuses an inaccessible server process, but an inaccessible backup or restore process under another user may be invisible. Stop those jobs and keep them disabled until all slots have rejoined. Close shells and log viewers holding files in the data directory.
 
-`assess` and `roll` need access to `/cluster/identity`, local membership, `/stats` and the HTTP metrics endpoint on every replica. Enable `http.metrics` on each server. All TCP and HTTP endpoints must report the same cluster UID. Before opening maintenance, the supervisor checks each replica ID, process ID and partition recovery gauges. A running build without `--build-identity` blocks the roll.
+`assess` and `roll` need access to `/cluster/identity`, local membership, `/stats` and the HTTP metrics endpoint on every replica. Set `http.metrics.enabled` to `true` on each server. All TCP and HTTP endpoints must report the same cluster UID. Before opening maintenance, the supervisor checks each replica ID, process ID and partition recovery gauges. A running build without `--build-identity` blocks the roll.
+
+A roll requires at least three metadata voters. If the voters span racks, at least two racks must remain represented after any one voter stops. The supervisor checks the metadata group during assessment. Before each stop, the server checks the affected partition copies.
 
 Read `GET /cluster/members` on the metadata primary. The supervisor checks `iggy-activation-level` and `iggy-replica-auth` against the deployment settings. A nonzero `iggy-pending-activation` identifies an unfinished activation. Wait for it to settle and reassess the deployment before starting an upgrade.
 
