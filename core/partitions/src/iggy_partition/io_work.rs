@@ -964,7 +964,7 @@ where
                 gate = Some(guard);
                 Some(crate::PartitionIoJob::Superblock(
                     crate::io::SuperblockIoJob {
-                        superblock: Rc::clone(superblock),
+                        superblock: Rc::clone(&superblock.store),
                         state,
                     },
                 ))

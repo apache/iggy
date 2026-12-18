@@ -314,6 +314,9 @@ where
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,
+    /// Highest protected op discarded by an install that has not succeeded
+    /// yet. Survives the install transition, not replacement of the replica.
+    pub(crate) discarded_install_op_floor: u64,
     /// In-flight journal repair session. Boxed like the other session state of
     /// this struct, because idle partitions hold none of it.
     repair: Option<Box<RepairSession>>,
@@ -484,7 +487,7 @@ where
     /// and views stay process-lifetime only. Behind `Rc` because the boot
     /// path opens the store once and hands the same instance here:
     /// re-opening would fork the ping-pong sequence counter.
-    superblock: Option<Rc<SB>>,
+    superblock: Option<PartitionSuperblock<SB>>,
     /// Serializes this partition's superblock writes so at most one is in
     /// flight: `PingPongSuperblock::write` picks its slot before it awaits,
     /// so two overlapping writers would target the same slot and could tear
@@ -1165,6 +1168,13 @@ pub enum SuperblockIntent {
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.
     Collapse { frontier: u64, reserved: u64 },
+}
+
+struct PartitionSuperblock<SB> {
+    store: Rc<SB>,
+    // Type erasure at attachment lets the inline job outlive its caller.
+    start_install:
+        fn(Rc<SB>, Rc<LocalGate>, consensus::VsrState) -> crate::state_transfer::InlineInstallJob,
 }
 
 impl SuperblockIntent {

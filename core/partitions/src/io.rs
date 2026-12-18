@@ -2041,6 +2041,40 @@ mod tests {
     use journal::durable_storage::{OpenMode, RegularFiles, StorageEntry};
     use server_common::iobuf::Owned;
 
+    #[compio::test]
+    async fn given_many_install_sidecars_when_sweeping_should_allow_independent_filesystem_io() {
+        const SEGMENTS: usize = 128;
+        let directory = tempfile::tempdir().unwrap();
+        for start in 0..SEGMENTS {
+            for ext in ["index", crate::segment_anchor::ANCHOR_EXTENSION] {
+                std::fs::write(directory.path().join(format!("{start:020}.{ext}")), []).unwrap();
+            }
+        }
+        let path = directory.path().to_str().unwrap();
+        let mut sweep = std::pin::pin!(crate::state_transfer::remove_public_segment_files(
+            path,
+            false,
+            Vec::new(),
+        ));
+        let first_poll = futures::poll!(sweep.as_mut());
+
+        // Drive unrelated work on the same shard gate before polling the
+        // sweep again. A single worker for the entire sweep leaves no files.
+        let mut independent = std::pin::pin!(crate::state_transfer::segment_dir_entries(path));
+        let entries = independent.as_mut().await.unwrap();
+        assert!(
+            (1..2 * SEGMENTS).contains(&entries.len()),
+            "independent I/O should run mid-sweep, but saw {} of {} old sidecars",
+            entries.len(),
+            2 * SEGMENTS,
+        );
+        match first_poll {
+            Poll::Pending => sweep.await.unwrap(),
+            Poll::Ready(outcome) => outcome.unwrap(),
+        }
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+    }
+
     struct FailedOffsetScan;
 
     impl DurableStorage for FailedOffsetScan {

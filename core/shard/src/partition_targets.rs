@@ -327,6 +327,7 @@ where
         materialisation: PartitionMaterialisation,
     ) where
         B: MessageBus + Clone + 'static,
+        SB: 'static,
         T: ShardsTable,
         M: metadata::impls::metadata::StreamsFrontend,
     {
