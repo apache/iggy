@@ -25,6 +25,7 @@ use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, ExplicitOffsetStores,
 };
 use crate::log::SegmentedLog;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use crate::producer_state::ProducerTable;
 use crate::remote_segments::IndexFetches;
 use crate::state_machine::StateMachines;
@@ -96,6 +97,7 @@ where
             peer_copy: None,
             peer_log: None,
             linked: false,
+            migration_import: false,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
             local_envelope: None,
@@ -519,6 +521,12 @@ where
         owner_generation: u64,
         operation: Operation,
     ) -> bool {
+        // The import stores the source's offsets before any owner exists.
+        if owner_generation == IMPORTED_OFFSET_GENERATION {
+            return self.imports_open()
+                && operation == Operation::StoreConsumerOffset
+                && is_auto_commit_client(client_id);
+        }
         if kind != ConsumerKind::ConsumerGroup {
             return owner_generation == 0;
         }

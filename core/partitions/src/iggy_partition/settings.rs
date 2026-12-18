@@ -20,6 +20,7 @@ use crate::PartitionsConfig;
 use crate::state_transfer::PartitionTransferSession;
 use crate::types::RepairSession;
 use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::partition_journal::SegmentBodies;
 use journal::superblock::SuperblockStore;
@@ -302,7 +303,13 @@ where
     /// The partition of a linked shadow topic takes its log from the link,
     /// see [`Self::set_linked`], so every build of it calls this before the
     /// partition opens its WAL and restores its offsets.
-    pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
+    pub fn set_runtime_options(
+        &mut self,
+        runtime: impl Into<server_common::PartitionRuntimeOptions>,
+    ) {
+        let partition = runtime.into();
+        let runtime_options = partition.topic;
+        self.migration_import = partition.migration_import;
         self.runtime_options = runtime_options;
         self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
@@ -365,19 +372,40 @@ where
     /// The batch of a message prepare this replica did not stamp, checked in
     /// full. The prepare must carry what this partition's segments may hold:
     /// the whole batch, or a placed one. It must come from where this partition's
-    /// log does: a link, or the clients of this cluster.
+    /// log does: a link, the clients of this cluster, or both after an import.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
     ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
+        let accepted_origin = if let Some(start) = batch.linked
+            && let Some(fence) = self.import_fence()
+        {
+            message.header().op < fence.op
+                || (message.header().op > fence.op
+                    && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
+                    && batch.header.base_offset == fence.target.next_offset)
+        } else {
+            self.holds_batches_from(batch.linked.is_some())
+        };
         if !self.holds_batches_of(batch.placement.is_some())
             || self.peer_log.is_some()
-            || batch.linked.is_some() != self.linked
+            || !accepted_origin
         {
             return Err(IggyError::CannotAppendMessage);
         }
         Ok(batch)
+    }
+
+    /// Whether this partition's log takes a batch of a link (`linked`) or of
+    /// a client. A log a link feeds takes only the link's, an imported one
+    /// takes both, and any other only the clients'.
+    pub(super) const fn holds_batches_from(&self, linked: bool) -> bool {
+        if linked {
+            self.linked || self.migration_import
+        } else {
+            !self.linked
+        }
     }
 
     /// A replica whose materialization is missing lost the prepares it

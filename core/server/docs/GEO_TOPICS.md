@@ -1531,7 +1531,17 @@ consumer.commit(received.checkpoint()).get();
 consumer.shutdown().get();
 ```
 
-The other SDKs read the topic and each shadow topic with a consumer of their own.
+The other SDKs have it too, with the same sources and discovery interval:
+
+| SDK | Geo consumer | Documentation |
+| --- | --- | --- |
+| Python | `client.geo_consumer_group(...)` | [Python](../../../docs/sdk/python/intro.mdx) |
+| C++ | `client.GeoGroupConsumer(...)` | [C++](../../../docs/sdk/cpp/intro.mdx) |
+| PHP | `$client->geoConsumerGroup(...)` | [PHP](../../../docs/sdk/php/intro.mdx) |
+| Go | `reader.NewIggyGeoConsumer(...)` | [Go](../../../docs/sdk/go/intro.mdx) |
+| C# | `IggyConsumerBuilder.WithShadows()` | [C#](../../../docs/sdk/csharp/high-level-sdk.mdx) |
+| Node.js | `client.geoConsumerGroup(...)` | [Node.js](../../../docs/sdk/node/intro.mdx) |
+| Swift | `client.geoConsumerGroup(...)` | [Swift](../../../docs/sdk/swift/intro.mdx) |
 
 The Flink source of the Java connector reads them as one source with `withShadows()`. It
 finds the shadow topics by the same rules, assigns their partitions as Flink splits, and stores
@@ -2626,8 +2636,5 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   remove long-term segments. Only retention and a delete of the topic do.
 - **65,536 long-term segments per partition.** Merges keep the count down. A full log takes no new
   segment until merges or retention free room.
-- **Only the Rust and Java SDKs read a topic with its shadow topics as one consumer.** In the
-  other SDKs a consumer reads the topic and each shadow topic separately. Stream reads mark a
-  shadow stream with `shadow_origin`.
 - **No origin name for the topic in this cluster.** A client cannot read the origin of the
-  cluster it is connected to, so the Rust and Java consumers label those messages as local only.
+  cluster it is connected to, so a geo consumer labels those messages as local only.

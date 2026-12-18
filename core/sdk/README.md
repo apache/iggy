@@ -51,7 +51,7 @@ unreleased changes, build the SDK and server from the same source checkout.
 This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
-Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.5. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
+Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.6. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
 
 ```bash
 cargo add iggy

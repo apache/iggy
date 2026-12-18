@@ -1329,8 +1329,7 @@ async fn checkpoint_at<C, J, S>(
 ) -> Result<u128, SnapshotError> {
     let capture = capture_at(metadata, op);
     let coordinator = metadata.coordinator.as_ref().unwrap();
-    coordinator
-        .persist_capture(capture, false)
+    Box::pin(coordinator.persist_capture(capture, false))
         .await
         .map(|(checksum, _)| checksum)
 }

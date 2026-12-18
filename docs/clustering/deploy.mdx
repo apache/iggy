@@ -192,6 +192,38 @@ A user with the `manage_servers` permission reads what the metadata primary obse
 
 Each node shows the membership it is meant to have, the membership the metadata group committed, and its reachability with the age of its last answer, kept apart. The header names the node that observed, its role and the metadata view. Only the metadata primary holds fresh evidence: ask it, or a backup reports every other node as unknown. Missing or stale evidence reads as unknown. `cluster operation` shows the operation in progress and the first thing it waits for.
 
+## Scale a running cluster
+
+To add capacity, admit a node and redistribute partition copies. To remove capacity, evacuate a node. These operations keep the cluster identity and the replication factor of each partition. Leave the initial `cluster.nodes` list unchanged. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the join settings and [Scale out](/docs/server/helm#scale-out) for Helm.
+
+Use a root account or an account with `manage_servers`. Run `iggy cluster members` against the metadata primary and record the membership revision and node IDs. For each bound disk, record the nonzero `storage_incarnation` from [`GET /cluster/members`](/docs/sdk/cluster-membership#read-members-and-operations). Finish any release activation or conflicting placement change first. Make sure that clients can reach the new node at its admission address and use [routing after a move](/docs/sdk/cluster-placement#routing-after-a-move).
+
+### Add a node
+
+For example, to grow a three-node cluster, reserve slot 3 for the new node. Use the same server build and replica authentication as the current voters.
+
+1. Run [`iggy cluster admit`](/docs/cli/commands#cluster) with the replica address, slot and client ports. Keep the request ID, expiry, operation ID and join secret.
+2. Start the node on an empty disk with `--replica-id 3`. Give it the admission operation ID, its replica endpoint, the current seeds and the secret.
+3. Wait for the admission to reach `bound`. Make sure that node 3 saved `join.record` and appears as a learner with the expected disk.
+4. Run `iggy cluster redistribute 3`. This promotes the learner to a metadata voter before it moves partition copies.
+5. Follow the returned operation ID with `iggy cluster operation --operation-id <id>`. Wait for completion. Read the members again and test client access to the moved partitions.
+
+The request ID identifies a change if the reply is lost. The operation ID tracks its progress. A voter change can temporarily take priority in the default operation view. Keep following the original ID. If you lose a reply, follow the [retry procedure](/docs/sdk/cluster-membership#retry-a-membership-change).
+
+### Remove or replace a node
+
+Keep the departing node online. Make sure that the remaining nodes can hold every copy and preserve the rack spread. For example, a partition with three replicas needs three eligible nodes after the removal.
+
+| Goal | Command for this example | When to release the disk |
+| --- | --- | --- |
+| Remove node 3 | `iggy cluster evacuate 3` | After the operation completes with a removal receipt for node 3 and its disk |
+| Replace node 2 with an unused, bound node 3 | `iggy cluster replace 2 3` | After the operation completes with a removal receipt for node 2 and its disk |
+| Restart node 3 temporarily | `iggy cluster maintain 3` | Keep its disk. Wait for a fresh safe stop assessment before stopping the process. |
+
+Evacuation and replacement move copies before removing the old metadata vote. Removing a vote alone leaves the node in the cluster. If an operation stalls, read its [placement status](/docs/sdk/cluster-placement#read-the-status). Cancelling stops new moves. Moves already in progress finish and completed moves stay in effect.
+
+Before releasing a disk, match the [removal receipt](/docs/sdk/cluster-placement#stop-a-node) to its node ID and storage incarnation. A maintenance assessment can expire even if the membership revision stays the same. After maintenance, wait for the same disk to rejoin and close the window with `iggy cluster cancel <id>`.
+
 ## Reset a replica
 
 `iggy-server --fresh` deletes the configured data directory before boot, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision). A static voter can recover data while metadata still names its old disk. Keep `--fresh` out of restart commands. Wiping a quorum of replicas at the same time **destroys committed data**.

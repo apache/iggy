@@ -30,6 +30,9 @@ internal static class VsrError
     internal const int INVALID_COMMAND = 3;
     internal const int INVALID_FORMAT = 4;
     internal const int FEATURE_UNAVAILABLE = 5;
+    internal const int CLUSTER_OPERATION_ACTIVE = 15002;
+    internal const int CLUSTER_MIGRATED = 15057;
+    internal const int CLUSTER_IMPORT_CLOSED = 15058;
     internal const int INVALID_IDENTIFIER = 6;
     internal const int STALE_CLIENT = 30;
     internal const int UNAUTHENTICATED = 40;

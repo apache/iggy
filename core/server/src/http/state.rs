@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
@@ -413,6 +413,35 @@ impl HttpOwners {
 }
 
 impl HttpInner {
+    pub(in crate::http) fn release_headers(&self) -> HeaderMap {
+        let cluster = &self.server_config.cluster;
+        let auth = if cluster.enabled && cluster.auth.enabled {
+            "true"
+        } else {
+            "false"
+        };
+        self.shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|streams| {
+                let activation = &streams.cluster.activation;
+                let pending = activation
+                    .active()
+                    .map_or(0, |operation| operation.target_level);
+                let mut headers = HeaderMap::new();
+                let _auth = headers.insert("iggy-replica-auth", HeaderValue::from_static(auth));
+                let _level = headers.insert(
+                    "iggy-activation-level",
+                    HeaderValue::from(activation.level()),
+                );
+                let _pending =
+                    headers.insert("iggy-pending-activation", HeaderValue::from(pending));
+                headers
+            })
+    }
+
     /// True when this shard-0 node is the current VSR metadata primary, i.e.
     /// `primary_index(current_view) == own_replica_id` - the check consensus
     /// `is_primary` already encapsulates over the live view and this replica's

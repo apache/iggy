@@ -202,6 +202,59 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         })
     }
 
+    /// Nodes eligible for a maintenance stop. A backup must have answered
+    /// a heartbeat in this view within its current quorum window.
+    #[must_use]
+    pub fn confirmed_in_sync_nodes(&self, lag_max: Duration) -> Option<u32> {
+        self.in_sync_member_mask(lag_max).map(|mask| {
+            let now = self.now_ticks();
+            let window = self
+                .heartbeat_schedule
+                .get()
+                .quorum_window_ticks(self.group_idle.get());
+            let announcements = self.commit_announcements.borrow();
+            (0..self.replica_count.get())
+                .filter(|member| mask & (1 << member) != 0)
+                .filter(|&member| {
+                    if member == self.replica.get() {
+                        !self.acks_fenced()
+                    } else {
+                        announcements.replicas[usize::from(member)].recently_serving(now, window)
+                    }
+                })
+                .filter_map(|member| self.members.get().node(member))
+                .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+                .fold(0, |nodes, bit| nodes | bit)
+        })
+    }
+
+    /// Earliest tick when a reported backup can lose its heartbeat confirmation
+    /// without another frame arriving. The primary has no reply deadline.
+    #[must_use]
+    pub fn confirmed_node_deadline(&self, reported: u32) -> Option<u64> {
+        let window = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_ticks(self.group_idle.get());
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        (0..self.replica_count.get())
+            .filter(|&member| member != self.replica.get())
+            .filter(|&member| {
+                members
+                    .node(member)
+                    .and_then(|node| 1_u32.checked_shl(u32::from(node)))
+                    .is_some_and(|bit| reported & bit != 0)
+            })
+            .filter_map(|member| {
+                announcements.replicas[usize::from(member)]
+                    .service_reply
+                    .and_then(|(sent, serving)| serving.then_some(sent))
+            })
+            .min()
+            .map(|tick| tick.saturating_add(window))
+    }
+
     /// Whether [`Self::in_sync_members`] can lose a member with no frame and
     /// no request: an acting primary has a member that trails its commit
     /// point for less than `lag_max`.

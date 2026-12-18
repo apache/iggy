@@ -34,7 +34,7 @@ use server_common::yield_to_reactor;
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -313,6 +313,28 @@ pub trait DurableFile {
     fn sync(&self) -> impl Future<Output = io::Result<()>>;
 }
 
+/// `path` made absolute, with `.` and `..` resolved without touching the disk.
+pub(crate) fn normalized(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _: bool = normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    Ok(normalized)
+}
+
 /// [`DurableStorage`] on the local filesystem through compio.
 #[derive(Clone, Copy, Default)]
 pub struct DiskStorage {
@@ -335,24 +357,7 @@ impl DurableStorage for DiskStorage {
     }
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let mut normalized = std::path::PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    let _: bool = normalized.pop();
-                }
-                component @ (std::path::Component::Prefix(_)
-                | std::path::Component::RootDir
-                | std::path::Component::Normal(_)) => normalized.push(component.as_os_str()),
-            }
-        }
-        Ok(Some(normalized))
+        normalized(path).map(Some)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
@@ -801,7 +806,7 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
             if !(kind.is_file() || kind.is_dir()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected storage file type",
+                    format!("unexpected storage file type at {}", entry.path().display()),
                 ));
             }
             Ok(StorageEntry {

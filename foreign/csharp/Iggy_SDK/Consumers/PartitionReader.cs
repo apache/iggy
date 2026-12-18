@@ -129,7 +129,13 @@ public sealed class PartitionReader : IAsyncDisposable
     private TaskCompletionSource _arrival = NewArrival();
     private bool _closed;
     private Task? _closing;
-    private bool _demand;
+
+    /// <summary>
+    ///     The tokens of the calls of <see cref="NextAsync" /> that wait. With on read commits the reader reads only
+    ///     for those not canceled: a canceled call leaves the list only once it gets the lock back.
+    /// </summary>
+    private readonly List<CancellationToken> _waiters = [];
+
     private int _fetching;
     private int _groupCursor;
 
@@ -309,7 +315,6 @@ public sealed class PartitionReader : IAsyncDisposable
                         continue;
                     }
 
-                    _demand = false;
                     if (entry.Error is { } error)
                     {
                         throw error;
@@ -318,12 +323,22 @@ public sealed class PartitionReader : IAsyncDisposable
                     return Deliver(entry.Batch!);
                 }
 
-                _demand = true;
+                _waiters.Add(token);
                 arrival = _arrival.Task;
             }
 
-            Wake();
-            await arrival.WaitAsync(token);
+            try
+            {
+                Wake();
+                await arrival.WaitAsync(token);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _waiters.Remove(token);
+                }
+            }
         }
     }
 
@@ -761,16 +776,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
         if (_assignment is not null)
         {
-            try
-            {
-                await _client.LeaveConsumerGroupAsync(_settings.StreamId, _settings.TopicId,
-                    _settings.Consumer.ConsumerId);
-            }
-            catch (Exception error)
-            {
-                await AbandonLostAsync(error);
-                _logger.LogWarning(error, "The partition reader could not leave its consumer group.");
-            }
+            await LeaveGroupAsync();
         }
 
         lock (_gate)
@@ -1195,6 +1201,45 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
+    private async Task RejoinAsync(CancellationToken token)
+    {
+        if (_settings.RejoinCheck is { } check)
+        {
+            await check(token);
+        }
+
+        await JoinGroupAsync(_client, _logger, _settings.StreamId, _settings.TopicId, _settings.Consumer.ConsumerId,
+            token);
+        if (_settings.RejoinCheck is not { } recheck)
+        {
+            return;
+        }
+
+        try
+        {
+            await recheck(token);
+        }
+        catch
+        {
+            await LeaveGroupAsync();
+            throw;
+        }
+    }
+
+    private async Task LeaveGroupAsync()
+    {
+        try
+        {
+            await _client.LeaveConsumerGroupAsync(_settings.StreamId, _settings.TopicId,
+                _settings.Consumer.ConsumerId);
+        }
+        catch (Exception error)
+        {
+            await AbandonLostAsync(error);
+            _logger.LogWarning(error, "The partition reader could not leave its consumer group.");
+        }
+    }
+
     private async Task RefreshAssignmentAsync(CancellationToken token)
     {
         var session = Session;
@@ -1206,8 +1251,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
         if (join)
         {
-            await JoinGroupAsync(_client, _logger, _settings.StreamId, _settings.TopicId,
-                _settings.Consumer.ConsumerId, token);
+            await RejoinAsync(token);
         }
 
         lock (_gate)
@@ -1351,7 +1395,7 @@ public sealed class PartitionReader : IAsyncDisposable
                 ? Math.Min(aloneLimit - Polling, MaxRequestsInFlight - Requests)
                 : 0;
             var reading = confirmed && (OnRead
-                ? _demand && _queue.Count == 0
+                ? Demanded()
                 : _queuedMessages < _prefetchMessages && _queuedBytes < _prefetchBytes);
             if (reading)
             {
@@ -1615,7 +1659,7 @@ public sealed class PartitionReader : IAsyncDisposable
         ulong? catchUpUntil;
         lock (_gate)
         {
-            if (Claim(partition) is not { } claimed)
+            if (OnRead && !Demanded() || Claim(partition) is not { } claimed)
             {
                 return false;
             }
@@ -1645,6 +1689,11 @@ public sealed class PartitionReader : IAsyncDisposable
         List<Target> targets = [];
         lock (_gate)
         {
+            if (OnRead && !Demanded())
+            {
+                return;
+            }
+
             foreach (var partition in group)
             {
                 // A seek that started and ended since the plan can leave a position that no fetch takes.
@@ -1680,6 +1729,14 @@ public sealed class PartitionReader : IAsyncDisposable
         return state.Position.Kind is MessagePolling.Offset or MessagePolling.Next && state.CatchUpUntil is null
                                                                                   && state.AloneUntil is null
                                                                                   && !NeedsStart(state.Position);
+    }
+
+    /// <summary>
+    ///     Whether a call of <see cref="NextAsync" /> that was not canceled waits with nothing queued, under the lock.
+    /// </summary>
+    private bool Demanded()
+    {
+        return _queue.Count == 0 && _waiters.Exists(waiter => !waiter.IsCancellationRequested);
     }
 
     /// <summary>Counts a committing read of the partition until its task ends, under the lock.</summary>

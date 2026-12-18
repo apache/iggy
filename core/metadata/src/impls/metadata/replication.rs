@@ -18,15 +18,20 @@
 use super::{
     COMMIT_WALK_OPS_MAX, CommitWalkStop, IggyMetadata, StreamsFrontend, build_prepare_message,
     resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
-    resolve_update_resource,
+    resolve_update_resource, validate_partitions_limit,
 };
 use crate::stm::cluster::AdmissionState;
+use crate::stm::import::{
+    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, import_topic_is_retry,
+    imported_consensus_group_ceiling, set_import_assignments,
+};
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::{StateMachine, partitions_per_prepare};
 use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
 };
+use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::partitions::{
@@ -42,6 +47,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
     HeaderKey, IggyError, OptionAdmissionContext, OptionKey, OptionOperation, OptionValue,
@@ -199,6 +205,11 @@ where
         self.mux_stm
             .users()
             .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
+        let (_, _, kind) = ManageClusterRequest::decode_header(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if kind == WireClusterActionKind::ImportCatalog && header.user_id != DEFAULT_ROOT_USER_ID {
+            return Err(IggyError::Unauthorized);
+        }
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
@@ -226,7 +237,34 @@ where
             .static_roster
             .get()
             .unwrap_or_else(|| consensus.replica_count());
-        let resolved = resolve_manage_cluster(request, roster);
+        let mut resolved = resolve_manage_cluster(request, roster);
+        if let Some(partitions_count) =
+            import_partitions_to_assign(&resolved, consensus.message_bus().max_message_size())?
+            && !self
+                .mux_stm
+                .streams()
+                .read(|state| import_topic_is_retry(state, &resolved))
+        {
+            let limit = self.partitions_max.get();
+            if limit != 0 {
+                let committed =
+                    u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+                validate_partitions_limit(limit, partitions_count, committed)?;
+                let pending = self.pending_partitions()?;
+                validate_partitions_limit(
+                    limit,
+                    partitions_count,
+                    committed.saturating_add(pending),
+                )
+                .map_err(|_| IggyError::TransientNotAccepted)?;
+            }
+            let partitions = self.assign_partitions(
+                consensus.view(),
+                partitions_count,
+                Some(IMPORT_REPLICATION_FACTOR),
+            )?;
+            set_import_assignments(&mut resolved, partitions);
+        }
         if let WireClusterAction::MovePartition(movement) = &resolved.request.action {
             self.check_pending_placement_changes()?;
             self.mux_stm
@@ -646,6 +684,11 @@ where
                     .map(|partition| partition.consensus_group_id)
                     .max()
                 {
+                    self.allocator.observe(highest_consensus_group_id);
+                }
+            }
+            Operation::ManageClusterResolved => {
+                if let Some(highest_consensus_group_id) = imported_consensus_group_ceiling(body) {
                     self.allocator.observe(highest_consensus_group_id);
                 }
             }
