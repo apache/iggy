@@ -284,8 +284,9 @@ A reply succeeds only with a zero `status`. If its operation has a result sectio
 | `{$$capture: name}` | Any value but null. The test keeps it under the name. |
 | `{$$ref: name}` | The captured value. In `arguments`, the captured value replaces the operator. A name that nothing captured is an error of the test, also under `$$not`. |
 
-Each test starts with captures of the run: `root_username`, `root_password`, `server_address`, and in a run with a
-cluster `leader_address` and `follower_address`. A test reads them and never captures them.
+Each test starts with captures of the run: `root_username`, `root_password`, `server_address`, `transport`, and in a
+run with a cluster `leader_address` and `follower_address`. A test reads them and never captures them. `transport` is
+the name that a client info gives the transport of the run: `TCP`, `QUIC`, `HTTP` or `WebSocket`.
 
 ## Methods
 
@@ -531,10 +532,11 @@ milliseconds from the start of the task to its end:
 The time bounds of an `await` count `elapsed_ms`, so calls between the start and the await do not move them.
 
 Both sides write every u64 and u128 value of an argument or a result as decimal text, without a sign, padding or
-leading zeros. The u64 arguments are `deadline_ms`, `max_topic_size`, `max_wait_ms`, `message_expiry`, `offset`,
-`operation_id` and `timestamp`, as in `{offset: "7"}` (`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`).
-`message_expiry` and `max_topic_size` also take a keyword, which stays as it is. The orchestrator turns the text into
-numbers and back, so tests and captures keep a u64 as a number. It fails a result that has a number at a u64 field.
+leading zeros. The u64 arguments are `deadline_ms`, `expected_revision`, `expires_at_us`, `expiry`, `max_topic_size`,
+`max_wait_ms`, `message_expiry`, `offset`, `operation`, `operation_id` and `timestamp`, as in `{offset: "7"}`
+(`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`). `expiry`, `message_expiry` and `max_topic_size` also take a
+keyword, which stays as it is. The orchestrator turns the text into numbers and back, so tests and captures keep a u64
+as a number. It fails a result that has a number at a u64 field.
 The `id` and `elapsed_ms` of a line are JSON numbers, which stay far below 2^53.
 
 Rules for every agent:

@@ -238,15 +238,26 @@ final class Agent
     private function background(string $entity, string $method, array $arguments): Call
     {
         return match ($method) {
-            'poll_messages' => new BackgroundPoll(
-                start_poll($this->client($entity), $arguments),
-                function (PolledMessages $polled) use ($entity): void {
-                    $this->lastPolls[$entity] = $polled;
-                },
-            ),
+            'poll_messages' => $this->poll($entity, $arguments),
             'next' => $this->next($entity, ...$arguments),
             default => throw new Unsupported("the SDK blocks in {$method}, so it cannot run in the background"),
         };
+    }
+
+    /** A poll keeps its result for the checkpoints of later calls of its client. */
+    private function poll(string $entity, array $arguments): Call
+    {
+        $client = $this->client($entity);
+
+        return new BackgroundPoll(
+            start_poll($client, $arguments),
+            function (PolledMessages $polled) use ($entity, $client): void {
+                // A close can drop the client while the poll runs, and a later create can reuse its name.
+                if (($this->entities[$entity] ?? null) === $client) {
+                    $this->lastPolls[$entity] = $polled;
+                }
+            },
+        );
     }
 
     private function next(string $name): Call
@@ -293,7 +304,7 @@ final class Agent
     private function close(string $name): Reply
     {
         $entity = $this->entities[$name] ?? null;
-        unset($this->entities[$name]);
+        unset($this->entities[$name], $this->lastPolls[$name]);
         try {
             match (true) {
                 $entity instanceof PartitionReader => $entity->close(),

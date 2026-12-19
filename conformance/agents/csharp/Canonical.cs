@@ -449,7 +449,8 @@ internal sealed record StatsResult(
     string OsVersion,
     string KernelVersion,
     string IggyServerVersion,
-    uint? IggyServerSemver,
+    // The SDK has no absent semver. It keeps the wire value, 0 for a version that is not semantic.
+    uint IggyServerSemver,
     IReadOnlyList<CacheMetricsResult> CacheMetrics,
     uint ThreadsCount,
     ulong FreeDiskSpace,
@@ -464,9 +465,7 @@ internal sealed record StatsResult(
             stats.ReadBytes, stats.WrittenBytes, stats.MessagesSizeBytes, stats.StreamsCount, stats.TopicsCount,
             stats.PartitionsCount, stats.SegmentsCount, stats.MessagesCount, stats.ClientsCount,
             stats.ConsumerGroupsCount, stats.Hostname, stats.OsName, stats.OsVersion, stats.KernelVersion,
-            stats.IggyServerVersion,
-            // The server sends 0 for a version that is not semantic, and the SDK keeps that 0.
-            stats.IggyServerSemver == 0 ? null : stats.IggyServerSemver,
+            stats.IggyServerVersion, stats.IggyServerSemver,
             [.. stats.CacheMetrics.Select(CacheMetricsResult.From)], stats.ThreadsCount, stats.FreeDiskSpace,
             stats.TotalDiskSpace, stats.OpenFilesCount, stats.OpenFilesLimit);
     }

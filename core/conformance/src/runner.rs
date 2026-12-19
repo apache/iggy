@@ -957,6 +957,11 @@ impl Runner {
         state
             .captures
             .insert("server_address", Value::from(self.server_address()));
+        // And to the transport of the run, which a client info names.
+        state.captures.insert(
+            "transport",
+            Value::from(self.config.transport.server_name()),
+        );
         if self.config.cluster.is_some() {
             for (name, node) in [
                 ("leader_address", Node::Leader),

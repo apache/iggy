@@ -108,6 +108,19 @@ pub enum Transport {
     Websocket,
 }
 
+impl Transport {
+    /// The name that a client info of the server gives the transport.
+    #[must_use]
+    pub const fn server_name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Http => "HTTP",
+            Self::Quic => "QUIC",
+            Self::Websocket => "WebSocket",
+        }
+    }
+}
+
 /// One test of a file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

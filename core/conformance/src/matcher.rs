@@ -32,12 +32,13 @@ const TYPE_NAMES: [&str; 7] = [
 
 /// The captures that the run makes before each test. A test reads them and
 /// never captures them.
-pub const RUN_CAPTURES: [&str; 5] = [
+pub const RUN_CAPTURES: [&str; 6] = [
     "root_username",
     "root_password",
     "server_address",
     "leader_address",
     "follower_address",
+    "transport",
 ];
 
 /// Values that `$$capture` stored for the rest of a test.
