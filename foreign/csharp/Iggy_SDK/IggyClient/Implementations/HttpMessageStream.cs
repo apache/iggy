@@ -325,11 +325,16 @@ public partial class HttpMessageStream : IIggyClient
                     continue;
                 }
                 catch (IggyInvalidStatusCodeException error) when (
-                    response.StatusCode == HttpStatusCode.InsufficientStorage
-                    && error.StatusCode != VsrError.FREE_SPACE_RESERVE_REACHED)
+                    response.StatusCode == HttpStatusCode.InsufficientStorage)
                 {
                     // Only the server's 4109 proves that a 507 stored nothing. A proxy can answer 507 after the
                     // server stored the send.
+                    if (TransientHttpRetryHandler.IsFreeSpaceRefusal(
+                            await response.Content.ReadAsByteArrayAsync(token)))
+                    {
+                        throw;
+                    }
+
                     throw new VsrRequestOutcomeUnknownException(error);
                 }
             }

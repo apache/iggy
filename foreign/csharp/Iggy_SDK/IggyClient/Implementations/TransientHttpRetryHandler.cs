@@ -18,6 +18,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Web;
+using Apache.Iggy.Exceptions;
 using Apache.Iggy.Vsr;
 
 namespace Apache.Iggy.IggyClient.Implementations;
@@ -48,6 +49,7 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
     internal static readonly HttpRequestOptionsKey<long> Deadline = new(nameof(Deadline));
 
     private const string AutoCommitQueryKey = "auto_commit";
+    private const string FreeSpaceRefusalCode = "free_space_reserve_reached";
 
     private static readonly TimeSpan RetryDeadline = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(50);
@@ -75,7 +77,9 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         {
             HttpResponseMessage response = await base.SendAsync(CloneRequest(request, bufferedContent),
                 cancellationToken);
-            if (!await IsRetryableAsync(request, response, cancellationToken))
+            if (!IsRetryable(request, response.StatusCode)
+                || (response.StatusCode == HttpStatusCode.InsufficientStorage
+                    && !await IsFreeSpaceRefusalAsync(request, response, cancellationToken)))
             {
                 return response;
             }
@@ -86,8 +90,8 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
                 return response;
             }
 
-            // An unread body would hold its connection during the delay.
-            await response.Content.ReadAsByteArrayAsync(cancellationToken);
+            // The body of a 503 or a 429 stays unread, because it can stall past the deadline. The caller reads it if
+            // the delay ends past the deadline.
             await Task.Delay(delay, cancellationToken);
 
             // The delay can end late, and no attempt starts past the deadline.
@@ -106,48 +110,73 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         return Environment.TickCount64 + (long)RetryDeadline.TotalMilliseconds;
     }
 
-    private static async Task<bool> IsRetryableAsync(HttpRequestMessage request, HttpResponseMessage response,
-        CancellationToken cancellationToken)
+    /// <summary>
+    ///     Whether <paramref name="body" /> is the server's refusal below the free-space reserve: one object with one
+    ///     <c>id</c> of 4109 and one <c>code</c> that names the same error. A body with two ids or a code of another
+    ///     error is not the server's.
+    /// </summary>
+    internal static bool IsFreeSpaceRefusal(byte[] body)
     {
-        var statusCode = response.StatusCode;
-        if (statusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests)
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            var properties = document.RootElement.EnumerateObject().ToList();
+            var ids = properties.Where(property => property.NameEquals("id")).ToList();
+            var codes = properties.Where(property => property.NameEquals("code")).ToList();
+            return ids is [{ Value.ValueKind: JsonValueKind.Number } id]
+                   && id.Value.TryGetInt32(out var value)
+                   && value == VsrError.FREE_SPACE_RESERVE_REACHED
+                   && codes is [{ Value.ValueKind: JsonValueKind.String } code]
+                   && code.Value.GetString() == FreeSpaceRefusalCode;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsRetryable(HttpRequestMessage request, HttpStatusCode statusCode)
+    {
+        if (statusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests
+            or HttpStatusCode.InsufficientStorage)
         {
             return true;
-        }
-
-        if (statusCode == HttpStatusCode.InsufficientStorage)
-        {
-            return await ErrorIdAsync(response, cancellationToken) == VsrError.FREE_SPACE_RESERVE_REACHED;
         }
 
         // A read that timed out in the partition plane (e.g. a poll racing the reconciler that has not yet
         // materialised a fresh topic's partition group) has no side effects, so it replays. A write 504 is an
         // unknown outcome and stays terminal.
-        return statusCode == HttpStatusCode.GatewayTimeout && request.Method == HttpMethod.Get
-                                                           && !AutoCommits(request.RequestUri);
+        return statusCode == HttpStatusCode.GatewayTimeout && !MayCommit(request);
     }
 
     /// <summary>
-    ///     The error id of the server's JSON body, or null for a body that is not one. The body stays buffered, so the
-    ///     caller can still read it.
+    ///     Reads the body of a 507, which stays buffered, so the caller can still read it. A write whose body ends early
+    ///     may have landed, so it ends with an unknown outcome.
     /// </summary>
-    private static async Task<int?> ErrorIdAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    /// <exception cref="VsrRequestOutcomeUnknownException">The write may have landed.</exception>
+    private static async Task<bool> IsFreeSpaceRefusalAsync(HttpRequestMessage request, HttpResponseMessage response,
+        CancellationToken cancellationToken)
     {
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
         try
         {
-            using var body = JsonDocument.Parse(bytes);
-            return body.RootElement.ValueKind == JsonValueKind.Object
-                   && body.RootElement.TryGetProperty("id", out var id)
-                   && id.ValueKind == JsonValueKind.Number
-                   && id.TryGetInt32(out var value)
-                ? value
-                : null;
+            return IsFreeSpaceRefusal(await response.Content.ReadAsByteArrayAsync(cancellationToken));
         }
-        catch (JsonException)
+        catch (Exception error) when (MayCommit(request) && error is HttpRequestException or IOException)
         {
-            return null;
+            response.Dispose();
+            throw new VsrRequestOutcomeUnknownException(error);
         }
+    }
+
+    /// <summary>Whether the request can write. A poll with auto commit is a GET that stores its offset.</summary>
+    private static bool MayCommit(HttpRequestMessage request)
+    {
+        return request.Method != HttpMethod.Get || AutoCommits(request.RequestUri);
     }
 
     private static bool AutoCommits(Uri? uri)
