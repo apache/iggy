@@ -110,7 +110,7 @@ final class InternalHttpClient implements Closeable {
 
     private static final String AUTHORIZATION = "Authorization";
     private static final String UNCERTAIN_ATTEMPT = "iggy.uncertain-attempt";
-    private static final String UNREPEATABLE = "iggy.unrepeatable";
+    private static final String WRITE_RETRY = "iggy.write-retry";
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
@@ -469,21 +469,23 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
-    /**
-     * Sends a write that a resend after a lost answer could apply to newer state. As Rust's SafeResends, a lost
-     * answer or any 5xx but a 503 reports an unknown outcome, because the server can have taken the write.
-     */
-    void executeUnrepeatable(ClassicHttpRequest request) {
+    enum WriteRetry {
+        NEVER,
+        ON_429_OR_503
+    }
+
+    /** A lost reply leaves the outcome unknown. Only offset deletion treats a 503 as a refusal. */
+    void executeUnrepeatable(ClassicHttpRequest request, WriteRetry retry) {
         var context = HttpClientContext.create();
-        context.setAttribute(UNREPEATABLE, Boolean.TRUE);
+        context.setAttribute(WRITE_RETRY, retry);
         executeRequest(request, context, response -> {
             try {
                 handleErrorResponse(response);
                 return "";
             } catch (IggyException failure) {
                 int status = response.getCode();
-                boolean mayHaveCommitted =
-                        status >= HttpStatus.SC_SERVER_ERROR && status != HttpStatus.SC_SERVICE_UNAVAILABLE;
+                boolean mayHaveCommitted = status >= HttpStatus.SC_SERVER_ERROR
+                        && (status != HttpStatus.SC_SERVICE_UNAVAILABLE || retry == WriteRetry.NEVER);
                 throw mayHaveCommitted ? deferredFailure(true, failure) : failure;
             }
         });
@@ -589,7 +591,7 @@ final class InternalHttpClient implements Closeable {
         } catch (IggyServerException refusal) {
             throw settle(request, context, refusal);
         } catch (IOException e) {
-            boolean unrepeatable = committingPoll(request) || Boolean.TRUE.equals(context.getAttribute(UNREPEATABLE));
+            boolean unrepeatable = committingPoll(request) || context.getAttribute(WRITE_RETRY) != null;
             if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
@@ -771,9 +773,7 @@ final class InternalHttpClient implements Closeable {
     }
 
     /**
-     * Resends what the default strategy resends: a 429 or a 503 answer to any request, and an I/O
-     * failure of an idempotent one, which a committing poll and an unrepeatable write are not. Each
-     * resend marks the request uncertain unless the server provably never took the attempt before it.
+     * Each resend marks the request uncertain unless the server provably never took the previous attempt.
      */
     private static final class UncertainAttempts extends DefaultHttpRequestRetryStrategy {
 
@@ -784,6 +784,9 @@ final class InternalHttpClient implements Closeable {
 
         @Override
         public boolean retryRequest(HttpResponse response, int execCount, HttpContext context) {
+            if (context.getAttribute(WRITE_RETRY) == WriteRetry.NEVER) {
+                return false;
+            }
             boolean retry = super.retryRequest(response, execCount, context);
             // Only an admission refusal proves the attempt was not taken. A 503 can mean either.
             if (retry && response.getCode() != HttpStatus.SC_TOO_MANY_REQUESTS) {
@@ -794,7 +797,7 @@ final class InternalHttpClient implements Closeable {
 
         @Override
         public boolean retryRequest(HttpRequest request, IOException exception, int execCount, HttpContext context) {
-            if (Boolean.TRUE.equals(context.getAttribute(UNREPEATABLE))) {
+            if (context.getAttribute(WRITE_RETRY) != null) {
                 return false;
             }
             boolean retry = super.retryRequest(request, exception, execCount, context);

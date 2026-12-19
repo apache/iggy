@@ -64,12 +64,12 @@ class PartitionsHttpClient implements PartitionsClient {
 
     @Override
     public void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
-        PartitionArguments.validateSegments(streamId, topicId, partitionId, segmentsCount);
+        PartitionArguments.validateSegments(partitionId, segmentsCount);
         var request = httpClient.prepareDeleteRequest(
                 STREAMS + "/" + PathSegment.encode(streamId, "Stream id") + TOPICS + "/"
                         + PathSegment.encode(topicId, "Topic id") + PARTITIONS + "/" + partitionId,
                 new BasicNameValuePair("segments_count", segmentsCount.toString()));
-        httpClient.executeUnrepeatable(request);
+        httpClient.executeUnrepeatable(request, InternalHttpClient.WriteRetry.NEVER);
     }
 
     @Override

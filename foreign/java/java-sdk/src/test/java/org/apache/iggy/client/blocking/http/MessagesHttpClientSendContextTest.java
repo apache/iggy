@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -71,12 +72,14 @@ class MessagesHttpClientSendContextTest {
     private static final String DELETE_STREAM = "DELETE /streams/1";
     private static final String STORE_OFFSET = "PUT /streams/1/topics/2/consumer-offsets";
     private static final String DELETE_OFFSET = "DELETE /streams/1/topics/2/consumer-offsets/7";
+    private static final String DELETE_SEGMENTS = "DELETE /streams/1/topics/2/partitions/0";
     private static final org.apache.iggy.consumergroup.Consumer CONSUMER =
             org.apache.iggy.consumergroup.Consumer.of(7L);
     // A context with incarnation 0 that names an owner and an op, which the server refuses with HistoryUnavailable.
     private static final PartitionContext ZERO_INCARNATION =
             new PartitionContext(BigInteger.ZERO, BigInteger.valueOf(9), BigInteger.valueOf(100));
     private static final int TRANSIENT_NOT_COMMITTED = 57;
+    private static final int TRANSIENT_NOT_ACCEPTED = 58;
     private static final int FETCH_PROGRESS_UNCERTAIN = 14010;
     private static final int HISTORY_UNAVAILABLE = 87;
     private static final int UNAUTHORIZED = 41;
@@ -432,6 +435,47 @@ class MessagesHttpClientSendContextTest {
                     .isEqualTo(MAPPER.readTree("{\"id\": \"7\", \"payload\": \"AQ==\", \"user_headers\": []}"));
             assertThat(messages.get(1).get("id")).isEqualTo(MAPPER.readTree("\"" + largest + "\""));
             assertThat(messages.get(2).has("id")).isFalse();
+        }
+    }
+
+    @Test
+    void shouldNotDeleteTheNextSegmentAfterALostReply() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            var sealed = new ConcurrentLinkedQueue<>(List.of("oldest", "next"));
+            server.scriptedAnswers.add(exchange -> {
+                sealed.remove();
+                exchange.close();
+            });
+            server.scriptedAnswers.add(exchange -> {
+                sealed.remove();
+                FakeServer.reply(exchange, HttpStatus.SC_NO_CONTENT, "");
+            });
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(1L, 2L, 0L, 1L))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(DELETE_SEGMENTS);
+            assertThat(sealed).containsExactly("next");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {HttpStatus.SC_SERVICE_UNAVAILABLE, HttpStatus.SC_TOO_MANY_REQUESTS})
+    void shouldNotResendASegmentDeleteAfterAnHttpError(int status) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(
+                    exchange, status, FakeServer.error(TRANSIENT_NOT_ACCEPTED, "transient_not_accepted")));
+            int expected =
+                    status == HttpStatus.SC_SERVICE_UNAVAILABLE ? TRANSIENT_NOT_COMMITTED : TRANSIENT_NOT_ACCEPTED;
+
+            assertThatThrownBy(() -> client.partitions().deleteSegments(STREAM, TOPIC, 0L, 1L))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(expected));
+            assertThat(server.requests).containsExactly(DELETE_SEGMENTS);
         }
     }
 

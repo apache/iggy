@@ -28,6 +28,8 @@ import org.apache.iggy.topic.TopicDetails;
 import org.apache.iggy.topic.TopicOptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
 import java.util.List;
@@ -100,15 +102,20 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
         assertThat(partition.messagesCount()).isEqualTo(BigInteger.TWO);
     }
 
-    @Test
-    void shouldRejectOutOfRangeSegmentArguments() {
-        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, -1L, 1L))
+    @ParameterizedTest
+    @ValueSource(longs = {-1L, 4294967296L})
+    void shouldRejectOutOfRangeSegmentArguments(long invalid) {
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(invalid, 0L, 0L, 1L))
                 .isInstanceOf(IggyInvalidArgumentException.class);
-        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 4294967296L, 1L))
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(0L, invalid, 0L, 1L))
                 .isInstanceOf(IggyInvalidArgumentException.class);
-        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 0L, -1L))
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(StreamId.of(invalid), TOPIC_NAME, 0L, 1L))
                 .isInstanceOf(IggyInvalidArgumentException.class);
-        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 0L, 4294967296L))
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TopicId.of(invalid), 0L, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, invalid, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 0L, invalid))
                 .isInstanceOf(IggyInvalidArgumentException.class);
     }
 
