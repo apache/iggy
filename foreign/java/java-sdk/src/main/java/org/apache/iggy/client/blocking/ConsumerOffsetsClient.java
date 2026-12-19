@@ -111,5 +111,8 @@ public interface ConsumerOffsetsClient {
      * refused once the partition was deleted and recreated or its owner changed. The offset of the checkpoint is not
      * used. HTTP sends no context with a delete, so there the server deletes the offset of the partition it holds.
      */
-    void deleteConsumerPosition(StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint);
+    default void deleteConsumerPosition(StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint) {
+        throw new IggyOperationNotSupportedException(
+                "deleteConsumerPosition", getClass().getSimpleName());
+    }
 }

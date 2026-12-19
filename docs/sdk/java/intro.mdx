@@ -102,7 +102,7 @@ public class Producer {
 
 Creation uses `StreamOptions` and `TopicOptions`. Updates use `StreamUpdate`, `TopicUpdate` and `UserUpdate`. Their builders send only named fields and explicit reset keys. Compression and other creation-only options cannot change later.
 
-> Unreleased: `Message.of` gives a new message the current time in microseconds as its origin timestamp, as in the Rust SDK. `Message.of(id, payload, userHeaders)` creates a message with an id and a byte payload. In `0.10.0` the origin timestamp of a new message is 0.
+> Unreleased: `Message.of` gives a new message the current time in microseconds as its origin timestamp, as in the Rust SDK. Over TCP the server stores that time. Over HTTP the server ignores it and sets the time at which it reads the request. `Message.of(id, payload, userHeaders)` creates a message with an id and a byte payload. In `0.10.0` the origin timestamp of a new message is 0, and the HTTP client sends the id where the server does not read it, so the server gives the message a new id.
 
 ### Consumer
 
@@ -215,7 +215,7 @@ var client = Iggy.tcpClientBuilder()
 
 Beyond streams, topics, and messages, the client exposes consumer groups, partitions, users, and personal access tokens through `client.consumerGroups()`, `client.partitions()`, `client.users()`, and `client.personalAccessTokens()`. The SDK's custom exception types inherit from `IggyException`. Failed futures can wrap them in `CompletionException` when joined.
 
-`client.partitions().deleteSegments(stream, topic, partitionId, segmentsCount)` deletes the oldest sealed segments of a partition, and the active segment keeps its messages. `client.consumerOffsets().deleteConsumerPosition(stream, topic, consumer, checkpoint)` deletes the offset of the partition of a `Checkpoint` under the history of that partition, as `storeConsumerPosition` stores it. The blocking client also deletes an offset with `deleteConsumerOffset`.
+> Unreleased: `client.partitions().deleteSegments(stream, topic, partitionId, segmentsCount)` deletes the oldest sealed segments of a partition, and the active segment keeps its messages. `client.consumerOffsets().deleteConsumerPosition(stream, topic, consumer, checkpoint)` deletes the offset of the partition of a `Checkpoint`. Over TCP the delete carries the history of that partition, as `storeConsumerPosition` does, so the server refuses it once the partition was deleted and recreated. An HTTP delete carries no history, so over HTTP it deletes the offset of the partition that the server holds now. The blocking and async clients also delete an offset with `deleteConsumerOffset`. `0.10.0` has none of these methods.
 
 > Unreleased: `client.system().getClient(id)` returns an empty `Optional` for a client that does not exist, as the Rust SDK returns `None`. In `0.10.0` it returns the details without an `Optional`, and a missing client fails the call with an `IndexOutOfBoundsException`.
 

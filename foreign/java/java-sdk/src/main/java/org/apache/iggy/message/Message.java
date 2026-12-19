@@ -53,8 +53,8 @@ public record Message(MessageHeader header, byte[] payload, Map<HeaderKey, Heade
     }
 
     /**
-     * Creates a new message with the current time in microseconds as its origin timestamp. The producer sets this
-     * creation time, and the server only stores it.
+     * Creates a new message with the current time in microseconds as its origin timestamp. Over TCP the server stores
+     * this time unchanged. Over HTTP the server ignores it and sets the time at which it reads the request.
      */
     public static Message of(MessageId id, byte[] payload, Map<HeaderKey, HeaderValue> userHeaders) {
         final MessageHeader msgHeader = new MessageHeader(

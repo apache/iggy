@@ -99,7 +99,12 @@ public class PartitionsTcpClient implements PartitionsClient {
         requireUnsignedInt(partitionId, "Partition id");
         requireUnsignedInt(segmentsCount, "Segments count");
         var payload = BytesSerializer.toBytes(streamId);
-        payload.writeBytes(BytesSerializer.toBytes(topicId));
+        var topic = BytesSerializer.toBytes(topicId);
+        try {
+            payload.writeBytes(topic);
+        } finally {
+            topic.release();
+        }
         payload.writeIntLE(partitionId.intValue());
         payload.writeIntLE(segmentsCount.intValue());
 
