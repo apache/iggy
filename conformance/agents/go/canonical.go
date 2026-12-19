@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"unicode/utf8"
@@ -271,22 +272,16 @@ type endpointsResult struct {
 }
 
 type clientInfoResult struct {
-	ClientID uint32 `json:"client_id"`
-	// The SDK has no absent user. It keeps the wire value, u32::MAX for a
-	// client that has not signed in.
-	UserID              uint32 `json:"user_id"`
-	Address             string `json:"address"`
-	Transport           string `json:"transport"`
-	ConsumerGroupsCount uint32 `json:"consumer_groups_count"`
+	ClientID            uint32  `json:"client_id"`
+	UserID              *uint32 `json:"user_id"`
+	Address             string  `json:"address"`
+	Transport           string  `json:"transport"`
+	ConsumerGroupsCount uint32  `json:"consumer_groups_count"`
 }
 
 type clientInfoDetailsResult struct {
-	ClientID            uint32                      `json:"client_id"`
-	UserID              uint32                      `json:"user_id"`
-	Address             string                      `json:"address"`
-	Transport           string                      `json:"transport"`
-	ConsumerGroupsCount uint32                      `json:"consumer_groups_count"`
-	ConsumerGroups      []clientConsumerGroupResult `json:"consumer_groups"`
+	clientInfoResult
+	ConsumerGroups []clientConsumerGroupResult `json:"consumer_groups"`
 }
 
 type clientConsumerGroupResult struct {
@@ -337,10 +332,6 @@ type cacheMetricsResult struct {
 	Hits        wireU64 `json:"hits"`
 	Misses      wireU64 `json:"misses"`
 	HitRatio    float64 `json:"hit_ratio"`
-}
-
-type snapshotResult struct {
-	PayloadHex string `json:"payload_hex"`
 }
 
 // pageResult has a null next on the last page. The field is never absent.
@@ -598,7 +589,7 @@ func canonicalClusterMetadata(metadata *iggcon.ClusterMetadata) clusterMetadataR
 func canonicalClient(client iggcon.ClientInfo) clientInfoResult {
 	return clientInfoResult{
 		ClientID:            client.ID,
-		UserID:              client.UserID,
+		UserID:              signedInUser(client.UserID),
 		Address:             client.Address,
 		Transport:           canonicalTransport(client.Transport),
 		ConsumerGroupsCount: client.ConsumerGroupsCount,
@@ -615,14 +606,16 @@ func canonicalClientDetails(client *iggcon.ClientInfoDetails) clientInfoDetailsR
 			GroupID:  group.GroupId,
 		})
 	}
-	return clientInfoDetailsResult{
-		ClientID:            base.ClientID,
-		UserID:              base.UserID,
-		Address:             base.Address,
-		Transport:           base.Transport,
-		ConsumerGroupsCount: base.ConsumerGroupsCount,
-		ConsumerGroups:      groups,
+	return clientInfoDetailsResult{clientInfoResult: base, ConsumerGroups: groups}
+}
+
+// signedInUser is nil for a client that has not signed in. The SDK keeps the
+// wire value for that client, u32::MAX, because its user id is a uint32.
+func signedInUser(userID uint32) *uint32 {
+	if userID == math.MaxUint32 {
+		return nil
 	}
+	return &userID
 }
 
 // canonicalTransport turns the transport name of the SDK, such as tcp, into

@@ -127,6 +127,8 @@ tests:
     create_entities:
       - client: {id: client0}
     operations:
+      # Message 1 of the batch has offset 2 and is not the last one, so a position
+      # that stores the index or the last offset reads back wrong.
       - object: client0
         name: poll_messages
         arguments:
@@ -134,9 +136,9 @@ tests:
           topic_id: events
           partition_id: 0
           consumer: {consumer: 1}
-          strategy: {offset: 0}
-          count: 2
-        expect_result: {count: 2, messages: [{offset: 0}, {offset: 1}]}
+          strategy: {offset: 1}
+          count: 3
+        expect_result: {count: 3, messages: [{offset: 1}, {offset: 2}, {offset: 3}]}
       - object: client0
         name: get_consumer_offset
         arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
@@ -147,7 +149,7 @@ tests:
       - object: client0
         name: get_consumer_offset
         arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
-        expect_result: {partition_id: 0, current_offset: 3, stored_offset: 1}
+        expect_result: {partition_id: 0, current_offset: 3, stored_offset: 2}
 
   - description: A consumer reads no offset after it deletes the position.
     create_entities:
