@@ -73,9 +73,20 @@ impl ImportFenceTarget {
         Some(decoded)
     }
 
+    /// Whether `payload` is empty or a canonical non-empty producer table whose
+    /// offsets all lie strictly below `next_offset`.
+    #[must_use]
+    pub fn valid_producers(next_offset: u64, payload: &[u8]) -> bool {
+        Self::decode_producers(next_offset, payload).is_some()
+    }
+
     pub(crate) fn producers(command: MachineCommand<'_>) -> Option<Vec<(u64, ProducerEntry)>> {
         let (target, payload) = command.payload.split_at_checked(TARGET_BYTES)?;
         let target = Self::decode(target)?;
+        Self::decode_producers(target.next_offset, payload)
+    }
+
+    fn decode_producers(next_offset: u64, payload: &[u8]) -> Option<Vec<(u64, ProducerEntry)>> {
         if payload.is_empty() {
             return Some(Vec::new());
         }
@@ -90,7 +101,7 @@ impl ImportFenceTarget {
                 entry
                     .batches()
                     .iter()
-                    .any(|batch| batch.base_offset >= target.next_offset)
+                    .any(|batch| batch.base_offset >= next_offset)
                     || entry
                         .batches()
                         .windows(2)
@@ -437,5 +448,11 @@ mod tests {
         let mut state = ImportFence::default();
         assert!(state.restore(&bytes).is_err());
         assert!(!state.holds_state());
+    }
+
+    #[test]
+    fn given_a_zero_count_producer_payload_when_validating_should_refuse_it() {
+        assert!(ImportFenceTarget::valid_producers(5, &[]));
+        assert!(!ImportFenceTarget::valid_producers(5, &0u32.to_le_bytes()));
     }
 }

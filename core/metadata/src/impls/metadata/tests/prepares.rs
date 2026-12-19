@@ -1265,3 +1265,10 @@ fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_
     ));
     assert_eq!(non_root_prepare.unwrap_err(), IggyError::Unauthorized);
 }
+
+#[test]
+fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
+    assert!(super::super::is_admission_refusal(
+        &IggyError::ClusterMetadataVoterRemoved
+    ));
+}

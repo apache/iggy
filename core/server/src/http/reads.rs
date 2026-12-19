@@ -30,7 +30,9 @@ use crate::http::error::{Consistency, ReadError};
 use crate::http::extractor::Identity;
 use crate::http::forward::metadata_floor;
 use crate::http::state::HttpInner;
-use crate::responses::{NonReplicatedResponse, ReadCaller, build_non_replicated_response};
+use crate::responses::{
+    NonReplicatedResponse, ReadCaller, ReadExtras, build_non_replicated_response,
+};
 use crate::shell::ServerShard;
 use bytes::Bytes;
 use consensus::MetadataHandle;
@@ -154,7 +156,10 @@ pub(in crate::http) async fn read_local(
             ip: identity.client_ip,
             protocol_version: IGGY_PROTOCOL_VERSION,
         },
-        clients_count,
+        ReadExtras {
+            clients_count,
+            discovery: None,
+        },
     )
     .map_err(ReadError::Rejected)?
     {
@@ -200,7 +205,7 @@ pub(in crate::http) async fn read_whole_list<W: WireDecode>(
                 ip: identity.client_ip,
                 protocol_version: IGGY_PROTOCOL_VERSION,
             },
-            0,
+            ReadExtras::default(),
         )
         .map_err(ReadError::Rejected)?
         else {

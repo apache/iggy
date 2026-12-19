@@ -66,11 +66,16 @@ where
         self.storage_recovery_seen.replace(recovering) && !recovering
     }
 
+    /// Borrowed iterator over the committed producer table, ascending by
+    /// producer id.
+    pub(crate) fn producer_entries_iter(&self) -> impl Iterator<Item = (u64, &ProducerEntry)> {
+        self.producers.entries()
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
-        self.producers
-            .entries()
+        self.producer_entries_iter()
             .map(|(producer_id, entry)| (producer_id, *entry))
             .collect()
     }

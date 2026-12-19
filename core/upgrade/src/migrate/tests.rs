@@ -35,6 +35,7 @@ fn given_a_selected_source_when_granting_should_refuse() {
             effect: MigrationEffect::SelectSource,
         },
         outcome: Some(MigrationOutcome::Source),
+        dispatched: true,
     };
     assert!(MigrationEffect::Grant.admit(&[source]).is_err());
 }
@@ -92,10 +93,12 @@ fn given_a_pending_capture_when_admitting_should_only_abort_a_confirmed_operatio
                 effect: MigrationEffect::Reserve,
             },
             outcome: Some(MigrationOutcome::Reserved),
+            dispatched: true,
         },
         MigrationStepState {
             intent: intent.clone(),
             outcome: None,
+            dispatched: true,
         },
     ];
     for outcome in [

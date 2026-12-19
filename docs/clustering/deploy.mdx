@@ -176,7 +176,7 @@ Ask any node for the cluster state with the CLI:
   cluster metadata
 ```
 
-The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. The answering node reports itself as `healthy`, `starting` or `maintenance`. The metadata primary reports each peer from its latest authenticated probe as `healthy`, `maintenance` or `unreachable`, and as `unknown` without a current probe. A backup reports every peer as `unknown`, and an admitted node outside the roster also reads `unknown`. A binary client older than protocol 0.12.7 reads `healthy` in place of `unknown`.
+The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. The answering node reports itself as `healthy`, `starting` or `maintenance`. The metadata primary reports each peer from its latest authenticated probe as `healthy`, `maintenance` or `unreachable`, and as `unknown` without a current probe. A normal backup reports its known primary as `healthy` or `maintenance` and every other peer as `unknown`, and an admitted node outside the roster also reads `unknown`. HTTP and binary clients older than protocol 0.12.7 read `healthy` in place of `unknown`.
 
 ## Check cluster members
 

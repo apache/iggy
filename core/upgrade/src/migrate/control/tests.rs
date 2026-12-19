@@ -527,6 +527,8 @@ struct Fake {
     decision: Option<ClusterMigrationDecision>,
     proof: Option<MigrationAttestation>,
     source_clock: Option<Duration>,
+    prepare_seals: usize,
+    fail_prepare_seal: bool,
     decision_reads: usize,
     unknown_source: usize,
     committed: Option<bool>,
@@ -556,6 +558,18 @@ impl World for Fake {
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
         Ok(self.revision)
+    }
+
+    async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
+        yield_now().await;
+        self.prepare_seals += 1;
+        if self.fail_prepare_seal {
+            return Err(MigrationError::CopyLagging {
+                remaining: 100,
+                limit: 10,
+            });
+        }
+        Ok(())
     }
 
     async fn source_clock(&mut self, _plan: &Plan) -> Result<Duration> {

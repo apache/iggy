@@ -607,10 +607,6 @@ where
         partition.end_handover_drain();
         return HandoverAction::Idle;
     }
-    // A cut in the journal seals the group already and waits for its commit.
-    if partition.open_cut().is_some() {
-        return HandoverAction::Idle;
-    }
     let Some(cut) = group_cut(record) else {
         if handovers.blocked.insert(record.operation_id) {
             warn!(
@@ -627,6 +623,12 @@ where
             && consensus.message_bus().replica_is_up(node)
     };
     if let Some(report) = staged_report(record, staged) {
+        if partition
+            .handover_drain_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            expire_handover_drain(handovers, record, namespace, partition, now);
+        }
         return report_once(handovers, record, Step::Staged, now, report);
     }
     let (blocker, drained) = retained_cut_readiness(record, partition, membership_blocker, staged);
@@ -675,23 +677,33 @@ where
             return HandoverAction::Idle;
         }
         DrainStep::Expire => {
-            partition.end_handover_drain();
-            let _: Option<Instant> = handovers
-                .drain_retry_at
-                .insert(namespace, now + DRAIN_RETRY_BACKOFF);
-            debug!(
-                operation_id = record.operation_id,
-                namespace_raw = namespace.inner(),
-                "Partition {} did not drain in time for move {}, admission reopens.",
-                namespace.inner(),
-                record.operation_id
-            );
+            expire_handover_drain(handovers, record, namespace, partition, now);
             return HandoverAction::Idle;
         }
         DrainStep::Hold => return HandoverAction::Idle,
         DrainStep::Cut => {}
     }
     propose_cut(handovers, record, partition, &cut, now)
+}
+
+fn expire_handover_drain<B: MessageBus, SB: SuperblockStore>(
+    handovers: &mut Handovers,
+    record: &MoveRecord,
+    namespace: IggyNamespace,
+    partition: &mut IggyPartition<B, SB>,
+    now: Instant,
+) {
+    partition.end_handover_drain();
+    let _: Option<Instant> = handovers
+        .drain_retry_at
+        .insert(namespace, now + DRAIN_RETRY_BACKOFF);
+    debug!(
+        operation_id = record.operation_id,
+        namespace_raw = namespace.inner(),
+        "Partition {} did not drain in time for move {}, admission reopens.",
+        namespace.inner(),
+        record.operation_id
+    );
 }
 
 fn retained_cut_readiness<B: MessageBus, SB: SuperblockStore>(
@@ -712,7 +724,10 @@ fn retained_cut_readiness<B: MessageBus, SB: SuperblockStore>(
             ready_retained & node_mask(&[node]) != 0
         })
     });
-    // The cut follows the drained commit point, so each retained target must hold it in this view.
+    // The cut follows the drained commit point, so the designated target
+    // primary and a target quorum must be ready (retained members holding
+    // `commit_min` in this view and incoming members staged); any trailing
+    // retained member catches up or rebuilds in the target.
     let drained = partition.handover_drained() && {
         let holding = consensus
             .confirmed_nodes_holding(consensus.commit_min(), TARGET_READY_LAG_MAX)

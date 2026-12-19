@@ -463,49 +463,60 @@ impl<'c> ClusterLink<'c> {
         {
             return Err(TransferError::ManifestMismatch);
         }
-        for expected in &manifest.partitions {
-            let key = expected.key;
-            let _producer_table = self.producers(key).await?;
-            let payload = ImportPartitionRequest {
-                operation_id: self.binding.operation_id,
-                generation: self.binding.generation.0,
-                stream_id: key.stream.0,
-                topic_id: key.topic.0,
-                partition_id: key.partition.0,
-                step: WireImportPartitionStep::ReadLocalRange,
-            }
-            .to_bytes();
-            for &replica in &self.replicas {
-                let deadline = Instant::now() + PARTITION_REQUEST_PAUSE * PARTITION_REQUEST_ROUNDS;
-                loop {
-                    let result = timeout_at(
-                        deadline,
-                        self.client.send_binary_request_to_replica_once(
-                            IMPORT_PARTITION_CODE,
-                            payload.clone(),
-                            replica,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| IggyError::TransientNotCommitted)?;
-                    let response = match result {
-                        Err(error) if retries(&error) && Instant::now() < deadline => {
-                            sleep(PARTITION_REQUEST_PAUSE).await;
-                            continue;
-                        }
-                        other => other?,
-                    };
-                    let reply = ImportPartitionResponse::decode_from(&response)
-                        .map_err(|_| TransferError::UnexpectedReply { key })?;
-                    let actual = descriptor(key, &reply)?;
-                    if covered(*expected, actual, replica)? {
-                        break;
+        let mut checks = stream::iter(manifest.partitions.iter().copied())
+            .map(|expected| async move { self.check_partition_coverage(expected).await })
+            .buffer_unordered(PARALLEL_PARTITIONS);
+        while let Some(result) = checks.next().await {
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn check_partition_coverage(
+        &self,
+        expected: PartitionDescriptor,
+    ) -> Result<(), TransferError> {
+        let key = expected.key;
+        let _producer_table = self.producers(key).await?;
+        let payload = ImportPartitionRequest {
+            operation_id: self.binding.operation_id,
+            generation: self.binding.generation.0,
+            stream_id: key.stream.0,
+            topic_id: key.topic.0,
+            partition_id: key.partition.0,
+            step: WireImportPartitionStep::ReadLocalRange,
+        }
+        .to_bytes();
+        for &replica in &self.replicas {
+            let deadline = Instant::now() + PARTITION_REQUEST_PAUSE * PARTITION_REQUEST_ROUNDS;
+            loop {
+                let result = timeout_at(
+                    deadline,
+                    self.client.send_binary_request_to_replica_once(
+                        IMPORT_PARTITION_CODE,
+                        payload.clone(),
+                        replica,
+                    ),
+                )
+                .await
+                .map_err(|_| IggyError::TransientNotCommitted)?;
+                let response = match result {
+                    Err(error) if retries(&error) && Instant::now() < deadline => {
+                        sleep(PARTITION_REQUEST_PAUSE).await;
+                        continue;
                     }
-                    if Instant::now() >= deadline {
-                        return Err(IggyError::TransientNotCommitted.into());
-                    }
-                    sleep(PARTITION_REQUEST_PAUSE).await;
+                    other => other?,
+                };
+                let reply = ImportPartitionResponse::decode_from(&response)
+                    .map_err(|_| TransferError::UnexpectedReply { key })?;
+                let actual = descriptor(key, &reply)?;
+                if covered(expected, actual, replica)? {
+                    break;
                 }
+                if Instant::now() >= deadline {
+                    return Err(IggyError::TransientNotCommitted.into());
+                }
+                sleep(PARTITION_REQUEST_PAUSE).await;
             }
         }
         Ok(())

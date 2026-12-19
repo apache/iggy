@@ -208,6 +208,17 @@ impl ConsumerOffsetsWire {
         }
     }
 
+    pub(crate) fn producer_section_encoded_size<'a>(
+        producers: impl Iterator<Item = (u64, &'a ProducerEntry)>,
+    ) -> usize {
+        size_of::<u32>()
+            + producers
+                .map(|(_, entry)| {
+                    PRODUCER_ENTRY_PREFIX_LEN + entry.batches().len() * PRODUCER_BATCH_LEN
+                })
+                .sum::<usize>()
+    }
+
     pub(crate) fn encode_producer_section(producers: &[(u64, ProducerEntry)], out: &mut Vec<u8>) {
         #[expect(
             clippy::expect_used,
@@ -486,14 +497,9 @@ impl ConsumerOffsetsWire {
                 .owner_retirement
                 .as_ref()
                 .map_or(0, WireEncode::encoded_size)
-            + size_of::<u32>()
-            + self
-                .producers
-                .iter()
-                .map(|(_, entry)| {
-                    PRODUCER_ENTRY_PREFIX_LEN + entry.batches().len() * PRODUCER_BATCH_LEN
-                })
-                .sum::<usize>()
+            + Self::producer_section_encoded_size(
+                self.producers.iter().map(|(id, entry)| (*id, entry)),
+            )
             + self
                 .machines
                 .as_ref()

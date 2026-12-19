@@ -677,7 +677,23 @@ fn given_measured_pause_work_when_it_exceeds_the_budget_should_name_the_limiting
     ];
     check_pause_estimate(Duration::from_secs(10), &work, PAUSE_BUDGET).expect("fits");
     check_pause_estimate(Duration::from_secs(20), &[], PAUSE_BUDGET).expect("no work");
-    let refusal = check_pause_estimate(Duration::from_secs(20), &work, PAUSE_BUDGET)
+    let empty_dest = [partition(1, 1, 0, 400, 0)];
+    check_pause_estimate(Duration::from_secs(10), &empty_dest, PAUSE_BUDGET)
+        .expect("empty destination divides by sampled suffix bytes");
+    let empty_refusal = check_pause_estimate(Duration::from_secs(25), &empty_dest, PAUSE_BUDGET)
+        .expect_err("empty destination over budget");
+    assert!(
+        matches!(
+            empty_refusal,
+            MigrationError::PauseBudget {
+                estimated_ms: 75_000,
+                budget_ms: 60_000,
+                ..
+            }
+        ),
+        "{empty_refusal:?}"
+    );
+    let refusal = check_pause_estimate(Duration::from_secs(30), &work, PAUSE_BUDGET)
         .expect_err("over budget");
     assert!(
         matches!(
@@ -688,7 +704,7 @@ fn given_measured_pause_work_when_it_exceeds_the_budget_should_name_the_limiting
                 partition: 4,
                 suffix_bytes: 400,
                 readback_bytes: 100,
-                estimated_ms: 74_666,
+                estimated_ms: 64_647,
                 budget_ms: 60_000,
             }
         ),
@@ -697,6 +713,58 @@ fn given_measured_pause_work_when_it_exceeds_the_budget_should_name_the_limiting
     let text = refusal.to_string();
     assert!(text.contains("Partition 2/3/4"), "{text}");
     assert!(text.contains("400 suffix bytes"), "{text}");
+}
+
+#[tokio::test]
+async fn given_a_clock_refusal_at_copied_when_resuming_should_repeat_catch_up_and_estimation_before_seal()
+ {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut skewed = Fake {
+        source_clock: Some(now().expect("now") + CLOCK_SKEW_LIMIT + Duration::from_secs(2)),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut skewed, false).await,
+        Err(MigrationError::Deadline(DeadlineRefusal::Skewed { .. }))
+    ));
+    assert_eq!(skewed.prepare_seals, 0);
+    assert!(
+        journal
+            .state()
+            .open_plan()
+            .expect("open plan")
+            .seal_intent()
+            .is_none()
+    );
+
+    let mut lagging = Fake {
+        fail_prepare_seal: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut lagging, false).await,
+        Err(MigrationError::CopyLagging { .. })
+    ));
+    assert_eq!(lagging.prepare_seals, 1);
+    assert!(
+        journal
+            .state()
+            .open_plan()
+            .expect("open plan")
+            .seal_intent()
+            .is_none()
+    );
+
+    let mut healthy = Fake::default();
+    drive(&mut journal, &mut healthy, false)
+        .await
+        .expect("resumed and completed");
+    assert_eq!(healthy.prepare_seals, 1);
+    assert_eq!(
+        journal.state().latest_plan().expect("plan").terminal,
+        Some(Terminal::Completed)
+    );
 }
 
 fn prepare(journal: &mut Journal, effect: Effect, deadline_us: Option<u64>) -> MigrationIntent {

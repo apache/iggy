@@ -221,6 +221,11 @@ where
                 next_offset,
             } = step
             {
+                if !ImportFenceTarget::valid_producers(next_offset, &producers) {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::InvalidCommand,
+                    ));
+                }
                 let target = ImportFenceTarget {
                     operation_id,
                     namespace: namespace.inner(),
@@ -229,12 +234,17 @@ where
                     start_offset,
                     next_offset,
                 };
-                if partition
-                    .import_fence()
-                    .is_some_and(|record| record.target != target)
-                {
+                if let Some(record) = partition.import_fence() {
+                    let same_producers = partition
+                        .migration_producers()
+                        .is_some_and(|installed| installed == producers);
+                    if record.target != target || !same_producers {
+                        return Started::Done(MigrationImportReply::Rejected(
+                            IggyError::ClusterRequestMismatch,
+                        ));
+                    }
                     return Started::Done(MigrationImportReply::Rejected(
-                        IggyError::ClusterRequestMismatch,
+                        IggyError::TransientNotAccepted,
                     ));
                 }
                 if let Some(request) =

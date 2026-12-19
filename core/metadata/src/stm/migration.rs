@@ -496,8 +496,10 @@ pub struct MigrationState {
     completed_or_aborted_generation_floor: u64,
     /// Evicted aborts authorize unseal repair until every replica unseals or the
     /// partition is deleted. Only a group that entered sealing can repair a seal.
+    /// Keyed by `(group, operation_id)` so per-partition range lookups avoid
+    /// scanning unrelated groups.
     #[serde(default)]
-    evicted_aborted_groups: BTreeMap<(u64, ActivationGroupKey), EvictedAbortedGroup>,
+    evicted_aborted_groups: BTreeMap<(ActivationGroupKey, u64), EvictedAbortedGroup>,
 }
 
 impl MigrationState {
@@ -668,7 +670,7 @@ impl MigrationState {
             .is_some_and(|export| export.seal_request.is_some())
             || self
                 .evicted_aborted_groups
-                .get(&(operation_id, group))
+                .get(&(group, operation_id))
                 .is_some_and(|entry| entry.sealed)
     }
 
@@ -679,7 +681,7 @@ impl MigrationState {
             matches!(export.phase, ExportPhase::Aborting | ExportPhase::Aborted)
         }) || self
             .evicted_aborted_groups
-            .contains_key(&(operation_id, group))
+            .contains_key(&(group, operation_id))
     }
 
     /// Whether any retained `Aborted` export or evicted aborted group still
@@ -749,18 +751,25 @@ impl MigrationState {
             }
         }
         if !self.evicted_aborted_groups.is_empty() {
-            for (&(operation_id, key), evicted) in &self.evicted_aborted_groups {
-                if evicted.pending_unseal_slots & bit == 0 {
-                    continue;
-                }
-                if let Some(entry) = local.iter().find(|entry| {
-                    entry.namespace == key.namespace
-                        && entry.incarnation == key.incarnation
-                        && entry.operation_id >= operation_id
-                }) {
-                    pending.push((operation_id, key, entry.op));
-                    if pending.len() >= limit {
-                        return pending;
+            for entry in local {
+                let first = (
+                    ActivationGroupKey {
+                        namespace: entry.namespace,
+                        incarnation: entry.incarnation,
+                        configuration_epoch: 0,
+                    },
+                    0,
+                );
+                for (&(key, operation_id), evicted) in self.evicted_aborted_groups.range(first..) {
+                    if key.namespace != entry.namespace || key.incarnation != entry.incarnation {
+                        break;
+                    }
+                    if evicted.pending_unseal_slots & bit != 0 && entry.operation_id >= operation_id
+                    {
+                        pending.push((operation_id, key, entry.op));
+                        if pending.len() >= limit {
+                            return pending;
+                        }
                     }
                 }
             }
@@ -774,17 +783,24 @@ impl MigrationState {
         let Some(bit) = slot_bit(node) else {
             return;
         };
-        self.evicted_aborted_groups.retain(|&(_, key), entry| {
-            if key.namespace == namespace && key.incarnation == incarnation {
-                entry.pending_unseal_slots &= !bit;
-            }
-            entry.pending_unseal_slots != 0
-        });
         let first = ActivationGroupKey {
             namespace,
             incarnation,
             configuration_epoch: 0,
         };
+        let mut cleared = Vec::new();
+        for (&entry_key, entry) in self.evicted_aborted_groups.range_mut((first, 0)..) {
+            if entry_key.0.namespace != namespace || entry_key.0.incarnation != incarnation {
+                break;
+            }
+            entry.pending_unseal_slots &= !bit;
+            if entry.pending_unseal_slots == 0 {
+                cleared.push(entry_key);
+            }
+        }
+        for entry_key in cleared {
+            let _removed = self.evicted_aborted_groups.remove(&entry_key);
+        }
         for operation in self.operations.values_mut() {
             let MigrationRole::Export(export) = &mut operation.role else {
                 continue;
@@ -810,13 +826,22 @@ impl MigrationState {
     /// Remove repair entries for a deleted partition incarnation so evicted
     /// aborts do not accumulate forever once the partition is gone.
     pub(crate) fn retire_partition(&mut self, namespace: u64, incarnation: u64) {
-        self.evicted_aborted_groups
-            .retain(|&(_, key), _| !(key.namespace == namespace && key.incarnation == incarnation));
         let first = ActivationGroupKey {
             namespace,
             incarnation,
             configuration_epoch: 0,
         };
+        let retired: Vec<_> = self
+            .evicted_aborted_groups
+            .range((first, 0)..)
+            .take_while(|&(&(key, _), _)| {
+                key.namespace == namespace && key.incarnation == incarnation
+            })
+            .map(|(&entry_key, _)| entry_key)
+            .collect();
+        for entry_key in retired {
+            let _removed = self.evicted_aborted_groups.remove(&entry_key);
+        }
         for operation in self.operations.values_mut() {
             let MigrationRole::Export(export) = &mut operation.role else {
                 continue;
@@ -892,7 +917,7 @@ impl MigrationState {
                     let pending_unseal_slots = frozen.pending_unseal_slots();
                     if pending_unseal_slots != 0 {
                         let _previous = self.evicted_aborted_groups.insert(
-                            (finished, group),
+                            (group, finished),
                             EvictedAbortedGroup {
                                 sealed: export.seal_request.is_some(),
                                 pending_unseal_slots,
@@ -1138,14 +1163,14 @@ impl MigrationState {
             }
             return Ok(());
         }
-        if let Some(entry) = self.evicted_aborted_groups.get_mut(&(operation_id, group)) {
+        if let Some(entry) = self.evicted_aborted_groups.get_mut(&(group, operation_id)) {
             if unseal_op == 0 {
                 return Err(MigrationError::ReceiptMismatch);
             }
             let bit = slot_bit(node).ok_or(MigrationError::ReceiptMismatch)?;
             entry.pending_unseal_slots &= !bit;
             if entry.pending_unseal_slots == 0 {
-                let _removed = self.evicted_aborted_groups.remove(&(operation_id, group));
+                let _removed = self.evicted_aborted_groups.remove(&(group, operation_id));
             }
             return Ok(());
         }
@@ -1257,7 +1282,7 @@ impl MigrationState {
             && self
                 .evicted_aborted_groups
                 .iter()
-                .all(|((op, key), entry)| {
+                .all(|((key, op), entry)| {
                     *op != 0
                         && *op <= cluster_revision
                         && !self.operations.contains_key(op)

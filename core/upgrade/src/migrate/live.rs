@@ -71,6 +71,10 @@ pub(super) trait World {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Repeat prefix catch-up and pause estimation before preparing the first seal intent.
+    async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
     /// Realtime of the current source metadata primary.
     async fn source_clock(&mut self, plan: &Plan) -> Result<Duration>;
     /// The decision the source committed for this transfer, `None` while undecided.
@@ -118,6 +122,26 @@ impl World for Deployments<'_> {
             return Err(MigrationError::Pending);
         }
         Ok(members.revision)
+    }
+
+    async fn prepare_seal(&mut self, plan: &Plan) -> Result<()> {
+        let manifest = self.manifest(plan)?;
+        let progress = self.file(plan, "progress");
+        let _source = self.link(plan, Side::Source).await?;
+        let _target = self.link(plan, Side::Target).await?;
+        let target = self.target_link.as_ref().ok_or(MigrationError::Missing)?;
+        let source = self.source_link.as_ref().ok_or(MigrationError::Missing)?;
+        let mut importer = Importer::resume(target, &manifest, progress).await?;
+        let limit = self
+            .destination
+            .as_ref()
+            .and_then(|side| side.settings.max_copy_lag_messages)
+            .unwrap_or_else(|| u64::from(PAGE_MESSAGES));
+        let remaining = importer.copy_prefix(source, limit).await?;
+        if remaining > limit {
+            return Err(MigrationError::CopyLagging { remaining, limit });
+        }
+        check_pause_work(&importer, source).await
     }
 
     async fn source_clock(&mut self, plan: &Plan) -> Result<Duration> {
@@ -228,7 +252,7 @@ impl World for Deployments<'_> {
             Effect::Grant | Effect::Abort => self.decide(plan, request, effect).await,
             Effect::Attest => self.certify(plan).await,
             Effect::SelectSource => {
-                if plan.target_operation().is_ok() {
+                if plan.target_operation().is_ok() || plan.dispatched_close_request().is_some() {
                     self.archive_revocation(plan)?;
                     if let Err(error) = self.revoke_target(plan).await {
                         tracing::warn!(%error,"The source aborted. Resume to deliver the signed destination revocation");
@@ -252,17 +276,39 @@ impl<'a> Deployments<'a> {
         if control::read_revocation(&self.directory, plan)?.is_some() {
             return Ok(());
         }
+        if let Ok(operation_id) = plan.target_operation() {
+            let signature = self.sign_revocation(plan, operation_id)?;
+            return control::write_revocation(
+                &self.directory,
+                plan,
+                RevocationState::Pending,
+                signature,
+            );
+        }
+        let close_request = plan
+            .dispatched_close_request()
+            .ok_or(MigrationError::Missing)?;
+        control::write_close_revocation(
+            &self.directory,
+            plan,
+            close_request,
+            None,
+            RevocationState::Pending,
+            None,
+        )
+    }
+
+    fn sign_revocation(&self, plan: &Plan, operation_id: u64) -> Result<MigrationSignature> {
         let statement = MigrationOpening::revocation(
             plan.plan.id,
             plan.generation.0,
             plan.plan.source.uid.0.into(),
             plan.plan.target.uid.0.into(),
-            plan.target_operation()?,
+            operation_id,
             self.manifest(plan)?.digest.0.into(),
         );
         let seed = control::signing_key(&self.directory, &plan.plan)?;
-        let signature = MigrationSignature::sign_preparation(&seed, &statement)?;
-        control::write_revocation(&self.directory, plan, RevocationState::Pending, signature)
+        Ok(MigrationSignature::sign_preparation(&seed, &statement)?)
     }
 
     pub(super) async fn revoke_target(&self, plan: &Plan) -> Result<()> {
@@ -271,17 +317,96 @@ impl<'a> Deployments<'a> {
         if revocation.state == RevocationState::Delivered {
             return Ok(());
         }
-        self.submit_revocation(plan, revocation.signature).await?;
-        control::write_revocation(
+        if let (Some(operation_id), Some(signature)) = (revocation.operation, revocation.signature)
+        {
+            self.submit_revocation(plan, operation_id, signature)
+                .await?;
+            if let Some(close_request) = revocation.close_request {
+                control::write_close_revocation(
+                    &self.directory,
+                    plan,
+                    close_request,
+                    Some(operation_id),
+                    RevocationState::Delivered,
+                    Some(signature),
+                )?;
+                control::remove_signing_key(&self.directory, plan.plan.id)?;
+            } else {
+                control::write_revocation(
+                    &self.directory,
+                    plan,
+                    RevocationState::Delivered,
+                    signature,
+                )?;
+            }
+            return Ok(());
+        }
+        let close_request = revocation.close_request.ok_or(MigrationError::Missing)?;
+        let target = control::aborted_destination(plan)?;
+        control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
+        let (client, identity, _) = primary(&target).await?;
+        check_retirement_uid(plan, identity.cluster_uid)?;
+        let operation = match client
+            .get_cluster_operation(
+                ClusterOperationSelector::Request(ClusterRequestId::try_from(close_request.0)?),
+                &PageQuery::default(),
+            )
+            .await
+        {
+            Ok(operation) => operation,
+            Err(IggyError::ClusterOperationNotFound) => {
+                control::write_close_revocation(
+                    &self.directory,
+                    plan,
+                    close_request,
+                    None,
+                    RevocationState::Delivered,
+                    None,
+                )?;
+                control::remove_signing_key(&self.directory, plan.plan.id)?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if operation.observation.observer_role != ClusterObserverRole::Primary {
+            return Err(MigrationError::Pending);
+        }
+        let _status = matching_status(
+            plan,
+            Side::Target,
+            operation.operation_id,
+            operation.operation_id,
+            operation.kind,
+            operation.migration.as_ref(),
+        )?;
+        let signature = self.sign_revocation(plan, operation.operation_id)?;
+        control::write_close_revocation(
             &self.directory,
             plan,
+            close_request,
+            Some(operation.operation_id),
+            RevocationState::Pending,
+            Some(signature),
+        )?;
+        control::remove_signing_key(&self.directory, plan.plan.id)?;
+        self.submit_revocation(plan, operation.operation_id, signature)
+            .await?;
+        control::write_close_revocation(
+            &self.directory,
+            plan,
+            close_request,
+            Some(operation.operation_id),
             RevocationState::Delivered,
-            revocation.signature,
+            Some(signature),
         )
     }
 
-    async fn submit_revocation(&self, plan: &Plan, proof: MigrationSignature) -> Result<()> {
-        let operation_id = plan.target_operation()?;
+    async fn submit_revocation(
+        &self,
+        plan: &Plan,
+        operation_id: u64,
+        proof: MigrationSignature,
+    ) -> Result<()> {
         let target = control::aborted_destination(plan)?;
         control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
         let (client, identity, _) = primary(&target).await?;

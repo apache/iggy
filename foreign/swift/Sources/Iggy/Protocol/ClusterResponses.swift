@@ -180,14 +180,26 @@ private extension ByteReader {
     }
 
     mutating func metadataTransition(version: ProtocolVersion) throws -> ClusterMetadataTransition {
-        let transition = try ClusterMetadataTransition(
-            phase: code(), targetEpoch: readUInt64(), sourceVoters: nodes(), targetVoters: nodes(), primaryNode: node(), stagedNodes: nodes(),
-            cutOp: readUInt64(), confirmOp: readUInt64())
+        let phase: ClusterGroupMovePhase = try code()
+        let targetEpoch = try readUInt64()
+        let sourceVoters = try nodes()
+        let targetVoters = try nodes()
+        let primaryNode = try node()
+        let stagedNodes = try nodes()
+        let cutOp = try readUInt64()
+        let confirmOp = try readUInt64()
+        let requiredVoters: UInt8
+        let missingVoters: [UInt8]
         if version >= .supervisedMigration {
-            _ = try readUInt8()
-            _ = try readUInt32()
+            requiredVoters = try readUInt8()
+            missingVoters = try nodes()
+        } else {
+            requiredVoters = 0
+            missingVoters = []
         }
-        return transition
+        return ClusterMetadataTransition(
+            phase: phase, targetEpoch: targetEpoch, sourceVoters: sourceVoters, targetVoters: targetVoters, primaryNode: primaryNode,
+            stagedNodes: stagedNodes, cutOp: cutOp, confirmOp: confirmOp, requiredVoters: requiredVoters, missingVoters: missingVoters)
     }
 
     mutating func activationStatus() throws -> ClusterActivationStatus {

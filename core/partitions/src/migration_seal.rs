@@ -335,14 +335,25 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         self.migration_seal_machine()?.unsealed
     }
 
+    /// Whether the current producer retry table fits within the migration fence limit.
+    #[must_use]
+    pub fn migration_producers_fit(&self) -> bool {
+        !self.holds_producers()
+            || ConsumerOffsetsWire::producer_section_encoded_size(self.producer_entries_iter())
+                <= MAX_MIGRATION_PRODUCER_BYTES
+    }
+
     /// Canonical retry windows for the sealed source, or no payload for an empty table.
     #[must_use]
     pub fn migration_producers(&self) -> Option<Vec<u8>> {
+        if !self.migration_producers_fit() {
+            return None;
+        }
         let mut bytes = Vec::new();
         if self.holds_producers() {
             ConsumerOffsetsWire::encode_producer_section(&self.producer_entries(), &mut bytes);
         }
-        (bytes.len() <= MAX_MIGRATION_PRODUCER_BYTES).then_some(bytes)
+        Some(bytes)
     }
 
     /// Whether this copy of the frozen group still holds producer history.
@@ -358,9 +369,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// producer state remains to transfer.
     #[must_use]
     pub fn durable_migration_seal(&self) -> Option<MigrationSealReceipt> {
-        if self.fatal.is_some()
-            || self.requires_state_transfer()
-            || self.migration_producers().is_none()
+        if self.fatal.is_some() || self.requires_state_transfer() || !self.migration_producers_fit()
         {
             return None;
         }

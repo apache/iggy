@@ -3841,6 +3841,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
             | IggyError::Unauthorized
             | IggyError::ClusterOperationActive
             | IggyError::ClusterNodeStorageUnknown
+            | IggyError::ClusterMetadataVoterRemoved
             | IggyError::ClusterSpareInUse
             | IggyError::ClusterVoterCertificateUnpinned
             | IggyError::InvalidReplicationFactor

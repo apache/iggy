@@ -118,8 +118,8 @@ pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{
-    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
-    SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
+    ClusterDiscovery, MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation,
+    PeerReachability, SHED_PASS_INTERVAL, SUSTAINED_UNREACHABLE_ROUNDS,
 };
 pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
@@ -664,6 +664,12 @@ pub enum MetadataSubmit {
         with_placement: bool,
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
+    },
+    /// A home shard asks shard 0 for its metadata consensus state and peer
+    /// observations, so cluster discovery matches shard 0 on every shard.
+    ClusterDiscovery {
+        /// Gets shard 0's current discovery state.
+        reply: Sender<ClusterDiscovery>,
     },
     /// A home shard asks shard 0, which holds the metadata consensus, for
     /// this node's migration attestation. Shard 0 checks `user_id` again.

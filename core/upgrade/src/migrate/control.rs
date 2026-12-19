@@ -745,11 +745,13 @@ async fn resume_source(
             .filter(|record| record.state == RevocationState::Pending)
             .ok_or(MigrationError::Missing)?;
         remove_signing_key(journal.directory(), plan.plan.id)?;
-        write_revocation(
+        save_revocation(
             journal.directory(),
             plan,
-            RevocationState::Discarded,
-            revocation.signature,
+            &Revocation {
+                state: RevocationState::Discarded,
+                ..revocation
+            },
         )?;
         return Ok(Some(Terminal::Cancelled));
     }
@@ -932,7 +934,7 @@ fn next_generation(source: &Deployment, state: &JournalState<Transfer>) -> Resul
     Ok(next.max(PlanGeneration(successor)))
 }
 
-fn remove_signing_key(directory: &Path, id: MigrationId) -> Result<()> {
+pub(super) fn remove_signing_key(directory: &Path, id: MigrationId) -> Result<()> {
     let path = directory.join(format!("{id}.key"));
     match fs::remove_file(&path) {
         Ok(()) => {}
@@ -1015,15 +1017,27 @@ pub(super) enum RevocationState {
     Discarded,
 }
 
-/// The signed abort that refuses an obsolete opening on the destination.
+/// The signed abort that refuses an obsolete opening on the destination, or a
+/// pending lookup by request id for a dispatched `Close` whose reply was lost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Revocation {
     format: u32,
     migration: MigrationId,
     generation: PlanGeneration,
-    operation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_request: Option<RequestKey>,
     pub state: RevocationState,
-    pub signature: MigrationSignature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<MigrationSignature>,
+}
+
+pub(super) fn save_revocation(directory: &Path, plan: &Plan, record: &Revocation) -> Result<()> {
+    archive(
+        &revocation_path(directory, plan),
+        &encode_frame(&serde_json::to_vec(record)?)?,
+    )
 }
 
 pub(super) fn write_revocation(
@@ -1036,14 +1050,32 @@ pub(super) fn write_revocation(
         format: REVOCATION_FORMAT,
         migration: plan.plan.id,
         generation: plan.generation,
-        operation: plan.target_operation()?,
+        operation: Some(plan.target_operation()?),
+        close_request: None,
+        state,
+        signature: Some(signature),
+    };
+    save_revocation(directory, plan, &record)
+}
+
+pub(super) fn write_close_revocation(
+    directory: &Path,
+    plan: &Plan,
+    close_request: RequestKey,
+    operation: Option<u64>,
+    state: RevocationState,
+    signature: Option<MigrationSignature>,
+) -> Result<()> {
+    let record = Revocation {
+        format: REVOCATION_FORMAT,
+        migration: plan.plan.id,
+        generation: plan.generation,
+        operation,
+        close_request: Some(close_request),
         state,
         signature,
     };
-    archive(
-        &revocation_path(directory, plan),
-        &encode_frame(&serde_json::to_vec(&record)?)?,
-    )
+    save_revocation(directory, plan, &record)
 }
 
 pub(super) fn read_revocation(directory: &Path, plan: &Plan) -> Result<Option<Revocation>> {
@@ -1060,10 +1092,26 @@ pub(super) fn read_revocation(directory: &Path, plan: &Plan) -> Result<Option<Re
             "the revocation record has an unknown format",
         ));
     }
-    if record.migration != plan.plan.id
-        || record.generation != plan.generation
-        || record.operation != plan.target_operation()?
-    {
+    if record.migration != plan.plan.id || record.generation != plan.generation {
+        return Err(MigrationError::Changed(
+            "the revocation record belongs to another transfer",
+        ));
+    }
+    let valid = plan.target_operation().map_or_else(
+        |_| {
+            plan.dispatched_close_request()
+                .is_some_and(|close_request| {
+                    record.close_request == Some(close_request)
+                        && record.operation.is_some() == record.signature.is_some()
+                })
+        },
+        |operation| {
+            record.operation == Some(operation)
+                && record.close_request.is_none()
+                && record.signature.is_some()
+        },
+    );
+    if !valid {
         return Err(MigrationError::Changed(
             "the revocation record belongs to another transfer",
         ));
@@ -1334,6 +1382,7 @@ pub(super) async fn drive(
     abort: bool,
 ) -> Result<()> {
     let mut limit = None;
+    let mut copy_checked = false;
     loop {
         let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
         let generation = plan.generation;
@@ -1371,7 +1420,7 @@ pub(super) async fn drive(
             let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
             continue;
         }
-        let Some(intent) = next_intent(journal, world, &mut limit).await? else {
+        let Some(intent) = next_intent(journal, world, &mut limit, &mut copy_checked).await? else {
             return Ok(());
         };
         let recorded = journal.state().open_plan().ok_or(MigrationError::Missing)?;
@@ -1385,6 +1434,9 @@ pub(super) async fn drive(
             };
             outcome
         };
+        if intent.effect == MigrationEffect::Copy && matches!(outcome, MigrationOutcome::Copied) {
+            copy_checked = true;
+        }
         let _sequence = journal.append(JournalEntry::MigrationFinished {
             generation,
             step: intent.step,
@@ -1467,6 +1519,7 @@ async fn next_intent(
     journal: &mut Journal,
     world: &mut impl World,
     limit: &mut Option<Instant>,
+    copy_checked: &mut bool,
 ) -> Result<Option<MigrationIntent>> {
     let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     let generation = plan.generation;
@@ -1480,7 +1533,21 @@ async fn next_intent(
         MigrationEffect::next(&plan.migration, plan.cancel_requested)?
     };
     let Some(effect) = next else {
-        if plan.plan.retire.is_none() {
+        if plan.cancel_requested
+            && plan.target_operation().is_err()
+            && let Some(close_request) = plan.dispatched_close_request()
+            && read_revocation(journal.directory(), plan)?.is_none()
+        {
+            write_close_revocation(
+                journal.directory(),
+                plan,
+                close_request,
+                None,
+                RevocationState::Pending,
+                None,
+            )?;
+        }
+        if plan.plan.retire.is_none() && !revocation_needs_signing_key(journal.directory(), plan)? {
             remove_signing_key(journal.directory(), plan.plan.id)?;
         }
         if plan.verified().is_some() {
@@ -1505,7 +1572,14 @@ async fn next_intent(
         None
     };
     let deadline_us = if effect == MigrationEffect::Seal {
-        let deadline = seal_deadline(now()?, world.source_clock(plan).await?)?;
+        let initial = seal_deadline(now()?, world.source_clock(plan).await?)?;
+        let deadline = if *copy_checked {
+            initial
+        } else {
+            world.prepare_seal(plan).await?;
+            *copy_checked = true;
+            seal_deadline(now()?, world.source_clock(plan).await?)?
+        };
         *limit = Some(Instant::now() + PAUSE_BUDGET);
         Some(deadline)
     } else {
@@ -1591,8 +1665,10 @@ pub(super) fn check_pause_estimate(
     work: &[PartitionWork],
     budget: Duration,
 ) -> Result<()> {
-    let readback = work.iter().fold(0u64, |total, entry| {
-        total.saturating_add(entry.readback_bytes)
+    let sampled = work.iter().fold(0u64, |total, entry| {
+        total
+            .saturating_add(entry.readback_bytes)
+            .saturating_add(entry.suffix_bytes)
     });
     let required = work.iter().fold(0u64, |total, entry| {
         total.saturating_add(entry.pause_bytes())
@@ -1600,7 +1676,7 @@ pub(super) fn check_pause_estimate(
     let estimated = measured
         .as_nanos()
         .saturating_mul(u128::from(required))
-        .checked_div(u128::from(readback.max(1)))
+        .checked_div(u128::from(sampled.max(1)))
         .unwrap_or(u128::MAX);
     if estimated < budget.as_nanos() {
         return Ok(());
@@ -1781,6 +1857,13 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
+    pub(super) fn dispatched_close_request(&self) -> Option<RequestKey> {
+        self.migration
+            .iter()
+            .find(|step| step.intent.effect == MigrationEffect::Close && step.dispatched)
+            .map(|step| step.intent.request)
+    }
+
     fn verified(&self) -> Option<Duration> {
         self.outcomes().find_map(|outcome| {
             let MigrationOutcome::Verified(time) = outcome else {
@@ -1791,8 +1874,19 @@ impl Plan {
     }
 }
 
+fn revocation_needs_signing_key(directory: &Path, plan: &Plan) -> Result<bool> {
+    if plan.target_operation().is_ok() || plan.dispatched_close_request().is_none() {
+        return Ok(false);
+    }
+    Ok(read_revocation(directory, plan)?.is_some_and(|record| {
+        record.state == RevocationState::Pending && record.signature.is_none()
+    }))
+}
+
 fn revocation_pending(directory: &Path, plan: &Plan) -> Result<bool> {
-    if plan.terminal != Some(Terminal::Cancelled) || plan.target_operation().is_err() {
+    if plan.terminal != Some(Terminal::Cancelled)
+        || (plan.target_operation().is_err() && plan.dispatched_close_request().is_none())
+    {
         return Ok(false);
     }
     Ok(read_revocation(directory, plan)?

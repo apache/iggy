@@ -137,6 +137,7 @@ fn record(history: &mut Vec<MigrationStepState>, effect: Effect, outcome: Outcom
             effect,
         },
         outcome: Some(outcome),
+        dispatched: true,
     });
 }
 
@@ -254,6 +255,7 @@ fn given_a_grant_intent_when_expiring_should_reconcile_the_committed_winner_befo
     history.push(MigrationStepState {
         intent,
         outcome: None,
+        dispatched: true,
     });
     assert!(Effect::Abort.admit(&history).is_err());
     let expired = model

@@ -1163,6 +1163,7 @@ impl Transfer {
                 effect,
             },
             outcome: Some(outcome),
+            dispatched: true,
         };
         let history = [
             step(

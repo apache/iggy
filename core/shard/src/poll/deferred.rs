@@ -344,7 +344,6 @@ pub struct WatchedState {
 pub struct ServedState {
     history: PollHistoryId,
     visibility: PollVisibility,
-    epoch: u64,
     view: u32,
     status: PartitionStatus,
     /// The installed owner of each group that a watching wait names.
@@ -2317,7 +2316,7 @@ where
             (
                 state.history,
                 state.visibility,
-                state.epoch,
+                state.status.epoch,
                 state.view,
                 serves,
             )
@@ -2553,7 +2552,6 @@ where
                 ServedState {
                     history,
                     visibility,
-                    epoch: partition.consensus().configuration_epoch(),
                     view: partition.consensus().view(),
                     status: PartitionStatus::of(partition, incarnation),
                     owners: groups

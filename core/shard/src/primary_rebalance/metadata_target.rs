@@ -27,6 +27,7 @@ use iggy_binary_protocol::{PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalan
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::cluster_evidence::MetadataTargetProbe;
 use metadata::stm::cluster::node_mask;
 use server_common::Message;
 use std::time::Instant;
@@ -134,19 +135,29 @@ where
         let Some(consensus) = metadata.consensus.as_ref() else {
             return 0;
         };
-        let revision = || {
-            metadata
-                .mux_stm
-                .streams()
-                .read(|state| state.cluster.revision)
+        let state_snapshot = || {
+            metadata.mux_stm.streams().read(|state| {
+                (
+                    state.cluster.revision,
+                    state
+                        .cluster
+                        .metadata_transition()
+                        .map(|record| record.operation_id),
+                )
+            })
         };
-        let source = (consensus.view(), consensus.installed_at(), revision());
+        let (revision, operation_id) = state_snapshot();
+        let source = (consensus.view(), consensus.installed_at(), revision);
         let current = || {
             self.id == 0
                 && consensus.is_primary()
                 && consensus_ready(consensus)
                 && metadata.applied_frontier().storage_verified()
-                && (consensus.view(), consensus.installed_at(), revision()) == source
+                && (
+                    consensus.view(),
+                    consensus.installed_at(),
+                    state_snapshot().0,
+                ) == source
         };
         if !current() {
             return 0;
@@ -205,7 +216,29 @@ where
             }
             self.bus.sleep(remaining.min(FRESH_TARGET_PROBE_POLL)).await;
         }
+        if current() {
+            self.record_completed_target_probe(source, operation_id, target, confirmed);
+        }
         confirmed
+    }
+
+    fn record_completed_target_probe(
+        &self,
+        (view, installed_at, revision): (u32, u64, u64),
+        operation_id: Option<u64>,
+        target_mask: u32,
+        confirmed_mask: u32,
+    ) {
+        let mut state = self.primary_rebalance.borrow_mut();
+        if state.view == Some(view) && state.installed_at == installed_at {
+            state.last_target_probe = Some(MetadataTargetProbe {
+                operation_id,
+                target_mask,
+                revision,
+                view,
+                confirmed_mask,
+            });
+        }
     }
     fn begin_target_probe(
         &self,

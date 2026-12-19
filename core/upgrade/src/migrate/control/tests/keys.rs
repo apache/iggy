@@ -102,7 +102,7 @@ async fn given_a_revocation_record_when_reading_should_track_delivery_and_fail_c
     let record = read_revocation(directory.path(), plan)
         .expect("read")
         .expect("record");
-    assert_eq!(record.signature, signature);
+    assert_eq!(record.signature, Some(signature));
     write_revocation(
         directory.path(),
         plan,
@@ -165,7 +165,7 @@ async fn given_a_revocation_record_when_reading_should_track_delivery_and_fail_c
         (
             "another destination operation",
             encoded(&Revocation {
-                operation: 20,
+                operation: Some(20),
                 ..record
             }),
         ),
@@ -179,6 +179,37 @@ async fn given_a_revocation_record_when_reading_should_track_delivery_and_fail_c
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn given_a_lost_close_reply_when_cancelling_offline_should_keep_pending_revocation_by_request_id_and_key()
+ {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Close),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    let close_request = journal
+        .state()
+        .open_plan()
+        .expect("open plan")
+        .dispatched_close_request()
+        .expect("close dispatched");
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    let plan = journal.state().latest_plan().expect("plan");
+    assert_eq!(plan.terminal, Some(Terminal::Cancelled));
+    assert!(plan.target_operation().is_err());
+    assert!(revocation_pending(directory.path(), plan).expect("pending"));
+    let record = read_revocation(directory.path(), plan)
+        .expect("read")
+        .expect("record");
+    assert_eq!(record.operation, None);
+    assert_eq!(record.close_request, Some(close_request));
+    assert_eq!(record.signature, None);
+    assert_eq!(record.state, RevocationState::Pending);
+    assert!(signing_key(directory.path(), &plan.plan).is_ok());
 }
 
 #[tokio::test]

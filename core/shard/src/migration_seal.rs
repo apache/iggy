@@ -145,7 +145,7 @@ where
                         } else if partitions.get_by_ns(&namespace).is_some_and(|copy| {
                             copy.migration_has_producers(target)
                                 && (!state.cluster.migration.transfers_producers()
-                                    || copy.migration_producers().is_none())
+                                    || !copy.migration_producers_fit())
                         }) {
                             (group.producer_slots & bit == 0)
                                 .then_some(SealStep::ProducerState { node, target })
@@ -183,15 +183,7 @@ where
     }
 
     fn report_pending_unseal_acks(&self, disk: iggy_common::StorageIncarnation) {
-        let Some(node) = self
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .map(consensus::VsrConsensus::node_id)
-        else {
-            return;
-        };
+        let node = self.partition_consensus.self_replica_id;
         if !self
             .plane
             .metadata()

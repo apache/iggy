@@ -232,6 +232,7 @@ where
             nodes: Vec::new(),
             activation_readiness_blocker: None,
             placement: None,
+            metadata_target_probe: None,
         });
     };
     let metadata_role = if consensus.is_learner() {
@@ -259,6 +260,7 @@ where
     );
     if metadata_role == WireObserverRole::Primary {
         evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
+        evidence.metadata_target_probe = shard.last_metadata_target_probe();
         let metadata = shard.plane.metadata();
         if with_placement
             && metadata
@@ -316,6 +318,7 @@ fn observed_evidence(
         nodes,
         activation_readiness_blocker: None,
         placement: None,
+        metadata_target_probe: None,
     }
 }
 
@@ -741,16 +744,26 @@ fn metadata_operation(
     let shortfall = if record.phase == BootstrapPhase::Authorized
         && evidence.observer_role == WireObserverRole::Primary
     {
-        metadata_target_quorum_check(
-            &record.target.members,
-            record.primary_node,
-            evidence
-                .nodes
-                .iter()
-                .filter(|node| node.reachability == WireReachability::Reachable)
-                .fold(0, |mask, node| mask | node_mask(&[node.node])),
-        )
-        .err()
+        let target_mask = node_mask(&record.target.members);
+        let live_mask = evidence
+            .metadata_target_probe
+            .filter(|probe| {
+                probe.operation_id == Some(record.operation_id)
+                    && probe.target_mask == target_mask
+                    && probe.revision == revision
+                    && probe.view == evidence.metadata_view
+            })
+            .map_or_else(
+                || {
+                    evidence
+                        .nodes
+                        .iter()
+                        .filter(|node| node.reachability == WireReachability::Reachable)
+                        .fold(0, |mask, node| mask | node_mask(&[node.node]))
+                },
+                |probe| probe.confirmed_mask,
+            );
+        metadata_target_quorum_check(&record.target.members, record.primary_node, live_mask).err()
     } else {
         None
     };
@@ -1989,5 +2002,73 @@ mod tests {
         assert_eq!(response.members.items[0].storage_incarnation, 0x1010);
         assert_eq!(response.members.items[1].storage_incarnation, 0x2020);
         assert_eq!(response.members.items[2].storage_incarnation, 0);
+    }
+
+    #[test]
+    fn given_reachable_voters_failing_target_probe_when_reading_operation_should_report_shortfall()
+    {
+        let mut inner = StreamsInner::new();
+        inner.cluster.revision = 40;
+        let record = MetadataTransitionRecord {
+            operation_id: 40,
+            request_id: 6,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x1010u128, 0x2020, 0x3030, 0x4040]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: NOW_US,
+            updated_op: 40,
+        };
+        inner.cluster.metadata_transitions.insert(40, record);
+        let now = Instant::now();
+        let all_reachable = [
+            voter(0, Some(now), PeerReachability::Reachable),
+            voter(1, Some(now), PeerReachability::Reachable),
+            voter(2, Some(now), PeerReachability::Reachable),
+            voter(3, Some(now), PeerReachability::Reachable),
+        ];
+        let mut evidence = observed_evidence(
+            1,
+            0,
+            VIEW,
+            0,
+            WireObserverRole::Primary,
+            &all_reachable,
+            now,
+        );
+        // Voters 2 and 3 are reachable on heartbeats but failed the target probe.
+        evidence.metadata_target_probe = Some(metadata::cluster_evidence::MetadataTargetProbe {
+            operation_id: Some(40),
+            target_mask: node_mask(&[0, 1, 2, 3]),
+            revision: 40,
+            view: VIEW,
+            confirmed_mask: node_mask(&[0, 1]),
+        });
+        let response = operation_response(
+            &inner,
+            &evidence,
+            inner.stats_registry.directory(),
+            &GetClusterOperationRequest {
+                selector: WireClusterOperationSelector::Active,
+                page: WirePageQuery::default(),
+            },
+            (NOW_US, now),
+        )
+        .unwrap();
+        let status = response.metadata.expect("metadata status");
+        assert_eq!(response.blocker, WireClusterBlocker::UnavailableVoter);
+        assert_eq!(status.required_voters, 3);
+        assert_eq!(status.missing_voters, node_mask(&[2, 3]));
     }
 }

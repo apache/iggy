@@ -84,11 +84,12 @@ pub struct PartitionWork {
 }
 
 impl PartitionWork {
-    /// Readback plus the suffix read from the source and written to the destination.
+    /// Final readback of the copied prefix plus the suffix read, write and
+    /// final readback.
     #[must_use]
     pub const fn pause_bytes(&self) -> u64 {
         self.readback_bytes
-            .saturating_add(self.suffix_bytes.saturating_mul(2))
+            .saturating_add(self.suffix_bytes.saturating_mul(3))
     }
 }
 
@@ -868,16 +869,22 @@ impl ClusterLink<'_> {
             .await?;
         let mut hash = blake3::Hasher::new_derive_key("apache.iggy sealed producer tables v1");
         let _header = hash.update(&record.digest.0);
-        for entry in &record.partitions {
-            let expected = source.producers(entry.key).await?;
-            let actual = self.producers(entry.key).await?;
-            if actual != expected {
-                return Err(TransferError::ManifestMismatch);
-            }
+        let mut tables = stream::iter(&record.partitions)
+            .map(|entry| async move {
+                let (expected, actual) =
+                    tokio::try_join!(source.producers(entry.key), self.producers(entry.key))?;
+                if actual != expected {
+                    return Err(TransferError::ManifestMismatch);
+                }
+                Ok::<_, TransferError>((entry.key, actual))
+            })
+            .buffered(PARALLEL_PARTITIONS);
+        while let Some(verified) = tables.next().await {
+            let (key, actual) = verified?;
             let _table = hash
-                .update(&entry.key.stream.0.to_le_bytes())
-                .update(&entry.key.topic.0.to_le_bytes())
-                .update(&entry.key.partition.0.to_le_bytes())
+                .update(&key.stream.0.to_le_bytes())
+                .update(&key.topic.0.to_le_bytes())
+                .update(&key.partition.0.to_le_bytes())
                 .update(blake3::hash(&actual).as_bytes());
         }
         Ok((root, Digest(*hash.finalize().as_bytes())))

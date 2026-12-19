@@ -43,27 +43,27 @@ impl ClusterMetadataResponse {
     /// Encode for the negotiated protocol, reporting an unknown node as healthy to older clients.
     #[must_use]
     pub fn to_bytes_for_protocol(&self, version: u32) -> Bytes {
-        if version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL
-            || self.nodes.iter().all(|node| node.status != STATUS_UNKNOWN)
+        let supports_unknown = version & !ROUTES_BY_EPOCH >= SUPERVISED_MIGRATION_PROTOCOL;
+        let mut buf = BytesMut::with_capacity(self.encoded_size());
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the server fills `name` and `nodes` from the cluster configuration, and a \
+                      decoded response came with u32 lengths"
+        )]
         {
-            return self.to_bytes();
+            buf.put_u32_le(self.name.len() as u32);
+            buf.put_slice(self.name.as_bytes());
+            buf.put_u32_le(self.nodes.len() as u32);
         }
-        Self {
-            name: self.name.clone(),
-            nodes: self
-                .nodes
-                .iter()
-                .map(|node| ClusterNodeResponse {
-                    status: if node.status == STATUS_UNKNOWN {
-                        STATUS_HEALTHY
-                    } else {
-                        node.status
-                    },
-                    ..node.clone()
-                })
-                .collect(),
+        for node in &self.nodes {
+            let status = if !supports_unknown && node.status == STATUS_UNKNOWN {
+                STATUS_HEALTHY
+            } else {
+                node.status
+            };
+            node.encode_with_status(status, &mut buf);
         }
-        .to_bytes()
+        buf.freeze()
     }
 }
 
@@ -101,17 +101,13 @@ pub struct ClusterNodeResponse {
 // replica_id + name_len + ip_len + ports + role + status
 const NODE_FIXED_SIZE: usize = 1 + 4 + 4 + 8 + 1 + 1;
 
-impl WireEncode for ClusterNodeResponse {
-    fn encoded_size(&self) -> usize {
-        NODE_FIXED_SIZE + self.name.len() + self.ip.len()
-    }
-
+impl ClusterNodeResponse {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the server fills `name` and `ip` from the node configuration, a few dozen \
                   bytes, and a decoded node came with u32 lengths"
     )]
-    fn encode(&self, buf: &mut BytesMut) {
+    fn encode_with_status(&self, status: u8, buf: &mut BytesMut) {
         buf.put_u8(self.replica_id);
         buf.put_u32_le(self.name.len() as u32);
         buf.put_slice(self.name.as_bytes());
@@ -122,7 +118,17 @@ impl WireEncode for ClusterNodeResponse {
         buf.put_u16_le(self.http_port);
         buf.put_u16_le(self.websocket_port);
         buf.put_u8(self.role);
-        buf.put_u8(self.status);
+        buf.put_u8(status);
+    }
+}
+
+impl WireEncode for ClusterNodeResponse {
+    fn encoded_size(&self) -> usize {
+        NODE_FIXED_SIZE + self.name.len() + self.ip.len()
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.encode_with_status(self.status, buf);
     }
 }
 

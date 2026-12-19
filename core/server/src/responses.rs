@@ -369,7 +369,7 @@ pub fn build_non_replicated_response<B, MJ, S, SB>(
     user_id: Option<u32>,
     roster: &ClusterRoster,
     caller: ReadCaller,
-    clients_count: u32,
+    extras: ReadExtras<'_>,
 ) -> Result<NonReplicatedResponse, IggyError>
 where
     B: ShellBus,
@@ -390,7 +390,7 @@ where
             .to_bytes(),
         )),
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
-            build_cluster_metadata_response(roster, shard, caller.ip)
+            build_cluster_metadata_response(roster, shard, caller.ip, extras.discovery)
                 .to_bytes_for_protocol(caller.protocol_version),
         )),
         GET_CLUSTER_IDENTITY_CODE => {
@@ -400,7 +400,7 @@ where
             ))
         }
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
-            build_stats_response(shard, clients_count)?.to_bytes(),
+            build_stats_response(shard, extras.clients_count)?.to_bytes(),
         )),
         GET_STREAM_CODE => {
             let request =
@@ -548,10 +548,38 @@ where
         .read(|streams| consumer_groups_page(streams, request, PAGE_BUDGET))
 }
 
+/// Read shard 0's metadata consensus state and peer observations for cluster
+/// discovery on any shard.
+pub fn cluster_discovery_on_shard_zero<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+) -> shard::ClusterDiscovery
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let consensus = shard.plane.metadata().consensus.as_ref();
+    let primary = consensus.and_then(consensus::VsrConsensus::advertised_primary_node);
+    let local_normal = consensus.is_none_or(Consensus::is_normal);
+    let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
+        shard.peer_observations()
+    } else {
+        Vec::new()
+    };
+    shard::ClusterDiscovery {
+        primary,
+        local_normal,
+        observations,
+    }
+}
+
 fn build_cluster_metadata_response<B, MJ, S, SB>(
     roster: &ClusterRoster,
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     client_ip: Option<IpAddr>,
+    discovery: Option<&shard::ClusterDiscovery>,
 ) -> ClusterMetadataResponse
 where
     B: ShellBus,
@@ -561,16 +589,22 @@ where
     SB: SuperblockStore + 'static,
 {
     let metadata = shard.plane.metadata();
-    let consensus = metadata.consensus.as_ref();
-    let primary = consensus.map_or_else(
-        || roster.current_primary_replica_id(),
-        consensus::VsrConsensus::advertised_primary_node,
-    );
-    let local_normal = consensus.is_none_or(Consensus::is_normal);
-    let observations = if consensus.is_some_and(consensus::VsrConsensus::is_primary) {
-        shard.peer_observations()
+    let local;
+    let (primary, local_normal, observations) = if let Some(discovery) = discovery {
+        (
+            discovery.primary,
+            discovery.local_normal,
+            discovery.observations.as_slice(),
+        )
+    } else if metadata.consensus.is_some() {
+        local = cluster_discovery_on_shard_zero(shard);
+        (
+            local.primary,
+            local.local_normal,
+            local.observations.as_slice(),
+        )
     } else {
-        Vec::new()
+        (roster.current_primary_replica_id(), true, &[][..])
     };
     let metadata = metadata.mux_stm.streams().read(|streams| {
         roster.voter_metadata(
@@ -578,7 +612,7 @@ where
             shard.replica_topology().self_replica_id,
             primary,
             local_normal,
-            &observations,
+            observations,
             client_ip,
         )
     });
@@ -1569,6 +1603,15 @@ pub struct ReadCaller {
     pub ip: Option<IpAddr>,
     /// The negotiated client protocol.
     pub protocol_version: u32,
+}
+
+/// Async inputs gathered before calling [`build_non_replicated_response`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadExtras<'a> {
+    /// Connected client count across all shards for `GetStats`.
+    pub clients_count: u32,
+    /// Shard 0 discovery state for off-shard `GetClusterMetadata`.
+    pub discovery: Option<&'a shard::ClusterDiscovery>,
 }
 
 pub enum NonReplicatedResponse {

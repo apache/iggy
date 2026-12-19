@@ -1648,6 +1648,7 @@ impl<P: PlanPayload> PlanState<P> {
         self.migration.push(MigrationStepState {
             intent: intent.clone(),
             outcome: None,
+            dispatched: !prepared,
         });
         self.migration_prepared = prepared;
         Ok(())
@@ -1656,7 +1657,7 @@ impl<P: PlanPayload> PlanState<P> {
     fn dispatch_migration(&mut self, step: StepNumber) -> Result<(), Conflict> {
         let last = self
             .migration
-            .last()
+            .last_mut()
             .filter(|last| last.intent.step == step && last.outcome.is_none())
             .ok_or(Conflict::NoOutstandingStep(step.0))?;
         if !self.migration_prepared {
@@ -1665,6 +1666,7 @@ impl<P: PlanPayload> PlanState<P> {
         if self.cancel_requested && last.intent.effect.is_disruptive() {
             return Err(Conflict::DispatchAfterCancel);
         }
+        last.dispatched = true;
         self.migration_prepared = false;
         Ok(())
     }

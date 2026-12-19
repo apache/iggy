@@ -149,6 +149,9 @@ pub struct MigrationStepState {
     pub intent: MigrationIntent,
     /// The result, absent while reconciliation is pending.
     pub outcome: Option<MigrationOutcome>,
+    /// Whether the step was dispatched before its outcome was recorded.
+    #[serde(default)]
+    pub dispatched: bool,
 }
 
 /// An operation the controller may perform on a transfer.

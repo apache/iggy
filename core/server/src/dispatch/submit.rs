@@ -35,6 +35,7 @@ use crate::dispatch::session_ops::{
     submit_register_local_or_forward,
 };
 use crate::reply_frame::committed_reply_header;
+use crate::responses::cluster_discovery_on_shard_zero;
 use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
@@ -284,6 +285,9 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                     &reply,
                     evidence_on_shard_zero(&shard, user_id, rule, with_placement),
                 );
+            }
+            shard::MetadataSubmit::ClusterDiscovery { reply } => {
+                answer_submit(&reply, cluster_discovery_on_shard_zero(&shard));
             }
             shard::MetadataSubmit::AttestMigration(frame) => {
                 answer_submit(
