@@ -47,7 +47,6 @@ import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The offset tracker records only what the server stored, once its request succeeded. */
 class OffsetTrackerTest {
     private static final Map<Long, PollingStrategy> FROM_ZERO = Map.of(
             1L, PollingStrategy.offset(BigInteger.ZERO),
@@ -60,7 +59,6 @@ class OffsetTrackerTest {
     private final OffsetTracker tracker = new OffsetTracker(false);
     private final ReaderTransport trackedTransport = tracker.getReaderTransportWithOffsetTracker(transport);
 
-    /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */
     @Test
     void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =
@@ -80,10 +78,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(4L)).isEmpty();
     }
 
-    /**
-     * The server keeps a higher stored offset over the end of a committing read from an explicit offset, but as the
-     * Rust SDK records the batch of each read, the end of the read counts.
-     */
     @Test
     void shouldTakeTheEndOfACommittingReadFromAnOffsetAlsoBelowAHigherStoredOffset() throws Exception {
         trackedTransport
@@ -106,7 +100,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
     }
 
-    /** A read from the next offset starts after the stored offset, so the server stored its end also below 99. */
     @Test
     void shouldTakeTheEndOfACommittingReadFromNextOverAHigherRecordedOffset() throws Exception {
         trackedTransport
@@ -123,7 +116,6 @@ class OffsetTrackerTest {
         assertThat(transport.offsets).containsEntry(1L, 11L);
     }
 
-    /** A read that the close cancelled can have stored, but neither the cancel nor a later lookup records it. */
     @Test
     void shouldKeepTheRecordedOffsetAfterACancelledReadAndALookup() throws Exception {
         PartitionContext context = FakeTransport.CONTEXT;
@@ -165,10 +157,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
-    /**
-     * The transport keeps a lost read for abandonLost only if it saw the cancel, and the reader abandons one that it
-     * did not keep from the outcome. So the reader sees the outcome of the read of the transport.
-     */
     @Test
     void shouldHandTheOutcomeOfTheTransportToTheReader() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =
@@ -208,7 +196,7 @@ class OffsetTrackerTest {
 
     /**
      * A store with an unknown outcome can have moved the offset either way, so the recorded 7 stays. A delete with an
-     * unknown outcome can have landed, so as in the Rust SDK its 7 is gone.
+     * unknown outcome can have landed, so its 7 is gone.
      */
     @Test
     void shouldKeepTheRecordedOffsetAfterAStoreWithAnUnknownOutcomeButNotAfterSuchADelete() throws Exception {
@@ -230,7 +218,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(2L)).isEmpty();
     }
 
-    /** The offset stays while the delete is in flight, and a refusal keeps it. */
     @Test
     void shouldKeepTheOffsetWhileADeleteIsInFlightAndAfterARefusal() throws Exception {
         trackedTransport
@@ -275,7 +262,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
     }
 
-    /** A record made while the delete was in flight is newer than the offset that the delete forgets. */
     @Test
     void shouldKeepANewerRecordOverTheOffsetThatASucceededDeleteForgets() throws Exception {
         trackedTransport
@@ -294,7 +280,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
     }
 
-    /** A cancelled delete does not tell whether it landed, so as in the Rust SDK the offset stays gone. */
     @Test
     void shouldKeepTheOffsetForgottenAfterACancelledDelete() throws Exception {
         trackedTransport
@@ -311,7 +296,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
     }
 
-    /** The offset is forgotten only when it is the last delivered message, as the Rust SDK does after a loss. */
     @Test
     void shouldForgetOnlyTheOffsetOfTheLastDeliveredMessage() throws Exception {
         trackedTransport
@@ -326,7 +310,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
     }
 
-    /** As in the Rust SDK, a batch counts as soon as the reader is about to hand it over. */
     @Test
     void shouldRecordTheEndOfABatchBeforeItIsHandedOver() {
         tracker.recordHandOver(batch(5));
@@ -334,7 +317,6 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
-    /** The undo of a batch that no caller took puts the value from before back, also when there was none. */
     @Test
     void shouldPutTheValueFromBeforeBackWhenAHandOverIsUndone() throws Exception {
         tracker.recordHandOver(batch(5)).run();
@@ -383,12 +365,10 @@ class OffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
     }
 
-    /** The checkpoint of the message of partition 1 at {@code offset}, as the reader delivers it. */
     private static Checkpoint delivered(long offset) {
         return batch(offset).checkpoint().orElseThrow();
     }
 
-    /** A batch of the message of partition 1 at {@code offset}, as the reader hands it over. */
     private static PolledMessages batch(long offset) {
         FetchedMessages section = section(1, offset);
         List<Message> messages = new ArrayList<>();
@@ -396,7 +376,6 @@ class OffsetTrackerTest {
         return new PolledMessages(1L, section.currentOffset(), 1L, messages, section.context());
     }
 
-    /** Cancels a committing read of partitions 1 to 4 that the tracker tracks, as the close does. */
     private void cancelReadFromZero() throws InterruptedException {
         CompletableFuture<List<FetchedMessages>> read =
                 trackedTransport.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());

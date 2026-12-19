@@ -59,7 +59,6 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The last stored offset that the reader reports per partition. */
 class PartitionReaderLastStoredOffsetTest {
 
     @Test
@@ -83,7 +82,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** Under OnRead a seek stores the offset before its target, and a seek to offset 0 deletes the stored offset. */
     @Test
     void shouldTakeTheOffsetBeforeASeekTargetAsStoredAndForgetItAtOffsetZeroUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -108,7 +106,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** After another session moved the stored offset back, the next read from the next offset stores below 4. */
     @Test
     void shouldReportTheEndOfAReadAfterAnotherSessionMovedTheOffsetBackUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -129,10 +126,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * Another member deleted the stored offset while the partition was away. As in the Rust SDK, the partition that
-     * comes back keeps the 4 of its earlier assignment, and the read from the start offset reports its own end.
-     */
     @Test
     void shouldReportTheReadFromTheStartAfterThePartitionCameBackWithoutAStoredOffsetUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(true);
@@ -154,11 +147,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The partition came back with the 4 of its earlier assignment after another member deleted the stored offset, and
-     * the close cancels its read from offset 0. As in the Rust SDK, the move before offset 0 finds no stored offset, so
-     * it forgets the 4 without a delete.
-     */
     @Test
     void shouldForgetTheEarlierValueWhenTheCloseFindsNoOffsetToDeleteBeforeOffsetZeroUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(true);
@@ -178,7 +166,6 @@ class PartitionReaderLastStoredOffsetTest {
         assertMatchesTheServer(transport, reader, 1L);
     }
 
-    /** With the default start too, a partition that comes back keeps its earlier value until it reads, as in Rust. */
     @Test
     void shouldKeepTheEarlierValueOfAPartitionThatCameBackWithTheNextStartUntilItsFirstReadUnderOnRead()
             throws Exception {
@@ -201,11 +188,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * A partition came back without a stored offset, and a seek before its first read stored with an unknown outcome
-     * that did not land. As the Rust SDK records the batch, the read from the start then reports its own end over the
-     * 4 of the earlier assignment.
-     */
     @Test
     void shouldReportTheReadFromTheStartAfterASeekWithAnUnknownOutcomeOfAPartitionThatCameBackUnderOnRead()
             throws Exception {
@@ -234,13 +216,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The reply of a read that stored up to 5 was lost. It can have stored past the delivered 1, so as in the Rust SDK
-     * the 1 is forgotten. The next read from the next offset returns no messages and stores nothing, then the gap read
-     * hands 2 to 5 over without a store, and that batch counts once its caller gets it. That batch holds all that the
-     * lost read stored, so the close has nothing to move back and stores nothing, as in the Rust SDK, where the end of
-     * the catch-up closes the lost read.
-     */
     @Test
     void shouldReportWhatALostReadStoredOnceTheGapReadHandsItOverUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -269,10 +244,6 @@ class PartitionReaderLastStoredOffsetTest {
         assertMatchesTheServer(transport, reader, 1L);
     }
 
-    /**
-     * A seek write with an unknown outcome can have stored past the delivered 1, so as in the Rust SDK the 1 is
-     * forgotten.
-     */
     @Test
     void shouldForgetTheDeliveredOffsetAfterASeekWriteWithAnUnknownOutcomeUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -292,10 +263,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The partition left and came back with the 1 of its earlier assignment while a seek write of that assignment was
-     * in flight. As in the Rust SDK, the unknown outcome of that write leaves the value of the current assignment.
-     */
     @Test
     void shouldKeepTheValueOfTheCurrentAssignmentAfterASeekWriteOfAnEarlierOneWithAnUnknownOutcomeUnderOnRead()
             throws Exception {
@@ -331,10 +298,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The server stored up to 5 with the read that the close cancelled, and the store of the close back to 2 failed.
-     * The reader cannot tell what the cancelled read stored, so the value stays at the end of the batch handed over.
-     */
     @Test
     void shouldKeepTheHandedOverEndWhenTheCloseCancelsAReadAndItsStoreFailsUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -355,10 +318,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The close moves the offset back after the server answered the cancel, so its store counts over that of the read,
-     * and the close sends no lookup for the read.
-     */
     @Test
     void shouldReportTheStoreOfTheCloseOverTheReadThatItCancelledUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -374,10 +333,6 @@ class PartitionReaderLastStoredOffsetTest {
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
     }
 
-    /**
-     * A seek to the next offset waited for the read that the close cancelled and wrote nothing. The close sends no
-     * lookup for what that read stored, so the value stays at the end of the batch handed over.
-     */
     @Test
     void shouldKeepTheHandedOverEndAfterACancelledReadThatASeekWithoutAWriteWaitedForUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -396,10 +351,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /**
-     * The store of the close back to 3 has an unknown outcome, and the server took it. The reader cannot tell, so the
-     * value stays at the read end 5.
-     */
     @Test
     void shouldKeepTheReadEndAfterACloseStoreWithAnUnknownOutcomeUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false).groupedBy(partitions -> List.of(List.of(1L), List.of(2L)));
@@ -445,7 +396,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** Under OnRead the close moves the stored offset back to the last batch handed over, and reports that store. */
     @Test
     void shouldReportTheStoreOfTheCloseThatMovesTheOffsetBackUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false).groupedBy(partitions -> List.of(List.of(1L), List.of(2L)));
@@ -686,7 +636,6 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** A refused read stores nothing, so the offset stays at the delivered batch until the read goes again. */
     @Test
     void shouldKeepTheStoredOffsetWhenTheServerRefusesAReadUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -707,10 +656,6 @@ class PartitionReaderLastStoredOffsetTest {
         assertMatchesTheServer(transport, reader, 1L);
     }
 
-    /**
-     * The server can have stored past the delivered offset 1 with a read whose reply was lost, so the close stores 1
-     * again, and that store counts.
-     */
     @Test
     void shouldReportTheDeliveredOffsetThatTheCloseStoresAgainAfterALostReadUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -727,7 +672,6 @@ class PartitionReaderLastStoredOffsetTest {
         assertMatchesTheServer(transport, reader, 1L);
     }
 
-    /** A seek waits for the committing read in flight, then its store moves the offset over what that read stored. */
     @Test
     void shouldReportTheStoreOfASeekOverACommittingReadWhoseBatchItDropsUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -806,7 +750,6 @@ class PartitionReaderLastStoredOffsetTest {
         return IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]);
     }
 
-    /** Answers the next read of partition 1 with {@code offsets} and hands that batch over. */
     private static void readAndHandOver(FakeTransport transport, PartitionReader reader, long... offsets)
             throws Exception {
         CompletableFuture<PolledMessages> polled = reader.next();
@@ -821,10 +764,6 @@ class PartitionReaderLastStoredOffsetTest {
                 .isEqualTo(Optional.ofNullable(transport.offsets.get(partition)).map(BigInteger::valueOf));
     }
 
-    /**
-     * Hands the batch of offsets 0 to 2 over, then leaves the next read of partition 1 in flight. The server stores up
-     * to 5 with that read, as it can until it answers the cancel of the close.
-     */
     private static void leaveAStoringReadInFlight(FakeTransport transport, PartitionReader reader) throws Exception {
         CompletableFuture<PolledMessages> first = reader.next();
         transport.nextRead().answer(section(1, 0, 1, 2));
