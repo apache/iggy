@@ -81,12 +81,14 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
 import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext;
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
+import static org.apache.iggy.client.async.reader.ReaderSupport.loseOwner;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsProbe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
 import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
 import static org.apache.iggy.client.async.reader.ReaderSupport.outcome;
+import static org.apache.iggy.client.async.reader.ReaderSupport.pin;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.probed;
 import static org.apache.iggy.client.async.reader.ReaderSupport.releaseUnknown;
@@ -774,23 +776,6 @@ public final class PartitionReader implements AutoCloseable {
                             }
                         },
                         loop);
-    }
-
-    /**
-     * Gives a position without a known next offset the offset that the server held before a seek write with an unknown
-     * outcome. A start without a stored offset stays the start, and the close then restores the missing offset.
-     */
-    private void pin(Partition partition, Optional<ConsumerOffsetInfo> before) {
-        if (partition.startUnresolved) {
-            takeLookup(partition, before);
-        }
-        BigInteger next = nextAfter(before);
-        if (partition.position.kind() == PollingKind.Next && expected(partition) == null) {
-            partition.baseline = next;
-            // The write can have moved the stored offset back as well as ahead, so the next read names its offset.
-            partition.position = PollingStrategy.offset(next);
-        }
-        remember(partition, Optional.ofNullable(expected(partition)).orElse(next), partition.context);
     }
 
     /**
@@ -1650,12 +1635,6 @@ public final class PartitionReader implements AutoCloseable {
                 partition.awaitGrant();
             }
         });
-    }
-
-    /** The server installs the owner again under a higher generation, so the partition names owner generation 0. */
-    private void loseOwner(Partition partition) {
-        partition.context = partition.owners.lose(partition.position, partition.context);
-        partition.position = partition.owners.fence(partition.position);
     }
 
     /** Applies the partitions of this member and returns whether they changed. */

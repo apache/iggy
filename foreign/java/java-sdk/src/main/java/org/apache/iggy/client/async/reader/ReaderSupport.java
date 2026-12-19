@@ -415,6 +415,12 @@ final class ReaderSupport {
         }
     }
 
+    /** The server installs the owner again under a higher generation, so the partition names owner generation 0. */
+    static void loseOwner(Partition partition) {
+        partition.context = partition.owners.lose(partition.position, partition.context);
+        partition.position = partition.owners.fence(partition.position);
+    }
+
     static void failSeeks(Partition partition, RuntimeException error) {
         for (PartitionReader.Seek seek : partition.seeks) {
             seek.applied().accept(false);
@@ -480,6 +486,23 @@ final class ReaderSupport {
             // The first read stores from the start offset on, so the close moves back before it.
             partition.baseline = partition.position.value();
         }
+    }
+
+    /**
+     * Gives a position without a known next offset the offset that the server held before a seek write with an unknown
+     * outcome. A start without a stored offset stays the start, and the close then restores the missing offset.
+     */
+    static void pin(Partition partition, Optional<ConsumerOffsetInfo> before) {
+        if (partition.startUnresolved) {
+            takeLookup(partition, before);
+        }
+        BigInteger next = nextAfter(before);
+        if (partition.position.kind() == PollingKind.Next && expected(partition) == null) {
+            partition.baseline = next;
+            // The write can have moved the stored offset back as well as ahead, so the next read names its offset.
+            partition.position = PollingStrategy.offset(next);
+        }
+        remember(partition, Optional.ofNullable(expected(partition)).orElse(next), partition.context);
     }
 
     /** Whether the time {@code at} passed, where zero is no time. */
