@@ -145,11 +145,8 @@ impl IntoResponse for CustomError {
                 // Retry-After hint rides along, matching the other transient 503
                 // bodies (`service_unavailable`, `server_busy`).
                 if matches!(
-                    error,
-                    IggyError::TransientNotAccepted
-                        | IggyError::DeferredPollCapacityExceeded
-                        | IggyError::NotPrimary
-                        | IggyError::FreeSpaceReserveReached
+                    status_code,
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
                 ) {
                     with_retry_after(response)
                 } else {
