@@ -210,6 +210,10 @@ The client constructor accepts a few options:
 
 > Unreleased: `client.stream.get()` and `client.topic.get()` reject with `DeserializeError` the same way when the reply ends partway through a stream or topic record. On `0.11.0` a reply cut in the fixed part or the name throws `RangeError`, and one cut inside an options block throws a plain `Error`, so catching `RangeError` alone misses it.
 
+> Unreleased: `client.client.getMe()` and `client.client.get({ clientId })` return the consumer groups of the client in `consumerGroups`, in group id order, each with its `streamId`, `topicId` and `groupId`. `client.client.get({ clientId })` returns `null` for an id that no connected client has. The `userId` of a client info is `null` for a client that has not signed in. `0.11.0` returns no consumer groups and gives a client that has not signed in the user id 4294967295.
+
+> Unreleased: `client.user.updatePermissions({ userId })` without `permissions` removes every permission of the user, as the Rust SDK does for `None`. `0.11.0` requires `permissions`.
+
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 
 ### Handling consumer stream errors
