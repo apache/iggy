@@ -1270,32 +1270,9 @@ Json RetireGeoOrigin(const ClientCall &call, Args &args) {
     return nullptr;
 }
 
-ffi::PageQuery ClusterPage(Args &args) {
-    ffi::PageQuery query{};
-    query.order = ffi::PageOrder::Id;
-    query.limit = 100;
-    if (const auto *order = args.Optional("order")) {
-        const auto text = Text(*order, "order");
-        if (text == "created")
-            query.order = ffi::PageOrder::Created;
-        else if (text != "id")
-            throw std::invalid_argument("invalid cluster page order");
-    }
-    if (const auto *limit = args.Optional("limit"))
-        query.limit = Unsigned32(*limit, "limit");
-    if (const auto *descending = args.Optional("descending"))
-        query.descending = Boolean(*descending, "descending");
-    if (const auto *cursor = args.Optional("cursor")) {
-        query.has_cursor = true;
-        for (auto byte : Text(*cursor, "cursor"))
-            query.cursor.push_back(static_cast<std::uint8_t>(byte));
-    }
-    args.Finish();
-    return query;
-}
-
 Json GetClusterMembersPage(const ClientCall &call, Args &args) {
-    auto query = ClusterPage(args);
+    auto query = PageQueryOf(args);
+    args.Finish();
     return ClusterJson(
         Sdk([&](ffi::ErrorInfo &info) { return call.client.get_cluster_members_page(std::move(query), info); }));
 }
@@ -1316,7 +1293,8 @@ Json GetClusterOperation(const ClientCall &call, Args &args) {
         }
         fields.Finish();
     }
-    auto query = ClusterPage(args);
+    auto query = PageQueryOf(args);
+    args.Finish();
     return ClusterJson(Sdk([&](ffi::ErrorInfo &info) {
         return call.client.get_cluster_operation(std::move(selector), std::move(query), info);
     }));

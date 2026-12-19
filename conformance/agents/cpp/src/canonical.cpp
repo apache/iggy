@@ -39,14 +39,32 @@ constexpr std::array<std::string_view, 15> kKindNames = {"raw",    "string", "bo
                                                          "uint32", "uint64", "uint128", "float32", "float64"};
 
 // The u64 fields of the result forms and of the metadata changes form.
-constexpr std::array<std::string_view, 25> kResultFields = {
-    "available_memory", "checksum",         "created_at",          "current_offset",
-    "expiry_at",        "free_disk_space",  "generation",          "hits",
-    "memory_usage",     "messages_count",   "messages_size_bytes", "misses",
-    "offset",           "open_files_count", "open_files_limit",    "origin_timestamp",
-    "read_bytes",       "run_time",         "size_bytes",          "start_time",
-    "stored_offset",    "timestamp",        "total_disk_space",    "total_memory",
-    "written_bytes"};
+constexpr std::array<std::string_view, 24> kResultFields = {
+    "available_memory",
+    "checksum",
+    "created_at",
+    "current_offset",
+    "expiry_at",
+    "free_disk_space",
+    "hits",
+    "memory_usage",
+    "messages_count",
+    "messages_size_bytes",
+    "misses",
+    "offset",
+    "open_files_count",
+    "open_files_limit",
+    "origin_timestamp",
+    "read_bytes",
+    "run_time",
+    "size_bytes",
+    "start_time",
+    "stored_offset",
+    "timestamp",
+    "total_disk_space",
+    "total_memory",
+    "written_bytes",
+};
 constexpr std::array<std::string_view, 12> kMetadataFields = {
     "created_at",       "expiry",         "head_op", "oldest_op",         "op",
     "requested_op",     "retained_since", "session", "stream_created_op", "timestamp",

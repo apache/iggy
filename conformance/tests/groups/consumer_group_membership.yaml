@@ -66,6 +66,8 @@ tests:
         expect_result: []
 
   - description: A client that joins a group becomes its only member and owns every partition.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
     operations:
@@ -82,6 +84,8 @@ tests:
             - {partitions_count: 2, partitions: {$$unordered: [0, 1]}}
 
   - description: A join of a group that does not exist fails.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
     operations:
@@ -91,6 +95,8 @@ tests:
         expect_error: {name: consumer_group_id_not_found}
 
   - description: A group has no member after its only member leaves.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
     operations:
@@ -112,6 +118,8 @@ tests:
         expect_result: {members_count: 0, members: []}
 
   - description: Two members split the partitions, and the one that stays takes both back.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
       - client: {id: client1}
@@ -145,6 +153,8 @@ tests:
             - {partitions_count: 2, partitions: {$$unordered: [0, 1]}}
 
   - description: A member stores, reads and deletes the offset of its group.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
     operations:

@@ -111,6 +111,8 @@ tests:
   # Only the member that owns a partition stores the offset of its group. The membership tests
   # store, read and delete the offset of a group as its member.
   - description: A client outside a consumer group cannot store the offset of the group.
+    run_on:
+      - transports: [tcp, quic, websocket]
     create_entities:
       - client: {id: client0}
     operations:
