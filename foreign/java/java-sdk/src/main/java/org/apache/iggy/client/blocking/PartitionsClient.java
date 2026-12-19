@@ -43,6 +43,11 @@ public interface PartitionsClient {
         deleteSegments(StreamId.of(streamId), TopicId.of(topicId), partitionId, segmentsCount);
     }
 
+    /**
+     * Deletes up to {@code segmentsCount} of the oldest sealed segments. Requires the same permission as
+     * {@code updateTopic}. HTTP rejects names that the server reads as numeric IDs. If the reply is lost,
+     * the delete can still take effect. A second call can delete more segments.
+     */
     void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount);
 
     /** Gets one page of partitions. A query that breaks the page rules fails with an invalid command error. */

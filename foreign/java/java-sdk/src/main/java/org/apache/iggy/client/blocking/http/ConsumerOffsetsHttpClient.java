@@ -89,7 +89,7 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
                 partitionId
                         .map(id -> new BasicNameValuePair("partition_id", id.toString()))
                         .orElse(null));
-        httpClient.executeUnrepeatable(request);
+        httpClient.executeUnrepeatable(request, InternalHttpClient.WriteRetry.ON_429_OR_503);
     }
 
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {

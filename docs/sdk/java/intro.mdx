@@ -213,6 +213,14 @@ var client = Iggy.tcpClientBuilder()
 
 Beyond streams, topics, and messages, the client exposes consumer groups, partitions, users, and personal access tokens through `client.consumerGroups()`, `client.partitions()`, `client.users()`, and `client.personalAccessTokens()`. The SDK's custom exception types inherit from `IggyException`. Failed futures can wrap them in `CompletionException` when joined.
 
+## Delete sealed segments
+
+`client.partitions().deleteSegments(streamId, topicId, 0L, 1L)` deletes up to one sealed segment from partition `0`, oldest first. The server keeps the active segment. The call requires the same permission as `updateTopic`.
+
+The HTTP client rejects stream and topic names that the server reads as numeric IDs. Use the actual ID or use TCP for those names.
+
+Do not repeat an HTTP delete after a lost reply or a 503 response. The first request can still take effect, and a second request can delete more segments.
+
 ## Deferred reads and recovery
 
 `PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies. The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`.
