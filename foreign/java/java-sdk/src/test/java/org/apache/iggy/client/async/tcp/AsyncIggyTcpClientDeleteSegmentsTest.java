@@ -23,9 +23,12 @@ import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Request;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
 import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -42,10 +45,12 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.serve;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * DeleteSegments wire format: {@code [stream_id:Identifier][topic_id:Identifier][partition_id:u32_le]
- * [segments_count:u32_le]}, replicated in the group of the partition with an empty reply.
+ * [segments_count:u32_le]}. The server commits it as a TruncatePartition through metadata consensus and answers with a
+ * TruncatePartition reply, whose body starts with a result section.
  */
 class AsyncIggyTcpClientDeleteSegmentsTest {
 
@@ -62,7 +67,9 @@ class AsyncIggyTcpClientDeleteSegmentsTest {
                 }
                 if (request.operation() == VsrOperation.DELETE_SEGMENTS) {
                     deletes.add(request);
-                    return Response.success(VsrOperation.DELETE_SEGMENTS, Unpooled.EMPTY_BUFFER);
+                    // A result section with no entry, which is a success.
+                    return Response.success(
+                            VsrOperation.TRUNCATE_PARTITION, Unpooled.buffer().writeIntLE(0));
                 }
                 throw new IllegalStateException("Unexpected request: " + request);
             });
@@ -83,5 +90,16 @@ class AsyncIggyTcpClientDeleteSegmentsTest {
             byte[] expected = {1, 4, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0};
             assertThat(deletes).singleElement().extracting(Request::body).isEqualTo(expected);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"3, -1", "3, 4294967296", "-1, 5", "4294967296, 5", ", 5", "3,"})
+    void shouldRefuseAPartitionIdOrASegmentsCountThatDoesNotFitTheWire(Long partitionId, Long segmentsCount) {
+        var partitions = new PartitionsTcpClient(() -> {
+            throw new AssertionError("a refused delete must not reach a connection");
+        });
+
+        assertThatThrownBy(() -> partitions.deleteSegments(StreamId.of(1L), TopicId.of(2L), partitionId, segmentsCount))
+                .isInstanceOf(IggyInvalidArgumentException.class);
     }
 }
