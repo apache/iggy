@@ -226,6 +226,7 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
             )]),
             sealed_groups: 0,
             unsealed_groups: 0,
+            unseal_acked_groups: 0,
             seal_request: Some(MigrationRequest {
                 request_id: 2,
                 expected_revision: EXPORT,

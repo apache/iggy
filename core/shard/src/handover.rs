@@ -69,6 +69,7 @@ type StoreCheckResult = Result<(), PartitionStoreBlocker>;
 struct StoreCheck {
     copy: PartitionIncarnation,
     epoch: u64,
+    last: Option<StoreCheckResult>,
     result: Rc<Cell<Option<(Instant, StoreCheckResult)>>>,
 }
 
@@ -93,26 +94,29 @@ impl Handovers {
         due
     }
 
-    fn store_check<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+    fn poll_store_check(
         &mut self,
         operation: u64,
-        partition: &IggyPartition<B, SB>,
+        copy: PartitionIncarnation,
+        epoch: u64,
         now: Instant,
+        start_probe: impl FnOnce(Rc<Cell<Option<(Instant, StoreCheckResult)>>>),
     ) -> Option<StoreCheckResult> {
-        let copy = partition.incarnation();
-        let epoch = partition.consensus().configuration_epoch();
+        let mut last = None;
         if let Some(check) = self.store_checks.get(&operation)
             && check.copy == copy
             && check.epoch == epoch
         {
             match check.result.get() {
-                None => return None,
+                None => return check.last,
                 Some((ended, ready))
                     if now.saturating_duration_since(ended) < STEP_RESEND_INTERVAL =>
                 {
                     return Some(ready);
                 }
-                _ => {}
+                Some((_, ready)) => {
+                    last = Some(ready);
+                }
             }
         }
         let result = Rc::new(Cell::new(None));
@@ -121,16 +125,30 @@ impl Handovers {
             StoreCheck {
                 copy,
                 epoch,
+                last,
                 result: Rc::clone(&result),
             },
         );
-        let probe = partition.handover_store_check();
-        let bus = partition.consensus().message_bus().clone();
-        partition.consensus().message_bus().spawn(async move {
-            let ready = probe.await;
-            result.set(Some((bus.monotonic_now(), ready)));
-        });
-        None
+        start_probe(result);
+        last
+    }
+
+    fn store_check<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
+        &mut self,
+        operation: u64,
+        partition: &IggyPartition<B, SB>,
+        now: Instant,
+    ) -> Option<StoreCheckResult> {
+        let copy = partition.incarnation();
+        let epoch = partition.consensus().configuration_epoch();
+        self.poll_store_check(operation, copy, epoch, now, |result| {
+            let probe = partition.handover_store_check();
+            let bus = partition.consensus().message_bus().clone();
+            partition.consensus().message_bus().spawn(async move {
+                let ready = probe.await;
+                result.set(Some((bus.monotonic_now(), ready)));
+            });
+        })
     }
 
     fn check_move_store<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
@@ -1331,5 +1349,61 @@ mod tests {
             updated_op: 0,
             staged_nodes: 0,
         }
+    }
+
+    #[test]
+    fn given_an_expired_store_probe_when_refresh_is_inflight_should_keep_last_result() {
+        let now = Instant::now();
+        let copy = PartitionIncarnation::default();
+        let mut handovers = Handovers::default();
+        let mut probes = Vec::new();
+
+        // First probe starts with no prior result.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 1);
+        // While first probe is in flight, no second probe starts.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 1);
+
+        // First probe finishes healthy.
+        probes[0].set(Some((now, Ok(()))));
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, now, |cell| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 1);
+
+        // Once the first probe expires, a refresh starts while keeping the last Ok(()).
+        let later = now + STEP_RESEND_INTERVAL;
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 2);
+        // Subsequent ticks while the refresh is still in flight keep returning Ok(()).
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            Some(Ok(()))
+        );
+        assert_eq!(probes.len(), 2);
+
+        // When the refreshed probe fails, the new error replaces the last result.
+        probes[1].set(Some((later, Err(PartitionStoreBlocker::UnverifiedRoot))));
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 0, later, |cell| probes.push(cell)),
+            Some(Err(PartitionStoreBlocker::UnverifiedRoot))
+        );
+        // Changing epoch drops the cached result.
+        assert_eq!(
+            handovers.poll_store_check(OPERATION, copy, 1, later, |cell| probes.push(cell)),
+            None
+        );
+        assert_eq!(probes.len(), 3);
     }
 }

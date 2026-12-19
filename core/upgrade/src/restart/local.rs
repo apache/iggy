@@ -1476,6 +1476,11 @@ fn store_recovery(
                 )
             })
             .collect(),
+        slot_copies: plan
+            .slots
+            .keys()
+            .map(|&slot| (slot, super::planned_copies_for_slot(plan, slot)))
+            .collect(),
     };
     record
         .store(&recovery_record_path(&plan.backup.root, generation))

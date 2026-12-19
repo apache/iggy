@@ -217,18 +217,9 @@ pub fn plan_slice(
     }
     if record.phase == PlacementPhase::Moving
         && let Some(from) = record.kind.leaving_node()
-        && let Some(movement) = inner
-            .cluster
-            .moves
-            .values()
-            .find(|movement| movement.waived_target(from))
+        && let Some(plan) = plan_replacement_recovery(inner, record, from, context)
     {
-        if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
-            && !record.inflight.contains(&movement.operation_id)
-        {
-            return PlacementPlan::Blocked(blocked(WireClusterBlocker::AwaitingMoves, None, None));
-        }
-        return plan_waived_target_replacement(inner, record, movement, from, context);
+        return plan;
     }
     match record.phase {
         PlacementPhase::AwaitingMetadataMembership { include, exclude } => {
@@ -907,6 +898,43 @@ pub fn metadata_transition_status(
     }
 }
 
+fn plan_replacement_recovery(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    from: u8,
+    context: &PlacementContext,
+) -> Option<PlacementPlan> {
+    if let Some((move_id, node)) = inner.cluster.moves.values().find_map(|movement| {
+        (movement.phase == MovePhase::Staging
+            && !movement.retained_donors.is_empty()
+            && movement.source.members.contains(&from))
+        .then(|| first_node(movement.incoming_nodes() & context.sustained_unreachable))
+        .flatten()
+        .map(|node| (movement.operation_id, node))
+    }) {
+        return Some(PlacementPlan::Step(WirePlacementStep::CancelStagedMove {
+            move_id,
+            node,
+        }));
+    }
+    let movement =
+        inner.cluster.moves.values().find(|movement| {
+            movement.waived_target(from) || movement.abandoned_replacement(from)
+        })?;
+    if record.inflight.len() >= MAX_PLACEMENT_MOVES_IN_FLIGHT
+        && !record.inflight.contains(&movement.operation_id)
+    {
+        return Some(PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::AwaitingMoves,
+            None,
+            None,
+        )));
+    }
+    Some(plan_waived_target_replacement(
+        inner, record, movement, from, context,
+    ))
+}
+
 fn plan_waived_target_replacement(
     inner: &StreamsInner,
     record: &PlacementRecord,
@@ -935,7 +963,9 @@ fn plan_waived_target_replacement(
     };
     let copies = inner.copies_per_node(record.static_roster);
     let reserved = reserved_copies(inner);
-    let excluded = inner.cluster.draining_nodes() | inner.cluster.retired_static_slots();
+    let excluded = inner.cluster.draining_nodes()
+        | inner.cluster.retired_static_slots()
+        | movement.unreleased_donors();
     let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
     let racks = RackLayout::new(&context.racks);
     let load = |node: u8| {

@@ -34,6 +34,7 @@ use crate::stm::stream::Streams;
 use crate::stm::user::Users;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
+use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{
     ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError,
     TopicCreateOptions, variadic,
@@ -1405,28 +1406,22 @@ fn given_unequal_local_starts_when_reporting_the_same_seal_should_expose_the_ran
 }
 
 #[test]
-fn given_non_root_user_when_managing_migration_should_refuse_at_apply() {
+fn given_non_root_user_committed_entry_when_replaying_migration_should_apply_deterministically() {
     let (mut inner, op) = activated();
     let request = resolved_request(1, inner.cluster.revision, begin_action(1));
-    assert_refused(
-        &apply_at(&mut inner, &request, non_root_client(op)),
-        ManageClusterResult::Unauthorized,
-    );
-    assert!(inner.cluster.migration.is_empty());
+    committed(&apply_at(&mut inner, &request, non_root_client(op)));
+    assert_eq!(phase(&inner, op), ExportPhase::Capturing);
 
-    let export = begin(&mut inner, 1, 1, op);
     let seal_req = resolved_request(
         2,
         inner.cluster.revision,
         WireClusterAction::SealMigration {
             deadline_us: None,
-            operation_id: export,
+            operation_id: op,
         },
     );
-    assert_refused(
-        &apply_at(&mut inner, &seal_req, non_root_client(op + 1)),
-        ManageClusterResult::Unauthorized,
-    );
+    committed(&apply_at(&mut inner, &seal_req, non_root_client(op + 1)));
+    assert_eq!(phase(&inner, op), ExportPhase::Sealing);
 }
 
 #[test]
@@ -1575,4 +1570,100 @@ fn given_a_legacy_unsigned_decide_migration_when_replaying_without_verifier_shou
         checksummed(next + 1),
     ));
     assert_eq!(phase(&inner, export), ExportPhase::Granted);
+}
+
+#[test]
+fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_unseal_acks() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    op += 1;
+    seal(&mut inner, 2, export, op);
+    op += 1;
+    let abort_req = resolved_request(
+        3,
+        inner.cluster.revision,
+        WireClusterAction::DecideSignedMigration {
+            proof: None,
+            operation_id: export,
+            decision: WireMigrationDecision::Abort,
+        },
+    );
+    committed(&apply_at(&mut inner, &abort_req, checksummed(op)));
+    op += 1;
+    let groups: Vec<(ActivationGroupKey, Vec<ActivationBinding>)> = inner
+        .cluster
+        .migration
+        .operation(export)
+        .expect("export")
+        .export()
+        .expect("export")
+        .groups
+        .iter()
+        .map(|(&key, group)| (key, group.participants.clone()))
+        .collect();
+    assert_ne!(groups.len(), 0);
+    let unseal_for =
+        |key: ActivationGroupKey, slot: u8| ReportClusterTransitionRequest::MigrationUnsealed {
+            operation_id: export,
+            namespace: key.namespace,
+            incarnation: key.incarnation,
+            configuration_epoch: key.configuration_epoch,
+            node: slot,
+            unseal_op: 40,
+        };
+    for &(key, ref participants) in &groups {
+        assert_eq!(
+            report(&mut inner, unseal_for(key, participants[0].slot), op).code,
+            0
+        );
+        op += 1;
+    }
+    assert_eq!(phase(&inner, export), ExportPhase::Aborted);
+    assert!(inner.cluster.migration.has_pending_unseal_acks());
+
+    let (first_key, ref first_participants) = groups[0];
+    let backup = first_participants[1];
+    let local = [LocalUnseal {
+        namespace: first_key.namespace,
+        incarnation: first_key.incarnation,
+        operation_id: export,
+        op: 40,
+    }];
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 1),
+        vec![(export, first_key, 40)]
+    );
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 0),
+        Vec::new()
+    );
+
+    // Every remaining participant either reports its unseal or releases its copy on move.
+    for &(key, ref participants) in &groups {
+        assert_eq!(
+            report(&mut inner, unseal_for(key, participants[1].slot), op).code,
+            0
+        );
+        op += 1;
+        inner.cluster.migration.release_partition_copy(
+            key.namespace,
+            key.incarnation,
+            participants[2].slot,
+        );
+    }
+    assert!(!inner.cluster.migration.has_pending_unseal_acks());
+    let moved = first_participants[2];
+    assert_eq!(
+        inner
+            .cluster
+            .migration
+            .pending_unseal_acks_for(moved.slot, moved.disk, &local, 16),
+        Vec::new()
+    );
 }

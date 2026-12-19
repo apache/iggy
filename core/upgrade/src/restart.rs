@@ -370,6 +370,9 @@ pub struct RecoveryRecord {
     pub build: PinnedBuild,
     /// The launch of every slot on the backup.
     pub slots: BTreeMap<NodeSlot, SlotSelection>,
+    /// Partition copies hosted by each slot at backup time, for restore preflight caps.
+    #[serde(default)]
+    pub slot_copies: BTreeMap<NodeSlot, usize>,
 }
 
 /// What a start verification proved.
@@ -2433,8 +2436,8 @@ fn report(
 
 /// Number of partition copies planned on `slot` in `plan`.
 pub(crate) fn planned_copies_for_slot(plan: &CoordinatedPlan, slot: NodeSlot) -> usize {
-    plan.assessment.as_ref().map_or(0, |assessment| {
-        assessment
+    if let Some(assessment) = plan.assessment.as_ref() {
+        return assessment
             .observation
             .groups
             .iter()
@@ -2442,8 +2445,12 @@ pub(crate) fn planned_copies_for_slot(plan: &CoordinatedPlan, slot: NodeSlot) ->
                 group.namespace != crate::rolling::METADATA_NAMESPACE
                     && group.voters.contains(&slot)
             })
-            .count()
-    })
+            .count();
+    }
+    plan.recovery
+        .as_ref()
+        .and_then(|recovery| recovery.slot_copies.get(&slot).copied())
+        .unwrap_or(0)
 }
 
 fn stop_failed(slot: NodeSlot, error: &ExecutorError) -> RecoveryRequired {

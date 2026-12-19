@@ -47,8 +47,12 @@ pub fn copy_duty(record: MoveRecord, self_node: u8) -> SourceCopyDuty {
                 SourceCopyDuty::Hold
             }
         }
-        MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
-            if record.retained_donors.contains_key(&self_node) =>
+        MovePhase::Staging
+        | MovePhase::Cancelling
+        | MovePhase::CutCommitted { .. }
+        | MovePhase::Abandoned
+            if record.holds_retained_donors()
+                && record.retained_donors.contains_key(&self_node) =>
         {
             SourceCopyDuty::Hold
         }

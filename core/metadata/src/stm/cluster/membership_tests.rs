@@ -355,21 +355,35 @@ fn given_a_removed_disk_when_promoting_again_should_refuse_until_a_fresh_admissi
         Some(25)
     );
 
-    assert_refused(
-        &promote(&mut inner, 30, &[3], 0),
-        ManageClusterResult::MetadataVoterRemoved,
-    );
     for action in [
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
         WireClusterAction::RedistributeNodes { nodes: vec![0, 3] },
         WireClusterAction::ReplaceNode { node: 2, spare: 3 },
     ] {
         let request = resolved_request(31, removed.revision, action);
-        assert_refused(
-            &apply_at(&mut inner, &request, client(31)),
-            ManageClusterResult::MetadataVoterRemoved,
+        assert_eq!(
+            inner.cluster.admit_placement(&request, &inner),
+            Err(iggy_common::IggyError::ClusterMetadataVoterRemoved)
         );
     }
     assert_eq!(inner.cluster, removed, "every refusal leaves the state");
+
+    // Replaying committed pre-upgrade entries still applies the old rule.
+    for action in [
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+        WireClusterAction::RedistributeNodes { nodes: vec![0, 3] },
+        WireClusterAction::ReplaceNode { node: 2, spare: 3 },
+    ] {
+        let mut replayed = inner.clone();
+        let request = resolved_request(31, removed.revision, action);
+        assert_eq!(apply_at(&mut replayed, &request, client(31)).code, 0);
+    }
     let stale = resolved_request(
         20,
         0,

@@ -211,6 +211,14 @@ where
         }
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
+        if let WireClusterAction::BeginMigration { verifier: None, .. } = &request.action
+            && !self
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.has_request(request.request_id))
+        {
+            return Err(IggyError::InvalidCommand);
+        }
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
             (self.pinned_slots.get(), &request.action)
             && self.mux_stm.streams().read(|inner| {

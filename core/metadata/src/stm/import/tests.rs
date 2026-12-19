@@ -472,6 +472,7 @@ fn given_an_export_when_a_topic_was_created_after_it_began_should_not_take_impor
             groups: BTreeMap::new(),
             sealed_groups: 0,
             unsealed_groups: 0,
+            unseal_acked_groups: 0,
             seal_request: None,
             final_manifest: None,
             decision: None,

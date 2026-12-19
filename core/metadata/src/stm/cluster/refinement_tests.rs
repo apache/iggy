@@ -29,8 +29,18 @@ fn given_a_removed_admitted_voter_when_repromoting_should_retain_the_removal_fen
     publish(&mut inner, 25, &[], 4);
     assert!(inner.cluster.removed_metadata_voter(3).is_some());
     let before = inner.cluster.clone();
-    let again = promote(&mut inner, 30, &[3], 0);
-    assert_refused(&again, ManageClusterResult::MetadataVoterRemoved);
+    let request = resolved_request(
+        30,
+        before.revision,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+    );
+    assert_eq!(
+        inner.cluster.admit_placement(&request, &inner),
+        Err(iggy_common::IggyError::ClusterMetadataVoterRemoved)
+    );
     assert_eq!(inner.cluster, before);
 }
 

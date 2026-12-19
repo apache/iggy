@@ -220,8 +220,7 @@ async fn begin(client: &IggyClient, generation: u64) -> u64 {
     submit(client, async |request_id, expected_revision| {
         client
             .begin_migration(&BeginMigration {
-                verifier: (generation == 2)
-                    .then(|| MigrationOpening::verification_key(&ATTESTATION_KEY).unwrap()),
+                verifier: Some(MigrationOpening::verification_key(&ATTESTATION_KEY).unwrap()),
                 request_id,
                 expected_revision,
                 migration_id,
@@ -453,7 +452,7 @@ async fn given_an_idempotent_producer_when_starting_an_export_should_refuse_and_
         .revision;
     let refused = client
         .begin_migration(&BeginMigration {
-            verifier: None,
+            verifier: Some(MigrationOpening::verification_key(&ATTESTATION_KEY).unwrap()),
             request_id: ClusterRequestId::generate().expect("request"),
             expected_revision: revision,
             migration_id: MigrationId::generate().expect("migration"),

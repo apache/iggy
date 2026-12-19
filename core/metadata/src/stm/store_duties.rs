@@ -199,17 +199,7 @@ impl ClusterState {
         let Some(static_roster) = static_roster else {
             return Err(FencedOwnerRefusal::OwnerDiskChanged);
         };
-        let stores_copies = streams
-            .copies_per_node(static_roster)
-            .get(usize::from(owner))
-            .is_some_and(|copies| *copies > 0)
-            || self.moves.values().any(|record| {
-                record.is_active()
-                    && (record.source.members.contains(&owner)
-                        || record.target.members.contains(&owner)
-                        || record.retained_donors.contains_key(&owner))
-            });
-        if stores_copies {
+        if self.stores_copies(owner, static_roster, streams) {
             return Err(FencedOwnerRefusal::OwnerHoldsCopies);
         }
         match self.store_duty(owner, static_roster, streams) {

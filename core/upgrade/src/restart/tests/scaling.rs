@@ -101,6 +101,7 @@ fn prepare_scaled_backup(
         cutoff: Ledger::default(),
         build: source(),
         slots: selections,
+        slot_copies: BTreeMap::new(),
     };
     plan.kind = CoordinatedKind::Restore;
     plan.recovery = Some(record.clone());

@@ -775,6 +775,11 @@ impl RestartExecutor for FakeExecutor {
                         )
                     })
                     .collect(),
+                slot_copies: plan
+                    .slots
+                    .keys()
+                    .map(|&slot| (slot, planned_copies_for_slot(plan, slot)))
+                    .collect(),
             });
             cutoff
         };
@@ -1540,6 +1545,7 @@ mod local_execution {
             canaries_verified: false,
             build: source(),
             slots: BTreeMap::new(),
+            slot_copies: BTreeMap::new(),
             backup: BackupRecord {
                 slots: BTreeMap::new(),
                 object_stores: Vec::new(),
@@ -1605,6 +1611,7 @@ mod local_execution {
                     data_directory: live.clone(),
                 },
             )]),
+            slot_copies: BTreeMap::from([(slot, 1)]),
         };
         plan.kind = CoordinatedKind::Restore;
         plan.recovery = Some(record.clone());
@@ -2587,4 +2594,32 @@ async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_
             "{case} was accepted"
         );
     }
+}
+
+#[test]
+fn given_a_restore_plan_without_assessment_when_reading_planned_copies_should_use_recovery_counts()
+{
+    let world = World::new();
+    let mut plan = restart_plan(&world);
+    let slot0 = NodeSlot(0);
+    let slot1 = NodeSlot(1);
+    let slot_copies = BTreeMap::from([(slot0, 128), (slot1, 64)]);
+    plan.kind = CoordinatedKind::Restore;
+    plan.assessment = None;
+    plan.recovery = Some(RecoveryRecord {
+        generation: PlanGeneration(1),
+        backup: BackupRecord {
+            slots: BTreeMap::new(),
+            recovery_point: Digest::of(b"backup"),
+            object_stores: Vec::new(),
+        },
+        cutoff: Ledger::default(),
+        canaries_verified: true,
+        build: source(),
+        slots: BTreeMap::new(),
+        slot_copies,
+    });
+    assert_eq!(planned_copies_for_slot(&plan, slot0), 128);
+    assert_eq!(planned_copies_for_slot(&plan, slot1), 64);
+    assert_eq!(planned_copies_for_slot(&plan, NodeSlot(9)), 0);
 }

@@ -1348,28 +1348,67 @@ impl ClusterState {
                     if self.retired_static_slots() & node_mask(&[spare]) != 0 {
                         return Err(IggyError::ClusterNodeStorageUnknown);
                     }
+                    if self.is_member(*node, resolved.static_roster)
+                        && self
+                            .storage_incarnation(*node, resolved.static_roster)
+                            .is_some()
+                        && self.is_member(spare, resolved.static_roster)
+                        && self
+                            .storage_incarnation(spare, resolved.static_roster)
+                            .is_some()
+                        && self.removed_metadata_voter(spare).is_some()
+                    {
+                        return Err(IggyError::ClusterMetadataVoterRemoved);
+                    }
                     if self.stores_copies(spare, resolved.static_roster, partitions) {
                         return Err(IggyError::ClusterSpareInUse);
                     }
                 }
             }
-            WireClusterAction::PromoteMetadataVoters(promotion)
-                if node_mask(&promotion.nodes) & self.leaving_nodes() != 0 =>
-            {
-                return Err(IggyError::ClusterOperationActive);
+            WireClusterAction::PromoteMetadataVoters(promotion) => {
+                if node_mask(&promotion.nodes) & self.leaving_nodes() != 0 {
+                    return Err(IggyError::ClusterOperationActive);
+                }
+                if !promotion.nodes.is_empty()
+                    && node_mask(&promotion.nodes).count_ones() as usize == promotion.nodes.len()
+                {
+                    for &node in &promotion.nodes {
+                        if !self
+                            .bound_nodes()
+                            .any(|admission| admission.slot.get() == node)
+                        {
+                            break;
+                        }
+                        if self.removed_metadata_voter(node).is_some() {
+                            return Err(IggyError::ClusterMetadataVoterRemoved);
+                        }
+                    }
+                }
             }
-            WireClusterAction::RedistributeNodes { nodes }
-                if node_mask(nodes) & self.retired_static_slots() != 0 =>
-            {
-                return Err(IggyError::ClusterNodeStorageUnknown);
+            WireClusterAction::RedistributeNodes { nodes } => {
+                if node_mask(nodes) & self.retired_static_slots() != 0 {
+                    return Err(IggyError::ClusterNodeStorageUnknown);
+                }
+                if !nodes.is_empty() && nodes.windows(2).all(|pair| pair[0] < pair[1]) {
+                    for &node in nodes {
+                        if !self.is_member(node, resolved.static_roster)
+                            || self
+                                .storage_incarnation(node, resolved.static_roster)
+                                .is_none()
+                        {
+                            break;
+                        }
+                        if self.removed_metadata_voter(node).is_some() {
+                            return Err(IggyError::ClusterMetadataVoterRemoved);
+                        }
+                    }
+                }
             }
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
-            | WireClusterAction::RedistributeNodes { .. }
             | WireClusterAction::MaintainNode { .. }
-            | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
@@ -1541,7 +1580,9 @@ impl ClusterState {
         if let Some(superseded_id) = superseding
             && let Some(superseded) = self.moves.get_mut(&superseded_id)
         {
-            superseded.phase = MovePhase::Completed;
+            if superseded.phase != MovePhase::Abandoned {
+                superseded.phase = MovePhase::Completed;
+            }
             superseded.superseded_by = Some(metadata_op);
             superseded.updated_op = metadata_op;
         }
@@ -1595,9 +1636,6 @@ impl ClusterState {
             {
                 return Err(ManageClusterResult::NotBoundLearner);
             }
-            if self.removed_metadata_voter(*node).is_some() {
-                return Err(ManageClusterResult::MetadataVoterRemoved);
-            }
         }
         let mut members = source.members.clone();
         members.extend_from_slice(&promotion.nodes);
@@ -1624,11 +1662,12 @@ impl ClusterState {
             .get(usize::from(node))
             .is_some_and(|copies| *copies > 0)
             || self.moves.values().any(|record| {
-                record.is_active()
-                    && ((node_mask(&record.source.members) | node_mask(&record.target.members))
+                (record.is_active()
+                    && (node_mask(&record.source.members) | node_mask(&record.target.members))
                         & bit
-                        != 0
-                        || record.retained_donors.contains_key(&node))
+                        != 0)
+                    || (record.holds_retained_donors()
+                        && record.retained_donors.contains_key(&node))
             })
     }
 
@@ -1846,12 +1885,14 @@ impl ClusterState {
             })
     }
 
-    /// A finished move stays until the active placement that started it settles it.
+    /// A finished move stays until the active placement that started it settles it,
+    /// and an abandoned replacement stays until a newer move takes over its retained donors.
     pub(crate) fn oldest_prunable_move(&self) -> Option<u64> {
         self.moves
             .values()
             .find(|record| {
                 !record.is_active()
+                    && !record.holds_retained_donors()
                     && !self.placements.values().any(|placement| {
                         placement.is_active() && placement.inflight.contains(&record.operation_id)
                     })
@@ -1959,196 +2000,6 @@ impl ClusterState {
             }
             .to_bytes(),
         )
-    }
-}
-
-impl MoveRecord {
-    /// Whether the move still changes its partition.
-    #[must_use]
-    pub const fn is_active(&self) -> bool {
-        matches!(
-            self.phase,
-            MovePhase::Staging
-                | MovePhase::Cancelling
-                | MovePhase::CutCommitted { .. }
-                | MovePhase::Confirmed { .. }
-        )
-    }
-
-    /// Bit `n` for each node the source configuration (or a superseded move's
-    /// retained donors) holds and the target does not.
-    #[must_use]
-    pub fn source_only_nodes(&self) -> u32 {
-        let donors = self
-            .retained_donors
-            .keys()
-            .copied()
-            .fold(0u32, |mask, node| mask | node_mask(&[node]));
-        (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
-    }
-
-    /// Whether `node` is a waived target of this confirmed move that still
-    /// needs replacement before the move's unreleased source donors can drop.
-    #[must_use]
-    pub fn waived_target(&self, node: u8) -> bool {
-        matches!(self.phase, MovePhase::Confirmed { .. })
-            && !self.targets_settled()
-            && self.target.members.contains(&node)
-            && self.waived_nodes & node_mask(&[node]) != 0
-    }
-
-    /// Each target disk must witness its copy before the last source donor goes.
-    #[must_use]
-    pub fn targets_settled(&self) -> bool {
-        let target_nodes = node_mask(&self.target.members);
-        target_nodes != 0 && self.acked_nodes & target_nodes == target_nodes
-    }
-
-    /// Whether every source-only node either released its copy or was waived.
-    #[must_use]
-    pub fn sources_settled(&self) -> bool {
-        let source_only = self.source_only_nodes();
-        (self.released_nodes | self.waived_nodes) & source_only == source_only
-    }
-
-    /// Whether this confirmed move still waits for `node`: its target ack,
-    /// or, once every other target node settled, its source release.
-    #[must_use]
-    pub fn waits_for(&self, node: u8) -> bool {
-        if !matches!(self.phase, MovePhase::Confirmed { .. }) {
-            return false;
-        }
-        let bit = node_mask(&[node]);
-        if self.waived_nodes & bit != 0 {
-            return false;
-        }
-        let target_nodes = node_mask(&self.target.members);
-        if target_nodes & bit != 0 {
-            return self.acked_nodes & bit == 0;
-        }
-        self.source_only_nodes() & !self.released_nodes & bit != 0 && self.targets_settled()
-    }
-
-    /// Bit `n` for each node the target adds.
-    #[must_use]
-    pub fn incoming_nodes(&self) -> u32 {
-        node_mask(&self.target.members) & !node_mask(&self.source.members)
-    }
-
-    /// Report a release using the source's disk lookup rule.
-    #[must_use]
-    pub const fn release_report(
-        &self,
-        node: u8,
-        incarnation: u128,
-    ) -> ReportClusterTransitionRequest {
-        if self.source.epoch == 0 {
-            ReportClusterTransitionRequest::BoundSourceReleased {
-                operation_id: self.operation_id,
-                node,
-                incarnation,
-            }
-        } else {
-            ReportClusterTransitionRequest::Released {
-                operation_id: self.operation_id,
-                node,
-                incarnation,
-            }
-        }
-    }
-
-    /// Epoch zero carries no disks. An admission can bind a slot outside the original roster or replace a static disk.
-    pub(crate) fn source_incarnation(
-        &self,
-        node: u8,
-        cluster: &ClusterState,
-    ) -> Option<StorageIncarnation> {
-        if let Some(incarnation) = self.retained_donors.get(&node).copied() {
-            return Some(incarnation);
-        }
-        if self.source.epoch == 0 {
-            return cluster.storage_incarnation(node, node_mask(&self.source.members));
-        }
-        let member = self
-            .source
-            .members
-            .iter()
-            .position(|member| *member == node)?;
-        self.source.incarnations.get(member).copied()
-    }
-
-    fn is_consistent(&self) -> bool {
-        let (Ok(source), Ok(target)) = (
-            GroupConfiguration::try_from(&self.source),
-            GroupConfiguration::try_from(&self.target),
-        ) else {
-            return false;
-        };
-        let target_nodes = node_mask(&self.target.members);
-        let source_only = self.source_only_nodes();
-        let all_members = target_nodes | source_only;
-        let configured = self.source.epoch.checked_add(1) == Some(self.target.epoch)
-            && source.members().len() == target.members().len()
-            && self.source.members != self.target.members
-            && target.members().member(self.primary_node).is_some()
-            && self.acked_nodes & !target_nodes == 0
-            && self.released_nodes & !source_only == 0
-            && self.abandonment.is_none_or(|(op, checksum)| {
-                self.phase == MovePhase::Abandoned && op > 0 && checksum != 0
-            })
-            && self.waived_nodes & !all_members == 0
-            && self.waived_nodes & self.acked_nodes == 0
-            && self.waived_nodes & self.released_nodes == 0
-            && self.retained_donors.iter().all(|(&node, incarnation)| {
-                node < CLUSTER_NODE_SLOTS
-                    && incarnation.is_bound()
-                    && !self.source.members.contains(&node)
-                    && !self.target.members.contains(&node)
-            })
-            && self.superseded_by.is_none_or(|by| {
-                self.phase == MovePhase::Completed
-                    && by > self.operation_id
-                    && self.waived_nodes & target_nodes != 0
-            })
-            && self.store_checks.keys().all(|node| {
-                self.target.members.contains(node) || self.source.members.contains(node)
-            });
-        configured
-            && match self.phase {
-                MovePhase::Staging | MovePhase::Cancelling => {
-                    self.acked_nodes == 0 && self.released_nodes == 0 && self.waived_nodes == 0
-                }
-                MovePhase::CutCommitted {
-                    cut_op,
-                    cut_view,
-                    target_view,
-                    ..
-                } => {
-                    !is_quorum(self.acked_nodes, &self.target.members)
-                        && self.released_nodes == 0
-                        && self.waived_nodes == 0
-                        && cut_op.checked_add(1).is_some()
-                        && target_view_after(cut_view, &self.target.members, self.primary_node)
-                            == Some(target_view)
-                }
-                MovePhase::Confirmed {
-                    cut_op, confirm_op, ..
-                } => {
-                    cut_op.checked_add(1) == Some(confirm_op)
-                        && is_quorum(self.acked_nodes, &self.target.members)
-                        && source_only != 0
-                        && !self.sources_settled()
-                        && ((self.released_nodes == 0 && (self.waived_nodes & source_only) == 0)
-                            || self.targets_settled())
-                }
-                MovePhase::Completed => {
-                    is_quorum(self.acked_nodes, &self.target.members)
-                        && (self.superseded_by.is_some()
-                            || (self.sources_settled()
-                                && (source_only == 0 || self.targets_settled())))
-                }
-                MovePhase::Abandoned => true,
-            }
     }
 }
 

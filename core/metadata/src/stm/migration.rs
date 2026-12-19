@@ -40,7 +40,6 @@ use iggy_binary_protocol::responses::cluster::{
     WireMigrationDecisionRecord, WireMigrationStatus,
 };
 use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, Operation};
-use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{
     IggyTimestamp, MigrationId, MigrationOpening, MigrationSignature, StorageIncarnation,
     StreamEncryption,
@@ -285,6 +284,9 @@ pub struct ExportRecord {
     /// Groups that reported an unseal after the abort.
     #[serde(skip)]
     pub unsealed_groups: usize,
+    /// Groups whose participants all acknowledged the unseal, rebuilt on restore.
+    #[serde(skip)]
+    pub unseal_acked_groups: usize,
     /// Request that sealed the export.
     pub seal_request: Option<MigrationRequest>,
     /// Digest of the sealed groups, recorded with the last seal receipt.
@@ -308,6 +310,7 @@ impl ExportRecord {
         for group in export.groups.values() {
             export.sealed_groups += usize::from(group.all_sealed());
             export.unsealed_groups += usize::from(group.unsealed_op.is_some());
+            export.unseal_acked_groups += usize::from(group.pending_unseal_slots() == 0);
         }
         Ok(export)
     }
@@ -374,6 +377,19 @@ pub struct MigrationOperation {
     pub updated_op: u64,
     /// Export or import record.
     pub role: MigrationRole,
+}
+
+/// Locally applied unseal on one partition copy hosted by a shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalUnseal {
+    /// Packed partition namespace.
+    pub namespace: u64,
+    /// Creation revision of the local copy.
+    pub incarnation: u64,
+    /// Latest export operation id unsealed by this copy.
+    pub operation_id: u64,
+    /// Partition op of that committed unseal.
+    pub op: u64,
 }
 
 /// Evidence one participant reports for its durable seal.
@@ -666,43 +682,129 @@ impl MigrationState {
             .contains_key(&(operation_id, group))
     }
 
-    /// Aborted export groups whose unseal `node` (running `disk`) has not yet
-    /// acknowledged to metadata, covering both retained `Aborted` exports and
-    /// evicted aborted groups.
+    /// Whether any retained `Aborted` export or evicted aborted group still
+    /// waits for a participant unseal acknowledgement.
     #[must_use]
-    pub fn pending_unseal_acks(
+    pub fn has_pending_unseal_acks(&self) -> bool {
+        !self.evicted_aborted_groups.is_empty()
+            || self.operations.values().any(|operation| {
+                operation.export().is_some_and(|export| {
+                    export.phase == ExportPhase::Aborted
+                        && export.unseal_acked_groups < export.groups.len()
+                })
+            })
+    }
+
+    /// Aborted export groups matching `local` copies whose unseal `node`
+    /// (running `disk`) has not yet acknowledged to metadata, capped at `limit`.
+    #[must_use]
+    pub fn pending_unseal_acks_for(
         &self,
         node: u8,
         disk: StorageIncarnation,
-    ) -> Vec<(u64, ActivationGroupKey)> {
+        local: &[LocalUnseal],
+        limit: usize,
+    ) -> Vec<(u64, ActivationGroupKey, u64)> {
         let Some(bit) = slot_bit(node) else {
             return Vec::new();
         };
+        if limit == 0 || local.is_empty() || !self.has_pending_unseal_acks() {
+            return Vec::new();
+        }
         let mut pending = Vec::new();
         for (&operation_id, operation) in &self.operations {
             let Some(export) = operation.export() else {
                 continue;
             };
-            if export.phase != ExportPhase::Aborted {
+            if export.phase != ExportPhase::Aborted
+                || export.unseal_acked_groups >= export.groups.len()
+            {
                 continue;
             }
-            for (&key, group) in &export.groups {
-                if group.unsealed_slots & bit == 0
-                    && group
-                        .participants
-                        .iter()
-                        .any(|member| (member.slot, member.disk) == (node, disk))
-                {
-                    pending.push((operation_id, key));
+            for entry in local {
+                if entry.operation_id < operation_id {
+                    continue;
+                }
+                let first = ActivationGroupKey {
+                    namespace: entry.namespace,
+                    incarnation: entry.incarnation,
+                    configuration_epoch: 0,
+                };
+                for (&key, group) in export.groups.range(first..) {
+                    if key.namespace != entry.namespace || key.incarnation != entry.incarnation {
+                        break;
+                    }
+                    if group.unsealed_slots & bit == 0
+                        && group
+                            .participants
+                            .iter()
+                            .any(|member| (member.slot, member.disk) == (node, disk))
+                    {
+                        pending.push((operation_id, key, entry.op));
+                        if pending.len() >= limit {
+                            return pending;
+                        }
+                    }
                 }
             }
         }
-        for (&(operation_id, key), entry) in &self.evicted_aborted_groups {
-            if entry.pending_unseal_slots & bit != 0 {
-                pending.push((operation_id, key));
+        if !self.evicted_aborted_groups.is_empty() {
+            for (&(operation_id, key), evicted) in &self.evicted_aborted_groups {
+                if evicted.pending_unseal_slots & bit == 0 {
+                    continue;
+                }
+                if let Some(entry) = local.iter().find(|entry| {
+                    entry.namespace == key.namespace
+                        && entry.incarnation == key.incarnation
+                        && entry.operation_id >= operation_id
+                }) {
+                    pending.push((operation_id, key, entry.op));
+                    if pending.len() >= limit {
+                        return pending;
+                    }
+                }
             }
         }
         pending
+    }
+
+    /// Clear `node`'s pending unseal bit for `(namespace, incarnation)` once
+    /// that node released its copy during a partition move.
+    pub(crate) fn release_partition_copy(&mut self, namespace: u64, incarnation: u64, node: u8) {
+        let Some(bit) = slot_bit(node) else {
+            return;
+        };
+        self.evicted_aborted_groups.retain(|&(_, key), entry| {
+            if key.namespace == namespace && key.incarnation == incarnation {
+                entry.pending_unseal_slots &= !bit;
+            }
+            entry.pending_unseal_slots != 0
+        });
+        let first = ActivationGroupKey {
+            namespace,
+            incarnation,
+            configuration_epoch: 0,
+        };
+        for operation in self.operations.values_mut() {
+            let MigrationRole::Export(export) = &mut operation.role else {
+                continue;
+            };
+            if export.phase != ExportPhase::Aborted {
+                continue;
+            }
+            for (&key, group) in export.groups.range_mut(first..) {
+                if key.namespace != namespace || key.incarnation != incarnation {
+                    break;
+                }
+                if group.participants.iter().any(|member| member.slot == node) {
+                    let was_pending = group.pending_unseal_slots() != 0;
+                    group.unsealed_slots |= bit;
+                    if was_pending && group.pending_unseal_slots() == 0 {
+                        export.unseal_acked_groups += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Remove repair entries for a deleted partition incarnation so evicted
@@ -710,16 +812,26 @@ impl MigrationState {
     pub(crate) fn retire_partition(&mut self, namespace: u64, incarnation: u64) {
         self.evicted_aborted_groups
             .retain(|&(_, key), _| !(key.namespace == namespace && key.incarnation == incarnation));
+        let first = ActivationGroupKey {
+            namespace,
+            incarnation,
+            configuration_epoch: 0,
+        };
         for operation in self.operations.values_mut() {
-            let Some(MigrationRole::Export(export)) = Some(&mut operation.role) else {
+            let MigrationRole::Export(export) = &mut operation.role else {
                 continue;
             };
             if export.phase != ExportPhase::Aborted {
                 continue;
             }
-            for (&key, group) in &mut export.groups {
-                if key.namespace == namespace && key.incarnation == incarnation {
-                    group.unsealed_slots = group.participant_mask();
+            for (&key, group) in export.groups.range_mut(first..) {
+                if key.namespace != namespace || key.incarnation != incarnation {
+                    break;
+                }
+                let was_pending = group.pending_unseal_slots() != 0;
+                group.unsealed_slots = group.participant_mask();
+                if was_pending && group.pending_unseal_slots() == 0 {
+                    export.unseal_acked_groups += 1;
                 }
             }
         }
@@ -1010,7 +1122,11 @@ impl MigrationState {
             if unseal_op == 0 {
                 return Err(MigrationError::ReceiptMismatch);
             }
+            let was_pending = frozen.pending_unseal_slots() != 0;
             frozen.unsealed_slots |= bit;
+            if was_pending && frozen.pending_unseal_slots() == 0 {
+                export.unseal_acked_groups += 1;
+            }
             if frozen.unsealed_op.is_some() {
                 return Ok(());
             }
@@ -1755,9 +1871,6 @@ impl ClusterState {
         timestamp: IggyTimestamp,
     ) -> Option<ApplyReply> {
         let request = &resolved.request;
-        if request.action.is_migration() && context.user_id != DEFAULT_ROOT_USER_ID {
-            return Some(ApplyReply::err(ManageClusterResult::Unauthorized));
-        }
         let migration_request = MigrationRequest {
             request_id: request.request_id,
             expected_revision: request.expected_revision,
@@ -2150,6 +2263,7 @@ impl ClusterState {
                 groups,
                 sealed_groups: 0,
                 unsealed_groups: 0,
+                unseal_acked_groups: 0,
                 seal_request: None,
                 final_manifest: None,
                 decision: None,

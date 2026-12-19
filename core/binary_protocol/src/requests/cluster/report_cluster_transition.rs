@@ -388,6 +388,15 @@ pub enum WirePlacementStep {
         /// Node slot that leads the replacement target configuration first.
         primary: u8,
     },
+    /// Cancel a staged replacement move whose incoming target is sustained
+    /// unreachable so it can abandon on the source log before another target
+    /// supersedes it while preserving retained donors.
+    CancelStagedMove {
+        /// Id of the staged replacement move to cancel.
+        move_id: u64,
+        /// Sustained-unreachable incoming target node slot.
+        node: u8,
+    },
 }
 
 const SETTLE_STEP: u8 = 0;
@@ -396,6 +405,7 @@ const METADATA_VOTERS_STEP: u8 = 2;
 const WAIVE_LEAVING_NODE_STEP: u8 = 3;
 const WAIVE_MOVE_WAIT_STEP: u8 = 4;
 const REPLACE_WAIVED_TARGET_STEP: u8 = 5;
+const CANCEL_STAGED_MOVE_STEP: u8 = 6;
 const ADVANCE_PLACEMENT_HEAD_SIZE: usize = 8 + 8 + 1;
 const MOVE_STEP_SIZE: usize = 8 + 8 + 1 + 1 + 1;
 const CLAIMED_DUTY: u8 = 1;
@@ -559,7 +569,9 @@ impl ReportClusterTransitionRequest {
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 1,
             Self::AdvancePlacement {
                 step:
-                    WirePlacementStep::WaiveLeavingNode { .. } | WirePlacementStep::WaiveMoveWait { .. },
+                    WirePlacementStep::WaiveLeavingNode { .. }
+                    | WirePlacementStep::WaiveMoveWait { .. }
+                    | WirePlacementStep::CancelStagedMove { .. },
                 ..
             } => ADVANCE_PLACEMENT_HEAD_SIZE + 8 + 1,
             Self::AdvancePlacement {
@@ -643,6 +655,10 @@ fn decode_placement_step(buf: &[u8], at: usize) -> Result<WirePlacementStep, Wir
             from: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
             to: check_node_id(read_u8(buf, at + 10)?, at + 10)?,
             primary: check_node_id(read_u8(buf, at + 11)?, at + 11)?,
+        }),
+        CANCEL_STAGED_MOVE_STEP => Ok(WirePlacementStep::CancelStagedMove {
+            move_id: read_u64_le(buf, at + 1)?,
+            node: check_node_id(read_u8(buf, at + 9)?, at + 9)?,
         }),
         value => Err(WireError::UnknownDiscriminant {
             type_name: "WirePlacementStep",
@@ -924,6 +940,11 @@ fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
             buf.put_u8(to);
             buf.put_u8(primary);
         }
+        WirePlacementStep::CancelStagedMove { move_id, node } => {
+            buf.put_u8(CANCEL_STAGED_MOVE_STEP);
+            buf.put_u64_le(move_id);
+            buf.put_u8(node);
+        }
     }
 }
 
@@ -1113,7 +1134,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "fixture array listing every non-activation report variant"
     )]
-    fn reports() -> [ReportClusterTransitionRequest; 19] {
+    fn reports() -> [ReportClusterTransitionRequest; 20] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -1228,6 +1249,14 @@ mod tests {
                     from: 2,
                     to: 4,
                     primary: 0,
+                },
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 12,
+                expected_revision: 13,
+                step: WirePlacementStep::CancelStagedMove {
+                    move_id: 45,
+                    node: 4,
                 },
             },
             ReportClusterTransitionRequest::StoreDuty {

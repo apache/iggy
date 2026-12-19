@@ -187,7 +187,9 @@ async fn given_a_large_catalog_when_reading_everything_back_should_finish_within
     let export_operation = submit(&client, async |request_id, expected_revision| {
         client
             .begin_migration(&BeginMigration {
-                verifier: None,
+                verifier: Some(
+                    MigrationOpening::verification_key(&OPENING_SEED).expect("verification key"),
+                ),
                 request_id,
                 expected_revision,
                 migration_id,
@@ -396,7 +398,9 @@ async fn export_source<'c>(
     let export_operation = submit(source_client, async |request_id, expected_revision| {
         source_client
             .begin_migration(&BeginMigration {
-                verifier: None,
+                verifier: Some(
+                    MigrationOpening::verification_key(&OPENING_SEED).expect("verification key"),
+                ),
                 request_id,
                 expected_revision,
                 migration_id,
