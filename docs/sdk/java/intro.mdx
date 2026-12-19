@@ -215,11 +215,15 @@ Beyond streams, topics, and messages, the client exposes consumer groups, partit
 
 ## Delete sealed segments
 
-`client.partitions().deleteSegments(streamId, topicId, 0L, 1L)` deletes up to one sealed segment from partition `0`, oldest first. The server keeps the active segment. The call requires the same permission as `updateTopic`.
+Build the Java SDK and server from the same checkout to use `deleteSegments`. Java SDK `0.10.0` lacks this method.
+
+`client.partitions().deleteSegments(streamId, topicId, 0L, 1L)` requests deletion of the oldest sealed segment from partition `0`. The server keeps the active segment. The call requires the same permission as `updateTopic`.
+
+Success confirms the metadata commit. Each replica removes segments later. Committed offsets of consumers and consumer groups can delay removal until those consumers advance. External group offsets do not protect messages from deletion.
 
 The HTTP client rejects stream and topic names that the server reads as numeric IDs. Use the actual ID or use TCP for those names.
 
-Do not repeat an HTTP delete after a lost reply or a 503 response. The first request can still take effect, and a second request can delete more segments.
+Do not repeat an HTTP delete after `TRANSIENT_NOT_COMMITTED` (57). The client reports this error for a lost reply or any HTTP 5xx response, including 503 and 504. The first request can still take effect, and a second request can delete more segments.
 
 ## Deferred reads and recovery
 

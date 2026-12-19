@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.async;
 
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.Partition;
@@ -77,32 +78,37 @@ public interface PartitionsClient {
     CompletableFuture<Void> deletePartitions(StreamId streamId, TopicId topicId, Long partitionsCount);
 
     /**
-     * Deletes the oldest sealed segments from a partition asynchronously.
-     *
-     * <p>The active segment is never deleted. Deletion stops at the lowest offset any consumer or
-     * consumer group has committed, so fewer than the requested number of segments may be removed.
-     * Requires authentication and the same permission to manage the topic as {@code updateTopic}.
+     * Requests deletion by numeric ID. See {@link #deleteSegments(StreamId, TopicId, Long, Long)}
+     * for the rules on committed offsets.
      *
      * @param streamId The stream identifier (numeric ID)
      * @param topicId The topic identifier (numeric ID)
      * @param partitionId The partition identifier
      * @param segmentsCount The number of segments to delete
-     * @return A CompletableFuture that completes when the operation is done
+     * @return A future that confirms the metadata commit. Replicas can remove segments later.
      */
     default CompletableFuture<Void> deleteSegments(Long streamId, Long topicId, Long partitionId, Long segmentsCount) {
         return deleteSegments(StreamId.of(streamId), TopicId.of(topicId), partitionId, segmentsCount);
     }
 
     /**
-     * Deletes the oldest sealed segments from a partition asynchronously.
+     * Requests deletion of up to {@code segmentsCount} of the oldest sealed segments. The active segment stays.
+     * Requires authentication and the same permission to manage the topic as {@code updateTopic}.
+     *
+     * <p>Committed offsets of consumers and consumer groups can delay removal until those consumers advance.
+     * External group offsets do not protect messages from deletion.
      *
      * @param streamId The stream identifier
      * @param topicId The topic identifier
      * @param partitionId The partition identifier
      * @param segmentsCount The number of segments to delete
-     * @return A CompletableFuture that completes when the operation is done
+     * @return A future that confirms the metadata commit. Replicas can remove segments later.
      */
-    CompletableFuture<Void> deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount);
+    default CompletableFuture<Void> deleteSegments(
+            StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "deleteSegments", getClass().getSimpleName()));
+    }
 
     /**
      * Gets one page of the partitions of a topic.
